@@ -240,7 +240,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.13.0');
+    assert.equal(health.json.version, '1.14.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -1284,7 +1284,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.13.0');
+    assert.equal(okOneId.json.serverVersion, '1.14.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;

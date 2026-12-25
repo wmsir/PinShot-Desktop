@@ -537,4 +537,331 @@ final class DocScannerConverterTests: XCTestCase {
         let coreXml = String(data: entries["docProps/core.xml"] ?? Data(), encoding: .utf8) ?? ""
         XCTAssertTrue(coreXml.contains("项目汇报 &lt;2026&gt; &amp; 扫描件"))
     }
+
+    // MARK: - 9. Editable PPTX Native TextBox Shapes & Rich DOCX Native Tables
+
+    func testEditablePptxModesAndNativeTextBoxXml() {
+        let fakeJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        let slide1Boxes = [
+            OcrLineBox(text: "年度财务总结 <Q4> & 展望", left: 0.10, top: 0.08, right: 0.85, bottom: 0.18),
+            OcrLineBox(text: "营收同比增长 32.5%", left: 0.12, top: 0.30, right: 0.72, bottom: 0.36)
+        ]
+        let slide2Boxes = [
+            OcrLineBox(text: "第二页可编辑要点", left: 0.15, top: 0.20, right: 0.65, bottom: 0.28)
+        ]
+
+        // 1) Editable Overlay: keeps background <p:pic> AND emits positioned native <p:sp> TextBoxes
+        let overlayPptx = OfficeOpenXmlExporter.buildPptx(
+            title: "季度复盘",
+            slideJpegs: [
+                (data: fakeJpeg, widthPx: 1600, heightPx: 900),
+                (data: fakeJpeg, widthPx: 1600, heightPx: 900)
+            ],
+            pageOcrBoxes: [slide1Boxes, slide2Boxes],
+            layoutMode: .editableOverlay
+        )
+        let overlayEntries = unpackStoredZip(overlayPptx)
+        XCTAssertEqual(overlayEntries["ppt/media/image1.jpg"], fakeJpeg)
+        XCTAssertEqual(overlayEntries["ppt/media/image2.jpg"], fakeJpeg)
+        let slide1Xml = String(data: overlayEntries["ppt/slides/slide1.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(slide1Xml.contains("<p:pic>"))
+        XCTAssertTrue(slide1Xml.contains("<p:sp>"))
+        XCTAssertTrue(slide1Xml.contains("<p:cNvSpPr txBox=\"1\"/>"))
+        XCTAssertTrue(slide1Xml.contains("<p:txBody>"))
+        XCTAssertTrue(slide1Xml.contains("<a:alpha val=\"90000\"/>"))
+        XCTAssertTrue(slide1Xml.contains("年度财务总结 &lt;Q4&gt; &amp; 展望"))
+        XCTAssertTrue(slide1Xml.contains("营收同比增长 32.5%"))
+        let slide2Xml = String(data: overlayEntries["ppt/slides/slide2.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(slide2Xml.contains("第二页可编辑要点"))
+
+        // 2) Editable Text Only: omits slide JPEG media & <p:pic>, emits pure white slide + <p:sp> TextBoxes
+        let textOnlyPptx = OfficeOpenXmlExporter.buildPptx(
+            title: "纯文字演示",
+            slideJpegs: [
+                (data: fakeJpeg, widthPx: 1600, heightPx: 900),
+                (data: fakeJpeg, widthPx: 1600, heightPx: 900)
+            ],
+            pageOcrBoxes: [slide1Boxes, []],
+            layoutMode: .editableTextOnly
+        )
+        let textOnlyEntries = unpackStoredZip(textOnlyPptx)
+        XCTAssertNil(textOnlyEntries["ppt/media/image1.jpg"])
+        XCTAssertNil(textOnlyEntries["ppt/media/image2.jpg"])
+        let textSlide1 = String(data: textOnlyEntries["ppt/slides/slide1.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertFalse(textSlide1.contains("<p:pic>"))
+        XCTAssertTrue(textSlide1.contains("<p:bg>"))
+        XCTAssertTrue(textSlide1.contains("<p:sp>"))
+        XCTAssertTrue(textSlide1.contains("<a:noFill/>"))
+        XCTAssertTrue(textSlide1.contains("营收同比增长 32.5%"))
+        let textSlide1Rels = String(data: textOnlyEntries["ppt/slides/_rels/slide1.xml.rels"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertFalse(textSlide1Rels.contains("rIdImg1"))
+        let textSlide2 = String(data: textOnlyEntries["ppt/slides/slide2.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(textSlide2.contains("（本页未检测到可编辑文字）"))
+
+        // 3) Image Only: embeds <p:pic> and emits zero <p:sp> TextBox shapes even when OCR boxes are passed
+        let imageOnlyPptx = OfficeOpenXmlExporter.buildPptx(
+            title: "原图演示",
+            slideJpegs: [(data: fakeJpeg, widthPx: 1200, heightPx: 1600)],
+            pageOcrBoxes: [slide1Boxes],
+            layoutMode: .imageOnly
+        )
+        let imageOnlyEntries = unpackStoredZip(imageOnlyPptx)
+        let imgSlide1 = String(data: imageOnlyEntries["ppt/slides/slide1.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(imgSlide1.contains("<p:pic>"))
+        XCTAssertFalse(imgSlide1.contains("<p:sp>"))
+    }
+
+    func testRichDocxNativeTablesHeadingsAndIncludeImagesToggle() {
+        let fakeJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        let table = RecognizedTable(
+            rows: [
+                ["科目", "预算", "实际"],
+                ["研发投入", "120,000", "118,500"],
+                ["云服务", "45,000", "42,300"]
+            ],
+            columnCount: 3
+        )
+
+        let pureEditableDocx = OfficeOpenXmlExporter.buildDocx(
+            title: "预算执行表",
+            paragraphs: ["# 一、总体情况", "--- 第 1 页 ---", "正文说明段落内容。"],
+            tables: [table],
+            embeddedPageJpegs: [(data: fakeJpeg, widthPx: 1200, heightPx: 1600)],
+            includeImages: false
+        )
+        let pureEntries = unpackStoredZip(pureEditableDocx)
+        XCTAssertNil(pureEntries["word/media/image1.jpg"])
+        let pureDocXml = String(data: pureEntries["word/document.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertFalse(pureDocXml.contains("<w:drawing>"))
+        XCTAssertFalse(pureDocXml.contains("rIdImg1"))
+        XCTAssertTrue(pureDocXml.contains("一、总体情况"))
+        XCTAssertTrue(pureDocXml.contains("第 1 页"))
+        XCTAssertTrue(pureDocXml.contains("<w:tbl>"))
+        XCTAssertTrue(pureDocXml.contains("<w:tblBorders>"))
+        XCTAssertTrue(pureDocXml.contains("<w:tblCellMar>"))
+        XCTAssertTrue(pureDocXml.contains("<w:tblHeader/>"))
+        XCTAssertTrue(pureDocXml.contains("w:fill=\"E2E8F0\""))
+        XCTAssertTrue(pureDocXml.contains("w:fill=\"F8FAFC\""))
+        XCTAssertTrue(pureDocXml.contains("研发投入"))
+
+        let withImageDocx = OfficeOpenXmlExporter.buildDocx(
+            title: "预算执行表",
+            paragraphs: ["正文说明"],
+            tables: [table],
+            embeddedPageJpegs: [(data: fakeJpeg, widthPx: 1200, heightPx: 1600)],
+            includeImages: true
+        )
+        let withImageEntries = unpackStoredZip(withImageDocx)
+        XCTAssertEqual(withImageEntries["word/media/image1.jpg"], fakeJpeg)
+        let withImageXml = String(data: withImageEntries["word/document.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(withImageXml.contains("<w:drawing>"))
+        XCTAssertTrue(withImageXml.contains("<w:tbl>"))
+    }
+
+    // MARK: - 10. Cloud Drive MediaSourceKind Codable Backwards-Compat, Presets & Aliyun/Baidu OpenAPI Parsing
+
+    func testMediaSourceKindCodableBackwardsCompatibilityAndPresets() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        // Round-trip all new and existing kinds
+        for kind in MediaSourceKind.allCases {
+            let encoded = try encoder.encode(kind)
+            let decoded = try decoder.decode(MediaSourceKind.self, from: encoded)
+            XCTAssertEqual(decoded, kind)
+            XCTAssertFalse(kind.label.isEmpty)
+            XCTAssertFalse(kind.shortLabel.isEmpty)
+        }
+
+        // Legacy & alias decoding + unknown fallback (must never throw)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"local_folder\"".utf8)), .localFiles)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"web_dav\"".utf8)), .webDav)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"cloud_alist\"".utf8)), .cloudAlist)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"aliyun_drive\"".utf8)), .aliyunDrive)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"baidu_netdisk\"".utf8)), .baiduNetdisk)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"quark_drive\"".utf8)), .quarkDrive)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"alipan\"".utf8)), .aliyunDrive)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"baidu\"".utf8)), .baiduNetdisk)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"quark\"".utf8)), .quarkDrive)
+        XCTAssertEqual(try decoder.decode(MediaSourceKind.self, from: Data("\"unknown_future_cloud\"".utf8)), .webDav)
+
+        // Legacy CloudDriveDocItem JSON without remoteFileId / fsId decodes cleanly
+        let legacyItemJson = Data("""
+        {"id":"old1","sourceId":"s1","name":"report.pdf","remotePath":"/report.pdf","isDirectory":false,"sizeBytes":1024,"modifiedMs":100,"mimeType":"application/pdf","ext":"pdf"}
+        """.utf8)
+        let decodedItem = try decoder.decode(CloudDriveDocItem.self, from: legacyItemJson)
+        XCTAssertEqual(decodedItem.remoteFileId, "")
+        XCTAssertEqual(decodedItem.fsId, 0)
+
+        // Presets catalog coverage
+        let presetKinds = Set(MediaSourceScraper.presets.map(\.kind))
+        XCTAssertTrue(presetKinds.contains(.aliyunDrive))
+        XCTAssertTrue(presetKinds.contains(.baiduNetdisk))
+        XCTAssertTrue(presetKinds.contains(.quarkDrive))
+        XCTAssertTrue(presetKinds.contains(.webDav))
+        XCTAssertTrue(presetKinds.contains(.smb))
+        XCTAssertTrue(presetKinds.contains(.cloudAlist))
+        for preset in MediaSourceScraper.presets {
+            XCTAssertFalse(preset.hint.isEmpty)
+        }
+    }
+
+    func testAliyunDriveOpenApiCodecParsingAndBuilders() throws {
+        XCTAssertEqual(CloudDriveOpenApiCodec.normalizeBearerToken("  Bearer tok_abc  "), "tok_abc")
+        XCTAssertFalse(CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: "https://openapi.alipan.com"))
+        XCTAssertFalse(CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: ""))
+        XCTAssertTrue(CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: "http://192.168.1.10:8080/dav"))
+
+        let driveInfoData = Data("""
+        {"user_id":"u_100","default_drive_id":"drv_default","resource_drive_id":"drv_res","backup_drive_id":"drv_bak"}
+        """.utf8)
+        let driveInfo = try CloudDriveOpenApiCodec.parseAliyunDriveInfoJSON(driveInfoData).get()
+        XCTAssertEqual(driveInfo.preferredDriveId, "drv_default")
+
+        let expiredData = Data("""
+        {"code":"AccessTokenExpired","message":"token expired"}
+        """.utf8)
+        if case .failure(let err) = CloudDriveOpenApiCodec.parseAliyunDriveInfoJSON(expiredData) {
+            XCTAssertEqual(err.code, "AccessTokenExpired")
+            XCTAssertTrue(err.message.contains("访问令牌"))
+        } else {
+            XCTFail("Expected AccessTokenExpired error")
+        }
+
+        let listData = Data("""
+        {
+          "items": [
+            {"file_id":"f_pdf_1","name":"报销单.pdf","type":"file","size":48200,"file_extension":"pdf","mime_type":"application/pdf","updated_at":"2026-12-20T08:30:00.000Z"},
+            {"file_id":"dir_01","name":"财务资料","type":"folder","size":0,"updated_at":"2026-12-19T12:00:00Z"}
+          ],
+          "next_marker": "mk_2"
+        }
+        """.utf8)
+        let listRes = try CloudDriveOpenApiCodec.parseAliyunFileListJSON(listData, sourceId: "ali_1", currentRemoteDir: "/办公").get()
+        XCTAssertEqual(listRes.nextMarker, "mk_2")
+        XCTAssertEqual(listRes.items.count, 2)
+        // Folders are sorted first
+        XCTAssertTrue(listRes.items[0].isDirectory)
+        XCTAssertEqual(listRes.items[0].name, "财务资料")
+        XCTAssertEqual(listRes.items[0].remoteFileId, "dir_01")
+        XCTAssertEqual(listRes.items[0].remotePath, "/办公/财务资料")
+        XCTAssertFalse(listRes.items[1].isDirectory)
+        XCTAssertEqual(listRes.items[1].remoteFileId, "f_pdf_1")
+        XCTAssertEqual(listRes.items[1].sizeBytes, 48200)
+        XCTAssertEqual(listRes.items[1].ext, "pdf")
+        XCTAssertGreaterThan(listRes.items[1].modifiedMs, 0)
+
+        let dlData = Data("""
+        {"url":"https://cn-beijing-data.aliyundrive.net/signed/file.pdf?Expires=1800000000","method":"GET"}
+        """.utf8)
+        let dlUrl = try CloudDriveOpenApiCodec.parseAliyunDownloadUrlJSON(dlData).get()
+        XCTAssertTrue(dlUrl.hasPrefix("https://"))
+
+        let createUploadData = Data("""
+        {
+          "file_id":"new_f_99",
+          "upload_id":"up_88",
+          "rapid_upload":false,
+          "part_info_list":[{"part_number":1,"upload_url":"https://oss.example.com/part1"}]
+        }
+        """.utf8)
+        let uploadSession = try CloudDriveOpenApiCodec.parseAliyunCreateUploadJSON(createUploadData).get()
+        XCTAssertEqual(uploadSession.fileId, "new_f_99")
+        XCTAssertEqual(uploadSession.uploadId, "up_88")
+        XCTAssertFalse(uploadSession.rapidUpload)
+        XCTAssertEqual(uploadSession.parts.count, 1)
+        XCTAssertEqual(uploadSession.parts[0].partNumber, 1)
+
+        let reqBody = CloudDriveOpenApiCodec.buildAliyunCreateUploadRequestBody(
+            driveId: "drv_default",
+            parentFileId: "root",
+            fileName: "scan.pdf",
+            sizeBytes: 2048,
+            partCount: 1,
+            sha1Hex: "aabbcc"
+        )
+        let reqObj = try JSONSerialization.jsonObject(with: reqBody) as? [String: Any]
+        XCTAssertEqual(reqObj?["content_hash"] as? String, "AABBCC")
+        XCTAssertEqual(reqObj?["content_hash_name"] as? String, "sha1")
+    }
+
+    func testBaiduNetdiskOpenApiCodecParsingAndBuilders() throws {
+        let listUrl = CloudDriveOpenApiCodec.buildBaiduListURL(dir: "/文档/2026", accessToken: "bd_tok_1")
+        XCTAssertNotNil(listUrl)
+        XCTAssertTrue(listUrl?.absoluteString.contains("pan.baidu.com/rest/2.0/xpan/file") == true)
+        XCTAssertTrue(listUrl?.absoluteString.contains("method=list") == true)
+
+        let metasUrl = CloudDriveOpenApiCodec.buildBaiduFileMetasURL(fsId: 9876543210123, accessToken: "bd_tok_1")
+        XCTAssertTrue(metasUrl?.absoluteString.contains("method=filemetas") == true)
+        XCTAssertTrue(metasUrl?.absoluteString.contains("dlink=1") == true)
+
+        let dlinkUrl = CloudDriveOpenApiCodec.buildBaiduDlinkDownloadURL(
+            dlink: "https://d.pcs.baidu.com/file/abc?fid=1",
+            accessToken: "bd_tok_1"
+        )
+        XCTAssertTrue(dlinkUrl?.absoluteString.contains("access_token=bd_tok_1") == true)
+
+        let sliceUrl = CloudDriveOpenApiCodec.buildBaiduSuperfileUploadURL(
+            remotePath: "/apps/PinShot/scan.pdf",
+            uploadId: "N1-upload-1",
+            partSeq: 0,
+            accessToken: "bd_tok_1"
+        )
+        XCTAssertTrue(sliceUrl?.absoluteString.contains("d.pcs.baidu.com/rest/2.0/pcs/superfile2") == true)
+        XCTAssertTrue(sliceUrl?.absoluteString.contains("partseq=0") == true)
+
+        let bdListData = Data("""
+        {
+          "errno": 0,
+          "list": [
+            {"fs_id": 9876543210123, "path": "/文档/合同.pdf", "server_filename": "合同.pdf", "size": 102400, "isdir": 0, "server_mtime": 1735000000},
+            {"fs_id": 9876543210124, "path": "/文档/归档", "server_filename": "归档", "size": 0, "isdir": 1, "server_mtime": 1735000100}
+          ]
+        }
+        """.utf8)
+        let bdItems = try CloudDriveOpenApiCodec.parseBaiduFileListJSON(bdListData, sourceId: "bd_1").get()
+        XCTAssertEqual(bdItems.count, 2)
+        XCTAssertTrue(bdItems[0].isDirectory)
+        XCTAssertEqual(bdItems[0].name, "归档")
+        XCTAssertEqual(bdItems[0].fsId, 9876543210124)
+        XCTAssertFalse(bdItems[1].isDirectory)
+        XCTAssertEqual(bdItems[1].name, "合同.pdf")
+        XCTAssertEqual(bdItems[1].fsId, 9876543210123)
+        XCTAssertEqual(bdItems[1].sizeBytes, 102400)
+        XCTAssertEqual(bdItems[1].modifiedMs, 1735000000 * 1000)
+
+        let bdErrData = Data("""
+        {"errno": -6}
+        """.utf8)
+        if case .failure(let err) = CloudDriveOpenApiCodec.parseBaiduFileListJSON(bdErrData, sourceId: "bd_1") {
+            XCTAssertEqual(err.code, "-6")
+            XCTAssertTrue(err.message.contains("访问令牌"))
+        } else {
+            XCTFail("Expected Baidu errno -6 failure")
+        }
+
+        let metasData = Data("""
+        {"errno":0,"list":[{"fs_id":9876543210123,"filename":"合同.pdf","dlink":"https://d.pcs.baidu.com/file/xyz"}]}
+        """.utf8)
+        let dlink = try CloudDriveOpenApiCodec.parseBaiduFileMetasDlinkJSON(metasData).get()
+        XCTAssertEqual(dlink, "https://d.pcs.baidu.com/file/xyz")
+
+        let precreateData = Data("""
+        {"errno":0,"path":"/apps/PinShot/scan.pdf","uploadid":"N1-up-123","return_type":1,"block_list":[0,1]}
+        """.utf8)
+        let pre = try CloudDriveOpenApiCodec.parseBaiduPrecreateJSON(precreateData).get()
+        XCTAssertEqual(pre.uploadId, "N1-up-123")
+        XCTAssertEqual(pre.returnType, 1)
+        XCTAssertEqual(pre.blockList, [0, 1])
+
+        let createData = Data("""
+        {"errno":0,"fs_id":555,"path":"/apps/PinShot/scan.pdf"}
+        """.utf8)
+        let createdPath = try CloudDriveOpenApiCodec.parseBaiduCreateFileJSON(createData).get()
+        XCTAssertEqual(createdPath, "/apps/PinShot/scan.pdf")
+
+        let formBody = String(data: CloudDriveOpenApiCodec.buildFormURLEncodedBody([("path", "/文档/a+b.pdf"), ("size", "42")]), encoding: .utf8) ?? ""
+        XCTAssertTrue(formBody.contains("size=42"))
+        XCTAssertFalse(formBody.contains("+"))
+    }
 }

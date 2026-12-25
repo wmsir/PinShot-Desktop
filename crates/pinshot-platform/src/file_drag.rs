@@ -2,8 +2,8 @@
 //!
 //! - Windows: OLE drag-and-drop (`OleInitialize` + `IDataObject` carrying `CF_HDROP` +
 //!   `IEnumFORMATETC` + `IDropSource` + `DoDragDrop`), zero extra crates.
-//! - macOS: Copies the file reference onto the pasteboard via AppleScript (with Finder reveal
-//!   fallback) so users can drop or paste the file directly into chat and document apps.
+//! - macOS: Native AppKit `NSDraggingSession` drag-out with scaled thumbnail preview (falling
+//!   back to pasteboard copy / Finder reveal only if a native drag session cannot be started).
 //! - Linux / other: Returns a clear user-facing fallback error.
 
 use crate::common::{PlatformError, PlatformResult};
@@ -77,15 +77,43 @@ pub fn start_native_file_drag(file_path: &Path) -> PlatformResult<()> {
 #[cfg(target_os = "macos")]
 mod macos_drag {
     use crate::common::{PlatformError, PlatformResult};
+    use std::ffi::{c_char, CStr, CString};
     use std::path::Path;
     use std::process::Command;
 
+    extern "C" {
+        fn pinshot_macos_start_file_drag(
+            path_utf8: *const c_char,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> bool;
+    }
+
     pub fn start_macos_file_drag(file_path: &Path) -> PlatformResult<()> {
-        let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
-        let escaped = canonical
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        let canonical =
+            std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+        let path_str = canonical.to_string_lossy();
+
+        // 1. Primary path: genuine native AppKit NSDraggingSession file drag-out
+        let mut native_err = String::new();
+        if let Ok(c_path) = CString::new(path_str.as_ref()) {
+            let mut err_buf = [0 as c_char; 512];
+            let ok = unsafe {
+                pinshot_macos_start_file_drag(c_path.as_ptr(), err_buf.as_mut_ptr(), err_buf.len())
+            };
+            if ok {
+                return Ok(());
+            }
+            native_err = unsafe {
+                CStr::from_ptr(err_buf.as_ptr())
+                    .to_string_lossy()
+                    .trim()
+                    .to_string()
+            };
+        }
+
+        // 2. Fallback: copy file reference to pasteboard or reveal in Finder
+        let escaped = path_str.replace('\\', "\\\\").replace('"', "\\\"");
         let script = format!("set the clipboard to (POSIX file \"{escaped}\")");
         if let Ok(out) = Command::new("osascript").args(["-e", &script]).output() {
             if out.status.success() {
@@ -99,10 +127,14 @@ mod macos_drag {
             .map_err(|e| PlatformError::Image(format!("无法定位导出文件: {e}")))?;
         if status.success() {
             Ok(())
-        } else {
+        } else if native_err.is_empty() {
             Err(PlatformError::Image(
                 "未能启动文件导出，请使用复制或保存按钮".to_string(),
             ))
+        } else {
+            Err(PlatformError::Image(format!(
+                "未能启动文件导出（{native_err}），请使用复制或保存按钮"
+            )))
         }
     }
 }

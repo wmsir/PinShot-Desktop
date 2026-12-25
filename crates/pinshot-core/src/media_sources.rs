@@ -23,6 +23,8 @@ pub enum MediaSourceKind {
     Jellyfin,
     CloudAlist,
     AliyunDrive,
+    BaiduNetdisk,
+    QuarkDrive,
     OneDrive,
 }
 
@@ -200,14 +202,36 @@ pub fn canonical_media_source_presets() -> Vec<MediaSourcePreset> {
         },
         MediaSourcePreset {
             id: "aliyun_drive".into(),
-            name: "阿里云盘（WebDAV / 本地挂载 / OpenAPI）".into(),
+            name: "阿里云盘（开放平台 OpenAPI / WebDAV）".into(),
             kind: MediaSourceKind::AliyunDrive,
             category: "主流网盘".into(),
-            endpoint_placeholder: "http://127.0.0.1:8080 或 阿里云盘同步目录路径".into(),
+            endpoint_placeholder: "https://openapi.alipan.com 或本地/WebDAV 地址".into(),
             root_path_default: "/".into(),
-            account_label: "账号 / Client ID".into(),
-            secret_label: "Refresh Token / WebDAV 密码".into(),
-            hint: "支持阿里云盘 WebDAV 桥接或授权 Token 挂载，自动刮削影视封面与匹配双语字幕。".into(),
+            account_label: "Drive ID（留空自动获取默认网盘）".into(),
+            secret_label: "Access Token / WebDAV 密码".into(),
+            hint: "直连阿里云盘 OpenAPI（填写官方 Access Token），或填入本地/WebDAV 桥接地址，一键浏览文档、下载扫描与云端归档。".into(),
+        },
+        MediaSourcePreset {
+            id: "baidu_netdisk".into(),
+            name: "百度网盘（开放平台 OpenAPI）".into(),
+            kind: MediaSourceKind::BaiduNetdisk,
+            category: "主流网盘".into(),
+            endpoint_placeholder: "https://pan.baidu.com".into(),
+            root_path_default: "/apps/pinshot".into(),
+            account_label: "应用目录或账号备注（可选）".into(),
+            secret_label: "百度网盘 Access Token".into(),
+            hint: "直连百度网盘 OpenAPI 浏览文档、下载 PDF/图片到本地扫描转换，并将导出文件直接上传至网盘目录。".into(),
+        },
+        MediaSourcePreset {
+            id: "quark_drive".into(),
+            name: "夸克网盘（WebDAV 网关 / 本地同步）".into(),
+            kind: MediaSourceKind::QuarkDrive,
+            category: "主流网盘".into(),
+            endpoint_placeholder: "http://127.0.0.1:5244/dav/夸克网盘 或本地同步路径".into(),
+            root_path_default: "/".into(),
+            account_label: "WebDAV 用户名".into(),
+            secret_label: "WebDAV 密码 / 应用密码".into(),
+            hint: "通过 OpenList / AList WebDAV 网关或夸克网盘本地同步目录接入，支持文档浏览、下载与一键上传。".into(),
         },
         MediaSourcePreset {
             id: "onedrive_cloud".into(),
@@ -221,6 +245,472 @@ pub fn canonical_media_source_presets() -> Vec<MediaSourcePreset> {
             hint: "支持 OneDrive 云端网课、英文原声与本地同步目录自动建库与离线 AI 字幕精听。".into(),
         },
     ]
+}
+
+// =============================================================================
+// Cloud Document Library & Aliyun Drive / Baidu Netdisk OpenAPI Pure Helpers
+// =============================================================================
+
+pub const ALIYUN_OPENAPI_BASE: &str = "https://openapi.alipan.com";
+pub const BAIDU_XPAN_BASE: &str = "https://pan.baidu.com/rest/2.0/xpan";
+pub const BAIDU_PCS_UPLOAD_BASE: &str = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DocCloudEntry {
+    pub id: String,
+    pub source_id: String,
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_at: String,
+    pub ext: String,
+    pub category: String,
+    pub download_url: String,
+}
+
+/// Classifies a cloud document filename into UI filter categories.
+pub fn classify_doc_cloud_category(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "dir".to_string();
+    }
+    match lowercase_extension(name).as_str() {
+        "pdf" | "ofd" => "pdf".to_string(),
+        "doc" | "docx" | "rtf" | "txt" | "md" => "word".to_string(),
+        "xls" | "xlsx" | "csv" | "tsv" => "excel".to_string(),
+        "ppt" | "pptx" => "ppt".to_string(),
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "heic" | "heif" => {
+            "image".to_string()
+        }
+        _ => "other".to_string(),
+    }
+}
+
+/// Normalizes a POSIX-style remote directory path, stripping traversal segments safely.
+pub fn normalize_cloud_dir_path(raw: &str) -> String {
+    let cleaned = raw.trim().replace('\\', "/");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in cleaned.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            stack.pop();
+        } else {
+            stack.push(s);
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+/// Percent-encodes a query parameter component according to RFC 3986.
+pub fn percent_encode_query_component(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len() * 2);
+    for &b in raw.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Builds JSON body for Aliyun Drive OpenAPI `POST /adrive/v1.0/openFile/list`.
+pub fn build_aliyun_list_payload(
+    drive_id: &str,
+    parent_file_id: &str,
+    limit: u32,
+    marker: Option<&str>,
+) -> serde_json::Value {
+    let parent = parent_file_id.trim();
+    let parent_id = if parent.is_empty() || parent == "/" {
+        "root"
+    } else {
+        parent
+    };
+    let mut obj = serde_json::json!({
+        "drive_id": drive_id.trim(),
+        "parent_file_id": parent_id,
+        "limit": limit.clamp(1, 100),
+        "order_by": "updated_at",
+        "order_direction": "DESC",
+        "fields": "*",
+    });
+    if let Some(m) = marker.map(str::trim).filter(|s| !s.is_empty()) {
+        obj["marker"] = serde_json::Value::String(m.to_string());
+    }
+    obj
+}
+
+/// Builds JSON body for Aliyun Drive OpenAPI `POST /adrive/v1.0/openFile/getDownloadUrl`.
+pub fn build_aliyun_download_url_payload(drive_id: &str, file_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "drive_id": drive_id.trim(),
+        "file_id": file_id.trim(),
+        "expire_sec": 900,
+    })
+}
+
+/// Builds JSON body for Aliyun Drive OpenAPI `POST /adrive/v1.0/openFile/create`.
+pub fn build_aliyun_create_upload_payload(
+    drive_id: &str,
+    parent_file_id: &str,
+    file_name: &str,
+    size_bytes: u64,
+    content_hash_sha1: Option<&str>,
+) -> serde_json::Value {
+    let parent = parent_file_id.trim();
+    let parent_id = if parent.is_empty() || parent == "/" {
+        "root"
+    } else {
+        parent
+    };
+    let mut obj = serde_json::json!({
+        "drive_id": drive_id.trim(),
+        "parent_file_id": parent_id,
+        "name": file_name.trim(),
+        "type": "file",
+        "check_name_mode": "auto_rename",
+        "size": size_bytes,
+        "part_info_list": [{ "part_number": 1 }],
+    });
+    if let Some(hash) = content_hash_sha1.map(str::trim).filter(|s| s.len() == 40) {
+        obj["content_hash"] = serde_json::Value::String(hash.to_ascii_uppercase());
+        obj["content_hash_name"] = serde_json::Value::String("sha1".to_string());
+    }
+    obj
+}
+
+/// Builds JSON body for Aliyun Drive OpenAPI `POST /adrive/v1.0/openFile/complete`.
+pub fn build_aliyun_complete_upload_payload(
+    drive_id: &str,
+    file_id: &str,
+    upload_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "drive_id": drive_id.trim(),
+        "file_id": file_id.trim(),
+        "upload_id": upload_id.trim(),
+    })
+}
+
+/// Extracts `default_drive_id` / `resource_drive_id` / `backup_drive_id` from
+/// Aliyun Drive OpenAPI `POST /adrive/v1.0/user/getDriveInfo` JSON.
+pub fn parse_aliyun_drive_info_json(raw_json: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析阿里云盘 Drive 信息失败: {e}"))?;
+    if let Some(code) = val.get("code").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or(code);
+        return Err(format!("阿里云盘接口返回错误（{code}）：{msg}"));
+    }
+    for key in ["default_drive_id", "resource_drive_id", "backup_drive_id"] {
+        if let Some(id) = val.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            return Ok(id.trim().to_string());
+        }
+    }
+    Err("未能从阿里云盘响应中获取有效的 drive_id，请检查 Access Token 权限".to_string())
+}
+
+/// Parses Aliyun Drive OpenAPI `POST /adrive/v1.0/openFile/list` response JSON into `DocCloudEntry`.
+pub fn parse_aliyun_file_list_json(
+    source_id: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析阿里云盘目录列表 JSON 失败: {e}"))?;
+    if let Some(code) = val.get("code").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or(code);
+        return Err(format!("阿里云盘目录接口返回错误（{code}）：{msg}"));
+    }
+    let Some(items) = val.get("items").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let file_id = item.get("file_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if file_id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("file");
+        let is_dir = item_type.eq_ignore_ascii_case("folder");
+        let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let modified_at = item
+            .get("updated_at")
+            .or_else(|| item.get("created_at"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            item.get("file_extension")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| lowercase_extension(name))
+        };
+        let download_url = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let category = classify_doc_cloud_category(name, is_dir);
+
+        out.push(DocCloudEntry {
+            id: file_id.to_string(),
+            source_id: source_id.to_string(),
+            name: name.to_string(),
+            path: file_id.to_string(),
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category,
+            download_url,
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Parses Aliyun Drive `getDownloadUrl` JSON and returns the signed download URL.
+pub fn parse_aliyun_download_url_json(raw_json: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析阿里云盘下载链接失败: {e}"))?;
+    if let Some(code) = val.get("code").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or(code);
+        return Err(format!("获取阿里云盘下载链接失败（{code}）：{msg}"));
+    }
+    val.get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_string)
+        .ok_or_else(|| "阿里云盘未返回有效的下载直链".to_string())
+}
+
+/// Parses Aliyun Drive `openFile/create` JSON -> `(file_id, upload_id, upload_url, rapid_upload)`.
+pub fn parse_aliyun_create_upload_json(
+    raw_json: &str,
+) -> Result<(String, String, String, bool), String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析阿里云盘上传初始化响应失败: {e}"))?;
+    if let Some(code) = val.get("code").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or(code);
+        return Err(format!("阿里云盘创建上传任务失败（{code}）：{msg}"));
+    }
+    let file_id = val
+        .get("file_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let upload_id = val
+        .get("upload_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let rapid_upload = val
+        .get("rapid_upload")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let upload_url = val
+        .pointer("/part_info_list/0/upload_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if file_id.is_empty() {
+        return Err("阿里云盘上传初始化未返回 file_id".to_string());
+    }
+    Ok((file_id, upload_id, upload_url, rapid_upload))
+}
+
+/// Builds Baidu Netdisk OpenAPI directory listing URL (`xpan/file?method=list`).
+pub fn build_baidu_list_url(access_token: &str, dir_path: &str, limit: u32) -> String {
+    let norm_dir = normalize_cloud_dir_path(dir_path);
+    format!(
+        "{BAIDU_XPAN_BASE}/file?method=list&dir={}&order=time&desc=1&start=0&limit={}&web=web&access_token={}",
+        percent_encode_query_component(&norm_dir),
+        limit.clamp(1, 1000),
+        percent_encode_query_component(access_token.trim()),
+    )
+}
+
+/// Builds Baidu Netdisk OpenAPI file metadata & dlink URL (`xpan/multimedia?method=filemetas`).
+pub fn build_baidu_filemetas_url(access_token: &str, fs_id: u64) -> String {
+    format!(
+        "{BAIDU_XPAN_BASE}/multimedia?method=filemetas&fsids=%5B{fs_id}%5D&dlink=1&access_token={}",
+        percent_encode_query_component(access_token.trim()),
+    )
+}
+
+/// Builds Baidu Netdisk OpenAPI `precreate` form fields.
+pub fn build_baidu_precreate_form(
+    remote_path: &str,
+    size_bytes: u64,
+    block_md5_list: &[String],
+) -> Vec<(String, String)> {
+    let norm_path = normalize_cloud_dir_path(remote_path);
+    let block_json = serde_json::to_string(block_md5_list).unwrap_or_else(|_| "[]".to_string());
+    vec![
+        ("path".to_string(), norm_path),
+        ("size".to_string(), size_bytes.to_string()),
+        ("isdir".to_string(), "0".to_string()),
+        ("autoinit".to_string(), "1".to_string()),
+        ("rtype".to_string(), "1".to_string()),
+        ("block_list".to_string(), block_json),
+    ]
+}
+
+/// Builds Baidu Netdisk OpenAPI `create` (commit) form fields.
+pub fn build_baidu_create_form(
+    remote_path: &str,
+    size_bytes: u64,
+    upload_id: &str,
+    block_md5_list: &[String],
+) -> Vec<(String, String)> {
+    let norm_path = normalize_cloud_dir_path(remote_path);
+    let block_json = serde_json::to_string(block_md5_list).unwrap_or_else(|_| "[]".to_string());
+    vec![
+        ("path".to_string(), norm_path),
+        ("size".to_string(), size_bytes.to_string()),
+        ("isdir".to_string(), "0".to_string()),
+        ("rtype".to_string(), "1".to_string()),
+        ("uploadid".to_string(), upload_id.trim().to_string()),
+        ("block_list".to_string(), block_json),
+    ]
+}
+
+/// Builds Baidu PCS superfile2 chunk upload URL.
+pub fn build_baidu_chunk_upload_url(
+    access_token: &str,
+    remote_path: &str,
+    upload_id: &str,
+    part_seq: usize,
+) -> String {
+    let norm_path = normalize_cloud_dir_path(remote_path);
+    format!(
+        "{BAIDU_PCS_UPLOAD_BASE}?method=upload&type=tmpfile&path={}&uploadid={}&partseq={part_seq}&access_token={}",
+        percent_encode_query_component(&norm_path),
+        percent_encode_query_component(upload_id.trim()),
+        percent_encode_query_component(access_token.trim()),
+    )
+}
+
+/// Parses Baidu Netdisk OpenAPI `xpan/file?method=list` JSON into normalized `DocCloudEntry` items.
+pub fn parse_baidu_file_list_json(
+    source_id: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析百度网盘目录 JSON 失败: {e}"))?;
+    let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+    if errno != 0 {
+        let errmsg = val
+            .get("errmsg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("请检查百度网盘 Access Token 与目录权限");
+        return Err(format!("百度网盘接口返回错误（errno={errno}）：{errmsg}"));
+    }
+    let Some(list) = val.get("list").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let fs_id = item
+            .get("fs_id")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.to_string())
+            .or_else(|| item.get("fs_id").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = item
+            .get("server_filename")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(""))
+            .trim();
+        if name.is_empty() || path.is_empty() {
+            continue;
+        }
+        let is_dir = item.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+        let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let modified_at = item
+            .get("server_mtime")
+            .and_then(|v| v.as_i64())
+            .map(|ts| ts.to_string())
+            .unwrap_or_default();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            lowercase_extension(name)
+        };
+        let category = classify_doc_cloud_category(name, is_dir);
+
+        out.push(DocCloudEntry {
+            id: if fs_id.is_empty() {
+                path.to_string()
+            } else {
+                fs_id
+            },
+            source_id: source_id.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category,
+            download_url: String::new(),
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Extracts `dlink` from Baidu Netdisk `multimedia?method=filemetas` JSON.
+pub fn parse_baidu_dlink_json(raw_json: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析百度网盘文件元数据失败: {e}"))?;
+    let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+    if errno != 0 {
+        return Err(format!("获取百度网盘下载链接失败（errno={errno}）"));
+    }
+    val.pointer("/list/0/dlink")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_string)
+        .ok_or_else(|| "百度网盘未返回有效的 dlink 下载地址".to_string())
+}
+
+/// Extracts `uploadid` from Baidu Netdisk `file?method=precreate` JSON.
+pub fn parse_baidu_precreate_upload_id_json(raw_json: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析百度网盘预上传响应失败: {e}"))?;
+    let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+    if errno != 0 {
+        return Err(format!("百度网盘预上传失败（errno={errno}）"));
+    }
+    val.get("uploadid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "百度网盘预上传未返回 uploadid".to_string())
 }
 
 /// Validates and normalizes SMB share endpoint (`\\host\share\sub` or `smb://host/share/sub`).
@@ -894,5 +1384,86 @@ mod tests {
         assert_eq!(matched.poster_path.as_deref(), Some("/media/poster.jpg"));
         assert_eq!(matched.backdrop_path.as_deref(), Some("/media/fanart.jpg"));
         assert_eq!(matched.nfo_path.as_deref(), Some("/media/Oppenheimer.2023.nfo"));
+    }
+
+    #[test]
+    fn canonical_presets_and_serde_include_baidu_and_quark_drives() {
+        let presets = canonical_media_source_presets();
+        assert!(presets.iter().any(|p| p.kind == MediaSourceKind::BaiduNetdisk));
+        assert!(presets.iter().any(|p| p.kind == MediaSourceKind::QuarkDrive));
+        assert_eq!(
+            serde_json::to_string(&MediaSourceKind::BaiduNetdisk).unwrap(),
+            "\"baidu_netdisk\""
+        );
+        assert_eq!(
+            serde_json::to_string(&MediaSourceKind::QuarkDrive).unwrap(),
+            "\"quark_drive\""
+        );
+    }
+
+    #[test]
+    fn aliyun_and_baidu_openapi_payload_builders_and_parsers_work() {
+        let ali_list_req = build_aliyun_list_payload("drv_123", "/", 50, None);
+        assert_eq!(ali_list_req["drive_id"], "drv_123");
+        assert_eq!(ali_list_req["parent_file_id"], "root");
+
+        let ali_drive_json = r#"{"default_drive_id":"drv_9988"}"#;
+        assert_eq!(parse_aliyun_drive_info_json(ali_drive_json).unwrap(), "drv_9988");
+
+        let ali_list_json = r#"{
+          "items": [
+            {"file_id":"f2","name":"2026合同.pdf","type":"file","size":40960,"updated_at":"2026-08-01T10:00:00Z","file_extension":"pdf"},
+            {"file_id":"d1","name":"发票归档","type":"folder","size":0,"updated_at":"2026-08-02T12:00:00Z"}
+          ]
+        }"#;
+        let ali_entries = parse_aliyun_file_list_json("src_ali", ali_list_json).unwrap();
+        assert_eq!(ali_entries.len(), 2);
+        assert!(ali_entries[0].is_dir);
+        assert_eq!(ali_entries[0].name, "发票归档");
+        assert_eq!(ali_entries[1].category, "pdf");
+        assert_eq!(ali_entries[1].size_bytes, 40960);
+
+        let ali_dl = parse_aliyun_download_url_json(r#"{"url":"https://cdn.alipan.com/dl/file.pdf"}"#).unwrap();
+        assert_eq!(ali_dl, "https://cdn.alipan.com/dl/file.pdf");
+
+        let ali_up = build_aliyun_create_upload_payload("drv_1", "root", "scan.pdf", 1234, None);
+        assert_eq!(ali_up["name"], "scan.pdf");
+        let (fid, uid, uurl, rapid) = parse_aliyun_create_upload_json(
+            r#"{"file_id":"f99","upload_id":"u88","rapid_upload":false,"part_info_list":[{"part_number":1,"upload_url":"https://oss.alipan.com/put"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(fid, "f99");
+        assert_eq!(uid, "u88");
+        assert_eq!(uurl, "https://oss.alipan.com/put");
+        assert!(!rapid);
+
+        let bd_url = build_baidu_list_url("tok_abc", "/apps/pinshot/合同", 100);
+        assert!(bd_url.contains("method=list"));
+        assert!(bd_url.contains("access_token=tok_abc"));
+
+        let bd_list_json = r#"{
+          "errno": 0,
+          "list": [
+            {"fs_id": 1001, "path": "/apps/pinshot/报销表.xlsx", "server_filename": "报销表.xlsx", "isdir": 0, "size": 8192, "server_mtime": 1700000000},
+            {"fs_id": 1002, "path": "/apps/pinshot/扫描件", "server_filename": "扫描件", "isdir": 1, "size": 0, "server_mtime": 1700000001}
+          ]
+        }"#;
+        let bd_entries = parse_baidu_file_list_json("src_bd", bd_list_json).unwrap();
+        assert_eq!(bd_entries.len(), 2);
+        assert!(bd_entries[0].is_dir);
+        assert_eq!(bd_entries[0].name, "扫描件");
+        assert_eq!(bd_entries[1].id, "1001");
+        assert_eq!(bd_entries[1].category, "excel");
+
+        assert!(parse_baidu_file_list_json("src_bd", r#"{"errno":-6,"errmsg":"invalid token"}"#).is_err());
+        let dlink = parse_baidu_dlink_json(r#"{"errno":0,"list":[{"dlink":"https://d.pcs.baidu.com/file/abc"}]}"#).unwrap();
+        assert_eq!(dlink, "https://d.pcs.baidu.com/file/abc");
+
+        let pre_form = build_baidu_precreate_form("/apps/pinshot/a.pdf", 2048, &["abcdef".into()]);
+        assert!(pre_form.iter().any(|(k, v)| k == "autoinit" && v == "1"));
+        assert_eq!(
+            parse_baidu_precreate_upload_id_json(r#"{"errno":0,"uploadid":"P1-xyz"}"#).unwrap(),
+            "P1-xyz"
+        );
     }
 }

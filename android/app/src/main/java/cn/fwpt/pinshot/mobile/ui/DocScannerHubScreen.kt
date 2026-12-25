@@ -100,6 +100,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -112,16 +113,19 @@ import cn.fwpt.pinshot.mobile.core.AndroidDocHubBridge
 import cn.fwpt.pinshot.mobile.core.CloudDocFilter
 import cn.fwpt.pinshot.mobile.core.CloudDriveDocItem
 import cn.fwpt.pinshot.mobile.core.ConvertedFileRecord
+import cn.fwpt.pinshot.mobile.core.DEFAULT_CLOUD_DRIVE_QUICK_PRESETS
 import cn.fwpt.pinshot.mobile.core.DocScannerAlgorithms
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
 import cn.fwpt.pinshot.mobile.core.IdCardTemplate
 import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityState
 import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityTracker
 import cn.fwpt.pinshot.mobile.core.MediaSourceConfig
+import cn.fwpt.pinshot.mobile.core.MediaSourceKind
 import cn.fwpt.pinshot.mobile.core.NormPoint
 import cn.fwpt.pinshot.mobile.core.OcrStructuredResult
 import cn.fwpt.pinshot.mobile.core.OfficeOpenXmlExporter
 import cn.fwpt.pinshot.mobile.core.PdfPageSizeMode
+import cn.fwpt.pinshot.mobile.core.PptxLayoutMode
 import cn.fwpt.pinshot.mobile.core.RecognizedTable
 import cn.fwpt.pinshot.mobile.core.ScanEnhanceFilter
 import cn.fwpt.pinshot.mobile.core.ScanQuad
@@ -215,16 +219,25 @@ fun DocScannerHubScreen(
         }
     }
 
-    // Persisted Local Document Vault state
+    // Persisted Local Document Vault & Direct Cloud Sources state
     var scannedDocs by remember { mutableStateOf<List<ScannedDocumentRecord>>(emptyList()) }
     var convertedFiles by remember { mutableStateOf<List<ConvertedFileRecord>>(emptyList()) }
+    var docCloudSources by remember { mutableStateOf<List<MediaSourceConfig>>(emptyList()) }
+    val allCloudSources = remember(mediaSources, docCloudSources) {
+        (docCloudSources + mediaSources).distinctBy { it.id }
+    }
 
     LaunchedEffect(Unit) {
-        val (docs, files) = withContext(Dispatchers.IO) {
-            AndroidDocHubBridge.loadScannedDocs(appContext) to AndroidDocHubBridge.loadConvertedFiles(appContext)
+        val (docs, files, localClouds) = withContext(Dispatchers.IO) {
+            Triple(
+                AndroidDocHubBridge.loadScannedDocs(appContext),
+                AndroidDocHubBridge.loadConvertedFiles(appContext),
+                AndroidDocHubBridge.loadDocCloudSources(appContext)
+            )
         }
         scannedDocs = docs
         convertedFiles = files
+        docCloudSources = localClouds
     }
 
     suspend fun recordExportedFile(
@@ -267,16 +280,20 @@ fun DocScannerHubScreen(
     var liveAutoShutterEnabled by remember { mutableStateOf(true) }
     val liveEdgeTracker = remember { LiveEdgeStabilityTracker(requiredSteadyFrames = 3) }
     var liveEdgeState by remember { mutableStateOf<LiveEdgeStabilityState?>(null) }
+    var showLiveCameraDialog by remember { mutableStateOf(false) }
+    var preferLiveCameraAfterPermission by remember { mutableStateOf(true) }
     var showIdCardDialog by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
 
     suspend fun ingestBitmapAsScanPage(
         sourceBmp: Bitmap,
-        defaultFilter: ScanEnhanceFilter = ScanEnhanceFilter.DOCUMENT_WHITEN
+        defaultFilter: ScanEnhanceFilter = ScanEnhanceFilter.DOCUMENT_WHITEN,
+        fallbackQuad: ScanQuad? = null
     ): ActiveScanPage = withContext(Dispatchers.Default) {
         val origFile = AndroidDocHubBridge.saveBitmapToScannerDir(appContext, sourceBmp, "scan_orig")
-        val detectedQuad = AndroidDocHubBridge.autoDetectQuad(sourceBmp)
+        val autoQuad = AndroidDocHubBridge.autoDetectQuad(sourceBmp)
+        val detectedQuad = if (autoQuad != ScanQuad.FULL) autoQuad else (fallbackQuad ?: ScanQuad.FULL)
         val processedBmp = AndroidDocHubBridge.warpAndEnhancePage(
             source = sourceBmp,
             quad = detectedQuad,
@@ -392,19 +409,28 @@ fun DocScannerHubScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            startCameraCaptureInternal()
+            if (preferLiveCameraAfterPermission) {
+                showLiveCameraDialog = true
+            } else {
+                startCameraCaptureInternal()
+            }
         } else {
             postMessage("未授予相机权限，您仍可从相册批量导入文档图片")
         }
     }
 
-    fun requestCameraScan() {
+    fun requestCameraScan(preferLive: Boolean = true) {
+        preferLiveCameraAfterPermission = preferLive
         val granted = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            startCameraCaptureInternal()
+            if (preferLive) {
+                showLiveCameraDialog = true
+            } else {
+                startCameraCaptureInternal()
+            }
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -540,6 +566,8 @@ fun DocScannerHubScreen(
     // =========================================================================
     var pendingPdfOp by remember { mutableStateOf(PdfConversionOp.PDF_TO_DOCX) }
     var pdfEmbedOriginalImages by remember { mutableStateOf(true) }
+    var docxExtractTables by remember { mutableStateOf(true) }
+    var pptxLayoutMode by remember { mutableStateOf(PptxLayoutMode.EDITABLE_OVERLAY) }
     var pdfToImagesLongStitch by remember { mutableStateOf(false) }
     var showPdfSplitDialog by remember { mutableStateOf(false) }
     var pdfSplitRangeInput by remember { mutableStateOf("1-3") }
@@ -551,6 +579,7 @@ fun DocScannerHubScreen(
     var textConvertTitle by remember { mutableStateOf("新建文档") }
     var textConvertBody by remember { mutableStateOf("") }
     var showPdfToWordOptionsDialog by remember { mutableStateOf(false) }
+    var showPdfToPptxOptionsDialog by remember { mutableStateOf(false) }
     var showPdfToImagesOptionsDialog by remember { mutableStateOf(false) }
     var showPdfEncryptDialog by remember { mutableStateOf(false) }
     var pdfEncryptPasswordInput by remember { mutableStateOf("") }
@@ -604,13 +633,14 @@ fun DocScannerHubScreen(
                 }
 
                 PdfConversionOp.PDF_TO_DOCX -> {
-                    busyMessage = "正在识别并转换 PDF 为 Word (.docx)..."
+                    busyMessage = "正在识别并转换 PDF 为可编辑 Word (.docx)..."
                     val res = withContext(Dispatchers.IO) {
                         AndroidDocHubBridge.convertPdfToDocx(
                             context = appContext,
                             pdfUri = uri,
                             title = displayTitle,
-                            embedOriginalImages = pdfEmbedOriginalImages
+                            embedOriginalImages = pdfEmbedOriginalImages,
+                            extractTables = docxExtractTables
                         ).mapCatching { (bytes, ocrRes) ->
                             val fname = "${displayTitle}.docx"
                             val rec = recordExportedFile(
@@ -626,7 +656,8 @@ fun DocScannerHubScreen(
                     busyMessage = ""
                     res.onSuccess { (rec, ocrRes) ->
                         if (ocrRes.rawText.isNotBlank()) applyOcrResult(ocrRes, 1)
-                        postMessage("已生成 Word 文档：${rec.title}（${formatDocBytes(rec.sizeBytes)}）")
+                        val tblHint = if (docxExtractTables && ocrRes.table != null) "（含原生表格）" else ""
+                        postMessage("已生成 Word 文档$tblHint：${rec.title}（${formatDocBytes(rec.sizeBytes)}）")
                         onShareFile(File(rec.filePath), MIME_DOCX)
                     }.onFailure { postMessage("PDF 转 Word 失败：${it.message}") }
                 }
@@ -662,20 +693,22 @@ fun DocScannerHubScreen(
                 }
 
                 PdfConversionOp.PDF_TO_PPTX -> {
-                    busyMessage = "正在将 PDF 逐页生成 PPT 演示文稿 (.pptx)..."
+                    val mode = pptxLayoutMode
+                    busyMessage = "正在将 PDF 逐页生成 PPT（${mode.label}）..."
                     val res = withContext(Dispatchers.IO) {
                         AndroidDocHubBridge.convertPdfToPptx(
                             context = appContext,
                             pdfUri = uri,
                             title = displayTitle,
-                            quality = 86
+                            quality = 86,
+                            layoutMode = mode
                         ).mapCatching { (bytes, pageCount) ->
                             val fname = "${displayTitle}.pptx"
                             val rec = recordExportedFile(
                                 bytes = bytes,
                                 fileName = fname,
                                 format = "pptx",
-                                sourceTag = "PDF转PPT",
+                                sourceTag = "PDF转PPT(${mode.label})",
                                 mimeType = MIME_PPTX
                             ).getOrThrow()
                             rec to pageCount
@@ -683,7 +716,7 @@ fun DocScannerHubScreen(
                     }
                     busyMessage = ""
                     res.onSuccess { (rec, count) ->
-                        postMessage("已导出 PPT 演示文稿：${rec.title}（共 $count 页）")
+                        postMessage("已导出 PPT（${mode.label}）：${rec.title}（共 $count 页）")
                         onShareFile(File(rec.filePath), MIME_PPTX)
                     }.onFailure { postMessage("PDF 转 PPT 失败：${it.message}") }
                 }
@@ -900,8 +933,9 @@ fun DocScannerHubScreen(
                                 val docxBytes = OfficeOpenXmlExporter.buildDocx(
                                     title = title,
                                     paragraphs = paragraphs,
-                                    tables = listOfNotNull(ocrRes?.table),
-                                    embeddedPageJpegs = jpegs
+                                    tables = if (docxExtractTables) listOfNotNull(ocrRes?.table) else emptyList(),
+                                    embeddedPageJpegs = jpegs,
+                                    includeImages = pdfEmbedOriginalImages
                                 )
                                 recordExportedFile(
                                     bytes = docxBytes,
@@ -913,16 +947,17 @@ fun DocScannerHubScreen(
                             }
                             MultiImgExportTarget.PPTX -> {
                                 val title = defaultTimestampTitle("图片转PPT")
-                                val pptxBytes = AndroidDocHubBridge.exportPagesToPptx(
+                                val pptxBytes = AndroidDocHubBridge.exportPagesToEditablePptx(
                                     title = title,
                                     pages = bitmaps,
+                                    layoutMode = pptxLayoutMode,
                                     quality = 88
                                 ).getOrThrow()
                                 recordExportedFile(
                                     bytes = pptxBytes,
                                     fileName = "$title.pptx",
                                     format = "pptx",
-                                    sourceTag = "多图转PPT",
+                                    sourceTag = "多图转PPT(${pptxLayoutMode.label})",
                                     mimeType = MIME_PPTX
                                 )
                             }
@@ -963,8 +998,8 @@ fun DocScannerHubScreen(
     // =========================================================================
     // Tab 3 · Cloud Drive Documents & Local Vault State
     // =========================================================================
-    var selectedSourceId by remember(mediaSources) {
-        mutableStateOf(mediaSources.firstOrNull()?.id ?: "")
+    var selectedSourceId by remember(allCloudSources) {
+        mutableStateOf(allCloudSources.firstOrNull()?.id ?: "")
     }
     var currentRemoteDir by remember { mutableStateOf("/") }
     var remoteDocs by remember { mutableStateOf<List<CloudDriveDocItem>>(emptyList()) }
@@ -972,9 +1007,10 @@ fun DocScannerHubScreen(
     var cloudSearchQuery by remember { mutableStateOf("") }
     var cloudLoading by remember { mutableStateOf(false) }
     var cloudError by remember { mutableStateOf("") }
+    var showQuickCloudSetupDialog by remember { mutableStateOf(false) }
 
-    val selectedCloudSource = remember(mediaSources, selectedSourceId) {
-        mediaSources.firstOrNull { it.id == selectedSourceId } ?: mediaSources.firstOrNull()
+    val selectedCloudSource = remember(allCloudSources, selectedSourceId) {
+        allCloudSources.firstOrNull { it.id == selectedSourceId } ?: allCloudSources.firstOrNull()
     }
 
     fun loadCloudDir(source: MediaSourceConfig, dir: String) {
@@ -983,7 +1019,7 @@ fun DocScannerHubScreen(
         cloudLoading = true
         cloudError = ""
         scope.launch {
-            val res = AndroidDocHubBridge.listCloudDriveDirectory(source, normDir)
+            val res = AndroidDocHubBridge.listCloudDriveDirectory(source, normDir, appContext)
             cloudLoading = false
             res.onSuccess { items ->
                 remoteDocs = items
@@ -1014,7 +1050,7 @@ fun DocScannerHubScreen(
                     val mime = appContext.contentResolver.getType(uri) ?: guessMimeFromExtension(fileName.substringAfterLast('.', ""))
                     val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: error("无法读取本机文档")
-                    AndroidDocHubBridge.uploadFileToCloudDrive(src, currentRemoteDir, fileName, bytes, mime).getOrThrow()
+                    AndroidDocHubBridge.uploadFileToCloudDrive(src, currentRemoteDir, fileName, bytes, mime, appContext).getOrThrow()
                 }
             }
             busyMessage = ""
@@ -1193,11 +1229,17 @@ fun DocScannerHubScreen(
                     quadEditMode = quadEditMode,
                     liveAutoShutterEnabled = liveAutoShutterEnabled,
                     liveEdgeState = liveEdgeState,
+                    pptxLayoutMode = pptxLayoutMode,
+                    docxIncludeImages = pdfEmbedOriginalImages,
+                    docxExtractTables = docxExtractTables,
+                    onSelectPptxLayoutMode = { pptxLayoutMode = it },
+                    onToggleDocxIncludeImages = { pdfEmbedOriginalImages = !pdfEmbedOriginalImages },
+                    onToggleDocxExtractTables = { docxExtractTables = !docxExtractTables },
                     onToggleLiveAutoShutter = { enabled ->
                         liveAutoShutterEnabled = enabled
                         liveEdgeTracker.reset()
                         liveEdgeState = null
-                        postMessage(if (enabled) "已开启自动寻边稳拍：连续 3 帧边缘稳定后自动锁定切边" else "已关闭自动寻边稳拍")
+                        postMessage(if (enabled) "已开启自动寻边稳拍：连续 3 帧边缘稳定后自动拍摄锁边" else "已关闭自动寻边稳拍")
                     },
                     onDocTitleChange = { docTitle = it },
                     onWatermarkChange = { wm ->
@@ -1211,7 +1253,8 @@ fun DocScannerHubScreen(
                     },
                     onToggleQuadEditMode = { quadEditMode = it },
                     onSelectPage = { activePageIndex = it },
-                    onCameraCapture = { requestCameraScan() },
+                    onCameraCapture = { requestCameraScan(preferLive = true) },
+                    onSystemCameraCapture = { requestCameraScan(preferLive = false) },
                     onImportPhotos = { scanBatchPhotoPicker.launch("image/*") },
                     onOpenIdCardComposer = { showIdCardDialog = true },
                     onOpenSignaturePad = {
@@ -1373,19 +1416,24 @@ fun DocScannerHubScreen(
                                             ?.map { it.trim() }
                                             ?.filter { it.isNotEmpty() }
                                             .orEmpty()
-                                        val jpegs = bitmaps.map { b ->
-                                            Triple(
-                                                StudioBitmapEngine.encodeBitmapBytes(b, ExportImageFormat.JPEG, 84),
-                                                b.width,
-                                                b.height
-                                            )
+                                        val jpegs = if (pdfEmbedOriginalImages) {
+                                            bitmaps.map { b ->
+                                                Triple(
+                                                    StudioBitmapEngine.encodeBitmapBytes(b, ExportImageFormat.JPEG, 84),
+                                                    b.width,
+                                                    b.height
+                                                )
+                                            }
+                                        } else {
+                                            emptyList()
                                         }
                                         val titleClean = sanitizeDocFileName(docTitle, "扫描文档")
                                         val docxBytes = OfficeOpenXmlExporter.buildDocx(
                                             title = titleClean,
                                             paragraphs = paragraphs,
-                                            tables = listOfNotNull(ocrRes?.table),
-                                            embeddedPageJpegs = jpegs
+                                            tables = if (docxExtractTables) listOfNotNull(ocrRes?.table) else emptyList(),
+                                            embeddedPageJpegs = jpegs,
+                                            includeImages = pdfEmbedOriginalImages
                                         )
                                         recordExportedFile(docxBytes, "$titleClean.docx", "docx", "扫描转Word", true, MIME_DOCX)
                                     } finally {
@@ -1402,8 +1450,9 @@ fun DocScannerHubScreen(
                     },
                     onExportPptx = {
                         if (scanPages.isEmpty()) return@ScannerSubTabContent
+                        val mode = pptxLayoutMode
                         scope.launch {
-                            busyMessage = "正在将 ${scanPages.size} 页扫描件生成 PPT 演示文稿 (.pptx)..."
+                            busyMessage = "正在将 ${scanPages.size} 页扫描件生成 PPT（${mode.label}）..."
                             val res = withContext(Dispatchers.IO) {
                                 val bitmaps = scanPages.mapNotNull { StudioBitmapEngine.loadBitmapFromFile(it.processedPath, 1800) }
                                 if (bitmaps.isEmpty()) {
@@ -1411,12 +1460,13 @@ fun DocScannerHubScreen(
                                 } else {
                                     try {
                                         val titleClean = sanitizeDocFileName(docTitle, "扫描演示")
-                                        val pptxBytes = AndroidDocHubBridge.exportPagesToPptx(
+                                        val pptxBytes = AndroidDocHubBridge.exportPagesToEditablePptx(
                                             title = titleClean,
                                             pages = bitmaps,
+                                            layoutMode = mode,
                                             quality = 88
                                         ).getOrThrow()
-                                        recordExportedFile(pptxBytes, "$titleClean.pptx", "pptx", "扫描转PPT", true, MIME_PPTX)
+                                        recordExportedFile(pptxBytes, "$titleClean.pptx", "pptx", "扫描转PPT(${mode.label})", true, MIME_PPTX)
                                     } finally {
                                         bitmaps.forEach { it.recycle() }
                                     }
@@ -1424,7 +1474,7 @@ fun DocScannerHubScreen(
                             }
                             busyMessage = ""
                             res.onSuccess { rec ->
-                                postMessage("已导出 PPT 演示文稿：${rec.title}")
+                                postMessage("已导出 PPT（${mode.label}）：${rec.title}")
                                 onShareFile(File(rec.filePath), MIME_PPTX)
                             }.onFailure { err -> postMessage("导出 PPT 失败：${err.message}") }
                         }
@@ -1481,9 +1531,9 @@ fun DocScannerHubScreen(
                     },
                     onUploadScannedPdfToCloud = {
                         if (scanPages.isEmpty()) return@ScannerSubTabContent
-                        if (mediaSources.isEmpty()) {
-                            postMessage("请先配置 WebDAV / NAS 网盘源后再一键上传")
-                            onOpenCloudConfigTab()
+                        if (allCloudSources.isEmpty()) {
+                            postMessage("请先快捷连接阿里云盘、百度网盘或 NAS 网盘源")
+                            showQuickCloudSetupDialog = true
                             return@ScannerSubTabContent
                         }
                         scope.launch {
@@ -1708,10 +1758,7 @@ fun DocScannerHubScreen(
                         pendingPdfOp = PdfConversionOp.PDF_TO_XLSX
                         singlePdfPicker.launch(arrayOf(MIME_PDF))
                     },
-                    onStartPdfToPptx = {
-                        pendingPdfOp = PdfConversionOp.PDF_TO_PPTX
-                        singlePdfPicker.launch(arrayOf(MIME_PDF))
-                    },
+                    onStartPdfToPptx = { showPdfToPptxOptionsDialog = true },
                     onStartPdfToMarkdown = {
                         pendingPdfOp = PdfConversionOp.PDF_TO_MARKDOWN
                         singlePdfPicker.launch(arrayOf(MIME_PDF))
@@ -1748,9 +1795,9 @@ fun DocScannerHubScreen(
                         val f = File(rec.filePath)
                         if (!f.isFile) {
                             postMessage("本地文件不存在")
-                        } else if (mediaSources.isEmpty()) {
-                            postMessage("请先配置网盘 / NAS 源")
-                            onOpenCloudConfigTab()
+                        } else if (allCloudSources.isEmpty()) {
+                            postMessage("请先快捷直连阿里云盘、百度网盘或 NAS 源")
+                            showQuickCloudSetupDialog = true
                         } else {
                             scope.launch {
                                 val bytes = withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() }
@@ -1774,7 +1821,8 @@ fun DocScannerHubScreen(
                 )
 
                 else -> CloudDriveAndVaultSubTabContent(
-                    mediaSources = mediaSources,
+                    mediaSources = allCloudSources,
+                    removableDocCloudIds = docCloudSources.map { it.id }.toSet(),
                     selectedSource = selectedCloudSource,
                     currentRemoteDir = currentRemoteDir,
                     remoteDocs = remoteDocs,
@@ -1786,7 +1834,18 @@ fun DocScannerHubScreen(
                     convertedFiles = convertedFiles,
                     onSelectSource = { src ->
                         selectedSourceId = src.id
-                        loadCloudDir(src, src.rootPath.ifBlank { "/" })
+                        loadCloudDir(src, "/")
+                    },
+                    onOpenQuickCloudSetup = { showQuickCloudSetupDialog = true },
+                    onDeleteDocCloudSource = { src ->
+                        scope.launch {
+                            val remaining = withContext(Dispatchers.IO) {
+                                AndroidDocHubBridge.deleteDocCloudSource(appContext, src.id)
+                            }
+                            currentRemoteDir = "/"
+                            docCloudSources = remaining
+                            postMessage("已移除网盘源「${src.name}」")
+                        }
                     },
                     onOpenCloudConfigTab = onOpenCloudConfigTab,
                     onNavigateUp = {
@@ -1834,7 +1893,9 @@ fun DocScannerHubScreen(
                                     when (targetFormat) {
                                         "docx" -> {
                                             val (bytes, _) = AndroidDocHubBridge.convertPdfToDocx(
-                                                appContext, pdfUri, baseTitle, embedOriginalImages = true
+                                                appContext, pdfUri, baseTitle,
+                                                embedOriginalImages = pdfEmbedOriginalImages,
+                                                extractTables = docxExtractTables
                                             ).getOrThrow()
                                             val rec = recordExportedFile(bytes, "$baseTitle.docx", "docx", "网盘PDF转Word", true, MIME_DOCX).getOrThrow()
                                             rec to MIME_DOCX
@@ -1845,6 +1906,15 @@ fun DocScannerHubScreen(
                                             ).getOrThrow()
                                             val rec = recordExportedFile(bytes, "$baseTitle.xlsx", "xlsx", "网盘PDF转Excel", true, MIME_XLSX).getOrThrow()
                                             rec to MIME_XLSX
+                                        }
+                                        "pptx" -> {
+                                            val (bytes, _) = AndroidDocHubBridge.convertPdfToPptx(
+                                                appContext, pdfUri, baseTitle,
+                                                quality = 86,
+                                                layoutMode = pptxLayoutMode
+                                            ).getOrThrow()
+                                            val rec = recordExportedFile(bytes, "$baseTitle.pptx", "pptx", "网盘PDF转PPT", true, MIME_PPTX).getOrThrow()
+                                            rec to MIME_PPTX
                                         }
                                         else -> {
                                             val pages = AndroidDocHubBridge.renderPdfPagesToBitmaps(appContext, pdfUri, 20, 1600).getOrThrow()
@@ -1978,7 +2048,7 @@ fun DocScannerHubScreen(
                                     runCatching {
                                         val bytes = f.readBytes()
                                         AndroidDocHubBridge.uploadFileToCloudDrive(
-                                            src, currentRemoteDir, rec.title, bytes, guessMimeFromExtension(rec.format)
+                                            src, currentRemoteDir, rec.title, bytes, guessMimeFromExtension(rec.format), appContext
                                         ).getOrThrow()
                                     }
                                 }
@@ -2005,6 +2075,69 @@ fun DocScannerHubScreen(
     // =========================================================================
     // Dialogs & Modal Sheets
     // =========================================================================
+
+    if (showLiveCameraDialog) {
+        LiveDocumentCameraDialog(
+            initialAutoShutter = liveAutoShutterEnabled,
+            existingPageCount = scanPages.size,
+            onAutoShutterChanged = { enabled ->
+                liveAutoShutterEnabled = enabled
+                liveEdgeTracker.reset()
+                liveEdgeState = null
+            },
+            onPhotoCaptured = { camFile, liveQuad ->
+                scope.launch {
+                    busyMessage = "正在自动切边与文档增白..."
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val bmp = StudioBitmapEngine.loadBitmapFromFile(camFile.absolutePath, 2400)
+                                ?: error("无法解析实时拍摄的照片")
+                            val page = ingestBitmapAsScanPage(bmp, fallbackQuad = liveQuad)
+                            bmp.recycle()
+                            runCatching { camFile.delete() }
+                            page
+                        }
+                    }
+                    busyMessage = ""
+                    res.onSuccess { page ->
+                        scanPages = scanPages + page
+                        activePageIndex = scanPages.lastIndex
+                        quadEditMode = false
+                        val meaningful = page.quad != ScanQuad.FULL
+                        liveEdgeState = liveEdgeTracker.update(page.quad, isValidDocument = meaningful)
+                        postMessage("已连续拍摄并自动切边（当前共 ${scanPages.size} 页）")
+                    }.onFailure { err ->
+                        runCatching { camFile.delete() }
+                        postMessage("扫描页处理失败：${err.message}")
+                    }
+                }
+            },
+            onFallbackToSystemCamera = {
+                showLiveCameraDialog = false
+                startCameraCaptureInternal()
+            },
+            onDismiss = { showLiveCameraDialog = false }
+        )
+    }
+
+    if (showQuickCloudSetupDialog) {
+        QuickCloudDriveSetupDialog(
+            onDismiss = { showQuickCloudSetupDialog = false },
+            onSaveSource = { cfg ->
+                showQuickCloudSetupDialog = false
+                scope.launch {
+                    val savedList = withContext(Dispatchers.IO) {
+                        AndroidDocHubBridge.saveDocCloudSource(appContext, cfg)
+                    }
+                    currentRemoteDir = "/"
+                    docCloudSources = savedList
+                    selectedSourceId = cfg.id
+                    selectedSubTab = 3
+                    postMessage("已安全保存网盘源「${cfg.name}」")
+                }
+            }
+        )
+    }
 
     if (showIdCardDialog) {
         IdCardA4ComposerDialog(
@@ -2151,10 +2284,14 @@ fun DocScannerHubScreen(
     if (showPdfToWordOptionsDialog) {
         AlertDialog(
             onDismissRequest = { showPdfToWordOptionsDialog = false },
-            title = { Text("PDF 转 Word (.docx)") },
+            title = { Text("PDF 转可编辑 Word (.docx)") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("自动离线识别段落与表格，还原可编辑 Word 文档。", fontSize = 12.5.sp, color = StudioPalette.TextSecondary)
+                    Text("离线智能识别正文段落与二维表格，导出可直接编辑排版与单元格的 Word 文档。", fontSize = 12.5.sp, color = StudioPalette.TextSecondary)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("自动提取并生成原生可编辑 Word 表格", fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+                        Switch(checked = docxExtractTables, onCheckedChange = { docxExtractTables = it })
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("同时嵌入原始页面图像（保留复杂版式）", fontSize = 12.5.sp, modifier = Modifier.weight(1f))
                         Switch(checked = pdfEmbedOriginalImages, onCheckedChange = { pdfEmbedOriginalImages = it })
@@ -2170,6 +2307,58 @@ fun DocScannerHubScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showPdfToWordOptionsDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // PDF -> PPTX Layout Mode Options Dialog
+    if (showPdfToPptxOptionsDialog) {
+        AlertDialog(
+            onDismissRequest = { showPdfToPptxOptionsDialog = false },
+            title = { Text("PDF 转可编辑 PPT (.pptx)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("选择幻灯片版式后，选择要转换的 PDF 文档：", fontSize = 12.5.sp, color = StudioPalette.TextSecondary)
+                    PptxLayoutMode.entries.forEach { mode ->
+                        val selected = pptxLayoutMode == mode
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) StudioPalette.BrandSoft else StudioPalette.Elevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) StudioPalette.BrandText else StudioPalette.BorderSubtle
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { pptxLayoutMode = mode }
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = mode.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (selected) StudioPalette.BrandText else StudioPalette.TextPrimary
+                                )
+                                Text(
+                                    text = mode.summary,
+                                    fontSize = 11.sp,
+                                    color = StudioPalette.TextMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showPdfToPptxOptionsDialog = false
+                    pendingPdfOp = PdfConversionOp.PDF_TO_PPTX
+                    singlePdfPicker.launch(arrayOf(MIME_PDF))
+                }) { Text("选择 PDF 开始") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPdfToPptxOptionsDialog = false }) { Text("取消") }
             }
         )
     }
@@ -2418,7 +2607,7 @@ fun DocScannerHubScreen(
     // Cloud Upload Target Picker Dialog
     val uploadPayload = pendingCloudUpload
     if (uploadPayload != null) {
-        var targetSrcId by remember(uploadPayload) { mutableStateOf(selectedCloudSource?.id ?: mediaSources.firstOrNull()?.id ?: "") }
+        var targetSrcId by remember(uploadPayload) { mutableStateOf(selectedCloudSource?.id ?: allCloudSources.firstOrNull()?.id ?: "") }
         var targetDir by remember(uploadPayload) { mutableStateOf(currentRemoteDir.ifBlank { "/" }) }
         AlertDialog(
             onDismissRequest = { pendingCloudUpload = null },
@@ -2430,17 +2619,17 @@ fun DocScannerHubScreen(
                         fontSize = 12.sp,
                         color = StudioPalette.TextSecondary
                     )
-                    if (mediaSources.isEmpty()) {
+                    if (allCloudSources.isEmpty()) {
                         Text("尚未配置任何网盘或 NAS 源。", fontSize = 12.sp, color = StudioPalette.Danger)
                     } else {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            mediaSources.forEach { src ->
+                            allCloudSources.forEach { src ->
                                 StudioChipButton(src.name, selected = src.id == targetSrcId) {
                                     targetSrcId = src.id
-                                    targetDir = src.rootPath.ifBlank { "/" }
+                                    targetDir = "/"
                                 }
                             }
                         }
@@ -2456,9 +2645,9 @@ fun DocScannerHubScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = mediaSources.isNotEmpty(),
+                    enabled = allCloudSources.isNotEmpty(),
                     onClick = {
-                        val src = mediaSources.firstOrNull { it.id == targetSrcId } ?: return@Button
+                        val src = allCloudSources.firstOrNull { it.id == targetSrcId } ?: return@Button
                         val payload = uploadPayload
                         pendingCloudUpload = null
                         scope.launch {
@@ -2468,7 +2657,8 @@ fun DocScannerHubScreen(
                                 remoteDir = targetDir,
                                 fileName = payload.fileName,
                                 bytes = payload.bytes,
-                                mimeType = payload.mimeType
+                                mimeType = payload.mimeType,
+                                context = appContext
                             )
                             busyMessage = ""
                             res.onSuccess { remotePath ->
@@ -2501,6 +2691,12 @@ private fun ScannerSubTabContent(
     quadEditMode: Boolean,
     liveAutoShutterEnabled: Boolean,
     liveEdgeState: LiveEdgeStabilityState?,
+    pptxLayoutMode: PptxLayoutMode,
+    docxIncludeImages: Boolean,
+    docxExtractTables: Boolean,
+    onSelectPptxLayoutMode: (PptxLayoutMode) -> Unit,
+    onToggleDocxIncludeImages: () -> Unit,
+    onToggleDocxExtractTables: () -> Unit,
     onToggleLiveAutoShutter: (Boolean) -> Unit,
     onDocTitleChange: (String) -> Unit,
     onWatermarkChange: (String) -> Unit,
@@ -2508,6 +2704,7 @@ private fun ScannerSubTabContent(
     onToggleQuadEditMode: (Boolean) -> Unit,
     onSelectPage: (Int) -> Unit,
     onCameraCapture: () -> Unit,
+    onSystemCameraCapture: () -> Unit,
     onImportPhotos: () -> Unit,
     onOpenIdCardComposer: () -> Unit,
     onOpenSignaturePad: () -> Unit,
@@ -2545,7 +2742,7 @@ private fun ScannerSubTabContent(
                 ) {
                     Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("拍照扫描", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("实时扫描", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 }
                 OutlinedButton(
                     onClick = onImportPhotos,
@@ -2581,25 +2778,26 @@ private fun ScannerSubTabContent(
                         text = if (liveAutoShutterEnabled) {
                             val st = liveEdgeState
                             if (st != null && st.shouldAutoCapture) {
-                                "自动寻边稳拍 · 已锁定 (${st.steadyFrameCount}/${st.requiredSteadyFrames})"
+                                "实时寻边稳拍 · 已锁定 (${st.steadyFrameCount}/${st.requiredSteadyFrames})"
                             } else if (st != null && st.isDocumentDetected) {
-                                "自动寻边稳拍 · 稳定跟踪 (${st.steadyFrameCount}/${st.requiredSteadyFrames})"
+                                "实时寻边稳拍 · 稳定跟踪 (${st.steadyFrameCount}/${st.requiredSteadyFrames})"
                             } else {
-                                "自动寻边稳拍 · 连续 3 帧稳定自动锁边"
+                                "实时寻边稳拍 · 连续 3 帧稳定自动拍摄"
                             }
                         } else {
-                            "自动寻边稳拍（已关闭）"
+                            "实时寻边稳拍（手动快门模式）"
                         },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (liveEdgeState?.shouldAutoCapture == true) StudioPalette.Success else StudioPalette.TextPrimary
                     )
                     Text(
-                        "开启后实时评估纸张四角稳态，达标即自动锁定透视裁切边界",
+                        "支持多页连拍、补光灯与实时绿色框寻边，也可切换系统相机",
                         fontSize = 10.5.sp,
                         color = StudioPalette.TextMuted
                     )
                 }
+                StudioChipButton("系统相机") { onSystemCameraCapture() }
                 Switch(
                     checked = liveAutoShutterEnabled,
                     onCheckedChange = onToggleLiveAutoShutter
@@ -2868,6 +3066,23 @@ private fun ScannerSubTabContent(
             // One-Tap Export Actions
             StudioSectionCard {
                 Text("一键导出与分发", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = StudioPalette.BrandText)
+                Text("PPT 幻灯片版式", fontSize = 11.sp, color = StudioPalette.TextMuted)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PptxLayoutMode.entries.forEach { mode ->
+                        StudioChipButton(mode.label, selected = pptxLayoutMode == mode) {
+                            onSelectPptxLayoutMode(mode)
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StudioChipButton("Word 自动建表", selected = docxExtractTables, onClick = onToggleDocxExtractTables)
+                    StudioChipButton("Word 嵌入原图", selected = docxIncludeImages, onClick = onToggleDocxIncludeImages)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = onExportPdf,
@@ -3633,6 +3848,7 @@ private fun ConvertedFileRowCard(
 @Composable
 private fun CloudDriveAndVaultSubTabContent(
     mediaSources: List<MediaSourceConfig>,
+    removableDocCloudIds: Set<String>,
     selectedSource: MediaSourceConfig?,
     currentRemoteDir: String,
     remoteDocs: List<CloudDriveDocItem>,
@@ -3643,6 +3859,8 @@ private fun CloudDriveAndVaultSubTabContent(
     scannedDocs: List<ScannedDocumentRecord>,
     convertedFiles: List<ConvertedFileRecord>,
     onSelectSource: (MediaSourceConfig) -> Unit,
+    onOpenQuickCloudSetup: () -> Unit,
+    onDeleteDocCloudSource: (MediaSourceConfig) -> Unit,
     onOpenCloudConfigTab: () -> Unit,
     onNavigateUp: () -> Unit,
     onRefreshDir: () -> Unit,
@@ -3673,7 +3891,7 @@ private fun CloudDriveAndVaultSubTabContent(
     ) {
         // Cloud / NAS Source Picker Card
         StudioSectionCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     "网盘与 NAS 文档直连",
                     fontSize = 14.sp,
@@ -3681,27 +3899,43 @@ private fun CloudDriveAndVaultSubTabContent(
                     color = StudioPalette.TextPrimary,
                     modifier = Modifier.weight(1f)
                 )
+                Button(
+                    onClick = onOpenQuickCloudSetup,
+                    contentPadding = STUDIO_BTN_PAD,
+                    shape = RoundedCornerShape(9.dp)
+                ) {
+                    Text("直连网盘", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                }
                 OutlinedButton(
                     onClick = onOpenCloudConfigTab,
                     contentPadding = STUDIO_BTN_PAD,
                     shape = RoundedCornerShape(9.dp)
                 ) {
-                    Text("配置网盘/NAS", fontSize = 11.5.sp)
+                    Text("全部源", fontSize = 11.5.sp)
                 }
             }
 
+            Text(
+                "原生支持阿里云盘、百度网盘官方直连，以及夸克网盘（WebDAV 聚合）、群晖 / 飞牛 / 极空间与 SMB 共享；令牌均采用本机硬件加密存储",
+                fontSize = 11.sp,
+                color = StudioPalette.TextMuted
+            )
+
             if (mediaSources.isEmpty()) {
-                Text(
-                    "尚未添加网盘或 NAS 文档源。配置 WebDAV、群晖、飞牛、极空间或局域网 SMB 后，可直接在线浏览、互转格式及双向同步扫描文档。",
-                    fontSize = 12.sp,
-                    color = StudioPalette.TextMuted
-                )
-                Button(
-                    onClick = onOpenCloudConfigTab,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text("立即去配置网盘 / NAS")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = onOpenQuickCloudSetup,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("快捷添加阿里云盘 / 百度 / 夸克", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenCloudConfigTab,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("去片库配置", fontSize = 12.sp)
+                    }
                 }
             } else {
                 Row(
@@ -3716,6 +3950,29 @@ private fun CloudDriveAndVaultSubTabContent(
                             selected = selectedSource?.id == src.id
                         ) {
                             onSelectSource(src)
+                        }
+                    }
+                }
+                if (selectedSource != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "当前来源：${selectedSource.kind.label}",
+                            fontSize = 11.sp,
+                            color = StudioPalette.TextMuted,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (selectedSource.id in removableDocCloudIds) {
+                            TextButton(
+                                onClick = { onDeleteDocCloudSource(selectedSource) },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                            ) {
+                                Text("移除此源", fontSize = 11.sp, color = StudioPalette.Danger)
+                            }
                         }
                     }
                 }
@@ -3945,6 +4202,7 @@ private fun CloudDriveItemCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 StudioChipButton("下载转 Word") { onConvertPdf("docx") }
+                StudioChipButton("下载转 PPT") { onConvertPdf("pptx") }
                 StudioChipButton("下载转 Excel") { onConvertPdf("xlsx") }
                 StudioChipButton("下载转图片") { onConvertPdf("jpg") }
             }
@@ -4301,6 +4559,157 @@ private fun SignaturePadDialog(
                     ) {
                         Text(if (strokes.isEmpty()) "清除页面签名" else "盖章到当前页", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Quick Cloud Drive Direct Setup Dialog (Aliyun Drive / Baidu Netdisk / Quark / WebDAV)
+// =============================================================================
+@Composable
+private fun QuickCloudDriveSetupDialog(
+    onDismiss: () -> Unit,
+    onSaveSource: (MediaSourceConfig) -> Unit
+) {
+    val presets = DEFAULT_CLOUD_DRIVE_QUICK_PRESETS
+    var selectedPreset by remember { mutableStateOf(presets.first()) }
+    var name by remember { mutableStateOf(selectedPreset.title.substringBefore("（")) }
+    var endpoint by remember { mutableStateOf(selectedPreset.defaultEndpoint) }
+    var rootPath by remember { mutableStateOf(selectedPreset.defaultRootPath) }
+    var account by remember { mutableStateOf("") }
+    var secret by remember { mutableStateOf("") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = StudioPalette.Card,
+            border = BorderStroke(1.dp, StudioPalette.BorderStrong)
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "快捷直连网盘文档库",
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = StudioPalette.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "关闭")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    presets.forEach { preset ->
+                        StudioChipButton(
+                            label = preset.title.substringBefore("（"),
+                            selected = selectedPreset.id == preset.id
+                        ) {
+                            selectedPreset = preset
+                            name = preset.title.substringBefore("（")
+                            endpoint = preset.defaultEndpoint
+                            rootPath = preset.defaultRootPath
+                            account = ""
+                            secret = ""
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StudioPalette.BrandSoft,
+                    border = BorderStroke(1.dp, StudioPalette.BrandRing),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = selectedPreset.setupGuide,
+                        fontSize = 11.5.sp,
+                        color = StudioPalette.BrandText,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("网盘显示名称") }
+                )
+                OutlinedTextField(
+                    value = endpoint,
+                    onValueChange = { endpoint = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("服务地址") }
+                )
+                OutlinedTextField(
+                    value = rootPath,
+                    onValueChange = { rootPath = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("文档根目录") }
+                )
+                OutlinedTextField(
+                    value = account,
+                    onValueChange = { account = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(selectedPreset.accountLabel) }
+                )
+                OutlinedTextField(
+                    value = secret,
+                    onValueChange = { secret = it },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(selectedPreset.secretLabel) }
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) { Text("取消") }
+                    Button(
+                        enabled = endpoint.trim().isNotEmpty() && (!selectedPreset.usesBearerToken || secret.trim().isNotEmpty()),
+                        onClick = {
+                            val cfg = MediaSourceConfig(
+                                id = "doc_cloud_${System.currentTimeMillis()}",
+                                name = name.trim().ifEmpty { selectedPreset.title.substringBefore("（") },
+                                kind = MediaSourceKind.fromWireOrName(selectedPreset.kindWireName),
+                                endpoint = endpoint.trim(),
+                                rootPath = rootPath.trim().ifEmpty { "/" },
+                                username = account.trim(),
+                                secret = secret.trim()
+                            )
+                            onSaveSource(cfg)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) { Text("保存并连接", fontWeight = FontWeight.SemiBold) }
                 }
             }
         }

@@ -1,4 +1,4 @@
-# 瞬贴 PinShot (`v1.13.0`) — PC（Windows / macOS）、Android（Google Play + 直装）与 iOS/iPadOS（App Store）：全功能截图贴图与离线识字工作台、独立极速看图工作台、全端文档扫描与格式转换、全能影音海报墙与实时双语歌词字幕
+# 瞬贴 PinShot (`v1.14.0`) — PC（Windows / macOS）、Android（Google Play + 直装）与 iOS/iPadOS（App Store）：全功能截图贴图与离线识字工作台、独立极速看图工作台、全端文档扫描与格式转换、全能影音海报墙与实时双语歌词字幕
 
 **瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具，采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **fwpt.cn** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，用户协议：[fwpt.cn/pinshot-terms.html](https://fwpt.cn/pinshot-terms.html)，客服与退款协助：`admin@fwpt.cn`）。
 

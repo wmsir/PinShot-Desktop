@@ -1,8 +1,11 @@
 //! Professional photo format decoding, color profile inspection & gamut mapping,
-//! CAD DXF & EPS/AI preview rendering, PSD layer inspection, multi-page TIFF extraction,
-//! and lossless JPEG/PNG metadata operations (zero external codec dependencies).
+//! CAD DXF/DWG & EPS/AI preview rendering, PSD layer inspection, multi-page TIFF extraction,
+//! and lossless physical DCT-domain JPEG rotation & metadata operations.
 
-use crate::common::{PlatformError, PlatformResult, RgbaFrame};
+use crate::common::{
+    draw_bitmap_text_line, draw_filled_rect_rgba, resize_rgba_bilinear_platform, PlatformError,
+    PlatformResult, RgbaFrame,
+};
 use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -910,6 +913,493 @@ pub fn render_dxf_preview_rgba(path: &Path, max_dim: u32) -> PlatformResult<Rgba
     render_dxf_str_preview_rgba(&text, max_dim)
 }
 
+// =============================================================================
+// C.2 CAD Binary .dwg Preview Reader & Decoder
+// =============================================================================
+
+const DWG_PREVIEW_START_SENTINEL: [u8; 16] = [
+    0x1F, 0x25, 0x6D, 0x07, 0xD4, 0x36, 0x28, 0x28, 0x9D, 0x57, 0xCA, 0x3F, 0x9D, 0x44, 0x10, 0x2B,
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DwgMetadata {
+    pub version_code: String,
+    pub version_label: String,
+    pub file_size_bytes: u64,
+    pub has_preview_section: bool,
+    pub preview_format: String,
+    pub has_bmp_preview: bool,
+    pub has_png_preview: bool,
+    pub has_wmf_preview: bool,
+}
+
+fn dwg_version_from_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    let magic = bytes.get(0..6)?;
+    match magic {
+        b"AC1012" => Some(("AC1012", "AutoCAD R13")),
+        b"AC1014" => Some(("AC1014", "AutoCAD R14")),
+        b"AC1015" => Some(("AC1015", "AutoCAD 2000")),
+        b"AC1018" => Some(("AC1018", "AutoCAD 2004")),
+        b"AC1021" => Some(("AC1021", "AutoCAD 2007")),
+        b"AC1024" => Some(("AC1024", "AutoCAD 2010")),
+        b"AC1027" => Some(("AC1027", "AutoCAD 2013")),
+        b"AC1032" => Some(("AC1032", "AutoCAD 2018+")),
+        _ => None,
+    }
+}
+
+fn read_le_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(s))
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(s))
+}
+
+fn read_le_i32(bytes: &[u8], off: usize) -> Option<i32> {
+    let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(i32::from_le_bytes(s))
+}
+
+fn find_dwg_preview_sentinel(bytes: &[u8]) -> Option<usize> {
+    // Standard DWG header stores the preview section address at byte offset 0x0D (13).
+    if let Some(hint) = read_le_u32(bytes, 13).map(|v| v as usize) {
+        if bytes.get(hint..hint + 16) == Some(DWG_PREVIEW_START_SENTINEL.as_slice()) {
+            return Some(hint);
+        }
+    }
+    bytes
+        .windows(DWG_PREVIEW_START_SENTINEL.len())
+        .position(|w| w == DWG_PREVIEW_START_SENTINEL)
+}
+
+fn dwg_record_matches_magic(code: u8, slice: &[u8]) -> bool {
+    match code {
+        6 => slice.starts_with(b"\x89PNG\r\n\x1a\n"),
+        2 => {
+            slice.starts_with(b"BM")
+                || (slice.len() >= 40
+                    && matches!(read_le_u32(slice, 0), Some(40 | 52 | 56 | 108 | 124)))
+        }
+        3 => !slice.is_empty(),
+        _ => false,
+    }
+}
+
+fn resolve_dwg_record_slice(
+    bytes: &[u8],
+    sentinel_pos: usize,
+    table_end: usize,
+    code: u8,
+    raw_start: usize,
+    size: usize,
+) -> Option<&[u8]> {
+    if size == 0 || size > 64 * 1024 * 1024 {
+        return None;
+    }
+    // ODA spec stores absolute file offsets; also support sentinel-relative and table-relative offsets.
+    let bases = [0usize, sentinel_pos, sentinel_pos.saturating_add(16), table_end];
+    for base in bases {
+        let Some(start) = base.checked_add(raw_start) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(size) else {
+            continue;
+        };
+        if end <= bytes.len() && dwg_record_matches_magic(code, &bytes[start..end]) {
+            return Some(&bytes[start..end]);
+        }
+    }
+    if code == 3 && raw_start >= table_end {
+        let end = raw_start.checked_add(size)?;
+        if end <= bytes.len() {
+            return Some(&bytes[raw_start..end]);
+        }
+    }
+    None
+}
+
+struct ParsedDwgPreview<'a> {
+    has_section: bool,
+    png_data: Option<&'a [u8]>,
+    bmp_data: Option<&'a [u8]>,
+    has_wmf: bool,
+}
+
+fn parse_dwg_preview_section(bytes: &[u8]) -> ParsedDwgPreview<'_> {
+    let Some(sentinel_pos) = find_dwg_preview_sentinel(bytes) else {
+        return ParsedDwgPreview {
+            has_section: false,
+            png_data: None,
+            bmp_data: None,
+            has_wmf: false,
+        };
+    };
+
+    let mut out = ParsedDwgPreview {
+        has_section: true,
+        png_data: None,
+        bmp_data: None,
+        has_wmf: false,
+    };
+
+    let sec_off = sentinel_pos + DWG_PREVIEW_START_SENTINEL.len();
+    // 4-byte overall size + 1-byte image count
+    if sec_off + 5 > bytes.len() {
+        return out;
+    }
+    let record_count = usize::from(bytes[sec_off + 4]).min(32);
+    let table_start = sec_off + 5;
+    let Some(table_end) = table_start.checked_add(record_count.saturating_mul(9)) else {
+        return out;
+    };
+    if table_end > bytes.len() {
+        return out;
+    }
+
+    for idx in 0..record_count {
+        let entry_off = table_start + idx * 9;
+        let code = bytes[entry_off];
+        let Some(raw_start) = read_le_u32(bytes, entry_off + 1).map(|v| v as usize) else {
+            continue;
+        };
+        let Some(size) = read_le_u32(bytes, entry_off + 5).map(|v| v as usize) else {
+            continue;
+        };
+        match code {
+            6 if out.png_data.is_none() => {
+                out.png_data =
+                    resolve_dwg_record_slice(bytes, sentinel_pos, table_end, 6, raw_start, size);
+            }
+            2 if out.bmp_data.is_none() => {
+                out.bmp_data =
+                    resolve_dwg_record_slice(bytes, sentinel_pos, table_end, 2, raw_start, size);
+            }
+            3 if size > 0 => {
+                out.has_wmf = true;
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// Validates a binary `.dwg` CAD header and inspects its embedded Preview Image Section.
+pub fn inspect_dwg_bytes(bytes: &[u8]) -> PlatformResult<DwgMetadata> {
+    let Some((version_code, version_label)) = dwg_version_from_magic(bytes) else {
+        return Err(PlatformError::Image(
+            "无效的 DWG 图纸文件（未识别到受支持的 AC1012–AC1032 版本头）".to_string(),
+        ));
+    };
+
+    let parsed = parse_dwg_preview_section(bytes);
+    let has_png_preview = parsed.png_data.is_some();
+    let has_bmp_preview = parsed.bmp_data.is_some();
+    let has_wmf_preview = parsed.has_wmf;
+    let preview_format = if has_png_preview {
+        "PNG"
+    } else if has_bmp_preview {
+        "BMP"
+    } else if has_wmf_preview {
+        "WMF"
+    } else {
+        "NONE"
+    };
+
+    Ok(DwgMetadata {
+        version_code: version_code.to_string(),
+        version_label: version_label.to_string(),
+        file_size_bytes: bytes.len() as u64,
+        has_preview_section: parsed.has_section,
+        preview_format: preview_format.to_string(),
+        has_bmp_preview,
+        has_png_preview,
+        has_wmf_preview,
+    })
+}
+
+fn decode_dwg_bmp_or_dib(data: &[u8]) -> Option<RgbaFrame> {
+    if data.starts_with(b"BM") {
+        let img = image::load_from_memory_with_format(data, ImageFormat::Bmp).ok()?;
+        let rgba = img.to_rgba8();
+        return RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()).ok();
+    }
+
+    // Raw BITMAPINFOHEADER DIB: synthesize 14-byte BITMAPFILEHEADER with exact bfOffBits.
+    if data.len() < 40 {
+        return None;
+    }
+    let bi_size = read_le_u32(data, 0)?;
+    if !(40..=256).contains(&bi_size) || (bi_size as usize) > data.len() {
+        return None;
+    }
+    let bi_width = read_le_i32(data, 4)?;
+    let bi_height = read_le_i32(data, 8)?;
+    let bi_bit_count = read_le_u16(data, 14)?;
+    let bi_compression = read_le_u32(data, 16)?;
+    let bi_clr_used = read_le_u32(data, 32)?;
+
+    if bi_width <= 0
+        || bi_height == 0
+        || bi_width > 32_768
+        || bi_height.unsigned_abs() > 32_768
+    {
+        return None;
+    }
+
+    let color_table_entries = if bi_clr_used > 0 {
+        bi_clr_used.min(65_536)
+    } else if (1..=8).contains(&bi_bit_count) {
+        1u32 << bi_bit_count
+    } else {
+        0
+    };
+    let color_table_bytes = (color_table_entries as usize).checked_mul(4)?;
+    let bitfields_extra = if bi_size == 40 && bi_clr_used == 0 {
+        match bi_compression {
+            3 => 12usize, // BI_BITFIELDS (R/G/B masks)
+            6 => 16usize, // BI_ALPHABITFIELDS (R/G/B/A masks)
+            _ => 0usize,
+        }
+    } else {
+        0usize
+    };
+
+    let bf_off_bits = 14usize
+        .checked_add(bi_size as usize)?
+        .checked_add(color_table_bytes)?
+        .checked_add(bitfields_extra)?;
+    let bf_size = 14usize.checked_add(data.len())?;
+    let bf_off_u32 = u32::try_from(bf_off_bits).ok()?;
+    let bf_size_u32 = u32::try_from(bf_size).ok()?;
+
+    let mut bmp = Vec::with_capacity(bf_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&bf_size_u32.to_le_bytes());
+    bmp.extend_from_slice(&0u16.to_le_bytes());
+    bmp.extend_from_slice(&0u16.to_le_bytes());
+    bmp.extend_from_slice(&bf_off_u32.to_le_bytes());
+    bmp.extend_from_slice(data);
+
+    let img = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp).ok()?;
+    let rgba = img.to_rgba8();
+    RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()).ok()
+}
+
+fn format_dwg_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", (bytes as f64) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_dwg_blueprint_summary_frame(meta: &DwgMetadata, max_dim: u32) -> PlatformResult<RgbaFrame> {
+    let width = max_dim.clamp(480, 960);
+    let height = ((width * 2) / 3).clamp(320, 640);
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+
+    // Dark CAD blueprint backdrop (#0B1220)
+    for px in rgba.as_chunks_mut::<4>().0 {
+        *px = [11, 18, 32, 255];
+    }
+
+    // Subtle CAD engineering grid (#152238)
+    let grid_step = (width / 16).max(28) as usize;
+    for y in (0..height as usize).step_by(grid_step) {
+        for x in 0..width as usize {
+            let o = (y * width as usize + x) * 4;
+            rgba[o] = 21;
+            rgba[o + 1] = 34;
+            rgba[o + 2] = 56;
+        }
+    }
+    for x in (0..width as usize).step_by(grid_step) {
+        for y in 0..height as usize {
+            let o = (y * width as usize + x) * 4;
+            rgba[o] = 21;
+            rgba[o + 1] = 34;
+            rgba[o + 2] = 56;
+        }
+    }
+
+    // Outer double technical border frame
+    let outer_pad = 16u32;
+    let inner_pad = 22u32;
+    let cyan = [56, 189, 248, 255];
+    let steel = [30, 58, 95, 255];
+    draw_filled_rect_rgba(&mut rgba, width, height, outer_pad, outer_pad, width - outer_pad * 2, 2, cyan);
+    draw_filled_rect_rgba(&mut rgba, width, height, outer_pad, height - outer_pad - 2, width - outer_pad * 2, 2, cyan);
+    draw_filled_rect_rgba(&mut rgba, width, height, outer_pad, outer_pad, 2, height - outer_pad * 2, cyan);
+    draw_filled_rect_rgba(&mut rgba, width, height, width - outer_pad - 2, outer_pad, 2, height - outer_pad * 2, cyan);
+
+    draw_filled_rect_rgba(&mut rgba, width, height, inner_pad, inner_pad, width - inner_pad * 2, 1, steel);
+    draw_filled_rect_rgba(&mut rgba, width, height, inner_pad, height - inner_pad - 1, width - inner_pad * 2, 1, steel);
+    draw_filled_rect_rgba(&mut rgba, width, height, inner_pad, inner_pad, 1, height - inner_pad * 2, steel);
+    draw_filled_rect_rgba(&mut rgba, width, height, width - inner_pad - 1, inner_pad, 1, height - inner_pad * 2, steel);
+
+    // Technical CAD emblem (concentric target + crosshair) in right blueprint area
+    {
+        let mut canvas = RasterCanvas {
+            rgba: &mut rgba,
+            width,
+            height,
+        };
+        let cx = f64::from(width) * 0.78;
+        let cy = f64::from(height) * 0.50;
+        let outer_r = f64::from(height) * 0.22;
+        let inner_r = outer_r * 0.52;
+        let line_cyan = [56, 189, 248];
+        let line_dim = [71, 118, 168];
+
+        let segs = 72usize;
+        for (rad, col) in [(outer_r, line_cyan), (inner_r, line_dim)] {
+            let mut prev = (cx + rad, cy);
+            for s in 1..=segs {
+                let theta = (s as f64) * std::f64::consts::TAU / (segs as f64);
+                let next = (cx + rad * theta.cos(), cy + rad * theta.sin());
+                canvas.draw_aa_line(prev.0, prev.1, next.0, next.1, col);
+                prev = next;
+            }
+        }
+        canvas.draw_aa_line(cx - outer_r * 1.25, cy, cx + outer_r * 1.25, cy, line_dim);
+        canvas.draw_aa_line(cx, cy - outer_r * 1.25, cx, cy + outer_r * 1.25, line_dim);
+        canvas.draw_aa_line(cx - inner_r, cy - inner_r, cx + inner_r, cy - inner_r, line_cyan);
+        canvas.draw_aa_line(cx + inner_r, cy - inner_r, cx + inner_r, cy + inner_r, line_cyan);
+        canvas.draw_aa_line(cx + inner_r, cy + inner_r, cx - inner_r, cy + inner_r, line_cyan);
+        canvas.draw_aa_line(cx - inner_r, cy + inner_r, cx - inner_r, cy - inner_r, line_cyan);
+    }
+
+    // Header bar & structured metadata text
+    let scale = if width >= 720 { 2u32 } else { 1u32 };
+    let left_x = inner_pad + 20;
+    let title_y = inner_pad + 22;
+    draw_filled_rect_rgba(
+        &mut rgba,
+        width,
+        height,
+        left_x,
+        title_y,
+        6 * scale,
+        8 * scale,
+        cyan,
+    );
+    draw_bitmap_text_line(
+        &mut rgba,
+        width,
+        height,
+        left_x + 12 * scale,
+        title_y,
+        scale,
+        "CAD DWG BLUEPRINT",
+        [241, 245, 249, 255],
+    );
+
+    let divider_y = title_y + 16 * scale;
+    draw_filled_rect_rgba(
+        &mut rgba,
+        width,
+        height,
+        left_x,
+        divider_y,
+        (width * 58) / 100,
+        1,
+        steel,
+    );
+
+    let line_step = 18 * scale + 10;
+    let body_y = divider_y + 18;
+    let version_line = format!(
+        "VERSION: {} ({})",
+        meta.version_label.to_ascii_uppercase(),
+        meta.version_code
+    );
+    let size_line = format!("FILE SIZE: {}", format_dwg_file_size(meta.file_size_bytes));
+    let preview_line = if meta.has_wmf_preview {
+        "PREVIEW: WMF VECTOR ONLY (NO RASTER)".to_string()
+    } else if meta.has_preview_section {
+        "PREVIEW: NO EMBEDDED RASTER THUMBNAIL".to_string()
+    } else {
+        "PREVIEW: NOT EMBEDDED IN DWG FILE".to_string()
+    };
+    let status_line = "STATUS: VALID DWG CAD DRAWING".to_string();
+
+    let lines = [
+        (version_line, [186, 230, 253, 255]),
+        (size_line, [226, 232, 240, 255]),
+        (preview_line, [250, 204, 21, 255]),
+        (status_line, [74, 222, 128, 255]),
+    ];
+    for (idx, (text, color)) in lines.iter().enumerate() {
+        let y = body_y + (idx as u32) * line_step;
+        if y + 10 * scale >= height - inner_pad - 24 {
+            break;
+        }
+        draw_bitmap_text_line(&mut rgba, width, height, left_x, y, scale, text, *color);
+    }
+
+    let footer_y = height.saturating_sub(inner_pad + 18 * scale);
+    draw_bitmap_text_line(
+        &mut rgba,
+        width,
+        height,
+        left_x,
+        footer_y,
+        1,
+        "SAVE WITH EMBEDDED PNG/BMP THUMBNAIL FOR RASTER PREVIEW",
+        [148, 163, 184, 255],
+    );
+
+    RgbaFrame::new(width, height, rgba)
+}
+
+/// Decodes an embedded PNG/BMP/DIB preview from binary `.dwg` bytes, or renders a crisp dark
+/// CAD blueprint summary frame when a valid `.dwg` only has WMF or no embedded raster preview.
+pub fn decode_dwg_preview_bytes_rgba(bytes: &[u8], max_dim: u32) -> PlatformResult<RgbaFrame> {
+    let meta = inspect_dwg_bytes(bytes)?;
+    let safe_max = max_dim.max(256);
+    let parsed = parse_dwg_preview_section(bytes);
+
+    let decoded_raster = parsed
+        .png_data
+        .and_then(|png| {
+            let img = image::load_from_memory_with_format(png, ImageFormat::Png).ok()?;
+            let rgba = img.to_rgba8();
+            RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()).ok()
+        })
+        .or_else(|| parsed.bmp_data.and_then(decode_dwg_bmp_or_dib));
+
+    if let Some(frame) = decoded_raster {
+        if frame.width > safe_max || frame.height > safe_max {
+            let scale = f64::from(safe_max) / f64::from(frame.width.max(frame.height));
+            let tw = ((f64::from(frame.width) * scale).round() as u32).max(1);
+            let th = ((f64::from(frame.height) * scale).round() as u32).max(1);
+            return Ok(resize_rgba_bilinear_platform(&frame, tw, th));
+        }
+        return Ok(frame);
+    }
+
+    render_dwg_blueprint_summary_frame(&meta, safe_max)
+}
+
+/// Decodes a local binary `.dwg` CAD file's embedded preview (or renders a CAD summary frame).
+pub fn decode_dwg_preview_rgba(path: &Path, max_dim: u32) -> PlatformResult<RgbaFrame> {
+    let meta = fs::metadata(path)
+        .map_err(|e| PlatformError::Image(format!("无法读取 DWG 文件信息: {e}")))?;
+    if meta.len() > MAX_PRO_FILE_BYTES {
+        return Err(PlatformError::Image("DWG 图纸体积超过 128 MB 限制".to_string()));
+    }
+    let bytes =
+        fs::read(path).map_err(|e| PlatformError::Image(format!("读取 DWG 文件失败: {e}")))?;
+    decode_dwg_preview_bytes_rgba(&bytes, max_dim)
+}
+
 fn decode_dos_eps_tiff_preview(bytes: &[u8]) -> Option<RgbaFrame> {
     if bytes.len() < 30 || bytes[0..4] != [0xC5, 0xD0, 0xD3, 0xC6] {
         return None;
@@ -1516,8 +2006,1004 @@ fn try_rotate_existing_exif_app1(
     Some(out)
 }
 
-/// Rewrites or inserts the EXIF Orientation tag (`0x0112`) inside JPEG `APP1` while preserving
-/// every compressed scan entropy byte bit-for-bit untouched (0% quality loss).
+/// ITU-T T.81 Fig A.6 zigzag index -> natural row-major 8x8 index (`fy * 8 + fx`).
+const JPEG_ZIGZAG_TO_NATURAL: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// ITU-T T.81 Table K.3 (DC Luminance Huffman Table)
+const ANNEX_K_DC_LUMA_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+const ANNEX_K_DC_LUMA_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+/// ITU-T T.81 Table K.4 (DC Chrominance Huffman Table)
+const ANNEX_K_DC_CHROMA_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+const ANNEX_K_DC_CHROMA_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+/// ITU-T T.81 Table K.5 (AC Luminance Huffman Table)
+const ANNEX_K_AC_LUMA_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+const ANNEX_K_AC_LUMA_VALS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+];
+
+/// ITU-T T.81 Table K.6 (AC Chrominance Huffman Table)
+const ANNEX_K_AC_CHROMA_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119];
+const ANNEX_K_AC_CHROMA_VALS: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+];
+
+#[derive(Clone)]
+struct JpegHuffDecoder {
+    min_code: [i32; 17],
+    max_code: [i32; 17],
+    val_ptr: [usize; 17],
+    huffval: Vec<u8>,
+}
+
+impl JpegHuffDecoder {
+    fn from_spec(bits: &[u8; 16], vals: &[u8]) -> Option<Self> {
+        let total: usize = bits.iter().map(|&b| usize::from(b)).sum();
+        if total != vals.len() || total > 256 {
+            return None;
+        }
+        let mut min_code = [0i32; 17];
+        let mut max_code = [-1i32; 17];
+        let mut val_ptr = [0usize; 17];
+        let mut code = 0i32;
+        let mut k = 0usize;
+        for (len_idx, &count) in bits.iter().enumerate() {
+            let len = len_idx + 1;
+            if count > 0 {
+                val_ptr[len] = k;
+                min_code[len] = code;
+                code += i32::from(count);
+                max_code[len] = code - 1;
+                k += usize::from(count);
+            }
+            code <<= 1;
+        }
+        Some(Self {
+            min_code,
+            max_code,
+            val_ptr,
+            huffval: vals.to_vec(),
+        })
+    }
+
+    fn decode(&self, reader: &mut JpegBitReader<'_>) -> Option<u8> {
+        let mut code = 0i32;
+        for len in 1..=16 {
+            let bit = i32::from(reader.read_bit()?);
+            code = (code << 1) | bit;
+            if code <= self.max_code[len] {
+                let idx = self.val_ptr[len] + (code - self.min_code[len]) as usize;
+                return self.huffval.get(idx).copied();
+            }
+        }
+        None
+    }
+}
+
+struct JpegHuffEncoder {
+    codes: [u16; 256],
+    lens: [u8; 256],
+}
+
+impl JpegHuffEncoder {
+    fn from_spec(bits: &[u8; 16], vals: &[u8]) -> Self {
+        let mut codes = [0u16; 256];
+        let mut lens = [0u8; 256];
+        let mut code = 0u32;
+        let mut k = 0usize;
+        for (len_idx, &count) in bits.iter().enumerate() {
+            let bit_len = (len_idx + 1) as u8;
+            for _ in 0..count {
+                if let Some(&sym) = vals.get(k) {
+                    codes[usize::from(sym)] = code as u16;
+                    lens[usize::from(sym)] = bit_len;
+                }
+                code += 1;
+                k += 1;
+            }
+            code <<= 1;
+        }
+        Self { codes, lens }
+    }
+
+    fn write_symbol(&self, writer: &mut JpegBitWriter, sym: u8) -> Option<()> {
+        let len = self.lens[usize::from(sym)];
+        if len == 0 {
+            return None;
+        }
+        writer.write_bits(self.codes[usize::from(sym)], len);
+        Some(())
+    }
+}
+
+struct JpegBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u8,
+    bits_left: u8,
+}
+
+impl<'a> JpegBitReader<'a> {
+    fn new(data: &'a [u8], start: usize) -> Self {
+        Self {
+            data,
+            pos: start,
+            bit_buf: 0,
+            bits_left: 0,
+        }
+    }
+
+    fn read_bit(&mut self) -> Option<u8> {
+        if self.bits_left == 0 {
+            let b = *self.data.get(self.pos)?;
+            self.pos += 1;
+            if b == 0xFF {
+                let next = *self.data.get(self.pos)?;
+                if next == 0x00 {
+                    self.pos += 1;
+                } else {
+                    // Encountered an unstuffed marker inside entropy stream unexpectedly.
+                    self.pos -= 1;
+                    return None;
+                }
+            }
+            self.bit_buf = b;
+            self.bits_left = 8;
+        }
+        self.bits_left -= 1;
+        Some((self.bit_buf >> self.bits_left) & 1)
+    }
+
+    fn read_bits(&mut self, count: u8) -> Option<i32> {
+        let mut v = 0i32;
+        for _ in 0..count {
+            v = (v << 1) | i32::from(self.read_bit()?);
+        }
+        Some(v)
+    }
+
+    fn consume_restart_marker(&mut self, expected_rst: u8) -> Option<()> {
+        // Discard remaining padding bits in the current byte.
+        self.bits_left = 0;
+        self.bit_buf = 0;
+        if self.pos >= self.data.len() || self.data[self.pos] != 0xFF {
+            return None;
+        }
+        while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
+            self.pos += 1;
+        }
+        let marker = *self.data.get(self.pos)?;
+        if marker != 0xD0 + (expected_rst & 7) {
+            return None;
+        }
+        self.pos += 1;
+        Some(())
+    }
+
+    fn verify_trailing_eoi(&mut self) -> bool {
+        self.bits_left = 0;
+        self.bit_buf = 0;
+        let mut p = self.pos;
+        while p < self.data.len() {
+            if self.data[p] != 0xFF {
+                return false;
+            }
+            while p < self.data.len() && self.data[p] == 0xFF {
+                p += 1;
+            }
+            if p >= self.data.len() {
+                return false;
+            }
+            let marker = self.data[p];
+            p += 1;
+            if marker == 0xD9 {
+                return true;
+            }
+            // Reject multi-scan baseline files (another SOS after this scan).
+            if marker == 0xDA {
+                return false;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if p + 2 > self.data.len() {
+                return false;
+            }
+            let seg_len = u16::from_be_bytes([self.data[p], self.data[p + 1]]) as usize;
+            if seg_len < 2 || p + seg_len > self.data.len() {
+                return false;
+            }
+            p += seg_len;
+        }
+        false
+    }
+}
+
+struct JpegBitWriter {
+    out: Vec<u8>,
+    bit_buf: u32,
+    bit_count: u8,
+}
+
+impl JpegBitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn write_bits(&mut self, bits: u16, len: u8) {
+        if len == 0 {
+            return;
+        }
+        let mask = ((1u32 << len) - 1) as u16;
+        self.bit_buf = (self.bit_buf << len) | u32::from(bits & mask);
+        self.bit_count += len;
+        while self.bit_count >= 8 {
+            self.bit_count -= 8;
+            let byte = ((self.bit_buf >> self.bit_count) & 0xFF) as u8;
+            self.out.push(byte);
+            if byte == 0xFF {
+                self.out.push(0x00);
+            }
+        }
+    }
+
+    fn flush_byte(&mut self) {
+        if self.bit_count > 0 {
+            let pad = 8 - self.bit_count;
+            let ones = ((1u32 << pad) - 1) as u16;
+            self.write_bits(ones, pad);
+        }
+    }
+}
+
+fn jpeg_huff_extend(v: i32, t: u8) -> i16 {
+    if t == 0 {
+        return 0;
+    }
+    let vt = 1i32 << (t - 1);
+    let val = if v < vt {
+        v + ((-1i32) << t) + 1
+    } else {
+        v
+    };
+    val as i16
+}
+
+fn jpeg_category_and_bits(val: i32) -> Option<(u8, u16)> {
+    if val == 0 {
+        return Some((0, 0));
+    }
+    let abs_v = val.unsigned_abs();
+    let cat = (32 - abs_v.leading_zeros()) as u8;
+    if cat > 11 {
+        return None;
+    }
+    let bits = if val > 0 {
+        abs_v as u16
+    } else {
+        ((1u32 << cat) - 1 - abs_v) as u16
+    };
+    Some((cat, bits))
+}
+
+#[derive(Clone, Copy)]
+struct JpegSofComponent {
+    id: u8,
+    h_samp: u8,
+    v_samp: u8,
+    tq: u8,
+}
+
+struct JpegScanComponent {
+    comp_idx: usize,
+    td: u8,
+    ta: u8,
+}
+
+fn decode_quantized_dct_block(
+    reader: &mut JpegBitReader<'_>,
+    dc_table: &JpegHuffDecoder,
+    ac_table: &JpegHuffDecoder,
+    dc_pred: &mut i32,
+) -> Option<[i16; 64]> {
+    let mut block = [0i16; 64];
+    let dc_cat = dc_table.decode(reader)?;
+    if dc_cat > 15 {
+        return None;
+    }
+    let dc_diff = if dc_cat == 0 {
+        0i16
+    } else {
+        jpeg_huff_extend(reader.read_bits(dc_cat)?, dc_cat)
+    };
+    let next_dc = dc_pred.checked_add(i32::from(dc_diff))?;
+    let dc_i16 = i16::try_from(next_dc).ok()?;
+    *dc_pred = next_dc;
+    block[0] = dc_i16;
+
+    let mut k = 1usize;
+    while k < 64 {
+        let rs = ac_table.decode(reader)?;
+        let run = usize::from(rs >> 4);
+        let size = rs & 0x0F;
+        if size == 0 {
+            if run == 15 {
+                k += 16;
+                continue;
+            }
+            if run == 0 {
+                break;
+            }
+            return None;
+        }
+        k += run;
+        if k >= 64 {
+            return None;
+        }
+        let coeff = jpeg_huff_extend(reader.read_bits(size)?, size);
+        block[JPEG_ZIGZAG_TO_NATURAL[k]] = coeff;
+        k += 1;
+    }
+    Some(block)
+}
+
+fn encode_quantized_dct_block(
+    writer: &mut JpegBitWriter,
+    dc_table: &JpegHuffEncoder,
+    ac_table: &JpegHuffEncoder,
+    block: &[i16; 64],
+    dc_pred: &mut i32,
+) -> Option<()> {
+    let dc = i32::from(block[0]);
+    let dc_diff = dc - *dc_pred;
+    *dc_pred = dc;
+    let (dc_cat, dc_bits) = jpeg_category_and_bits(dc_diff)?;
+    dc_table.write_symbol(writer, dc_cat)?;
+    writer.write_bits(dc_bits, dc_cat);
+
+    let mut last_nz = 0usize;
+    for (k, &nat_idx) in JPEG_ZIGZAG_TO_NATURAL.iter().enumerate().skip(1) {
+        if block[nat_idx] != 0 {
+            last_nz = k;
+        }
+    }
+
+    let mut zero_run = 0usize;
+    for &nat_idx in &JPEG_ZIGZAG_TO_NATURAL[1..=last_nz] {
+        let v = block[nat_idx];
+        if v == 0 {
+            zero_run += 1;
+            continue;
+        }
+        while zero_run >= 16 {
+            ac_table.write_symbol(writer, 0xF0)?;
+            zero_run -= 16;
+        }
+        let (ac_cat, ac_bits) = jpeg_category_and_bits(i32::from(v))?;
+        if ac_cat > 10 {
+            return None;
+        }
+        let rs = ((zero_run as u8) << 4) | ac_cat;
+        ac_table.write_symbol(writer, rs)?;
+        writer.write_bits(ac_bits, ac_cat);
+        zero_run = 0;
+    }
+    if last_nz < 63 {
+        ac_table.write_symbol(writer, 0x00)?;
+    }
+    Some(())
+}
+
+/// Applies any of the 8 EXIF dihedral transforms (`1..=8`) directly to a quantized 8x8 DCT block
+/// in natural row-major order (`idx = fy * 8 + fx`) with 0% mathematical re-quantization loss.
+fn transform_dct_block_for_orientation(src: &[i16; 64], orientation: u16) -> Option<[i16; 64]> {
+    let mut dst = [0i16; 64];
+    for fy in 0..8usize {
+        for fx in 0..8usize {
+            let src_val = if orientation >= 5 {
+                src[fx * 8 + fy]
+            } else {
+                src[fy * 8 + fx]
+            };
+            let negate = match orientation {
+                2 | 6 => (fx & 1) == 1,
+                3 | 7 => ((fy + fx) & 1) == 1,
+                4 | 8 => (fy & 1) == 1,
+                _ => false,
+            };
+            dst[fy * 8 + fx] = if negate {
+                src_val.checked_neg()?
+            } else {
+                src_val
+            };
+        }
+    }
+    Some(dst)
+}
+
+fn transpose_quant_table_natural(q: &[u8; 64]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for fy in 0..8usize {
+        for fx in 0..8usize {
+            out[fy * 8 + fx] = q[fx * 8 + fy];
+        }
+    }
+    out
+}
+
+fn transform_block_grid_coords(
+    bx: usize,
+    by: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    orientation: u16,
+) -> (usize, usize) {
+    match orientation {
+        2 => (blocks_x - 1 - bx, by),
+        3 => (blocks_x - 1 - bx, blocks_y - 1 - by),
+        4 => (bx, blocks_y - 1 - by),
+        5 => (by, bx),
+        6 => (blocks_y - 1 - by, bx),
+        7 => (blocks_y - 1 - by, blocks_x - 1 - bx),
+        8 => (by, blocks_x - 1 - bx),
+        _ => (bx, by),
+    }
+}
+
+fn write_dht_table_segment(out: &mut Vec<u8>, tc_th: u8, bits: &[u8; 16], vals: &[u8]) {
+    let seg_len = (2 + 1 + 16 + vals.len()) as u16;
+    out.extend_from_slice(&[0xFF, 0xC4]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.push(tc_th);
+    out.extend_from_slice(bits);
+    out.extend_from_slice(vals);
+}
+
+/// Attempts true lossless physical DCT-domain rotation/transform for baseline sequential Huffman
+/// JPEGs (`SOF0`, 1-component grayscale or 3-component YCbCr 4:4:4 / 4:2:2 / 4:4:0 / 4:2:0) whose
+/// dimensions are exact multiples of the MCU block size. Always resets EXIF Orientation to `1`.
+/// Returns `None` for progressive (`SOF2`), arithmetic, CMYK, non-MCU-aligned, or unsupported edge
+/// cases so the caller transparently falls back to lossless EXIF orientation tag rotation.
+fn try_lossless_dct_rotate_jpeg(
+    bytes: &[u8],
+    cur_ori: u16,
+    effective_ori: u16,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+
+    // Parse all header segments up to SOS (`0xDA`).
+    let mut metadata_segments: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut quant_tables: [Option<[u8; 64]>; 4] = [None; 4];
+    let mut dqt_groups: Vec<Vec<u8>> = Vec::new();
+    let mut dc_decoders: [Option<JpegHuffDecoder>; 4] = [None, None, None, None];
+    let mut ac_decoders: [Option<JpegHuffDecoder>; 4] = [None, None, None, None];
+    let mut restart_interval: usize = 0;
+
+    let mut sof_width: u16 = 0;
+    let mut sof_height: u16 = 0;
+    let mut sof_components: Vec<JpegSofComponent> = Vec::new();
+    let mut scan_components: Vec<JpegScanComponent> = Vec::new();
+    let mut entropy_start: Option<usize> = None;
+
+    let mut i = 2usize;
+    while i + 2 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 {
+            return None;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[i + 2..i + seg_len];
+        i += seg_len;
+
+        match marker {
+            0xC0 => {
+                // Baseline sequential DCT (SOF0)
+                if !sof_components.is_empty() || payload.len() < 6 {
+                    return None;
+                }
+                let precision = payload[0];
+                if precision != 8 {
+                    return None;
+                }
+                sof_height = u16::from_be_bytes([payload[1], payload[2]]);
+                sof_width = u16::from_be_bytes([payload[3], payload[4]]);
+                let num_comp = usize::from(payload[5]);
+                if sof_width == 0
+                    || sof_height == 0
+                    || (num_comp != 1 && num_comp != 3)
+                    || payload.len() != 6 + num_comp * 3
+                {
+                    return None;
+                }
+                for c in 0..num_comp {
+                    let base = 6 + c * 3;
+                    let id = payload[base];
+                    let samp = payload[base + 1];
+                    let h_samp = samp >> 4;
+                    let v_samp = samp & 0x0F;
+                    let tq = payload[base + 2];
+                    if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) || tq > 3 {
+                        return None;
+                    }
+                    sof_components.push(JpegSofComponent {
+                        id,
+                        h_samp,
+                        v_samp,
+                        tq,
+                    });
+                }
+            }
+            // Non-baseline SOF (e.g. SOF1 extended, SOF2 progressive, SOF3 lossless, SOF9 arithmetic)
+            0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                return None;
+            }
+            0xDB => {
+                // DQT (one or more quantization tables)
+                let mut p = 0usize;
+                let mut group = Vec::new();
+                while p < payload.len() {
+                    let pq_tq = payload[p];
+                    let pq = pq_tq >> 4;
+                    let tq = pq_tq & 0x0F;
+                    if pq != 0 || tq > 3 || p + 65 > payload.len() {
+                        return None;
+                    }
+                    let mut nat_q = [0u8; 64];
+                    for (zz, &nat_idx) in JPEG_ZIGZAG_TO_NATURAL.iter().enumerate() {
+                        nat_q[nat_idx] = payload[p + 1 + zz];
+                    }
+                    quant_tables[usize::from(tq)] = Some(nat_q);
+                    group.push(tq);
+                    p += 65;
+                }
+                if !group.is_empty() {
+                    dqt_groups.push(group);
+                }
+            }
+            0xC4 => {
+                // DHT (one or more Huffman tables)
+                let mut p = 0usize;
+                while p < payload.len() {
+                    if p + 17 > payload.len() {
+                        return None;
+                    }
+                    let tc_th = payload[p];
+                    let tc = tc_th >> 4;
+                    let th = tc_th & 0x0F;
+                    if tc > 1 || th > 3 {
+                        return None;
+                    }
+                    let mut bits = [0u8; 16];
+                    bits.copy_from_slice(&payload[p + 1..p + 17]);
+                    let val_count: usize = bits.iter().map(|&b| usize::from(b)).sum();
+                    if p + 17 + val_count > payload.len() {
+                        return None;
+                    }
+                    let vals = &payload[p + 17..p + 17 + val_count];
+                    let dec = JpegHuffDecoder::from_spec(&bits, vals)?;
+                    if tc == 0 {
+                        dc_decoders[usize::from(th)] = Some(dec);
+                    } else {
+                        ac_decoders[usize::from(th)] = Some(dec);
+                    }
+                    p += 17 + val_count;
+                }
+            }
+            0xDD => {
+                // DRI (Restart Interval)
+                if payload.len() != 2 {
+                    return None;
+                }
+                restart_interval = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+            }
+            0xE0..=0xEF | 0xFE => {
+                // Preserve APP0..APP15 & COM metadata segments
+                metadata_segments.push((marker, payload.to_vec()));
+            }
+            0xDA => {
+                // SOS (Start of Scan)
+                if sof_components.is_empty() || payload.len() < 4 {
+                    return None;
+                }
+                let ns = usize::from(payload[0]);
+                if ns != sof_components.len() || payload.len() != 1 + ns * 2 + 3 {
+                    return None;
+                }
+                for s in 0..ns {
+                    let cs = payload[1 + s * 2];
+                    let td_ta = payload[2 + s * 2];
+                    let td = td_ta >> 4;
+                    let ta = td_ta & 0x0F;
+                    if td > 3 || ta > 3 {
+                        return None;
+                    }
+                    let comp_idx = sof_components.iter().position(|c| c.id == cs)?;
+                    scan_components.push(JpegScanComponent { comp_idx, td, ta });
+                }
+                let ss = payload[1 + ns * 2];
+                let se = payload[2 + ns * 2];
+                let ah_al = payload[3 + ns * 2];
+                if ss != 0 || se != 63 || ah_al != 0 {
+                    return None;
+                }
+                entropy_start = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let entropy_offset = entropy_start?;
+    let num_comp = sof_components.len();
+    if num_comp != 1 && num_comp != 3 {
+        return None;
+    }
+
+    // Validate sampling factors & strict MCU alignment (width % (max_h*8) == 0 && height % (max_v*8) == 0).
+    let (max_h, max_v) = if num_comp == 1 {
+        (1usize, 1usize)
+    } else {
+        let mh = sof_components.iter().map(|c| usize::from(c.h_samp)).max()?;
+        let mv = sof_components.iter().map(|c| usize::from(c.v_samp)).max()?;
+        (mh, mv)
+    };
+    let blocks_per_mcu: usize = if num_comp == 1 {
+        1
+    } else {
+        sof_components
+            .iter()
+            .map(|c| usize::from(c.h_samp) * usize::from(c.v_samp))
+            .sum()
+    };
+    if blocks_per_mcu == 0 || blocks_per_mcu > 10 {
+        return None;
+    }
+    let mcu_w = max_h * 8;
+    let mcu_h = max_v * 8;
+    let width_usize = usize::from(sof_width);
+    let height_usize = usize::from(sof_height);
+    if !width_usize.is_multiple_of(mcu_w) || !height_usize.is_multiple_of(mcu_h) {
+        return None;
+    }
+    for comp in &sof_components {
+        quant_tables[usize::from(comp.tq)]?;
+        if num_comp > 1
+            && (!max_h.is_multiple_of(usize::from(comp.h_samp))
+                || !max_v.is_multiple_of(usize::from(comp.v_samp)))
+        {
+            return None;
+        }
+    }
+
+    // Fast path when net effective orientation is identity (`1`): no DCT block transform needed.
+    if effective_ori == 1 {
+        if cur_ori == 1 {
+            return Some(bytes.to_vec());
+        }
+        let (s, e) = find_jpeg_app1_exif(bytes)?;
+        return try_rotate_existing_exif_app1(bytes, s, e, 1);
+    }
+
+    // Fall back to standard Annex K decode tables if a baseline JPEG omitted DHT (e.g. MJPEG).
+    let fallback_dc0 = JpegHuffDecoder::from_spec(&ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS)?;
+    let fallback_dc1 = JpegHuffDecoder::from_spec(&ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS)?;
+    let fallback_ac0 = JpegHuffDecoder::from_spec(&ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS)?;
+    let fallback_ac1 = JpegHuffDecoder::from_spec(&ANNEX_K_AC_CHROMA_BITS, &ANNEX_K_AC_CHROMA_VALS)?;
+    let get_dc_dec = |td: u8| -> Option<&JpegHuffDecoder> {
+        dc_decoders[usize::from(td)].as_ref().or(match td {
+            0 => Some(&fallback_dc0),
+            1 => Some(&fallback_dc1),
+            _ => None,
+        })
+    };
+    let get_ac_dec = |ta: u8| -> Option<&JpegHuffDecoder> {
+        ac_decoders[usize::from(ta)].as_ref().or(match ta {
+            0 => Some(&fallback_ac0),
+            1 => Some(&fallback_ac1),
+            _ => None,
+        })
+    };
+
+    let mcu_cols = width_usize / mcu_w;
+    let mcu_rows = height_usize / mcu_h;
+    let total_mcus = mcu_cols.checked_mul(mcu_rows)?;
+    // Guard against absurd decompression bombs (> 16,777,216 MCUs).
+    if total_mcus == 0 || total_mcus > 16_777_216 {
+        return None;
+    }
+
+    // Allocate per-component 2D grids of quantized 8x8 DCT blocks.
+    let mut comp_grids: Vec<(usize, usize, Vec<[i16; 64]>)> = Vec::with_capacity(num_comp);
+    for comp in &sof_components {
+        let (hs, vs) = if num_comp == 1 {
+            (1usize, 1usize)
+        } else {
+            (usize::from(comp.h_samp), usize::from(comp.v_samp))
+        };
+        let bx = mcu_cols * hs;
+        let by = mcu_rows * vs;
+        let count = bx.checked_mul(by)?;
+        comp_grids.push((bx, by, vec![[0i16; 64]; count]));
+    }
+
+    // 1. Huffman-decode all MCUs directly into quantized DCT coefficients (zero IDCT/dequant!).
+    let mut reader = JpegBitReader::new(bytes, entropy_offset);
+    let mut dc_preds = vec![0i32; num_comp];
+    let mut expected_rst = 0u8;
+
+    for mcu_idx in 0..total_mcus {
+        if restart_interval > 0 && mcu_idx > 0 && mcu_idx.is_multiple_of(restart_interval) {
+            reader.consume_restart_marker(expected_rst)?;
+            expected_rst = (expected_rst + 1) & 7;
+            dc_preds.fill(0);
+        }
+        let mcu_x = mcu_idx % mcu_cols;
+        let mcu_y = mcu_idx / mcu_cols;
+
+        for sc in &scan_components {
+            let dc_dec = get_dc_dec(sc.td)?;
+            let ac_dec = get_ac_dec(sc.ta)?;
+            let comp = sof_components[sc.comp_idx];
+            let (hs, vs) = if num_comp == 1 {
+                (1usize, 1usize)
+            } else {
+                (usize::from(comp.h_samp), usize::from(comp.v_samp))
+            };
+            let (blocks_x, _, ref mut grid) = comp_grids[sc.comp_idx];
+            for sv in 0..vs {
+                let by = mcu_y * vs + sv;
+                for sh in 0..hs {
+                    let bx = mcu_x * hs + sh;
+                    let block = decode_quantized_dct_block(
+                        &mut reader,
+                        dc_dec,
+                        ac_dec,
+                        &mut dc_preds[sc.comp_idx],
+                    )?;
+                    grid[by * blocks_x + bx] = block;
+                }
+            }
+        }
+    }
+
+    if !reader.verify_trailing_eoi() {
+        return None;
+    }
+
+    // 2. Transform every component's quantized DCT block grid & swap dimensions/sampling if transposed.
+    let swaps_axes = effective_ori >= 5;
+    let (new_width, new_height) = if swaps_axes {
+        (sof_height, sof_width)
+    } else {
+        (sof_width, sof_height)
+    };
+    let mut new_sof_components = sof_components.clone();
+    if num_comp == 1 {
+        new_sof_components[0].h_samp = 1;
+        new_sof_components[0].v_samp = 1;
+    } else if swaps_axes {
+        for comp in &mut new_sof_components {
+            std::mem::swap(&mut comp.h_samp, &mut comp.v_samp);
+        }
+    }
+
+    let mut rotated_grids: Vec<(usize, usize, Vec<[i16; 64]>)> = Vec::with_capacity(num_comp);
+    for (blocks_x, blocks_y, grid) in &comp_grids {
+        let (new_bx, new_by) = if swaps_axes {
+            (*blocks_y, *blocks_x)
+        } else {
+            (*blocks_x, *blocks_y)
+        };
+        let mut new_grid = vec![[0i16; 64]; new_bx * new_by];
+        for by in 0..*blocks_y {
+            for bx in 0..*blocks_x {
+                let (dst_bx, dst_by) =
+                    transform_block_grid_coords(bx, by, *blocks_x, *blocks_y, effective_ori);
+                let src_block = &grid[by * *blocks_x + bx];
+                new_grid[dst_by * new_bx + dst_bx] =
+                    transform_dct_block_for_orientation(src_block, effective_ori)?;
+            }
+        }
+        rotated_grids.push((new_bx, new_by, new_grid));
+    }
+
+    // Transpose quantization tables when axes swap (exact jpegtran behavior: 4x90° restores DQT bit-for-bit!).
+    let mut out_quant_tables = quant_tables;
+    if swaps_axes {
+        for q in out_quant_tables.iter_mut().flatten() {
+            *q = transpose_quant_table_natural(q);
+        }
+    }
+
+    // 3. Re-encode rotated quantized DCT blocks with standard Annex K Huffman tables.
+    let enc_dc0 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS);
+    let enc_ac0 = JpegHuffEncoder::from_spec(&ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS);
+    let enc_dc1 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS);
+    let enc_ac1 = JpegHuffEncoder::from_spec(&ANNEX_K_AC_CHROMA_BITS, &ANNEX_K_AC_CHROMA_VALS);
+
+    let (new_mcu_cols, new_mcu_rows) = if swaps_axes {
+        (mcu_rows, mcu_cols)
+    } else {
+        (mcu_cols, mcu_rows)
+    };
+    let mut writer = JpegBitWriter::with_capacity(bytes.len().saturating_sub(entropy_offset) + 64);
+    let mut enc_dc_preds = vec![0i32; num_comp];
+
+    for mcu_y in 0..new_mcu_rows {
+        for mcu_x in 0..new_mcu_cols {
+            for (c_idx, comp) in new_sof_components.iter().enumerate() {
+                let (dc_enc, ac_enc) = if c_idx == 0 {
+                    (&enc_dc0, &enc_ac0)
+                } else {
+                    (&enc_dc1, &enc_ac1)
+                };
+                let hs = usize::from(comp.h_samp);
+                let vs = usize::from(comp.v_samp);
+                let (new_bx, _, ref grid) = rotated_grids[c_idx];
+                for sv in 0..vs {
+                    let by = mcu_y * vs + sv;
+                    for sh in 0..hs {
+                        let bx = mcu_x * hs + sh;
+                        let block = &grid[by * new_bx + bx];
+                        encode_quantized_dct_block(
+                            &mut writer,
+                            dc_enc,
+                            ac_enc,
+                            block,
+                            &mut enc_dc_preds[c_idx],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    writer.flush_byte();
+
+    // 4. Assemble standards-compliant baseline JPEG bitstream: SOI + metadata (Orientation=1) + DQT + SOF0 + DHT + SOS + EOI.
+    let mut out = Vec::with_capacity(bytes.len() + 512);
+    out.extend_from_slice(&[0xFF, 0xD8]);
+
+    let mut exif_orientation_reset_ok = cur_ori == 1;
+    for (marker, payload) in &metadata_segments {
+        if *marker == 0xE1 && payload.starts_with(b"Exif\0\0") && cur_ori != 1 {
+            let seg_len = u16::try_from(payload.len() + 2).ok()?;
+            let mut mini = Vec::with_capacity(payload.len() + 6);
+            mini.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+            mini.extend_from_slice(&seg_len.to_be_bytes());
+            mini.extend_from_slice(payload);
+            let rewritten = try_rotate_existing_exif_app1(&mini, 2, mini.len(), 1)?;
+            if crate::common::read_exif_orientation(&rewritten) != 1 {
+                return None;
+            }
+            out.extend_from_slice(&rewritten[2..]);
+            exif_orientation_reset_ok = true;
+            continue;
+        }
+        let seg_len = u16::try_from(payload.len() + 2).ok()?;
+        out.extend_from_slice(&[0xFF, *marker]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    if !exif_orientation_reset_ok {
+        return None;
+    }
+
+    // Emit DQT preserving original table grouping (so 4x90° CW reproduces DQT bytes identically!).
+    for group in &dqt_groups {
+        let seg_len = u16::try_from(2 + group.len() * 65).ok()?;
+        out.extend_from_slice(&[0xFF, 0xDB]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        for &tq in group {
+            let q_nat = out_quant_tables[usize::from(tq)]?;
+            out.push(tq);
+            for &nat_idx in &JPEG_ZIGZAG_TO_NATURAL {
+                out.push(q_nat[nat_idx]);
+            }
+        }
+    }
+
+    // Emit SOF0
+    let sof_len = (8 + num_comp * 3) as u16;
+    out.extend_from_slice(&[0xFF, 0xC0]);
+    out.extend_from_slice(&sof_len.to_be_bytes());
+    out.push(8);
+    out.extend_from_slice(&new_height.to_be_bytes());
+    out.extend_from_slice(&new_width.to_be_bytes());
+    out.push(num_comp as u8);
+    for comp in &new_sof_components {
+        out.push(comp.id);
+        out.push((comp.h_samp << 4) | comp.v_samp);
+        out.push(comp.tq);
+    }
+
+    // Emit standard Annex K DHT tables
+    write_dht_table_segment(&mut out, 0x00, &ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS);
+    write_dht_table_segment(&mut out, 0x10, &ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS);
+    if num_comp > 1 {
+        write_dht_table_segment(
+            &mut out,
+            0x01,
+            &ANNEX_K_DC_CHROMA_BITS,
+            &ANNEX_K_DC_CHROMA_VALS,
+        );
+        write_dht_table_segment(
+            &mut out,
+            0x11,
+            &ANNEX_K_AC_CHROMA_BITS,
+            &ANNEX_K_AC_CHROMA_VALS,
+        );
+    }
+
+    // Emit SOS + entropy stream + EOI
+    let sos_len = (6 + num_comp * 2) as u16;
+    out.extend_from_slice(&[0xFF, 0xDA]);
+    out.extend_from_slice(&sos_len.to_be_bytes());
+    out.push(num_comp as u8);
+    for (c_idx, comp) in new_sof_components.iter().enumerate() {
+        out.push(comp.id);
+        out.push(if c_idx == 0 { 0x00 } else { 0x11 });
+    }
+    out.extend_from_slice(&[0x00, 0x3F, 0x00]);
+    out.extend_from_slice(&writer.out);
+    out.extend_from_slice(&[0xFF, 0xD9]);
+
+    Some(out)
+}
+
+/// Performs true lossless physical DCT-domain rotation (90°/180°/270° CW) on baseline sequential
+/// Huffman JPEGs whose dimensions align to MCU boundaries, resetting EXIF Orientation to `1`.
+/// Automatically falls back to lossless EXIF Orientation tag update (preserving scan entropy bytes
+/// bit-for-bit) for progressive, arithmetic, CMYK, non-MCU-aligned, or edge-case JPEGs.
 pub fn lossless_rotate_jpeg_bytes(
     bytes: &[u8],
     clockwise_degrees: i32,
@@ -1528,13 +3014,18 @@ pub fn lossless_rotate_jpeg_bytes(
     let cur_ori = u16::from(crate::common::read_exif_orientation(bytes));
     let new_ori = rotate_exif_orientation_cw(cur_ori, clockwise_degrees);
 
+    // 1. Primary path: genuine quantized DCT-domain rotation (0% re-quantization loss, Orientation=1)
+    if let Some(rotated) = try_lossless_dct_rotate_jpeg(bytes, cur_ori, new_ori) {
+        return Ok((rotated, 1));
+    }
+
+    // 2. Seamless lossless fallback: rewrite/insert EXIF Orientation tag without touching scan bytes
     let updated_existing = find_jpeg_app1_exif(bytes)
         .and_then(|(s, e)| try_rotate_existing_exif_app1(bytes, s, e, new_ori));
     if let Some(out) = updated_existing {
         return Ok((out, new_ori));
     }
 
-    // No EXIF APP1 present: insert a minimal APP1 right after SOI/APP0, keeping all scan bytes identical
     let insert_pos = find_jpeg_insert_pos_after_app0(bytes);
     let app1 = build_minimal_exif_app1_with_orientation(new_ori);
     let mut out = Vec::with_capacity(bytes.len() + app1.len());
@@ -2127,14 +3618,390 @@ mod tests {
         &[]
     }
 
+    fn collect_jpeg_dqt_bytes(jpeg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 2usize;
+        while i + 4 <= jpeg.len() {
+            if jpeg[i] != 0xFF {
+                break;
+            }
+            let start = i;
+            while i < jpeg.len() && jpeg[i] == 0xFF {
+                i += 1;
+            }
+            if i >= jpeg.len() {
+                break;
+            }
+            let m = jpeg[i];
+            i += 1;
+            if m == 0xDA || m == 0xD9 {
+                break;
+            }
+            if (0xD0..=0xD7).contains(&m) || m == 0x01 {
+                continue;
+            }
+            if i + 2 > jpeg.len() {
+                break;
+            }
+            let len = u16::from_be_bytes([jpeg[i], jpeg[i + 1]]) as usize;
+            if len < 2 || i + len > jpeg.len() {
+                break;
+            }
+            if m == 0xDB {
+                out.extend_from_slice(&jpeg[start..i + len]);
+            }
+            i += len;
+        }
+        out
+    }
+
+    /// Builds a synthetic baseline JPEG (4:4:4 or 4:2:0 or grayscale) directly from quantized DCT
+    /// blocks so every subsampling configuration can be tested deterministically.
+    fn build_synthetic_baseline_jpeg(
+        width: u16,
+        height: u16,
+        components: &[JpegSofComponent],
+        grids: &[Vec<[i16; 64]>],
+        restart_interval: u16,
+    ) -> Vec<u8> {
+        // Non-symmetric standard-like quantization tables to verify DQT transposition accuracy.
+        let mut q_luma = [16u8; 64];
+        q_luma[1] = 11;
+        q_luma[8] = 12;
+        q_luma[2] = 10;
+        q_luma[16] = 14;
+        let q_chroma = [17u8; 64];
+
+        let enc_dc0 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS);
+        let enc_ac0 = JpegHuffEncoder::from_spec(&ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS);
+        let enc_dc1 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS);
+        let enc_ac1 = JpegHuffEncoder::from_spec(&ANNEX_K_AC_CHROMA_BITS, &ANNEX_K_AC_CHROMA_VALS);
+
+        let num_comp = components.len();
+        let max_h = components.iter().map(|c| usize::from(c.h_samp)).max().unwrap();
+        let max_v = components.iter().map(|c| usize::from(c.v_samp)).max().unwrap();
+        let mcu_cols = usize::from(width) / (max_h * 8);
+        let mcu_rows = usize::from(height) / (max_v * 8);
+        let total_mcus = mcu_cols * mcu_rows;
+
+        let mut writer = JpegBitWriter::with_capacity(2048);
+        let mut preds = vec![0i32; num_comp];
+        let mut rst_num = 0u8;
+
+        for mcu_idx in 0..total_mcus {
+            if restart_interval > 0 && mcu_idx > 0 && mcu_idx.is_multiple_of(usize::from(restart_interval)) {
+                writer.flush_byte();
+                writer.out.push(0xFF);
+                writer.out.push(0xD0 + (rst_num & 7));
+                rst_num = (rst_num + 1) & 7;
+                preds.fill(0);
+            }
+            let mx = mcu_idx % mcu_cols;
+            let my = mcu_idx / mcu_cols;
+            for (c_idx, comp) in components.iter().enumerate() {
+                let (dc_e, ac_e) = if c_idx == 0 {
+                    (&enc_dc0, &enc_ac0)
+                } else {
+                    (&enc_dc1, &enc_ac1)
+                };
+                let hs = usize::from(comp.h_samp);
+                let vs = usize::from(comp.v_samp);
+                let bx_stride = mcu_cols * hs;
+                for sv in 0..vs {
+                    let by = my * vs + sv;
+                    for sh in 0..hs {
+                        let bx = mx * hs + sh;
+                        encode_quantized_dct_block(
+                            &mut writer,
+                            dc_e,
+                            ac_e,
+                            &grids[c_idx][by * bx_stride + bx],
+                            &mut preds[c_idx],
+                        )
+                        .expect("encode test block");
+                    }
+                }
+            }
+        }
+        writer.flush_byte();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]);
+
+        // DQT 0 (and DQT 1 for 3-component)
+        let dqt_tables: Vec<(u8, [u8; 64])> = if num_comp == 1 {
+            vec![(0, q_luma)]
+        } else {
+            vec![(0, q_luma), (1, q_chroma)]
+        };
+        let dqt_len = (2 + dqt_tables.len() * 65) as u16;
+        out.extend_from_slice(&[0xFF, 0xDB]);
+        out.extend_from_slice(&dqt_len.to_be_bytes());
+        for (tq, q_nat) in dqt_tables {
+            out.push(tq);
+            for &nat_idx in &JPEG_ZIGZAG_TO_NATURAL {
+                out.push(q_nat[nat_idx]);
+            }
+        }
+
+        // SOF0
+        let sof_len = (8 + num_comp * 3) as u16;
+        out.extend_from_slice(&[0xFF, 0xC0]);
+        out.extend_from_slice(&sof_len.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.push(num_comp as u8);
+        for comp in components {
+            out.push(comp.id);
+            out.push((comp.h_samp << 4) | comp.v_samp);
+            out.push(comp.tq);
+        }
+
+        // Optional DRI
+        if restart_interval > 0 {
+            out.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04]);
+            out.extend_from_slice(&restart_interval.to_be_bytes());
+        }
+
+        // DHT
+        write_dht_table_segment(&mut out, 0x00, &ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS);
+        write_dht_table_segment(&mut out, 0x10, &ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS);
+        if num_comp > 1 {
+            write_dht_table_segment(&mut out, 0x01, &ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS);
+            write_dht_table_segment(&mut out, 0x11, &ANNEX_K_AC_CHROMA_BITS, &ANNEX_K_AC_CHROMA_VALS);
+        }
+
+        // SOS + entropy + EOI
+        let sos_len = (6 + num_comp * 2) as u16;
+        out.extend_from_slice(&[0xFF, 0xDA]);
+        out.extend_from_slice(&sos_len.to_be_bytes());
+        out.push(num_comp as u8);
+        for (idx, comp) in components.iter().enumerate() {
+            out.push(comp.id);
+            out.push(if idx == 0 { 0x00 } else { 0x11 });
+        }
+        out.extend_from_slice(&[0x00, 0x3F, 0x00]);
+        out.extend_from_slice(&writer.out);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    fn build_quadrant_rgba(w: u32, h: u32) -> RgbaFrame {
+        // Asymmetric 4-quadrant color block image:
+        // Top-Left = Red, Top-Right = Green, Bottom-Left = Blue, Bottom-Right = Yellow
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let px = match (x < w / 2, y < h / 2) {
+                    (true, true) => [235, 30, 30, 255],
+                    (false, true) => [30, 215, 45, 255],
+                    (true, false) => [30, 60, 235, 255],
+                    (false, false) => [240, 225, 35, 255],
+                };
+                let o = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[o..o + 4].copy_from_slice(&px);
+            }
+        }
+        RgbaFrame::new(w, h, rgba).expect("quadrant frame")
+    }
+
+    fn sample_rgb(img: &image::RgbImage, x: u32, y: u32) -> [u8; 3] {
+        img.get_pixel(x, y).0
+    }
+
     #[test]
-    fn lossless_jpeg_strip_rotate_and_datetime_keep_scan_bytes_identical() {
-        let frame = RgbaFrame::new(8, 8, vec![180u8; 8 * 8 * 4]).expect("frame");
+    fn annex_k_huffman_tables_contain_all_162_unique_ac_symbols() {
+        for vals in [&ANNEX_K_AC_LUMA_VALS, &ANNEX_K_AC_CHROMA_VALS] {
+            let set: HashSet<u8> = vals.iter().copied().collect();
+            assert_eq!(set.len(), 162);
+            assert!(set.contains(&0x00));
+            assert!(set.contains(&0xF0));
+            for r in 0u8..16 {
+                for s in 1u8..=10 {
+                    assert!(set.contains(&((r << 4) | s)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn true_dct_lossless_rotate_420_baseline_swaps_dims_moves_quadrants_and_roundtrips_4x90() {
+        // 48x32 (exact multiple of 16x16 MCU for 4:2:0)
+        let frame = build_quadrant_rgba(48, 32);
+        let base_jpg = encode_photo_bytes(&frame, PhotoExportFormat::Jpeg, 92).expect("encode 4:2:0");
+        let base_img = image::load_from_memory_with_format(&base_jpg, ImageFormat::Jpeg)
+            .expect("decode base")
+            .to_rgb8();
+        assert_eq!(base_img.dimensions(), (48, 32));
+        let base_dqt = collect_jpeg_dqt_bytes(&base_jpg);
+        assert!(!base_dqt.is_empty());
+
+        // 90° CW -> physical 32x48, EXIF orientation == 1, top-left red -> top-right red!
+        let (rot90, ori90) = lossless_rotate_jpeg_bytes(&base_jpg, 90).expect("rot 90");
+        assert_eq!(ori90, 1);
+        assert_eq!(crate::common::read_exif_orientation(&rot90), 1);
+        let img90 = image::load_from_memory_with_format(&rot90, ImageFormat::Jpeg)
+            .expect("decode 90")
+            .to_rgb8();
+        assert_eq!(img90.dimensions(), (32, 48));
+
+        // Top-Left (was Bottom-Left Blue), Top-Right (was Top-Left Red),
+        // Bottom-Right (was Top-Right Green), Bottom-Left (was Bottom-Right Yellow)
+        let tl = sample_rgb(&img90, 4, 4);
+        let tr = sample_rgb(&img90, 27, 4);
+        let br = sample_rgb(&img90, 27, 43);
+        let bl = sample_rgb(&img90, 4, 43);
+        assert!(tl[2] > 180 && tl[0] < 90, "expected TL blue, got {tl:?}");
+        assert!(tr[0] > 180 && tr[1] < 90, "expected TR red, got {tr:?}");
+        assert!(br[1] > 170 && br[0] < 90, "expected BR green, got {br:?}");
+        assert!(bl[0] > 190 && bl[1] > 180 && bl[2] < 90, "expected BL yellow, got {bl:?}");
+
+        // 180° direct -> physical 48x32, top-left red -> bottom-right red
+        let (rot180, ori180) = lossless_rotate_jpeg_bytes(&base_jpg, 180).expect("rot 180");
+        assert_eq!(ori180, 1);
+        let img180 = image::load_from_memory_with_format(&rot180, ImageFormat::Jpeg)
+            .expect("decode 180")
+            .to_rgb8();
+        assert_eq!(img180.dimensions(), (48, 32));
+        let br180 = sample_rgb(&img180, 42, 26);
+        assert!(br180[0] > 180 && br180[1] < 90, "expected BR red at 180°, got {br180:?}");
+
+        // 270° CW -> physical 32x48, top-left red -> bottom-left red
+        let (rot270, ori270) = lossless_rotate_jpeg_bytes(&base_jpg, 270).expect("rot 270");
+        assert_eq!(ori270, 1);
+        let img270 = image::load_from_memory_with_format(&rot270, ImageFormat::Jpeg)
+            .expect("decode 270")
+            .to_rgb8();
+        assert_eq!(img270.dimensions(), (32, 48));
+        let bl270 = sample_rgb(&img270, 4, 43);
+        assert!(bl270[0] > 180 && bl270[1] < 90, "expected BL red at 270°, got {bl270:?}");
+
+        // 4 x 90° CW roundtrip: 100% pixel-identical AND identical DQT bytes!
+        let (r2, _) = lossless_rotate_jpeg_bytes(&rot90, 90).expect("r2");
+        let (r3, _) = lossless_rotate_jpeg_bytes(&r2, 90).expect("r3");
+        let (r4, ori4) = lossless_rotate_jpeg_bytes(&r3, 90).expect("r4");
+        assert_eq!(ori4, 1);
+        assert_eq!(collect_jpeg_dqt_bytes(&r4), base_dqt);
+        let img4 = image::load_from_memory_with_format(&r4, ImageFormat::Jpeg)
+            .expect("decode r4")
+            .to_rgb8();
+        assert_eq!(img4.dimensions(), base_img.dimensions());
+        assert_eq!(img4.as_raw(), base_img.as_raw());
+    }
+
+    #[test]
+    fn true_dct_lossless_rotate_444_with_dri_and_grayscale_roundtrip_identically() {
+        // 1. Baseline 4:4:4 (16x8, 2x1 MCUs, with DRI=1 restart marker & non-zero AC gradients!)
+        let comps_444 = [
+            JpegSofComponent { id: 1, h_samp: 1, v_samp: 1, tq: 0 },
+            JpegSofComponent { id: 2, h_samp: 1, v_samp: 1, tq: 1 },
+            JpegSofComponent { id: 3, h_samp: 1, v_samp: 1, tq: 1 },
+        ];
+        // Left block (0,0): Red-ish with horizontal & vertical AC gradient; Right block (1,0): Green-ish
+        let mut y_left = [0i16; 64];
+        y_left[0] = -10;
+        y_left[1] = 12; // horizontal AC
+        y_left[8] = -9; // vertical AC
+        y_left[9] = 5;  // diagonal AC
+        let mut y_right = [0i16; 64];
+        y_right[0] = 14;
+        y_right[1] = -7;
+
+        let mut cb_left = [0i16; 64];
+        cb_left[0] = -18;
+        let mut cb_right = [0i16; 64];
+        cb_right[0] = -14;
+
+        let mut cr_left = [0i16; 64];
+        cr_left[0] = 35; // Red quadrant
+        let mut cr_right = [0i16; 64];
+        cr_right[0] = -28; // Green quadrant
+
+        let jpg_444 = build_synthetic_baseline_jpeg(
+            16,
+            8,
+            &comps_444,
+            &[
+                vec![y_left, y_right],
+                vec![cb_left, cb_right],
+                vec![cr_left, cr_right],
+            ],
+            1,
+        );
+        let dqt_444 = collect_jpeg_dqt_bytes(&jpg_444);
+        let img_444 = image::load_from_memory_with_format(&jpg_444, ImageFormat::Jpeg)
+            .expect("decode 444")
+            .to_rgb8();
+        assert_eq!(img_444.dimensions(), (16, 8));
+
+        let (r1, o1) = lossless_rotate_jpeg_bytes(&jpg_444, 90).expect("444 rot90");
+        assert_eq!(o1, 1);
+        let img_r1 = image::load_from_memory_with_format(&r1, ImageFormat::Jpeg)
+            .expect("decode 444 rot90")
+            .to_rgb8();
+        assert_eq!(img_r1.dimensions(), (8, 16));
+        // Left Red block rotates to Top block (y=0..8), Right Green block rotates to Bottom block (y=8..16)
+        let top_px = sample_rgb(&img_r1, 4, 2);
+        let bot_px = sample_rgb(&img_r1, 4, 12);
+        assert!(top_px[0] > top_px[1] + 50, "expected top red in 4:4:4 90° CW, got {top_px:?}");
+        assert!(bot_px[1] > bot_px[0] + 40, "expected bottom green in 4:4:4 90° CW, got {bot_px:?}");
+
+        let (r2, _) = lossless_rotate_jpeg_bytes(&r1, 90).expect("444 r2");
+        let (r3, _) = lossless_rotate_jpeg_bytes(&r2, 90).expect("444 r3");
+        let (r4, _) = lossless_rotate_jpeg_bytes(&r3, 90).expect("444 r4");
+        assert_eq!(collect_jpeg_dqt_bytes(&r4), dqt_444);
+        let img_r4 = image::load_from_memory_with_format(&r4, ImageFormat::Jpeg)
+            .expect("decode 444 r4")
+            .to_rgb8();
+        assert_eq!(img_r4.as_raw(), img_444.as_raw());
+
+        // 2. Baseline Grayscale (1-component, 24x16)
+        let mut gray_raw = vec![0u8; 24 * 16];
+        for y in 0..16usize {
+            for x in 0..24usize {
+                gray_raw[y * 24 + x] = if x < 12 && y < 8 { 245 } else { 20 };
+            }
+        }
+        let mut gray_jpg = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut gray_jpg, 92);
+        enc.encode(&gray_raw, 24, 16, image::ExtendedColorType::L8)
+            .expect("encode gray");
+        let gray_dqt = collect_jpeg_dqt_bytes(&gray_jpg);
+        let gray_base = image::load_from_memory_with_format(&gray_jpg, ImageFormat::Jpeg)
+            .expect("decode gray")
+            .to_luma8();
+        assert_eq!(gray_base.dimensions(), (24, 16));
+
+        let (g1, go1) = lossless_rotate_jpeg_bytes(&gray_jpg, 90).expect("gray rot90");
+        assert_eq!(go1, 1);
+        let gray_r1 = image::load_from_memory_with_format(&g1, ImageFormat::Jpeg)
+            .expect("decode gray rot90")
+            .to_luma8();
+        assert_eq!(gray_r1.dimensions(), (16, 24));
+        // Bright top-left quadrant (x<12, y<8) moves to top-right (x>=8, y<12)!
+        assert!(gray_r1.get_pixel(12, 4).0[0] > 200);
+        assert!(gray_r1.get_pixel(4, 4).0[0] < 60);
+        assert!(gray_r1.get_pixel(12, 18).0[0] < 60);
+
+        let (g2, _) = lossless_rotate_jpeg_bytes(&g1, 90).expect("g2");
+        let (g3, _) = lossless_rotate_jpeg_bytes(&g2, 90).expect("g3");
+        let (g4, _) = lossless_rotate_jpeg_bytes(&g3, 90).expect("g4");
+        assert_eq!(collect_jpeg_dqt_bytes(&g4), gray_dqt);
+        let gray_r4 = image::load_from_memory_with_format(&g4, ImageFormat::Jpeg)
+            .expect("decode gray r4")
+            .to_luma8();
+        assert_eq!(gray_r4.as_raw(), gray_base.as_raw());
+    }
+
+    #[test]
+    fn non_mcu_aligned_jpeg_falls_back_gracefully_to_exif_orientation() {
+        // 13x9 is NOT a multiple of 8x8 or 16x16 MCU -> must fall back cleanly to EXIF orientation!
+        let frame = RgbaFrame::new(13, 9, vec![180u8; 13 * 9 * 4]).expect("13x9 frame");
         let base_jpg = encode_photo_bytes(&frame, PhotoExportFormat::Jpeg, 90).expect("jpg");
         let orig_sos = find_sos_slice(&base_jpg).to_vec();
         assert!(!orig_sos.is_empty());
 
-        // 1. Lossless rotate 90° CW -> orientation 6, then again -> 3, SOS untouched!
         let (rot1, ori1) = lossless_rotate_jpeg_bytes(&base_jpg, 90).expect("rot1");
         assert_eq!(ori1, 6);
         assert_eq!(crate::common::read_exif_orientation(&rot1), 6);
@@ -2145,17 +4012,241 @@ mod tests {
         assert_eq!(crate::common::read_exif_orientation(&rot2), 3);
         assert_eq!(find_sos_slice(&rot2), orig_sos.as_slice());
 
-        // 2. Lossless EXIF datetime update preserves SOS bit-for-bit
+        // Lossless EXIF datetime update & privacy strip preserve SOS bit-for-bit
         let dated = update_jpeg_exif_datetime_bytes(&rot2, "2026-08-15 09:45:30").expect("date");
         assert_eq!(find_sos_slice(&dated), orig_sos.as_slice());
         let meta = crate::photo_exif::read_photo_exif_metadata(&dated);
         assert_eq!(meta.date_taken, "2026:08:15 09:45:30");
 
-        // 3. Lossless EXIF privacy strip removes APP1 completely while keeping SOS bit-for-bit identical
         let (clean, stripped) = strip_exif_privacy_bytes(&dated).expect("strip");
         assert!(stripped > 0);
         assert_eq!(find_sos_slice(&clean), orig_sos.as_slice());
         assert!(!crate::photo_exif::read_photo_exif_metadata(&clean).has_exif);
+    }
+
+    fn build_synthetic_dwg_with_record(magic: &[u8; 6], record_code: u8, payload: &[u8]) -> Vec<u8> {
+        let mut dwg = vec![0u8; 32];
+        dwg[0..6].copy_from_slice(magic);
+        let sentinel_pos = dwg.len();
+        dwg[13..17].copy_from_slice(&(sentinel_pos as u32).to_le_bytes());
+
+        dwg.extend_from_slice(&DWG_PREVIEW_START_SENTINEL);
+        let overall_size = (1 + 9 + payload.len()) as u32;
+        dwg.extend_from_slice(&overall_size.to_le_bytes());
+        dwg.push(1); // 1 preview record
+        let payload_offset = (dwg.len() + 9) as u32;
+        dwg.push(record_code);
+        dwg.extend_from_slice(&payload_offset.to_le_bytes());
+        dwg.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dwg.extend_from_slice(payload);
+        dwg
+    }
+
+    #[test]
+    fn dwg_preview_decodes_embedded_png_raw_dib_and_renders_header_only_blueprint() {
+        // 1. Synthetic AC1032 DWG with embedded PNG (type 6)
+        let src_png_frame = RgbaFrame::new(
+            4,
+            2,
+            vec![
+                250, 20, 40, 255, 250, 20, 40, 255, 20, 200, 80, 255, 20, 200, 80, 255,
+                30, 90, 240, 255, 30, 90, 240, 255, 240, 220, 30, 255, 240, 220, 30, 255,
+            ],
+        )
+        .expect("png frame");
+        let png_bytes = encode_photo_bytes(&src_png_frame, PhotoExportFormat::Png, 95).expect("png");
+        let dwg_png = build_synthetic_dwg_with_record(b"AC1032", 6, &png_bytes);
+
+        let meta_png = inspect_dwg_bytes(&dwg_png).expect("inspect png dwg");
+        assert_eq!(meta_png.version_code, "AC1032");
+        assert_eq!(meta_png.version_label, "AutoCAD 2018+");
+        assert!(meta_png.has_png_preview);
+        assert_eq!(meta_png.preview_format, "PNG");
+
+        let decoded_png = decode_dwg_preview_bytes_rgba(&dwg_png, 1024).expect("decode png dwg");
+        assert_eq!((decoded_png.width, decoded_png.height), (4, 2));
+        assert_eq!(&decoded_png.rgba[0..4], &[250, 20, 40, 255]);
+        assert_eq!(&decoded_png.rgba[8..12], &[20, 200, 80, 255]);
+
+        // 2. Synthetic AC1015 DWG with raw 8-bit paletted BITMAPINFOHEADER DIB (type 2, NO "BM" header!)
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize = 40
+        dib.extend_from_slice(&2i32.to_le_bytes()); // biWidth = 2
+        dib.extend_from_slice(&2i32.to_le_bytes()); // biHeight = 2 (bottom-up)
+        dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes = 1
+        dib.extend_from_slice(&8u16.to_le_bytes()); // biBitCount = 8 (paletted!)
+        dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+        dib.extend_from_slice(&8u32.to_le_bytes()); // biSizeImage = 2 rows * 4 padded bytes
+        dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+        dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+        dib.extend_from_slice(&2u32.to_le_bytes()); // biClrUsed = 2 palette entries
+        dib.extend_from_slice(&2u32.to_le_bytes()); // biClrImportant = 2
+        // Color table (BGRA): index 0 = Blue [255, 0, 0, 0], index 1 = Red [0, 0, 255, 0]
+        dib.extend_from_slice(&[255, 0, 0, 0]);
+        dib.extend_from_slice(&[0, 0, 255, 0]);
+        // Pixel rows (bottom-up, padded to 4 bytes): bottom row = [0, 0], top row = [1, 0]
+        dib.extend_from_slice(&[0, 0, 0, 0]);
+        dib.extend_from_slice(&[1, 0, 0, 0]);
+
+        let dwg_dib = build_synthetic_dwg_with_record(b"AC1015", 2, &dib);
+        let meta_dib = inspect_dwg_bytes(&dwg_dib).expect("inspect dib dwg");
+        assert_eq!(meta_dib.version_code, "AC1015");
+        assert_eq!(meta_dib.version_label, "AutoCAD 2000");
+        assert!(meta_dib.has_bmp_preview);
+        assert_eq!(meta_dib.preview_format, "BMP");
+
+        let decoded_dib = decode_dwg_preview_bytes_rgba(&dwg_dib, 1024).expect("decode dib dwg");
+        assert_eq!((decoded_dib.width, decoded_dib.height), (2, 2));
+        // Top-left pixel (row 0, col 0) = palette index 1 = Red
+        assert_eq!(&decoded_dib.rgba[0..4], &[255, 0, 0, 255]);
+        // Top-right pixel (row 0, col 1) = palette index 0 = Blue
+        assert_eq!(&decoded_dib.rgba[4..8], &[0, 0, 255, 255]);
+
+        // 3. Header-only valid AC1027 DWG without preview renders a crisp dark CAD blueprint card
+        let mut header_only = vec![0u8; 128];
+        header_only[0..6].copy_from_slice(b"AC1027");
+        let meta_hdr = inspect_dwg_bytes(&header_only).expect("inspect header-only dwg");
+        assert_eq!(meta_hdr.version_label, "AutoCAD 2013");
+        assert!(!meta_hdr.has_preview_section);
+        assert_eq!(meta_hdr.preview_format, "NONE");
+
+        let card = decode_dwg_preview_bytes_rgba(&header_only, 640).expect("render blueprint card");
+        assert_eq!(card.width, 640);
+        assert!(card.height >= 320);
+        let lit_pixels = card
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 100 || px[1] > 140 || px[2] > 180)
+            .count();
+        assert!(lit_pixels > 400, "expected crisp CAD blueprint text & lines");
+
+        // 4. Invalid DWG header is rejected cleanly
+        assert!(inspect_dwg_bytes(b"NOT_A_DWG_FILE").is_err());
+        assert!(decode_dwg_preview_bytes_rgba(b"NOT_A_DWG_FILE", 640).is_err());
+
+        // 5. All 8 official DWG magic versions map to human-readable version labels
+        for (magic, expected_label) in [
+            (b"AC1012", "AutoCAD R13"),
+            (b"AC1014", "AutoCAD R14"),
+            (b"AC1015", "AutoCAD 2000"),
+            (b"AC1018", "AutoCAD 2004"),
+            (b"AC1021", "AutoCAD 2007"),
+            (b"AC1024", "AutoCAD 2010"),
+            (b"AC1027", "AutoCAD 2013"),
+            (b"AC1032", "AutoCAD 2018+"),
+        ] {
+            let m = inspect_dwg_bytes(magic).expect("valid dwg magic");
+            assert_eq!(m.version_label, expected_label);
+        }
+
+        // 6. Full BM-prefixed BMP in type 2 record + WMF-only (type 3) blueprint card
+        let bmp_bytes = encode_photo_bytes(&src_png_frame, PhotoExportFormat::Bmp, 95).expect("bmp");
+        assert!(bmp_bytes.starts_with(b"BM"));
+        let dwg_bm = build_synthetic_dwg_with_record(b"AC1024", 2, &bmp_bytes);
+        let decoded_bm = decode_dwg_preview_bytes_rgba(&dwg_bm, 1024).expect("decode BM dwg");
+        assert_eq!((decoded_bm.width, decoded_bm.height), (4, 2));
+        assert_eq!(&decoded_bm.rgba[0..4], &[250, 20, 40, 255]);
+
+        let dwg_wmf = build_synthetic_dwg_with_record(b"AC1018", 3, &[0x01, 0x00, 0x09, 0x00, 0x00, 0x03]);
+        let meta_wmf = inspect_dwg_bytes(&dwg_wmf).expect("inspect wmf dwg");
+        assert!(meta_wmf.has_wmf_preview);
+        assert_eq!(meta_wmf.preview_format, "WMF");
+        let wmf_card = decode_dwg_preview_bytes_rgba(&dwg_wmf, 640).expect("render wmf blueprint");
+        assert_eq!(wmf_card.width, 640);
+
+        // 7. Universal decoder routes DWG cleanly
+        let univ = crate::decode_photo_bytes_universal(&dwg_png, Some("dwg"), 1024)
+            .expect("universal decode dwg");
+        assert_eq!(univ.format_label, "DWG");
+        assert_eq!((univ.frame.width, univ.frame.height), (4, 2));
+    }
+
+    #[test]
+    fn true_dct_lossless_rotate_422_and_existing_exif_orientation_and_sof2_fallback() {
+        // 1. Baseline 4:2:2 (Y: 2x1, Cb/Cr: 1x1), 16x8 -> 90° CW becomes 8x16 (Y: 1x2, 4:4:0)
+        let comps_422 = [
+            JpegSofComponent { id: 1, h_samp: 2, v_samp: 1, tq: 0 },
+            JpegSofComponent { id: 2, h_samp: 1, v_samp: 1, tq: 1 },
+            JpegSofComponent { id: 3, h_samp: 1, v_samp: 1, tq: 1 },
+        ];
+        let mut y0 = [0i16; 64];
+        y0[0] = -16;
+        y0[1] = 10;
+        let mut y1 = [0i16; 64];
+        y1[0] = 22;
+        y1[8] = -8;
+        let mut cb0 = [0i16; 64];
+        cb0[0] = -15;
+        let mut cr0 = [0i16; 64];
+        cr0[0] = 30;
+
+        let jpg_422 = build_synthetic_baseline_jpeg(
+            16,
+            8,
+            &comps_422,
+            &[vec![y0, y1], vec![cb0], vec![cr0]],
+            0,
+        );
+        let dqt_422 = collect_jpeg_dqt_bytes(&jpg_422);
+        let img_422 = image::load_from_memory_with_format(&jpg_422, ImageFormat::Jpeg)
+            .expect("decode 422")
+            .to_rgb8();
+
+        let (r1, o1) = lossless_rotate_jpeg_bytes(&jpg_422, 90).expect("422 r1");
+        assert_eq!(o1, 1);
+        let img_r1 = image::load_from_memory_with_format(&r1, ImageFormat::Jpeg)
+            .expect("decode 422 r1")
+            .to_rgb8();
+        assert_eq!(img_r1.dimensions(), (8, 16));
+        let (r2, _) = lossless_rotate_jpeg_bytes(&r1, 90).expect("422 r2");
+        let (r3, _) = lossless_rotate_jpeg_bytes(&r2, 90).expect("422 r3");
+        let (r4, _) = lossless_rotate_jpeg_bytes(&r3, 90).expect("422 r4");
+        assert_eq!(collect_jpeg_dqt_bytes(&r4), dqt_422);
+        let img_r4 = image::load_from_memory_with_format(&r4, ImageFormat::Jpeg)
+            .expect("decode 422 r4")
+            .to_rgb8();
+        assert_eq!(img_r4.as_raw(), img_422.as_raw());
+
+        // 2. Existing EXIF Orientation=6 baked cleanly together with 90° CW -> net 180° + Orientation=1
+        let frame = build_quadrant_rgba(32, 16);
+        let base = encode_photo_bytes(&frame, PhotoExportFormat::Jpeg, 92).expect("base 32x16");
+        let insert_pos = find_jpeg_insert_pos_after_app0(&base);
+        let app1_ori6 = build_minimal_exif_app1_with_orientation(6);
+        let mut with_ori6 = Vec::with_capacity(base.len() + app1_ori6.len());
+        with_ori6.extend_from_slice(&base[..insert_pos]);
+        with_ori6.extend_from_slice(&app1_ori6);
+        with_ori6.extend_from_slice(&base[insert_pos..]);
+        assert_eq!(crate::common::read_exif_orientation(&with_ori6), 6);
+
+        let (baked, baked_ori) = lossless_rotate_jpeg_bytes(&with_ori6, 90).expect("bake ori6+90");
+        assert_eq!(baked_ori, 1);
+        assert_eq!(crate::common::read_exif_orientation(&baked), 1);
+        let baked_img = image::load_from_memory_with_format(&baked, ImageFormat::Jpeg)
+            .expect("decode baked")
+            .to_rgb8();
+        assert_eq!(baked_img.dimensions(), (32, 16));
+        let br = sample_rgb(&baked_img, 27, 12);
+        assert!(br[0] > 180 && br[1] < 90, "expected BR red after baking ori6+90=180°, got {br:?}");
+
+        // Existing EXIF Orientation=6 + 270° CW -> net identity + Orientation reset to 1!
+        let (unrot, unrot_ori) = lossless_rotate_jpeg_bytes(&with_ori6, 270).expect("ori6+270");
+        assert_eq!(unrot_ori, 1);
+        assert_eq!(crate::common::read_exif_orientation(&unrot), 1);
+        assert_eq!(find_sos_slice(&unrot), find_sos_slice(&base));
+
+        // 3. Progressive SOF2 marker falls back safely to EXIF orientation without error
+        let mut fake_sof2 = base.clone();
+        let sof_pos = fake_sof2
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("SOF0 marker");
+        fake_sof2[sof_pos + 1] = 0xC2;
+        let (fb, fb_ori) = lossless_rotate_jpeg_bytes(&fake_sof2, 90).expect("sof2 fallback");
+        assert_eq!(fb_ori, 6);
+        assert_eq!(crate::common::read_exif_orientation(&fb), 6);
+        assert_eq!(find_sos_slice(&fb), find_sos_slice(&fake_sof2));
     }
 
     #[test]

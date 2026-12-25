@@ -17,9 +17,11 @@ import jcifs.smb.SmbFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
+import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -37,6 +39,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.abs
@@ -53,11 +56,14 @@ object AndroidDocHubBridge {
     private const val PREFS_NAME = "pinshot_doc_scanner_hub"
     private const val KEY_SCANNED_DOCS = "scanned_docs_v1"
     private const val KEY_CONVERTED_FILES = "converted_files_v1"
+    private const val KEY_DOC_CLOUD_SOURCES = "doc_cloud_sources_v1"
     private const val MAX_STORED_RECORDS = 120
     private const val MAX_PROPFIND_XML_BYTES = 8 * 1024 * 1024
     private const val MAX_CLOUD_DOWNLOAD_BYTES = 80L * 1024L * 1024L
 
     private val HTTP_SCHEME_PREFIX_RE = Regex("""^https?://[^/]+""", RegexOption.IGNORE_CASE)
+    private val ALIYUN_DRIVE_ID_CACHE = ConcurrentHashMap<String, String>()
+    private val ALIYUN_FOLDER_ID_CACHE = ConcurrentHashMap<String, String>()
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -611,12 +617,47 @@ object AndroidDocHubBridge {
         context: Context,
         pdfUri: Uri,
         title: String,
-        embedOriginalImages: Boolean = false
+        embedOriginalImages: Boolean = false,
+        extractTables: Boolean = true
     ): Result<Pair<ByteArray, OcrStructuredResult>> = withContext(Dispatchers.IO) {
         runCatching {
             val pages = renderPdfPagesToBitmaps(context, pdfUri, maxPages = 25, maxEdge = 1500).getOrThrow()
             try {
-                val ocrResult = batchRecognizeOcr(pages, pageBreak = true).getOrThrow()
+                val perPageOcr = pages.map { bmp -> recognizeStructuredOcr(bmp).getOrThrow() }
+                val rawParts = mutableListOf<String>()
+                val formattedParts = mutableListOf<String>()
+                val allLines = mutableListOf<OcrLineBox>()
+                val extractedTables = mutableListOf<RecognizedTable>()
+                val mergedFields = mutableListOf<StructuredDocField>()
+                val seenFields = mutableSetOf<String>()
+                var yOffset = 0f
+
+                perPageOcr.forEachIndexed { idx, pageRes ->
+                    val header = if (pages.size > 1) "--- 第 ${idx + 1} 页 ---\n" else ""
+                    if (pageRes.rawText.isNotBlank()) rawParts.add("$header${pageRes.rawText}")
+                    if (pageRes.formattedText.isNotBlank()) formattedParts.add("$header${pageRes.formattedText}")
+                    pageRes.lines.forEach { box ->
+                        allLines.add(box.copy(top = box.top + yOffset, bottom = box.bottom + yOffset))
+                    }
+                    yOffset += pages[idx].height.toFloat() + 48f
+                    pageRes.table?.let { extractedTables.add(it) }
+                    pageRes.extractedFields.forEach { f ->
+                        if (seenFields.add("${f.label}|${f.value}")) mergedFields.add(f)
+                    }
+                }
+
+                val combinedRaw = rawParts.joinToString("\n\n")
+                val combinedFormatted = formattedParts.joinToString("\n\n")
+                val primaryTable = mergeRecognizedTables(extractedTables)
+                val ocrResult = OcrStructuredResult(
+                    rawText = combinedRaw,
+                    formattedText = combinedFormatted,
+                    lines = allLines,
+                    table = primaryTable,
+                    extractedFields = mergedFields,
+                    charCount = combinedFormatted.count { !it.isWhitespace() }
+                )
+
                 val paragraphs = ocrResult.formattedText
                     .split('\n')
                     .map { it.trim() }
@@ -635,11 +676,19 @@ object AndroidDocHubBridge {
                 } else {
                     emptyList()
                 }
+                val docxTables = if (!extractTables) {
+                    emptyList()
+                } else if (extractedTables.size > 1 && extractedTables.map { it.columnCount }.distinct().size > 1) {
+                    extractedTables
+                } else {
+                    listOfNotNull(primaryTable)
+                }
                 val docxBytes = OfficeOpenXmlExporter.buildDocx(
                     title = title.ifBlank { "文档转换结果" },
                     paragraphs = paragraphs,
-                    tables = listOfNotNull(ocrResult.table),
-                    embeddedPageJpegs = embedded
+                    tables = docxTables,
+                    embeddedPageJpegs = embedded,
+                    includeImages = embedOriginalImages
                 )
                 docxBytes to ocrResult
             } finally {
@@ -669,19 +718,53 @@ object AndroidDocHubBridge {
     fun exportPagesToPptx(
         title: String,
         pages: List<Bitmap>,
-        quality: Int = 88
+        quality: Int = 88,
+        pageOcrBoxes: List<List<OcrLineBox>> = emptyList(),
+        layoutMode: PptxLayoutMode = PptxLayoutMode.IMAGE_ONLY
     ): Result<ByteArray> = runCatching {
         if (pages.isEmpty()) error("导出演示文稿需要至少 1 页画面")
         val q = quality.coerceIn(40, 98)
         val slides = mutableListOf<Triple<ByteArray, Int, Int>>()
         for (bmp in pages.take(Pdf14Exporter.MAX_PDF_PAGES)) {
-            val jpg = StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, q)
+            val jpg = if (layoutMode == PptxLayoutMode.EDITABLE_TEXT_ONLY) {
+                ByteArray(0)
+            } else {
+                StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, q)
+            }
             slides.add(Triple(jpg, bmp.width, bmp.height))
         }
         OfficeOpenXmlExporter.buildPptx(
             title = title.ifBlank { "演示文稿" },
-            slideJpegs = slides
+            slideJpegs = slides,
+            pageOcrBoxes = pageOcrBoxes,
+            layoutMode = layoutMode
         )
+    }
+
+    suspend fun exportPagesToEditablePptx(
+        title: String,
+        pages: List<Bitmap>,
+        layoutMode: PptxLayoutMode = PptxLayoutMode.EDITABLE_OVERLAY,
+        quality: Int = 88
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (pages.isEmpty()) error("导出演示文稿需要至少 1 页画面")
+            val limited = pages.take(Pdf14Exporter.MAX_PDF_PAGES)
+            val perPageBoxes = if (layoutMode == PptxLayoutMode.IMAGE_ONLY) {
+                emptyList()
+            } else {
+                limited.map { bmp ->
+                    recognizeStructuredOcr(bmp).getOrNull()?.lines.orEmpty()
+                }
+            }
+            exportPagesToPptx(
+                title = title,
+                pages = limited,
+                quality = quality,
+                pageOcrBoxes = perPageBoxes,
+                layoutMode = layoutMode
+            ).getOrThrow()
+        }
     }
 
     suspend fun convertPdfToPptx(
@@ -689,12 +772,18 @@ object AndroidDocHubBridge {
         pdfUri: Uri,
         title: String,
         quality: Int = 86,
-        maxPages: Int = 30
+        maxPages: Int = 30,
+        layoutMode: PptxLayoutMode = PptxLayoutMode.EDITABLE_OVERLAY
     ): Result<Pair<ByteArray, Int>> = withContext(Dispatchers.IO) {
         runCatching {
             val pages = renderPdfPagesToBitmaps(context, pdfUri, maxPages = maxPages, maxEdge = 1600).getOrThrow()
             try {
-                val pptxBytes = exportPagesToPptx(title, pages, quality).getOrThrow()
+                val pptxBytes = exportPagesToEditablePptx(
+                    title = title,
+                    pages = pages,
+                    layoutMode = layoutMode,
+                    quality = quality
+                ).getOrThrow()
                 pptxBytes to pages.size
             } finally {
                 pages.forEach { runCatching { it.recycle() } }
@@ -1065,8 +1154,524 @@ object AndroidDocHubBridge {
     }
 
     // =========================================================================
-    // 5. Cloud Drive Document Operations (WebDAV PROPFIND/PUT/GET + SMB)
+    // 5. Cloud Drive Document Operations (Aliyun OpenAPI, Baidu OpenAPI, WebDAV, SMB)
     // =========================================================================
+
+    fun loadDocCloudSources(context: Context): List<MediaSourceConfig> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_DOC_CLOUD_SOURCES, "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        val secretStore = SecureSecretStore(context)
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id", "").trim()
+                if (id.isEmpty()) return@mapNotNull null
+                MediaSourceConfig(
+                    id = id,
+                    name = o.optString("name", "云盘文档源").ifBlank { "云盘文档源" },
+                    kind = MediaSourceKind.fromWireOrName(o.optString("kind", "web_dav")),
+                    endpoint = o.optString("endpoint", ""),
+                    rootPath = o.optString("rootPath", "/").ifBlank { "/" },
+                    username = o.optString("username", ""),
+                    secret = secretStore.getSecret("doc_cloud_sec_$id"),
+                    itemCount = o.optInt("itemCount", 0)
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveDocCloudSource(context: Context, source: MediaSourceConfig): List<MediaSourceConfig> {
+        val secretStore = SecureSecretStore(context)
+        // Store access token / password exclusively in hardware-backed Android Keystore
+        secretStore.putSecret("doc_cloud_sec_${source.id}", source.secret.trim())
+        ALIYUN_DRIVE_ID_CACHE.remove(source.id)
+        ALIYUN_FOLDER_ID_CACHE.keys.removeIf { it.startsWith("${source.id}|") }
+
+        val updated = listOf(source) + loadDocCloudSources(context).filterNot { it.id == source.id }
+        val arr = JSONArray()
+        updated.take(30).forEach { s ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("kind", s.kind.name)
+                    put("endpoint", s.endpoint)
+                    put("rootPath", s.rootPath)
+                    put("username", s.username)
+                    put("itemCount", s.itemCount)
+                }
+            )
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DOC_CLOUD_SOURCES, arr.toString())
+            .apply()
+        return updated.take(30)
+    }
+
+    fun deleteDocCloudSource(context: Context, sourceId: String): List<MediaSourceConfig> {
+        SecureSecretStore(context).removeSecret("doc_cloud_sec_$sourceId")
+        ALIYUN_DRIVE_ID_CACHE.remove(sourceId)
+        ALIYUN_FOLDER_ID_CACHE.keys.removeIf { it.startsWith("$sourceId|") }
+        val remaining = loadDocCloudSources(context).filterNot { it.id == sourceId }
+        val arr = JSONArray()
+        remaining.forEach { s ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("kind", s.kind.name)
+                    put("endpoint", s.endpoint)
+                    put("rootPath", s.rootPath)
+                    put("username", s.username)
+                    put("itemCount", s.itemCount)
+                }
+            )
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DOC_CLOUD_SOURCES, arr.toString())
+            .apply()
+        return remaining
+    }
+
+    private fun resolveCloudAccessToken(context: Context?, source: MediaSourceConfig): String {
+        val raw = source.secret.trim().ifEmpty {
+            if (context != null) {
+                val store = SecureSecretStore(context)
+                store.getSecret("doc_cloud_sec_${source.id}")
+                    .ifEmpty { store.getSecret("src_sec_${source.id}") }
+            } else {
+                ""
+            }
+        }
+        val cleaned = raw.trim().removePrefix("Bearer ").removePrefix("bearer ").trim()
+        if (cleaned.isEmpty()) error("未配置网盘授权访问令牌（Access Token），请先完善网盘授权")
+        if (cleaned.contains('\r') || cleaned.contains('\n')) error("网盘访问令牌包含非法换行字符")
+        return cleaned
+    }
+
+    private fun requireTrustedAliyunBase(endpoint: String): String {
+        val raw = endpoint.trim().ifEmpty { CloudDriveOpenApiParser.ALIYUN_OPENAPI_BASE }
+        val parsed = raw.toHttpUrlOrNull() ?: error("阿里云盘服务地址格式无效")
+        if (parsed.scheme != "https") error("阿里云盘直连仅允许 HTTPS 安全连接")
+        val host = parsed.host.lowercase(Locale.ROOT)
+        if (!host.endsWith("alipan.com") && !host.endsWith("aliyundrive.com")) {
+            error("阿里云盘官方直连地址必须为 openapi.alipan.com")
+        }
+        return "${parsed.scheme}://${parsed.host}".trimEnd('/')
+    }
+
+    private fun postAliyunJson(base: String, path: String, token: String, payload: JSONObject): String {
+        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val req = Request.Builder()
+            .url("$base$path")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .post(body)
+            .build()
+        return executeSameOrigin(req).use { resp ->
+            val text = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+            if (!resp.isSuccessful && text.isBlank()) {
+                error("阿里云盘接口请求失败 (HTTP ${resp.code})")
+            }
+            text
+        }
+    }
+
+    private fun resolveAliyunDriveId(base: String, source: MediaSourceConfig, token: String): String {
+        val explicit = source.username.trim()
+        if (explicit.matches(Regex("""^\d{4,20}$"""))) {
+            return explicit
+        }
+        ALIYUN_DRIVE_ID_CACHE[source.id]?.let { return it }
+        val json = postAliyunJson(base, "/adrive/v1.0/user/getDriveInfo", token, JSONObject())
+        val info = CloudDriveOpenApiParser.parseAliyunDriveInfoJson(json).getOrThrow()
+        ALIYUN_DRIVE_ID_CACHE[source.id] = info.preferredDriveId
+        return info.preferredDriveId
+    }
+
+    private fun resolveAliyunPathToFileId(
+        base: String,
+        sourceId: String,
+        driveId: String,
+        fullPath: String,
+        token: String
+    ): String {
+        val norm = DocScannerAlgorithms.normalizeRemoteDir(fullPath)
+        if (norm == "/") return "root"
+        val cacheKey = "$sourceId|$norm"
+        ALIYUN_FOLDER_ID_CACHE[cacheKey]?.let { return it }
+        val reqJson = JSONObject().apply {
+            put("drive_id", driveId)
+            put("file_path", norm)
+        }
+        val respJson = postAliyunJson(base, "/adrive/v1.0/openFile/get_by_path", token, reqJson)
+        val obj = JSONObject(respJson.ifBlank { "{}" })
+        val fileId = obj.optString("file_id", "").trim()
+        if (fileId.isEmpty()) {
+            val code = obj.optString("code", "")
+            val msg = obj.optString("message", "")
+            error(if (msg.isNotBlank()) "阿里云盘目录定位失败 ($code)：$msg" else "阿里云盘未找到目录：$norm")
+        }
+        ALIYUN_FOLDER_ID_CACHE[cacheKey] = fileId
+        return fileId
+    }
+
+    private fun listAliyunOpenApiDirectory(
+        source: MediaSourceConfig,
+        normDir: String,
+        token: String
+    ): List<CloudDriveDocItem> {
+        val base = requireTrustedAliyunBase(source.endpoint)
+        val driveId = resolveAliyunDriveId(base, source, token)
+        val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+        val fullDir = combineLogicalPath(rootNorm, normDir)
+        val parentFileId = resolveAliyunPathToFileId(base, source.id, driveId, fullDir, token)
+        val reqJson = JSONObject().apply {
+            put("drive_id", driveId)
+            put("parent_file_id", parentFileId)
+            put("limit", 100)
+            put("order_by", "updated_at")
+            put("order_direction", "DESC")
+        }
+        val respJson = postAliyunJson(base, "/adrive/v1.0/openFile/list", token, reqJson)
+        val page = CloudDriveOpenApiParser.parseAliyunFileListJson(respJson, source.id, normDir).getOrThrow()
+        page.items.filter { it.isDirectory && it.providerFileId.isNotEmpty() }.forEach { dirItem ->
+            val fullChild = combineLogicalPath(rootNorm, dirItem.remotePath)
+            ALIYUN_FOLDER_ID_CACHE["${source.id}|$fullChild"] = dirItem.providerFileId
+        }
+        return page.items
+    }
+
+    private fun uploadAliyunOpenApiFile(
+        source: MediaSourceConfig,
+        normDir: String,
+        safeName: String,
+        bytes: ByteArray,
+        token: String
+    ): String {
+        val base = requireTrustedAliyunBase(source.endpoint)
+        val driveId = resolveAliyunDriveId(base, source, token)
+        val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+        val fullDir = combineLogicalPath(rootNorm, normDir)
+        val parentFileId = resolveAliyunPathToFileId(base, source.id, driveId, fullDir, token)
+
+        val chunkSize = 10 * 1024 * 1024
+        val partCount = max(1, (bytes.size + chunkSize - 1) / chunkSize)
+        val partsReqArr = JSONArray().apply {
+            for (p in 1..partCount) {
+                put(JSONObject().apply { put("part_number", p) })
+            }
+        }
+        val createPayload = JSONObject().apply {
+            put("drive_id", driveId)
+            put("parent_file_id", parentFileId)
+            put("name", safeName)
+            put("type", "file")
+            put("check_name_mode", "auto_rename")
+            put("size", bytes.size.toLong())
+            put("content_hash_name", "sha1")
+            put("content_hash", CloudDriveOpenApiParser.sha1HexUpper(bytes))
+            put("part_info_list", partsReqArr)
+        }
+        val createResp = postAliyunJson(base, "/adrive/v1.0/openFile/create", token, createPayload)
+        val session = CloudDriveOpenApiParser.parseAliyunCreateUploadJson(createResp).getOrThrow()
+
+        if (!session.rapidUpload) {
+            if (session.parts.size < partCount) {
+                error("阿里云盘未返回完整分片上传地址")
+            }
+            for (i in 0 until partCount) {
+                val partInfo = session.parts.firstOrNull { it.partNumber == i + 1 } ?: session.parts[i]
+                val uUrl = partInfo.uploadUrl.toHttpUrlOrNull() ?: error("阿里云盘分片上传地址无效")
+                if (uUrl.scheme != "https") error("阿里云盘分片上传必须使用 HTTPS")
+                val offset = i * chunkSize
+                val len = min(chunkSize, bytes.size - offset).coerceAtLeast(0)
+                val slice = if (offset == 0 && len == bytes.size) bytes else bytes.copyOfRange(offset, offset + len)
+                val putReq = Request.Builder()
+                    .url(uUrl)
+                    .put(slice.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                httpClient.newCall(putReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        error("阿里云盘分片 ${i + 1}/$partCount 上传失败 (HTTP ${resp.code})")
+                    }
+                }
+            }
+            val completePayload = JSONObject().apply {
+                put("drive_id", driveId)
+                put("file_id", session.fileId)
+                put("upload_id", session.uploadId)
+            }
+            val completeResp = postAliyunJson(base, "/adrive/v1.0/openFile/complete", token, completePayload)
+            val completeObj = JSONObject(completeResp.ifBlank { "{}" })
+            if (completeObj.optString("file_id", "").isBlank() && completeObj.has("code")) {
+                error("阿里云盘合并上传失败：${completeObj.optString("message", completeObj.optString("code"))}")
+            }
+        }
+        return if (normDir == "/") "/$safeName" else "$normDir/$safeName"
+    }
+
+    private fun downloadAliyunOpenApiFile(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dstFile: File,
+        token: String
+    ): File {
+        val base = requireTrustedAliyunBase(source.endpoint)
+        val driveId = resolveAliyunDriveId(base, source, token)
+        val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+        val fileId = item.providerFileId.trim().ifEmpty {
+            resolveAliyunPathToFileId(base, source.id, driveId, combineLogicalPath(rootNorm, item.remotePath), token)
+        }
+        val reqJson = JSONObject().apply {
+            put("drive_id", driveId)
+            put("file_id", fileId)
+            put("expire_sec", 900)
+        }
+        val respJson = postAliyunJson(base, "/adrive/v1.0/openFile/getDownloadUrl", token, reqJson)
+        val downloadUrl = CloudDriveOpenApiParser.parseAliyunDownloadUrlJson(respJson).getOrThrow()
+        streamSignedHttpsDownload(downloadUrl, dstFile, customUserAgent = null)
+        return dstFile
+    }
+
+    private fun baiduFullPath(source: MediaSourceConfig, logicalPath: String): String {
+        val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+        return combineLogicalPath(rootNorm, logicalPath)
+    }
+
+    private fun listBaiduOpenApiDirectory(
+        source: MediaSourceConfig,
+        normDir: String,
+        token: String
+    ): List<CloudDriveDocItem> {
+        val fullDir = baiduFullPath(source, normDir)
+        val url = "${CloudDriveOpenApiParser.BAIDU_XPAN_BASE}/rest/2.0/xpan/file".toHttpUrlOrNull()!!
+            .newBuilder()
+            .addQueryParameter("method", "list")
+            .addQueryParameter("access_token", token)
+            .addQueryParameter("dir", fullDir)
+            .addQueryParameter("order", "time")
+            .addQueryParameter("desc", "1")
+            .addQueryParameter("start", "0")
+            .addQueryParameter("limit", "100")
+            .addQueryParameter("web", "0")
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "pan.baidu.com")
+            .get()
+            .build()
+        val json = executeSameOrigin(req).use { resp ->
+            val body = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+            if (!resp.isSuccessful && body.isBlank()) error("百度网盘目录读取失败 (HTTP ${resp.code})")
+            body
+        }
+        return CloudDriveOpenApiParser.parseBaiduFileListJson(
+            json = json,
+            sourceId = source.id,
+            rootPrefix = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+        ).getOrThrow()
+    }
+
+    private fun uploadBaiduOpenApiFile(
+        source: MediaSourceConfig,
+        normDir: String,
+        safeName: String,
+        bytes: ByteArray,
+        token: String
+    ): String {
+        val logicalTarget = if (normDir == "/") "/$safeName" else "$normDir/$safeName"
+        val fullTargetPath = baiduFullPath(source, logicalTarget)
+        val chunkSize = 4 * 1024 * 1024
+        val blockMd5s = CloudDriveOpenApiParser.computeBaiduBlockMd5List(bytes, chunkSize)
+        val blockListJson = JSONArray().apply { blockMd5s.forEach { put(it) } }.toString()
+
+        // Step 1: Precreate
+        val preUrl = "${CloudDriveOpenApiParser.BAIDU_XPAN_BASE}/rest/2.0/xpan/file".toHttpUrlOrNull()!!
+            .newBuilder()
+            .addQueryParameter("method", "precreate")
+            .addQueryParameter("access_token", token)
+            .build()
+        val preForm = FormBody.Builder()
+            .add("path", fullTargetPath)
+            .add("size", bytes.size.toString())
+            .add("isdir", "0")
+            .add("autoinit", "1")
+            .add("rtype", "1")
+            .add("block_list", blockListJson)
+            .build()
+        val preJson = executeSameOrigin(
+            Request.Builder().url(preUrl).header("User-Agent", "pan.baidu.com").post(preForm).build()
+        ).use { resp ->
+            val body = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+            if (!resp.isSuccessful && body.isBlank()) error("百度网盘预上传失败 (HTTP ${resp.code})")
+            body
+        }
+        val pre = CloudDriveOpenApiParser.parseBaiduPrecreateJson(preJson).getOrThrow()
+
+        // Step 2: Upload chunks via superfile2 unless rapid-upload (return_type == 2)
+        if (pre.returnType != 2) {
+            if (pre.uploadId.isEmpty()) error("百度网盘未返回 uploadid，无法上传分片")
+            for (partSeq in blockMd5s.indices) {
+                val offset = partSeq * chunkSize
+                val len = min(chunkSize, bytes.size - offset).coerceAtLeast(0)
+                val slice = if (offset == 0 && len == bytes.size) bytes else bytes.copyOfRange(offset, offset + len)
+                val uploadUrl = "${CloudDriveOpenApiParser.BAIDU_PCS_BASE}/rest/2.0/pcs/superfile2".toHttpUrlOrNull()!!
+                    .newBuilder()
+                    .addQueryParameter("method", "upload")
+                    .addQueryParameter("access_token", token)
+                    .addQueryParameter("type", "tmpfile")
+                    .addQueryParameter("path", fullTargetPath)
+                    .addQueryParameter("uploadid", pre.uploadId)
+                    .addQueryParameter("partseq", partSeq.toString())
+                    .build()
+                val multipart = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart(
+                        "file",
+                        safeName,
+                        slice.toRequestBody("application/octet-stream".toMediaType())
+                    )
+                    .build()
+                executeSameOrigin(
+                    Request.Builder().url(uploadUrl).header("User-Agent", "pan.baidu.com").post(multipart).build()
+                ).use { resp ->
+                    if (!resp.isSuccessful) {
+                        error("百度网盘分片 ${partSeq + 1}/${blockMd5s.size} 上传失败 (HTTP ${resp.code})")
+                    }
+                }
+            }
+
+            // Step 3: Finalize create
+            val createUrl = "${CloudDriveOpenApiParser.BAIDU_XPAN_BASE}/rest/2.0/xpan/file".toHttpUrlOrNull()!!
+                .newBuilder()
+                .addQueryParameter("method", "create")
+                .addQueryParameter("access_token", token)
+                .build()
+            val createForm = FormBody.Builder()
+                .add("path", fullTargetPath)
+                .add("size", bytes.size.toString())
+                .add("isdir", "0")
+                .add("rtype", "1")
+                .add("uploadid", pre.uploadId)
+                .add("block_list", blockListJson)
+                .build()
+            val createJson = executeSameOrigin(
+                Request.Builder().url(createUrl).header("User-Agent", "pan.baidu.com").post(createForm).build()
+            ).use { resp ->
+                val body = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+                if (!resp.isSuccessful && body.isBlank()) error("百度网盘创建文件失败 (HTTP ${resp.code})")
+                body
+            }
+            CloudDriveOpenApiParser.parseBaiduCreateResultJson(createJson).getOrThrow()
+        }
+        return logicalTarget
+    }
+
+    private fun downloadBaiduOpenApiFile(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dstFile: File,
+        token: String
+    ): File {
+        val downloadUrl = if (item.providerFileId.trim().matches(Regex("""^\d+$"""))) {
+            val metaUrl = "${CloudDriveOpenApiParser.BAIDU_XPAN_BASE}/rest/2.0/xpan/multimedia".toHttpUrlOrNull()!!
+                .newBuilder()
+                .addQueryParameter("method", "filemetas")
+                .addQueryParameter("access_token", token)
+                .addQueryParameter("fsids", "[${item.providerFileId.trim()}]")
+                .addQueryParameter("dlink", "1")
+                .build()
+            val metaJson = executeSameOrigin(
+                Request.Builder().url(metaUrl).header("User-Agent", "pan.baidu.com").get().build()
+            ).use { resp ->
+                val body = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+                if (!resp.isSuccessful && body.isBlank()) error("获取百度网盘下载地址失败 (HTTP ${resp.code})")
+                body
+            }
+            val dlink = CloudDriveOpenApiParser.parseBaiduFileMetasDownloadUrlJson(metaJson).getOrThrow()
+            val parsed = dlink.toHttpUrlOrNull() ?: error("百度网盘返回的下载链接格式无效")
+            parsed.newBuilder().addQueryParameter("access_token", token).build().toString()
+        } else {
+            val fullPath = baiduFullPath(source, item.remotePath)
+            "${CloudDriveOpenApiParser.BAIDU_PCS_BASE}/rest/2.0/pcs/file".toHttpUrlOrNull()!!
+                .newBuilder()
+                .addQueryParameter("method", "download")
+                .addQueryParameter("access_token", token)
+                .addQueryParameter("path", fullPath)
+                .build()
+                .toString()
+        }
+        streamSignedHttpsDownload(downloadUrl, dstFile, customUserAgent = "pan.baidu.com")
+        return dstFile
+    }
+
+    private fun streamSignedHttpsDownload(
+        initialUrl: String,
+        dstFile: File,
+        customUserAgent: String?
+    ) {
+        var currentUrl = initialUrl.toHttpUrlOrNull() ?: error("云盘下载地址无效")
+        val requireHttps = currentUrl.scheme == "https"
+        var finalResp: Response? = null
+        try {
+            for (hop in 0..5) {
+                val reqBuilder = Request.Builder().url(currentUrl).get()
+                if (!customUserAgent.isNullOrBlank()) {
+                    reqBuilder.header("User-Agent", customUserAgent)
+                }
+                val resp = httpClient.newCall(reqBuilder.build()).execute()
+                if (resp.code in setOf(301, 302, 303, 307, 308)) {
+                    val loc = resp.header("Location")
+                    resp.close()
+                    if (loc.isNullOrBlank() || hop == 5) error("云盘下载重定向无效或次数过多")
+                    val next = currentUrl.resolve(loc) ?: error("云盘下载重定向地址无效")
+                    if (requireHttps && next.scheme != "https") {
+                        error("已拦截不安全的下载协议降级")
+                    }
+                    if (next.scheme !in setOf("http", "https")) {
+                        error("云盘下载协议不受支持")
+                    }
+                    currentUrl = next
+                } else {
+                    finalResp = resp
+                    break
+                }
+            }
+            val resp = finalResp ?: error("未能获取云盘文件流")
+            resp.use { r ->
+                if (!r.isSuccessful) error("下载云盘文件失败 (HTTP ${r.code})")
+                val body = r.body ?: error("云盘返回空文件内容")
+                val declared = body.contentLength()
+                if (declared > MAX_CLOUD_DOWNLOAD_BYTES) {
+                    error("文件体积超过 80 MB 单次下载安全上限")
+                }
+                body.byteStream().use { ins ->
+                    FileOutputStream(dstFile).use { fos ->
+                        val buf = ByteArray(16_384)
+                        var total = 0L
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > MAX_CLOUD_DOWNLOAD_BYTES) {
+                                error("文件体积超过 80 MB 单次下载安全上限")
+                            }
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { finalResp?.close() }
+            runCatching { dstFile.delete() }
+            throw t
+        }
+    }
 
     private fun containsUnsafeTraversal(raw: String): Boolean {
         if (raw.contains('\u0000') || raw.contains('\r') || raw.contains('\n')) return true
@@ -1294,40 +1899,137 @@ object AndroidDocHubBridge {
         return if (isDir) raw.trimEnd('/') + "/" else raw.trimEnd('/')
     }
 
+    private fun listWebDavDirectoryInternal(source: MediaSourceConfig, normDir: String): List<CloudDriveDocItem> {
+        val baseUrl = requireHttpUrl(source.endpoint)
+        if (containsUnsafeTraversal(source.rootPath) || containsUnsafeTraversal(normDir)) {
+            error("路径包含非法遍历片段")
+        }
+        val rootPrefix = resolveWebDavRootPrefix(baseUrl, source.rootPath)
+        val fullDirPath = combineLogicalPath(rootPrefix, normDir)
+        val targetUrl = buildWebDavFullUrl(baseUrl, fullDirPath, trailingSlash = true)
+        val auth = buildAuthHeader(source)
+        val propfindBody = """<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"""
+            .toRequestBody("application/xml; charset=utf-8".toMediaType())
+        val req = Request.Builder()
+            .url(targetUrl)
+            .method("PROPFIND", propfindBody)
+            .header("Depth", "1")
+            .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
+            .build()
+        val xml = executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful && resp.code != 207) {
+                error("网盘目录读取失败 (HTTP ${resp.code})")
+            }
+            readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+        }
+        return parseWebDavDocItems(xml, source.id, rootPrefix, fullDirPath)
+    }
+
+    private fun uploadWebDavFileInternal(
+        source: MediaSourceConfig,
+        normDir: String,
+        logicalTarget: String,
+        bytes: ByteArray,
+        mimeType: String
+    ): String {
+        val baseUrl = requireHttpUrl(source.endpoint)
+        if (containsUnsafeTraversal(source.rootPath) || containsUnsafeTraversal(normDir)) {
+            error("上传目录路径包含非法片段")
+        }
+        val rootPrefix = resolveWebDavRootPrefix(baseUrl, source.rootPath)
+        val fullTargetPath = combineLogicalPath(rootPrefix, logicalTarget)
+        val targetUrl = buildWebDavFullUrl(baseUrl, fullTargetPath, trailingSlash = false)
+        val auth = buildAuthHeader(source)
+        val mediaType = runCatching { mimeType.toMediaType() }
+            .getOrDefault("application/octet-stream".toMediaType())
+        val req = Request.Builder()
+            .url(targetUrl)
+            .put(bytes.toRequestBody(mediaType))
+            .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
+            .build()
+        executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful && resp.code !in setOf(200, 201, 204)) {
+                error("上传到网盘失败 (HTTP ${resp.code})")
+            }
+        }
+        return logicalTarget
+    }
+
+    private fun downloadWebDavFileInternal(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dstFile: File
+    ): File {
+        val baseUrl = requireHttpUrl(source.endpoint)
+        if (containsUnsafeTraversal(source.rootPath) || containsUnsafeTraversal(item.remotePath)) {
+            error("下载路径包含非法片段")
+        }
+        val rootPrefix = resolveWebDavRootPrefix(baseUrl, source.rootPath)
+        val fullTargetPath = combineLogicalPath(rootPrefix, item.remotePath)
+        val targetUrl = buildWebDavFullUrl(baseUrl, fullTargetPath, trailingSlash = false)
+        val auth = buildAuthHeader(source)
+        val req = Request.Builder()
+            .url(targetUrl)
+            .get()
+            .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
+            .build()
+        executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful) error("下载网盘文件失败 (HTTP ${resp.code})")
+            val body = resp.body ?: error("网盘返回空文件内容")
+            val declared = body.contentLength()
+            if (declared > MAX_CLOUD_DOWNLOAD_BYTES) {
+                error("文件体积超过 80 MB 单次下载安全上限")
+            }
+            body.byteStream().use { ins ->
+                FileOutputStream(dstFile).use { fos ->
+                    val buf = ByteArray(16_384)
+                    var total = 0L
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_CLOUD_DOWNLOAD_BYTES) {
+                            error("文件体积超过 80 MB 单次下载安全上限")
+                        }
+                        fos.write(buf, 0, n)
+                    }
+                }
+            }
+        }
+        return dstFile
+    }
+
     suspend fun listCloudDriveDirectory(
         source: MediaSourceConfig,
-        remoteDir: String = "/"
+        remoteDir: String = "/",
+        context: Context? = null
     ): Result<List<CloudDriveDocItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val normDir = DocScannerAlgorithms.normalizeRemoteDir(remoteDir)
             when (source.kind) {
+                MediaSourceKind.ALIYUN_DRIVE -> {
+                    if (CloudDriveOpenApiParser.isAliyunOpenApiEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        listAliyunOpenApiDirectory(source, normDir, token)
+                    } else {
+                        listWebDavDirectoryInternal(source, normDir)
+                    }
+                }
+
+                MediaSourceKind.BAIDU_NETDISK -> {
+                    if (CloudDriveOpenApiParser.isBaiduOpenApiEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        listBaiduOpenApiDirectory(source, normDir, token)
+                    } else {
+                        listWebDavDirectoryInternal(source, normDir)
+                    }
+                }
+
                 MediaSourceKind.WEB_DAV,
                 MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.ALIYUN_DRIVE,
+                MediaSourceKind.QUARK_DRIVE,
                 MediaSourceKind.ONE_DRIVE -> {
-                    val baseUrl = requireHttpUrl(source.endpoint)
-                    if (containsUnsafeTraversal(source.rootPath) || containsUnsafeTraversal(remoteDir)) {
-                        error("路径包含非法遍历片段")
-                    }
-                    val rootPrefix = resolveWebDavRootPrefix(baseUrl, source.rootPath)
-                    val fullDirPath = combineLogicalPath(rootPrefix, normDir)
-                    val targetUrl = buildWebDavFullUrl(baseUrl, fullDirPath, trailingSlash = true)
-                    val auth = buildAuthHeader(source)
-                    val propfindBody = """<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"""
-                        .toRequestBody("application/xml; charset=utf-8".toMediaType())
-                    val req = Request.Builder()
-                        .url(targetUrl)
-                        .method("PROPFIND", propfindBody)
-                        .header("Depth", "1")
-                        .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
-                        .build()
-                    val xml = executeSameOrigin(req).use { resp ->
-                        if (!resp.isSuccessful && resp.code != 207) {
-                            error("网盘目录读取失败 (HTTP ${resp.code})")
-                        }
-                        readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
-                    }
-                    parseWebDavDocItems(xml, source.id, rootPrefix, fullDirPath)
+                    listWebDavDirectoryInternal(source, normDir)
                 }
 
                 MediaSourceKind.SMB -> {
@@ -1372,10 +2074,10 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN ->
-                    error("当前来源为影音媒体库，请选择 WebDAV、网盘聚合或 SMB 共享来管理文档")
+                    error("当前来源为影音媒体库，请选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享来管理文档")
 
                 MediaSourceKind.LOCAL_DEVICE ->
-                    error("请在网盘来源中选择 WebDAV、网盘聚合或 SMB 共享以浏览云端目录")
+                    error("请在网盘来源中选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享以浏览云端目录")
             }
         }
     }
@@ -1385,7 +2087,8 @@ object AndroidDocHubBridge {
         remoteDir: String,
         fileName: String,
         bytes: ByteArray,
-        mimeType: String
+        mimeType: String,
+        context: Context? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val safeName = sanitizeFileName(fileName, "PinShot_${System.currentTimeMillis()}.bin")
@@ -1393,31 +2096,29 @@ object AndroidDocHubBridge {
             val logicalTarget = if (normDir == "/") "/$safeName" else "$normDir/$safeName"
 
             when (source.kind) {
+                MediaSourceKind.ALIYUN_DRIVE -> {
+                    if (CloudDriveOpenApiParser.isAliyunOpenApiEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        uploadAliyunOpenApiFile(source, normDir, safeName, bytes, token)
+                    } else {
+                        uploadWebDavFileInternal(source, normDir, logicalTarget, bytes, mimeType)
+                    }
+                }
+
+                MediaSourceKind.BAIDU_NETDISK -> {
+                    if (CloudDriveOpenApiParser.isBaiduOpenApiEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        uploadBaiduOpenApiFile(source, normDir, safeName, bytes, token)
+                    } else {
+                        uploadWebDavFileInternal(source, normDir, logicalTarget, bytes, mimeType)
+                    }
+                }
+
                 MediaSourceKind.WEB_DAV,
                 MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.ALIYUN_DRIVE,
+                MediaSourceKind.QUARK_DRIVE,
                 MediaSourceKind.ONE_DRIVE -> {
-                    val baseUrl = requireHttpUrl(source.endpoint)
-                    if (containsUnsafeTraversal(source.rootPath) || containsUnsafeTraversal(remoteDir)) {
-                        error("上传目录路径包含非法片段")
-                    }
-                    val rootPrefix = resolveWebDavRootPrefix(baseUrl, source.rootPath)
-                    val fullTargetPath = combineLogicalPath(rootPrefix, logicalTarget)
-                    val targetUrl = buildWebDavFullUrl(baseUrl, fullTargetPath, trailingSlash = false)
-                    val auth = buildAuthHeader(source)
-                    val mediaType = runCatching { mimeType.toMediaType() }
-                        .getOrDefault("application/octet-stream".toMediaType())
-                    val req = Request.Builder()
-                        .url(targetUrl)
-                        .put(bytes.toRequestBody(mediaType))
-                        .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
-                        .build()
-                    executeSameOrigin(req).use { resp ->
-                        if (!resp.isSuccessful && resp.code !in setOf(200, 201, 204)) {
-                            error("上传到网盘失败 (HTTP ${resp.code})")
-                        }
-                    }
-                    logicalTarget
+                    uploadWebDavFileInternal(source, normDir, logicalTarget, bytes, mimeType)
                 }
 
                 MediaSourceKind.SMB -> {
@@ -1435,7 +2136,7 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN, MediaSourceKind.LOCAL_DEVICE ->
-                    error("当前来源不支持文档上传，请选择 WebDAV、网盘聚合或 SMB 共享")
+                    error("当前来源不支持文档上传，请选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享")
             }
         }
     }
@@ -1452,47 +2153,29 @@ object AndroidDocHubBridge {
             val dstFile = File(dlDir, safeName)
 
             when (source.kind) {
+                MediaSourceKind.ALIYUN_DRIVE -> {
+                    if (CloudDriveOpenApiParser.isAliyunOpenApiEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        downloadAliyunOpenApiFile(source, item, dstFile, token)
+                    } else {
+                        downloadWebDavFileInternal(source, item, dstFile)
+                    }
+                }
+
+                MediaSourceKind.BAIDU_NETDISK -> {
+                    if (CloudDriveOpenApiParser.isBaiduOpenApiEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        downloadBaiduOpenApiFile(source, item, dstFile, token)
+                    } else {
+                        downloadWebDavFileInternal(source, item, dstFile)
+                    }
+                }
+
                 MediaSourceKind.WEB_DAV,
                 MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.ALIYUN_DRIVE,
+                MediaSourceKind.QUARK_DRIVE,
                 MediaSourceKind.ONE_DRIVE -> {
-                    val baseUrl = requireHttpUrl(source.endpoint)
-                    if (containsUnsafeTraversal(source.rootPath) || containsUnsafeTraversal(item.remotePath)) {
-                        error("下载路径包含非法片段")
-                    }
-                    val rootPrefix = resolveWebDavRootPrefix(baseUrl, source.rootPath)
-                    val fullTargetPath = combineLogicalPath(rootPrefix, item.remotePath)
-                    val targetUrl = buildWebDavFullUrl(baseUrl, fullTargetPath, trailingSlash = false)
-                    val auth = buildAuthHeader(source)
-                    val req = Request.Builder()
-                        .url(targetUrl)
-                        .get()
-                        .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
-                        .build()
-                    executeSameOrigin(req).use { resp ->
-                        if (!resp.isSuccessful) error("下载网盘文件失败 (HTTP ${resp.code})")
-                        val body = resp.body ?: error("网盘返回空文件内容")
-                        val declared = body.contentLength()
-                        if (declared > MAX_CLOUD_DOWNLOAD_BYTES) {
-                            error("文件体积超过 80 MB 单次下载安全上限")
-                        }
-                        body.byteStream().use { ins ->
-                            FileOutputStream(dstFile).use { fos ->
-                                val buf = ByteArray(16_384)
-                                var total = 0L
-                                while (true) {
-                                    val n = ins.read(buf)
-                                    if (n <= 0) break
-                                    total += n
-                                    if (total > MAX_CLOUD_DOWNLOAD_BYTES) {
-                                        error("文件体积超过 80 MB 单次下载安全上限")
-                                    }
-                                    fos.write(buf, 0, n)
-                                }
-                            }
-                        }
-                    }
-                    dstFile
+                    downloadWebDavFileInternal(source, item, dstFile)
                 }
 
                 MediaSourceKind.SMB -> {
@@ -1524,7 +2207,7 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN, MediaSourceKind.LOCAL_DEVICE ->
-                    error("当前来源不支持文档下载，请选择 WebDAV、网盘聚合或 SMB 共享")
+                    error("当前来源不支持文档下载，请选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享")
             }
         }
     }

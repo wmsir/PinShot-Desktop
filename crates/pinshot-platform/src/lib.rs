@@ -754,6 +754,19 @@ pub fn decode_photo_bytes_universal(
     let path_hint =
         ext_hint.map(|e| std::path::PathBuf::from(format!("file.{}", e.trim_start_matches('.'))));
     let format_label = detect_photo_format_label(bytes, path_hint.as_deref());
+    if format_label == "DWG"
+        || ext_hint.is_some_and(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case("dwg"))
+    {
+        let frame = photo_pro::decode_dwg_preview_bytes_rgba(bytes, safe_max)?;
+        let (ow, oh) = (frame.width, frame.height);
+        return Ok(DecodedPhotoFrame {
+            frame,
+            original_width: ow,
+            original_height: oh,
+            format_label: "DWG".to_string(),
+            exif_orientation: 1,
+        });
+    }
     let exif_ori = read_exif_orientation(bytes);
 
     if prefers_native_os_decoder(bytes, ext_hint) {
@@ -826,6 +839,17 @@ pub fn decode_photo_file_universal(
             original_width: ow,
             original_height: oh,
             format_label: "DXF".to_string(),
+            exif_orientation: 1,
+        });
+    }
+    if ext_lower == "dwg" {
+        let frame = photo_pro::decode_dwg_preview_bytes_rgba(&bytes, max_dim)?;
+        let (ow, oh) = (frame.width, frame.height);
+        return Ok(DecodedPhotoFrame {
+            frame,
+            original_width: ow,
+            original_height: oh,
+            format_label: "DWG".to_string(),
             exif_orientation: 1,
         });
     }
@@ -1529,6 +1553,8 @@ mod tests {
         assert!(is_supported_photo_path(Path::new("shot.avif")));
         assert!(is_supported_photo_path(Path::new("raw.CR3")));
         assert!(is_supported_photo_path(Path::new("logo.svg")));
+        assert!(is_supported_photo_path(Path::new("floorplan.dwg")));
+        assert!(is_supported_photo_path(Path::new("BLUEPRINT.DWG")));
         assert!(!is_supported_photo_path(Path::new("notes.txt")));
         assert!(prefers_native_os_decoder(b"\x00\x00\x00\x18ftypheic", Some("jpg")));
         assert!(is_overwritable_photo_path(Path::new("photo.jpg")));

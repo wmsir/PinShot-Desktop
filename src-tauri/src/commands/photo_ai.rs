@@ -7,12 +7,17 @@ use pinshot_core::{is_safe_http_url, RectArea, APP_VERSION};
 use pinshot_platform::ai_vision::{
     compute_hair_level_alpha_matte_rgba, enhance_super_resolution_rgba,
     exemplar_inpaint_region_rgba, inspect_vision_packs, install_vision_pack_from_file,
-    uninstall_vision_pack, vision_models_dir, VisionPackId, VisionPackStatus,
-    MAX_VISION_PACK_BYTES,
+    install_vision_pack_from_file_verified, install_vision_runtime_from_bytes, is_valid_sha256_hex,
+    save_manifest_size_hints, uninstall_vision_pack, verify_ort_runtime_lib, vision_models_dir,
+    VisionManifestPackEntry, VisionManifestRuntimeEntry, VisionPackId, VisionPackStatus,
+    VisionPacksManifest, DEFAULT_VISION_MANIFEST_URL, MAX_VISION_PACK_BYTES,
+    MAX_VISION_RUNTIME_BYTES,
 };
-use pinshot_platform::{encode_rgba_png_fast, RgbaFrame};
+use pinshot_platform::{
+    current_ocr_platform_pack_key, encode_rgba_png_fast, RgbaFrame, DEFAULT_PPOCR_MANIFEST_URL,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,6 +26,24 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
 static ACTIVE_VISION_DOWNLOADS: OnceLock<Mutex<HashSet<VisionPackId>>> = OnceLock::new();
+static RUNTIME_PROVISION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FallbackOcrPackEntry {
+    url: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default, alias = "sizeBytes", alias = "size_bytes")]
+    bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FallbackOcrManifest {
+    #[serde(default, alias = "packs")]
+    platforms: HashMap<String, FallbackOcrPackEntry>,
+}
 
 struct VisionDownloadGuard {
     pack_id: VisionPackId,
@@ -187,6 +210,209 @@ pub async fn get_vision_ai_packs(
         .map_err(|e| format!("读取离线增强包状态失败: {e}"))
 }
 
+fn validate_safe_https_url(url: &str) -> bool {
+    is_safe_http_url(url) && url.starts_with("https://")
+}
+
+async fn fetch_vision_manifest(
+    client: &reqwest::Client,
+    manifest_url: &str,
+) -> Option<VisionPacksManifest> {
+    if !validate_safe_https_url(manifest_url) {
+        return None;
+    }
+    let resp = client.get(manifest_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<VisionPacksManifest>().await.ok()
+}
+
+async fn resolve_runtime_download_entry(
+    client: &reqwest::Client,
+    manifest: Option<&VisionPacksManifest>,
+    platform_key: &str,
+) -> Result<VisionManifestRuntimeEntry, String> {
+    if let Some(entry) = manifest.and_then(|m| m.runtimes.get(platform_key)) {
+        if validate_safe_https_url(&entry.url) && is_valid_sha256_hex(&entry.sha256) {
+            return Ok(entry.clone());
+        }
+    }
+
+    // Fallback: reuse the verified platform archive from pinshot-ocr manifest
+    let resp = client
+        .get(DEFAULT_PPOCR_MANIFEST_URL)
+        .send()
+        .await
+        .map_err(|_| "获取离线加速组件清单失败，请检查网络连接后重试".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "获取离线加速组件清单失败（状态码 {}），请稍后重试",
+            resp.status().as_u16()
+        ));
+    }
+    let ocr_manifest = resp
+        .json::<FallbackOcrManifest>()
+        .await
+        .map_err(|_| "解析离线加速组件清单失败，请稍后重试".to_string())?;
+    let entry = ocr_manifest
+        .platforms
+        .get(platform_key)
+        .ok_or_else(|| "当前系统暂未提供预编译的离线加速组件".to_string())?;
+    if !validate_safe_https_url(&entry.url) || !is_valid_sha256_hex(&entry.sha256) {
+        return Err("离线加速组件清单校验异常，已拒绝下载".to_string());
+    }
+    Ok(VisionManifestRuntimeEntry {
+        file_name: String::new(),
+        url: entry.url.clone(),
+        size_bytes: entry.bytes,
+        size_label: String::new(),
+        sha256: entry.sha256.clone(),
+        runtime_lib: String::new(),
+        runtime_lib_sha256: String::new(),
+        runtime_lib_bytes: 0,
+    })
+}
+
+async fn ensure_vision_runtime_provisioned(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    app_data_dir: &Path,
+    pack: VisionPackId,
+    manifest: Option<&VisionPacksManifest>,
+) -> Result<bool, String> {
+    let check_dir = app_data_dir.to_path_buf();
+    let already_ready = tauri::async_runtime::spawn_blocking(move || {
+        verify_ort_runtime_lib(&check_dir).is_some()
+    })
+    .await
+    .map_err(|e| format!("检查离线加速组件状态异常: {e}"))?;
+    if already_ready {
+        return Ok(false);
+    }
+
+    let lock = RUNTIME_PROVISION_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _rt_guard = lock.lock().await;
+
+    // Re-check after acquiring lock in case another concurrent pack download just finished it.
+    let recheck_dir = app_data_dir.to_path_buf();
+    let now_ready = tauri::async_runtime::spawn_blocking(move || {
+        verify_ort_runtime_lib(&recheck_dir).is_some()
+    })
+    .await
+    .map_err(|e| format!("复检离线加速组件状态异常: {e}"))?;
+    if now_ready {
+        return Ok(false);
+    }
+
+    let platform_key = current_ocr_platform_pack_key();
+    if platform_key == "unsupported" {
+        return Err("当前系统暂不支持离线加速组件，您仍可正常使用内置极速处理".to_string());
+    }
+
+    let entry = resolve_runtime_download_entry(client, manifest, platform_key).await?;
+    if entry.size_bytes > MAX_VISION_RUNTIME_BYTES {
+        return Err("离线加速组件体积超出安全上限，已中止下载".to_string());
+    }
+
+    emit_pack_progress(
+        app,
+        pack,
+        "runtime",
+        0,
+        entry.size_bytes,
+        6.0,
+        "首次下载正在自动配置本机离线加速组件…",
+    );
+
+    let mut resp = client
+        .get(&entry.url)
+        .send()
+        .await
+        .map_err(|_| "下载离线加速组件失败，请检查网络连接后重试".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "下载离线加速组件失败（状态码 {}），请稍后重试",
+            resp.status().as_u16()
+        ));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(entry.size_bytes);
+    if total_bytes > MAX_VISION_RUNTIME_BYTES {
+        return Err("离线加速组件体积超出安全上限，已中止下载".to_string());
+    }
+
+    let mut payload = Vec::with_capacity(usize::try_from(total_bytes).unwrap_or(0));
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "下载离线加速组件时网络中断，请稍后重试".to_string())?
+    {
+        if (payload.len() as u64).saturating_add(chunk.len() as u64) > MAX_VISION_RUNTIME_BYTES {
+            return Err("离线加速组件体积超出安全上限，已中止保存".to_string());
+        }
+        payload.extend_from_slice(&chunk);
+        let downloaded = payload.len() as u64;
+        if downloaded.saturating_sub(last_bytes) >= 96 * 1024
+            || last_emit.elapsed() >= Duration::from_millis(160)
+        {
+            let ratio = if total_bytes > 0 {
+                (downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let pct = 6.0 + ratio * 30.0;
+            let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+            let tot_mb = total_bytes.max(downloaded) as f64 / (1024.0 * 1024.0);
+            emit_pack_progress(
+                app,
+                pack,
+                "runtime",
+                downloaded,
+                total_bytes,
+                pct,
+                format!("正在配置离线加速组件 {dl_mb:.1} / {tot_mb:.1} MB…"),
+            );
+            last_bytes = downloaded;
+            last_emit = Instant::now();
+        }
+    }
+
+    emit_pack_progress(
+        app,
+        pack,
+        "runtime",
+        payload.len() as u64,
+        total_bytes.max(payload.len() as u64),
+        38.0,
+        "正在校验并启用离线加速组件…",
+    );
+
+    let install_dir = app_data_dir.to_path_buf();
+    let exp_archive_sha = entry.sha256.clone();
+    let exp_lib_sha = entry.runtime_lib_sha256.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        install_vision_runtime_from_bytes(
+            &install_dir,
+            &payload,
+            Some(exp_archive_sha.as_str()),
+            if exp_lib_sha.trim().is_empty() {
+                None
+            } else {
+                Some(exp_lib_sha.as_str())
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("安装离线加速组件线程异常: {e}"))??;
+
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn download_vision_ai_pack(
     app: AppHandle,
@@ -198,29 +424,26 @@ pub async fn download_vision_ai_pack(
     let _guard = VisionDownloadGuard::try_acquire(pack)?;
     let app_data_dir = state.app_data_dir.clone();
 
-    let url = if let Some(base) = mirror_base_url
+    let custom_base = mirror_base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        let cleaned = base.trim_end_matches('/');
-        let candidate = format!("{cleaned}/{}", pack.file_name());
-        if !is_safe_http_url(&candidate) || !candidate.starts_with("https://") {
+        .map(|s| s.trim_end_matches('/').to_string());
+    if let Some(ref base) = custom_base {
+        let probe_url = format!("{base}/{}", pack.file_name());
+        if !validate_safe_https_url(&probe_url) {
             return Err("备用下载地址不安全，请使用官方下载地址或导入本地增强包".to_string());
         }
-        candidate
-    } else {
-        pack.default_download_url()
-    };
+    }
 
     emit_pack_progress(
         &app,
         pack,
-        "connecting",
+        "manifest",
         0,
         0,
-        3.0,
-        format!("正在连接下载「{}」…", pack.display_name()),
+        2.0,
+        format!("正在获取「{}」下载清单…", pack.display_name()),
     );
 
     let client = reqwest::Client::builder()
@@ -229,6 +452,79 @@ pub async fn download_vision_ai_pack(
         .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
         .build()
         .map_err(|e| format!("初始化下载服务失败: {e}"))?;
+
+    let manifest_url = custom_base
+        .as_ref()
+        .map(|b| format!("{b}/manifest.json"))
+        .unwrap_or_else(|| DEFAULT_VISION_MANIFEST_URL.to_string());
+    let manifest = fetch_vision_manifest(&client, &manifest_url).await;
+
+    if let Some(ref m) = manifest {
+        let hint_dir = app_data_dir.clone();
+        let m_clone = m.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            save_manifest_size_hints(&hint_dir, &m_clone);
+        })
+        .await;
+    }
+
+    // Zero-config step: automatically provision & SHA-256 verify platform runtime lib on first click.
+    let downloaded_runtime = match ensure_vision_runtime_provisioned(
+        &app,
+        &client,
+        &app_data_dir,
+        pack,
+        manifest.as_ref(),
+    )
+    .await
+    {
+        Ok(did_dl) => did_dl,
+        Err(err) => {
+            emit_pack_progress(&app, pack, "error", 0, 0, 0.0, &err);
+            return Err(err);
+        }
+    };
+
+    let manifest_pack: Option<&VisionManifestPackEntry> =
+        manifest.as_ref().and_then(|m| m.packs.get(pack.as_str()));
+
+    let (url, manifest_size, expected_sha) = if let Some(entry) = manifest_pack {
+        if !validate_safe_https_url(&entry.url) {
+            let msg = "远端增强包下载地址不安全，已拒绝下载".to_string();
+            emit_pack_progress(&app, pack, "error", 0, 0, 0.0, &msg);
+            return Err(msg);
+        }
+        let sha = entry.sha256.trim().to_string();
+        if !sha.is_empty() && !is_valid_sha256_hex(&sha) {
+            let msg = "远端增强包清单缺少有效校验指纹，已拒绝下载".to_string();
+            emit_pack_progress(&app, pack, "error", 0, 0, 0.0, &msg);
+            return Err(msg);
+        }
+        (
+            entry.url.clone(),
+            entry.size_bytes,
+            if sha.is_empty() { None } else { Some(sha) },
+        )
+    } else {
+        let direct_url = custom_base
+            .as_ref()
+            .map(|b| format!("{b}/{}", pack.file_name()))
+            .unwrap_or_else(|| pack.default_download_url());
+        (direct_url, 0u64, None)
+    };
+
+    let base_pct = if downloaded_runtime { 42.0 } else { 5.0 };
+    let span_pct = 92.0 - base_pct;
+
+    emit_pack_progress(
+        &app,
+        pack,
+        "downloading",
+        0,
+        manifest_size,
+        base_pct,
+        format!("正在连接下载「{}」…", pack.display_name()),
+    );
 
     let mut resp = match client.get(&url).send().await {
         Ok(r) => r,
@@ -252,7 +548,7 @@ pub async fn download_vision_ai_pack(
         return Err(msg);
     }
 
-    let total_bytes = resp.content_length().unwrap_or(0);
+    let total_bytes = resp.content_length().unwrap_or(manifest_size);
     if total_bytes > MAX_VISION_PACK_BYTES {
         let msg = "远端增强包体积超出安全上限，已中止下载".to_string();
         emit_pack_progress(&app, pack, "error", 0, total_bytes, 0.0, &msg);
@@ -295,9 +591,10 @@ pub async fn download_vision_ai_pack(
                     || last_emit.elapsed() >= Duration::from_millis(160)
                 {
                     let pct = if total_bytes > 0 {
-                        5.0 + ((downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0)) * 87.0
+                        base_pct
+                            + ((downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0)) * span_pct
                     } else {
-                        48.0
+                        base_pct + span_pct * 0.5
                     };
                     let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
                     let tot_mb = total_bytes.max(downloaded) as f64 / (1024.0 * 1024.0);
@@ -341,13 +638,18 @@ pub async fn download_vision_ai_pack(
         "installing",
         downloaded,
         total_bytes.max(downloaded),
-        94.0,
+        95.0,
         format!("正在校验并启用「{}」…", pack.display_name()),
     );
 
     let install_res = tauri::async_runtime::spawn_blocking(move || {
-        let install_out = install_vision_pack_from_file(&app_data_dir, pack, &part_path)
-            .map_err(|e| e.to_string());
+        let install_out = install_vision_pack_from_file_verified(
+            &app_data_dir,
+            pack,
+            &part_path,
+            expected_sha.as_deref(),
+        )
+        .map_err(|e| e.to_string());
         let _ = fs::remove_file(&part_path);
         let status = install_out?;
         let all_packs = inspect_vision_packs(&app_data_dir);
@@ -371,7 +673,7 @@ pub async fn download_vision_ai_pack(
         downloaded,
         total_bytes.max(downloaded),
         100.0,
-        format!("「{}」已安装完成，可立即离线使用", pack.display_name()),
+        format!("「{}」已安装就绪，可立即离线使用", pack.display_name()),
     );
     let _ = app.emit("vision-packs-updated", all_packs);
     Ok(status)

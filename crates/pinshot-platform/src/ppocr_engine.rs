@@ -150,27 +150,31 @@ pub fn plan_rec_batches(widths: &[u32], batch_size: usize) -> Vec<Vec<usize>> {
     order.chunks(step).map(|c| c.to_vec()).collect()
 }
 
-fn ensure_ort_env(runtime_lib_path: &Path) -> PlatformResult<&'static Environment> {
+pub(crate) fn ensure_shared_ort_env(runtime_lib_path: &Path) -> PlatformResult<&'static Environment> {
     let slot = GLOBAL_ORT_ENV.get_or_init(|| Mutex::new(None));
     let mut guard = slot
         .lock()
-        .map_err(|_| PlatformError::Ocr("初始化离线 OCR 运行环境锁异常".to_string()))?;
+        .map_err(|_| PlatformError::Ocr("初始化离线推理运行环境锁异常".to_string()))?;
     if let Some(env) = *guard {
         return Ok(env);
     }
     let env = ort::init_from(runtime_lib_path)
         .map_err(|e| {
             PlatformError::Ocr(format!(
-                "无法加载离线 OCR 推理运行库 ({}): {e}",
+                "无法加载离线推理运行库 ({}): {e}",
                 runtime_lib_path.display()
             ))
         })?
-        .with_name("pinshot-ppocrv5")
+        .with_name("pinshot-ort")
         .build()
-        .map_err(|e| PlatformError::Ocr(format!("初始化离线 OCR 运行环境失败: {e}")))?;
+        .map_err(|e| PlatformError::Ocr(format!("初始化离线推理运行环境失败: {e}")))?;
     let leaked: &'static Environment = Box::leak(Box::new(env));
     *guard = Some(leaked);
     Ok(leaked)
+}
+
+fn ensure_ort_env(runtime_lib_path: &Path) -> PlatformResult<&'static Environment> {
+    ensure_shared_ort_env(runtime_lib_path)
 }
 
 pub fn ppocr_model_dir(app_data_dir: &Path) -> PathBuf {
@@ -400,7 +404,7 @@ pub fn parse_ppocr_dictionary(raw_dict: &str) -> Vec<String> {
 
 fn build_ort_session(env: &Environment, model_path: &Path, threads: usize) -> ort::Result<Session> {
     let mut builder = Session::builder(env)?
-        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_optimization_level(GraphOptimizationLevel::All)?
         .with_intra_threads(threads)?;
     builder.commit_from_file(model_path)
 }

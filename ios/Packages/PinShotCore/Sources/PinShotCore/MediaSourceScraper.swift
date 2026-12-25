@@ -7,15 +7,90 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
     case emby = "emby"
     case jellyfin = "jellyfin"
     case cloudAlist = "cloud_alist"
+    case aliyunDrive = "aliyun_drive"
+    case baiduNetdisk = "baidu_netdisk"
+    case quarkDrive = "quark_drive"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let exact = MediaSourceKind(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw.lowercased() {
+        case "local", "local_files", "localfiles", "local_device":
+            self = .localFiles
+        case "webdav", "web_dav":
+            self = .webDav
+        case "smb", "smb2", "smb3":
+            self = .smb
+        case "emby":
+            self = .emby
+        case "jellyfin":
+            self = .jellyfin
+        case "alist", "openlist", "cloud_alist":
+            self = .cloudAlist
+        case "aliyun", "alipan", "aliyundrive", "aliyun_drive":
+            self = .aliyunDrive
+        case "baidu", "baidupan", "baidunetdisk", "baidu_netdisk":
+            self = .baiduNetdisk
+        case "quark", "quarkdrive", "quark_drive":
+            self = .quarkDrive
+        default:
+            // Preserve forward/backward compatibility instead of failing entire source list decode
+            self = .webDav
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     public var label: String {
         switch self {
-        case .localFiles: return "iPhone/iPad 本机文件"
+        case .localFiles: return "本机文件目录"
         case .webDav: return "WebDAV / 群晖 / 飞牛 / 极空间"
         case .smb: return "SMB2/SMB3 局域网 NAS"
         case .emby: return "Emby 媒体库"
         case .jellyfin: return "Jellyfin 媒体库"
         case .cloudAlist: return "主流网盘聚合（OpenList / AList）"
+        case .aliyunDrive: return "阿里云盘（官方直连）"
+        case .baiduNetdisk: return "百度网盘（官方直连）"
+        case .quarkDrive: return "夸克网盘（WebDAV 桥接）"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .localFiles: return "本机"
+        case .webDav: return "WebDAV"
+        case .smb: return "SMB"
+        case .emby: return "Emby"
+        case .jellyfin: return "Jellyfin"
+        case .cloudAlist: return "网盘聚合"
+        case .aliyunDrive: return "阿里云盘"
+        case .baiduNetdisk: return "百度网盘"
+        case .quarkDrive: return "夸克网盘"
+        }
+    }
+
+    public var supportsDocCloudBrowse: Bool {
+        switch self {
+        case .localFiles, .webDav, .cloudAlist, .aliyunDrive, .baiduNetdisk, .quarkDrive:
+            return true
+        case .smb, .emby, .jellyfin:
+            return false
+        }
+    }
+
+    public var isWebDavCompatible: Bool {
+        switch self {
+        case .webDav, .cloudAlist, .quarkDrive:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -120,6 +195,12 @@ public struct RemoteDirEntry: Equatable, Sendable {
 }
 
 public enum MediaSourceScraper {
+    public static var presets: [MediaSourcePreset] { defaultMediaSourcePresets }
+
+    public static func preset(for kind: MediaSourceKind) -> MediaSourcePreset? {
+        defaultMediaSourcePresets.first { $0.kind == kind }
+    }
+
     private static let safeIdRegex = try? NSRegularExpression(pattern: #"^[A-Za-z0-9_-]{1,128}$"#)
     private static let httpOriginRegex = try? NSRegularExpression(pattern: #"^https?://[^/]+"#, options: [.caseInsensitive])
     private static let maxXmlLength = 8 * 1024 * 1024

@@ -637,3 +637,230 @@ void pinshot_macos_free_bytes(uint8_t *ptr) {
         free(ptr);
     }
 }
+
+static NSMutableSet *g_pinshot_active_drag_sources = nil;
+
+@interface PinShotFileDragSource : NSObject <NSDraggingSource>
+@end
+
+@implementation PinShotFileDragSource
+
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    (void)context;
+    return NSDragOperationCopy;
+}
+
+- (void)draggingSession:(NSDraggingSession *)session
+           endedAtPoint:(NSPoint)screenPoint
+              operation:(NSDragOperation)operation {
+    (void)session;
+    (void)screenPoint;
+    (void)operation;
+    if (g_pinshot_active_drag_sources != nil) {
+        [g_pinshot_active_drag_sources removeObject:self];
+    }
+}
+
+@end
+
+static NSImage *pinshot_build_drag_preview_image(NSString *path, NSSize *out_size) {
+    NSSize defaultSize = NSMakeSize(64.0, 64.0);
+    if (out_size != NULL) {
+        *out_size = defaultSize;
+    }
+
+    NSDictionary<NSFileAttributeKey, id> *attrs =
+        [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    unsigned long long fileSize = [attrs fileSize];
+
+    if (fileSize > 0 && fileSize <= (16ULL * 1024ULL * 1024ULL)) {
+        NSImage *loaded = [[NSImage alloc] initWithContentsOfFile:path];
+        if (loaded != nil && loaded.size.width > 0.0 && loaded.size.height > 0.0) {
+            CGFloat maxEdge = 96.0;
+            CGFloat srcW = loaded.size.width;
+            CGFloat srcH = loaded.size.height;
+            CGFloat longest = srcW > srcH ? srcW : srcH;
+            CGFloat scale = longest > maxEdge ? (maxEdge / longest) : 1.0;
+            CGFloat dstW = fmax(24.0, floor(srcW * scale));
+            CGFloat dstH = fmax(24.0, floor(srcH * scale));
+            NSSize thumbSize = NSMakeSize(dstW, dstH);
+            NSImage *thumb = [NSImage imageWithSize:thumbSize
+                                            flipped:NO
+                                     drawingHandler:^BOOL(NSRect dstRect) {
+                NSGraphicsContext *ctx = [NSGraphicsContext currentContext];
+                if (ctx != nil) {
+                    ctx.imageInterpolation = NSImageInterpolationHigh;
+                }
+                [loaded drawInRect:dstRect
+                          fromRect:NSZeroRect
+                         operation:NSCompositingOperationCopy
+                          fraction:0.92];
+                return YES;
+            }];
+            if (thumb != nil) {
+                if (out_size != NULL) {
+                    *out_size = thumbSize;
+                }
+                return thumb;
+            }
+        }
+    }
+
+    NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
+    if (icon != nil) {
+        NSImage *copyIcon = [icon copy];
+        copyIcon.size = defaultSize;
+        if (out_size != NULL) {
+            *out_size = defaultSize;
+        }
+        return copyIcon;
+    }
+    return nil;
+}
+
+bool pinshot_macos_start_file_drag(const char *path_utf8, char *err_buf, size_t err_len) {
+    @autoreleasepool {
+        if (path_utf8 == NULL || path_utf8[0] == '\0') {
+            pinshot_write_err(err_buf, err_len, @"Drag file path is empty");
+            return false;
+        }
+        NSString *path = [NSString stringWithUTF8String:path_utf8];
+        if (path == nil || path.length == 0) {
+            pinshot_write_err(err_buf, err_len, @"Drag file path is not valid UTF-8");
+            return false;
+        }
+        BOOL isDir = NO;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+            pinshot_write_err(err_buf, err_len, @"Drag target file does not exist");
+            return false;
+        }
+
+        __block BOOL started = NO;
+        __block NSString *errMsg = nil;
+        void (^startBlock)(void) = ^{
+            NSApplication *app = [NSApplication sharedApplication];
+            if (app == nil) {
+                errMsg = @"Application instance is unavailable";
+                return;
+            }
+
+            NSPoint mouseScreen = [NSEvent mouseLocation];
+            NSWindow *keyWin = [app keyWindow];
+            NSWindow *targetWindow = nil;
+            if (keyWin != nil && keyWin.isVisible && NSPointInRect(mouseScreen, keyWin.frame)) {
+                targetWindow = keyWin;
+            }
+            if (targetWindow == nil) {
+                for (NSWindow *win in [app orderedWindows]) {
+                    if (win.isVisible && NSPointInRect(mouseScreen, win.frame)) {
+                        targetWindow = win;
+                        break;
+                    }
+                }
+            }
+            if (targetWindow == nil) {
+                targetWindow = keyWin != nil ? keyWin : [app mainWindow];
+            }
+            if (targetWindow == nil) {
+                for (NSWindow *win in [app orderedWindows]) {
+                    if (win.isVisible) {
+                        targetWindow = win;
+                        break;
+                    }
+                }
+            }
+            NSView *view = (targetWindow != nil) ? targetWindow.contentView : nil;
+            if (view == nil) {
+                errMsg = @"No active window contentView found for file drag";
+                return;
+            }
+
+            NSRect winRect = [targetWindow convertRectFromScreen:NSMakeRect(mouseScreen.x, mouseScreen.y, 0.0, 0.0)];
+            NSPoint winPt = winRect.origin;
+            NSPoint viewPt = [view convertPoint:winPt fromView:nil];
+
+            NSEvent *dragEvent = [app currentEvent];
+            BOOL usableEvent = (dragEvent != nil
+                && dragEvent.window == targetWindow
+                && (dragEvent.type == NSEventTypeLeftMouseDown
+                    || dragEvent.type == NSEventTypeLeftMouseDragged));
+            if (!usableEvent) {
+                NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+                dragEvent = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                               location:winPt
+                                          modifierFlags:(NSEventModifierFlags)0
+                                              timestamp:ts
+                                           windowNumber:targetWindow.windowNumber
+                                                context:nil
+                                            eventNumber:0
+                                             clickCount:1
+                                               pressure:1.0f];
+            }
+            if (dragEvent == nil) {
+                errMsg = @"Failed to construct mouse event for drag session";
+                return;
+            }
+
+            NSURL *fileURL = [NSURL fileURLWithPath:path];
+            if (fileURL == nil) {
+                errMsg = @"Failed to construct file URL for drag item";
+                return;
+            }
+
+            NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:fileURL];
+            if (item == nil) {
+                errMsg = @"Failed to allocate NSDraggingItem";
+                return;
+            }
+
+            NSSize dragSize = NSMakeSize(64.0, 64.0);
+            NSImage *preview = pinshot_build_drag_preview_image(path, &dragSize);
+            NSRect dragFrame = NSMakeRect(
+                viewPt.x - dragSize.width * 0.5,
+                viewPt.y - dragSize.height * 0.5,
+                dragSize.width,
+                dragSize.height
+            );
+            [item setDraggingFrame:dragFrame contents:preview];
+
+            PinShotFileDragSource *source = [[PinShotFileDragSource alloc] init];
+            if (g_pinshot_active_drag_sources == nil) {
+                g_pinshot_active_drag_sources = [NSMutableSet set];
+            }
+            if (g_pinshot_active_drag_sources.count >= 8) {
+                [g_pinshot_active_drag_sources removeAllObjects];
+            }
+            [g_pinshot_active_drag_sources addObject:source];
+
+            NSDraggingSession *session = [view beginDraggingSessionWithItems:@[ item ]
+                                                                       event:dragEvent
+                                                                      source:source];
+            if (session == nil) {
+                [g_pinshot_active_drag_sources removeObject:source];
+                errMsg = @"beginDraggingSessionWithItems returned nil";
+                return;
+            }
+            session.animatesToStartingPositionsOnCancelOrFail = YES;
+            session.draggingFormation = NSDraggingFormationNone;
+            started = YES;
+        };
+
+        if ([NSThread isMainThread]) {
+            startBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), startBlock);
+        }
+
+        if (!started) {
+            pinshot_write_err(
+                err_buf,
+                err_len,
+                errMsg != nil ? errMsg : @"Failed to start native macOS file drag session"
+            );
+            return false;
+        }
+        return true;
+    }
+}

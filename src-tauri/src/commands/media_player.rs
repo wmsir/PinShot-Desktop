@@ -3324,9 +3324,59 @@ pub async fn test_media_source_connection(
         MediaSourceKind::WebDav
         | MediaSourceKind::CloudAlist
         | MediaSourceKind::AliyunDrive
+        | MediaSourceKind::BaiduNetdisk
+        | MediaSourceKind::QuarkDrive
         | MediaSourceKind::OneDrive => {
-            // Allow local synced folder path for OneDrive / AliyunDrive as well
+            // Direct OpenAPI connectivity check for Aliyun Drive & Baidu Netdisk
             let ep = config.endpoint.trim();
+            let ep_lower = ep.to_ascii_lowercase();
+            if config.kind == MediaSourceKind::AliyunDrive
+                && (ep_lower.is_empty() || ep_lower.contains("openapi.alipan.com"))
+            {
+                if secret.trim().is_empty() {
+                    return Err("请填写阿里云盘 OpenAPI Access Token（或改填 WebDAV 地址 / 本地同步目录）".to_string());
+                }
+                let client = shared_media_http_client();
+                let resp = client
+                    .post("https://openapi.alipan.com/adrive/v1.0/user/getDriveInfo")
+                    .header("Authorization", format!("Bearer {}", secret.trim()))
+                    .header("Content-Type", "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .map_err(|e| format!("连接阿里云盘 OpenAPI 失败: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("阿里云盘 OpenAPI 返回 HTTP {}（请核对 Access Token）", resp.status()));
+                }
+                return Ok("阿里云盘 OpenAPI 连通成功".to_string());
+            }
+            if config.kind == MediaSourceKind::BaiduNetdisk
+                && (ep_lower.is_empty() || ep_lower.contains("pan.baidu.com"))
+            {
+                if secret.trim().is_empty() || secret.contains('\r') || secret.contains('\n') {
+                    return Err("请填写有效的百度网盘 OpenAPI Access Token（或改填 WebDAV 地址 / 本地同步目录）".to_string());
+                }
+                let client = shared_media_http_client();
+                let resp = client
+                    .get("https://pan.baidu.com/rest/2.0/xpan/nas")
+                    .query(&[("method", "uinfo"), ("access_token", secret.trim())])
+                    .header("User-Agent", "pan.baidu.com")
+                    .send()
+                    .await
+                    .map_err(|e| format!("连接百度网盘 OpenAPI 失败: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("百度网盘 OpenAPI 返回 HTTP {}（请核对 Access Token）", resp.status()));
+                }
+                let raw = read_bounded_response_text(resp, 256 * 1024).await?;
+                let body: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                let errno = body.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+                if errno != 0 {
+                    return Err(format!("百度网盘授权校验失败（errno={errno}，请检查 Access Token 是否过期）"));
+                }
+                let uname = body.get("baidu_name").and_then(|v| v.as_str()).unwrap_or("已授权账号");
+                return Ok(format!("百度网盘 OpenAPI 连通成功（{uname}）"));
+            }
+            // Allow local synced folder path for Cloud Drives as well
             if !ep.starts_with("http://") && !ep.starts_with("https://") {
                 let p = PathBuf::from(ep);
                 let is_dir = tauri::async_runtime::spawn_blocking(move || p.is_dir())
@@ -3499,6 +3549,8 @@ pub async fn browse_media_source_dir(
         MediaSourceKind::WebDav
         | MediaSourceKind::CloudAlist
         | MediaSourceKind::AliyunDrive
+        | MediaSourceKind::BaiduNetdisk
+        | MediaSourceKind::QuarkDrive
         | MediaSourceKind::OneDrive => {
             let url = join_webdav_url(&source.endpoint, &rel_sub);
             let client = shared_media_http_client();
@@ -4097,6 +4149,8 @@ pub async fn scrape_media_source_library(
         MediaSourceKind::WebDav
         | MediaSourceKind::CloudAlist
         | MediaSourceKind::AliyunDrive
+        | MediaSourceKind::BaiduNetdisk
+        | MediaSourceKind::QuarkDrive
         | MediaSourceKind::OneDrive => {
             let ep = source.endpoint.trim();
             if !ep.starts_with("http://") && !ep.starts_with("https://") {

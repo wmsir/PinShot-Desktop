@@ -36,9 +36,28 @@ enum class MediaSourceKind(val wireName: String, val label: String) {
     SMB("smb", "SMB2/SMB3 局域网 NAS"),
     EMBY("emby", "Emby 媒体库"),
     JELLYFIN("jellyfin", "Jellyfin 媒体库"),
-    CLOUD_ALIST("cloud_alist", "网盘聚合（OpenList/AList 夸克/阿里/百度/115/天翼）"),
-    ALIYUN_DRIVE("aliyun_drive", "阿里云盘（WebDAV 桥接）"),
-    ONE_DRIVE("one_drive", "OneDrive / 网盘直连")
+    CLOUD_ALIST("cloud_alist", "网盘聚合（OpenList/AList 阿里/百度/115/天翼）"),
+    ALIYUN_DRIVE("aliyun_drive", "阿里云盘（官方直连 / WebDAV）"),
+    BAIDU_NETDISK("baidu_netdisk", "百度网盘（官方直连 / WebDAV）"),
+    QUARK_DRIVE("quark_drive", "夸克网盘（WebDAV / 网盘聚合）"),
+    ONE_DRIVE("one_drive", "OneDrive / 网盘直连");
+
+    companion object {
+        fun fromWireOrName(raw: String?): MediaSourceKind {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return WEB_DAV
+            entries.firstOrNull { it.name.equals(cleaned, ignoreCase = true) }?.let { return it }
+            entries.firstOrNull { it.wireName.equals(cleaned, ignoreCase = true) }?.let { return it }
+            return when (cleaned.lowercase(Locale.ROOT)) {
+                "aliyun", "alipan", "aliyundrive" -> ALIYUN_DRIVE
+                "baidu", "baidupan", "baidu_pan" -> BAIDU_NETDISK
+                "quark", "quark_pan" -> QUARK_DRIVE
+                "webdav" -> WEB_DAV
+                "alist", "openlist" -> CLOUD_ALIST
+                else -> WEB_DAV
+            }
+        }
+    }
 }
 
 data class MediaSourcePreset(
@@ -131,19 +150,35 @@ object MediaSourceClient {
         ),
         MediaSourcePreset(
             id = "preset_alist",
-            name = "主流网盘（夸克 / 阿里 / 百度 / 115 / 天翼）",
+            name = "网盘聚合（OpenList / AList 多网盘）",
             kind = MediaSourceKind.CLOUD_ALIST,
             endpointPlaceholder = "http://192.168.1.10:5244/dav",
-            rootPlaceholder = "/夸克网盘/电影",
-            hint = "通过 OpenList / AList WebDAV 挂载各大主流网盘，自动刮削封面并流畅播片"
+            rootPlaceholder = "/网盘文档",
+            hint = "通过 OpenList / AList WebDAV 挂载各大主流网盘，自动匹配封面并支持文档双向读写"
         ),
         MediaSourcePreset(
             id = "preset_aliyun",
-            name = "阿里云盘 / OneDrive WebDAV",
+            name = "阿里云盘（官方直连 / WebDAV）",
             kind = MediaSourceKind.ALIYUN_DRIVE,
-            endpointPlaceholder = "http://192.168.1.10:8080",
-            rootPlaceholder = "/Movies",
-            hint = "连接阿里云盘或 OneDrive 桥接服务，手机端随时看片与英语精听"
+            endpointPlaceholder = "https://openapi.alipan.com",
+            rootPlaceholder = "/",
+            hint = "地址填 https://openapi.alipan.com 且密码栏填授权 Access Token 即可官方直连；也可填自建 WebDAV 桥接地址"
+        ),
+        MediaSourcePreset(
+            id = "preset_baidu",
+            name = "百度网盘（官方直连 / WebDAV）",
+            kind = MediaSourceKind.BAIDU_NETDISK,
+            endpointPlaceholder = "https://pan.baidu.com",
+            rootPlaceholder = "/apps/PinShot",
+            hint = "地址填 https://pan.baidu.com 且密码栏填授权 Access Token 即可直连浏览、下载与上传文档；也可填 WebDAV 桥接地址"
+        ),
+        MediaSourcePreset(
+            id = "preset_quark",
+            name = "夸克网盘（WebDAV / 聚合挂载）",
+            kind = MediaSourceKind.QUARK_DRIVE,
+            endpointPlaceholder = "http://192.168.1.10:5244/dav",
+            rootPlaceholder = "/夸克网盘",
+            hint = "填入 OpenList / AList 挂载后的 WebDAV 地址与夸克目录路径，支持手机端直接浏览与互转文档"
         )
     )
 
@@ -395,7 +430,12 @@ object MediaSourceClient {
             val rawItems = when (source.kind) {
                 MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN -> scrapeEmbyOrJellyfin(source)
                 MediaSourceKind.SMB -> scrapeSmbShare(source)
-                MediaSourceKind.WEB_DAV, MediaSourceKind.CLOUD_ALIST, MediaSourceKind.ALIYUN_DRIVE, MediaSourceKind.ONE_DRIVE ->
+                MediaSourceKind.WEB_DAV,
+                MediaSourceKind.CLOUD_ALIST,
+                MediaSourceKind.ALIYUN_DRIVE,
+                MediaSourceKind.BAIDU_NETDISK,
+                MediaSourceKind.QUARK_DRIVE,
+                MediaSourceKind.ONE_DRIVE ->
                     scrapeWebDav(source)
                 MediaSourceKind.LOCAL_DEVICE -> emptyList()
             }

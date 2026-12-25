@@ -347,6 +347,21 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('doc_export_encrypted_pdf');
     expect(invoked).toContain('doc_save_frame_to_file');
     expect(invoked).toContain('doc_copy_frame_to_clipboard');
+    // v1.14.0 Full Desktop Doc Studio (OCR Table -> XLSX, Editable PPTX/DOCX, Full PDF Toolkit & Cloud OpenAPI)
+    expect(invoked).toContain('doc_ocr_table_extract');
+    expect(invoked).toContain('doc_export_xlsx');
+    expect(invoked).toContain('doc_export_pptx_rich');
+    expect(invoked).toContain('doc_export_docx_rich');
+    expect(invoked).toContain('doc_pdf_inspect');
+    expect(invoked).toContain('doc_pdf_split');
+    expect(invoked).toContain('doc_pdf_merge');
+    expect(invoked).toContain('doc_pdf_compress_watermark');
+    expect(invoked).toContain('doc_pdf_encrypt');
+    expect(invoked).toContain('doc_pdf_unlock');
+    expect(invoked).toContain('doc_pdf_convert');
+    expect(invoked).toContain('doc_cloud_list_dir');
+    expect(invoked).toContain('doc_cloud_download_file');
+    expect(invoked).toContain('doc_cloud_upload_file');
     expect(DEFAULT_BEAUTIFY_PRESETS.length).toBeGreaterThanOrEqual(12);
     expect(CAPTURE_SIZE_PRESETS.length).toBeGreaterThanOrEqual(5);
   });
@@ -443,7 +458,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.13.0');
+    expect(APP_VERSION).toBe('1.14.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

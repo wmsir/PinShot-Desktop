@@ -1,8 +1,11 @@
 package cn.fwpt.pinshot.mobile.core
 
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.time.Instant
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -125,8 +128,15 @@ data class CloudDriveDocItem(
     val sizeBytes: Long,
     val modifiedMs: Long,
     val mimeType: String,
-    val extension: String
+    val extension: String,
+    val providerFileId: String = ""
 )
+
+enum class PptxLayoutMode(val label: String, val summary: String) {
+    EDITABLE_OVERLAY("可编辑图文叠加", "保留页面底图并在文字位置叠加原生可编辑文本框"),
+    EDITABLE_TEXT_ONLY("纯可编辑文本框", "白底纯原生文本框排版，自由修改字体与版式"),
+    IMAGE_ONLY("纯高清图片", "每页嵌入高清页面图像，严格保留原始视觉")
+}
 
 enum class CloudDocFilter(val label: String) {
     ALL("全部"),
@@ -1749,9 +1759,10 @@ object OfficeOpenXmlExporter {
         title: String,
         paragraphs: List<String>,
         tables: List<RecognizedTable> = emptyList(),
-        embeddedPageJpegs: List<Triple<ByteArray, Int, Int>> = emptyList()
+        embeddedPageJpegs: List<Triple<ByteArray, Int, Int>> = emptyList(),
+        includeImages: Boolean = true
     ): ByteArray {
-        val validImages = embeddedPageJpegs.filter { it.first.isNotEmpty() }
+        val validImages = if (includeImages) embeddedPageJpegs.filter { it.first.isNotEmpty() } else emptyList()
 
         val contentTypesXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -1816,45 +1827,86 @@ object OfficeOpenXmlExporter {
             }
 
             for (para in paragraphs) {
-                val lines = para.replace("\r\n", "\n").replace('\r', '\n').split('\n')
-                appendLine("    <w:p>")
-                appendLine("""      <w:pPr><w:spacing w:after="120" w:line="320" w:lineRule="auto"/></w:pPr>""")
-                lines.forEachIndexed { lIdx, seg ->
-                    if (lIdx > 0) appendLine("      <w:r><w:br/></w:r>")
-                    appendLine("""      <w:r><w:t xml:space="preserve">${escapeXml(seg)}</w:t></w:r>""")
+                val trimmed = para.trim()
+                val headingLevel = when {
+                    trimmed.startsWith("### ") -> 3
+                    trimmed.startsWith("## ") -> 2
+                    trimmed.startsWith("# ") -> 1
+                    else -> 0
                 }
-                appendLine("    </w:p>")
+                val isPageMarker = trimmed.startsWith("--- ") && trimmed.endsWith(" ---")
+                if (headingLevel > 0) {
+                    val headingText = trimmed.substring(headingLevel + 1).trim()
+                    val halfPts = when (headingLevel) {
+                        1 -> 32
+                        2 -> 28
+                        else -> 24
+                    }
+                    appendLine("    <w:p>")
+                    appendLine("""      <w:pPr><w:spacing w:before="180" w:after="100"/></w:pPr>""")
+                    appendLine("""      <w:r><w:rPr><w:b/><w:color w:val="0F172A"/><w:sz w:val="$halfPts"/><w:szCs w:val="$halfPts"/></w:rPr><w:t xml:space="preserve">${escapeXml(headingText)}</w:t></w:r>""")
+                    appendLine("    </w:p>")
+                } else if (isPageMarker) {
+                    appendLine("    <w:p>")
+                    appendLine("""      <w:pPr><w:spacing w:before="160" w:after="80"/></w:pPr>""")
+                    appendLine("""      <w:r><w:rPr><w:b/><w:color w:val="2563EB"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">${escapeXml(trimmed)}</w:t></w:r>""")
+                    appendLine("    </w:p>")
+                } else {
+                    val lines = para.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+                    appendLine("    <w:p>")
+                    appendLine("""      <w:pPr><w:spacing w:after="120" w:line="320" w:lineRule="auto"/></w:pPr>""")
+                    lines.forEachIndexed { lIdx, seg ->
+                        if (lIdx > 0) appendLine("      <w:r><w:br/></w:r>")
+                        appendLine("""      <w:r><w:t xml:space="preserve">${escapeXml(seg)}</w:t></w:r>""")
+                    }
+                    appendLine("    </w:p>")
+                }
             }
 
             for (tbl in tables) {
                 if (tbl.rows.isEmpty()) continue
                 val cols = max(tbl.columnCount, tbl.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+                val cellWidthDxa = (9638 / cols).coerceAtLeast(400)
                 appendLine("    <w:tbl>")
                 appendLine(
                     """      <w:tblPr>""" +
                         """<w:tblW w:w="9638" w:type="dxa"/>""" +
                         """<w:tblBorders>""" +
-                        """<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>""" +
-                        """<w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>""" +
-                        """<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>""" +
-                        """<w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>""" +
+                        """<w:top w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/>""" +
+                        """<w:left w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/>""" +
+                        """<w:bottom w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/>""" +
+                        """<w:right w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/>""" +
                         """<w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>""" +
                         """<w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>""" +
                         """</w:tblBorders>""" +
+                        """<w:tblCellMar>""" +
+                        """<w:top w:w="80" w:type="dxa"/>""" +
+                        """<w:left w:w="120" w:type="dxa"/>""" +
+                        """<w:bottom w:w="80" w:type="dxa"/>""" +
+                        """<w:right w:w="120" w:type="dxa"/>""" +
+                        """</w:tblCellMar>""" +
                         """</w:tblPr>"""
                 )
-                val cellWidthDxa = (9638 / cols).coerceAtLeast(400)
+                append("      <w:tblGrid>")
+                for (c in 0 until cols) {
+                    append("""<w:gridCol w:w="$cellWidthDxa"/>""")
+                }
+                appendLine("</w:tblGrid>")
                 tbl.rows.forEachIndexed { rIdx, row ->
                     appendLine("      <w:tr>")
+                    if (rIdx == 0) {
+                        appendLine("        <w:trPr><w:tblHeader/></w:trPr>")
+                    }
                     for (c in 0 until cols) {
                         val cellText = row.getOrNull(c).orEmpty()
                         appendLine("        <w:tc>")
                         if (rIdx == 0) {
-                            appendLine("""          <w:tcPr><w:tcW w:w="$cellWidthDxa" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/></w:tcPr>""")
-                            appendLine("""          <w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
+                            appendLine("""          <w:tcPr><w:tcW w:w="$cellWidthDxa" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/></w:tcPr>""")
+                            appendLine("""          <w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="0F172A"/></w:rPr><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
                         } else {
-                            appendLine("""          <w:tcPr><w:tcW w:w="$cellWidthDxa" w:type="dxa"/></w:tcPr>""")
-                            appendLine("""          <w:p><w:r><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
+                            val altFill = if (rIdx % 2 == 0) """<w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/>""" else ""
+                            appendLine("""          <w:tcPr><w:tcW w:w="$cellWidthDxa" w:type="dxa"/>$altFill</w:tcPr>""")
+                            appendLine("""          <w:p><w:pPr><w:spacing w:before="30" w:after="30"/></w:pPr><w:r><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
                         }
                         appendLine("        </w:tc>")
                     }
@@ -2140,11 +2192,71 @@ $sheetDataXml  </sheetData>
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
 </Relationships>"""
 
+    private data class PptxSlideEntry(
+        val originalIndex: Int,
+        val jpegBytes: ByteArray,
+        val widthPx: Int,
+        val heightPx: Int
+    )
+
+    private fun appendPptxTextBoxXml(
+        sb: StringBuilder,
+        shapeId: Int,
+        boxName: String,
+        offX: Long,
+        offY: Long,
+        cx: Long,
+        cy: Long,
+        text: String,
+        fontSzHundredthsPt: Int,
+        overlayBackdrop: Boolean
+    ) {
+        val fillXml = if (overlayBackdrop) {
+            """<a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="90000"/></a:srgbClr></a:solidFill>"""
+        } else {
+            "<a:noFill/>"
+        }
+        val lines = text.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        sb.appendLine("      <p:sp>")
+        sb.appendLine("        <p:nvSpPr>")
+        sb.appendLine("""          <p:cNvPr id="$shapeId" name="${escapeXml(boxName)}"/>""")
+        sb.appendLine("""          <p:cNvSpPr txBox="1"/>""")
+        sb.appendLine("          <p:nvPr/>")
+        sb.appendLine("        </p:nvSpPr>")
+        sb.appendLine("        <p:spPr>")
+        sb.appendLine("""          <a:xfrm><a:off x="$offX" y="$offY"/><a:ext cx="$cx" cy="$cy"/></a:xfrm>""")
+        sb.appendLine("""          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>""")
+        sb.appendLine("          $fillXml")
+        sb.appendLine("          <a:ln><a:noFill/></a:ln>")
+        sb.appendLine("        </p:spPr>")
+        sb.appendLine("        <p:txBody>")
+        sb.appendLine("""          <a:bodyPr wrap="square" lIns="18288" tIns="9144" rIns="18288" bIns="9144" anchor="ctr"><a:normAutofit/></a:bodyPr>""")
+        sb.appendLine("          <a:lstStyle/>")
+        for (line in lines) {
+            sb.appendLine("          <a:p>")
+            sb.appendLine(
+                """            <a:r><a:rPr lang="zh-CN" sz="$fontSzHundredthsPt" dirty="0">""" +
+                    """<a:solidFill><a:srgbClr val="0F172A"/></a:solidFill>""" +
+                    """<a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/>""" +
+                    """</a:rPr><a:t>${escapeXml(line)}</a:t></a:r>"""
+            )
+            sb.appendLine("""            <a:endParaRPr lang="zh-CN" sz="$fontSzHundredthsPt"/>""")
+            sb.appendLine("          </a:p>")
+        }
+        sb.appendLine("        </p:txBody>")
+        sb.appendLine("      </p:sp>")
+    }
+
     fun buildPptx(
         title: String,
-        slideJpegs: List<Triple<ByteArray, Int, Int>>
+        slideJpegs: List<Triple<ByteArray, Int, Int>>,
+        pageOcrBoxes: List<List<OcrLineBox>> = emptyList(),
+        layoutMode: PptxLayoutMode = PptxLayoutMode.EDITABLE_OVERLAY
     ): ByteArray {
-        val validSlides = slideJpegs.filter { it.first.isNotEmpty() && it.second > 0 && it.third > 0 }
+        val validSlides = slideJpegs.mapIndexedNotNull { idx, (jpgBytes, wPx, hPx) ->
+            val imageReady = layoutMode == PptxLayoutMode.EDITABLE_TEXT_ONLY || jpgBytes.isNotEmpty()
+            if (imageReady && wPx > 0 && hPx > 0) PptxSlideEntry(idx, jpgBytes, wPx, hPx) else null
+        }
         require(validSlides.isNotEmpty()) { "导出演示文稿需要至少 1 张有效图片" }
 
         val safeTitle = escapeXml(title.trim().ifEmpty { "演示文稿" })
@@ -2230,51 +2342,121 @@ $sheetDataXml  </sheetData>
             putUtf8Entry(zos, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", PPTX_SLIDE_LAYOUT_RELS)
             putUtf8Entry(zos, "ppt/theme/theme1.xml", PPTX_THEME_XML)
 
-            validSlides.forEachIndexed { idx, (jpgBytes, wPx, hPx) ->
+            validSlides.forEachIndexed { idx, slide ->
                 val num = idx + 1
-                val pw = max(1, wPx).toDouble()
-                val ph = max(1, hPx).toDouble()
+                val pw = max(1, slide.widthPx).toDouble()
+                val ph = max(1, slide.heightPx).toDouble()
                 val scale = min(availW / pw, availH / ph)
                 val cx = (pw * scale).toLong().coerceIn(914_400L, PPTX_SLIDE_CX_EMU)
                 val cy = (ph * scale).toLong().coerceIn(914_400L, PPTX_SLIDE_CY_EMU)
                 val offX = (PPTX_SLIDE_CX_EMU - cx) / 2L
                 val offY = (PPTX_SLIDE_CY_EMU - cy) / 2L
 
-                val slideXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-  <p:cSld>
-    <p:spTree>
-      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
-      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
-      <p:pic>
-        <p:nvPicPr>
-          <p:cNvPr id="2" name="SlideImage$num"/>
-          <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
-          <p:nvPr/>
-        </p:nvPicPr>
-        <p:blipFill>
-          <a:blip r:embed="rIdImg1"/>
-          <a:stretch><a:fillRect/></a:stretch>
-        </p:blipFill>
-        <p:spPr>
-          <a:xfrm><a:off x="$offX" y="$offY"/><a:ext cx="$cx" cy="$cy"/></a:xfrm>
-          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
-        </p:spPr>
-      </p:pic>
-    </p:spTree>
-  </p:cSld>
-  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
-</p:sld>"""
+                val includeImage = layoutMode != PptxLayoutMode.EDITABLE_TEXT_ONLY && slide.jpegBytes.isNotEmpty()
+                val boxes = if (layoutMode == PptxLayoutMode.IMAGE_ONLY) {
+                    emptyList()
+                } else {
+                    pageOcrBoxes.getOrNull(slide.originalIndex)
+                        .orEmpty()
+                        .filter { it.text.isNotBlank() }
+                }
+                val boxesNormalized = boxes.isNotEmpty() &&
+                    boxes.all {
+                        it.left in -0.05f..1.05f && it.right in 0f..1.05f &&
+                            it.top in -0.05f..1.05f && it.bottom in 0f..1.05f
+                    } &&
+                    boxes.any { it.right > 0f && it.bottom > 0f } &&
+                    (slide.widthPx > 2 || slide.heightPx > 2)
 
-                val slideRelsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
-  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image$num.jpg"/>
-</Relationships>"""
+                val slideXml = buildString(4096) {
+                    appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+                    appendLine("""<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">""")
+                    appendLine("  <p:cSld>")
+                    appendLine("    <p:spTree>")
+                    appendLine("""      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>""")
+                    appendLine("""      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>""")
+
+                    var nextShapeId = 2
+                    if (includeImage) {
+                        appendLine("      <p:pic>")
+                        appendLine("        <p:nvPicPr>")
+                        appendLine("""          <p:cNvPr id="$nextShapeId" name="SlideImage$num"/>""")
+                        appendLine("""          <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>""")
+                        appendLine("          <p:nvPr/>")
+                        appendLine("        </p:nvPicPr>")
+                        appendLine("        <p:blipFill>")
+                        appendLine("""          <a:blip r:embed="rIdImg1"/>""")
+                        appendLine("          <a:stretch><a:fillRect/></a:stretch>")
+                        appendLine("        </p:blipFill>")
+                        appendLine("        <p:spPr>")
+                        appendLine("""          <a:xfrm><a:off x="$offX" y="$offY"/><a:ext cx="$cx" cy="$cy"/></a:xfrm>""")
+                        appendLine("""          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>""")
+                        appendLine("        </p:spPr>")
+                        appendLine("      </p:pic>")
+                        nextShapeId++
+                    }
+
+                    if (boxes.isNotEmpty()) {
+                        val useBackdrop = layoutMode == PptxLayoutMode.EDITABLE_OVERLAY && includeImage
+                        boxes.forEachIndexed { bIdx, box ->
+                            val nl = (if (boxesNormalized) box.left else box.left / pw.toFloat()).coerceIn(0f, 0.98f)
+                            val nt = (if (boxesNormalized) box.top else box.top / ph.toFloat()).coerceIn(0f, 0.98f)
+                            val nr = (if (boxesNormalized) box.right else box.right / pw.toFloat()).coerceIn(nl + 0.02f, 1f)
+                            val nb = (if (boxesNormalized) box.bottom else box.bottom / ph.toFloat()).coerceIn(nt + 0.015f, 1f)
+                            val boxOffX = (offX + (nl * cx).toLong()).coerceIn(0L, PPTX_SLIDE_CX_EMU - 360_000L)
+                            val boxOffY = (offY + (nt * cy).toLong()).coerceIn(0L, PPTX_SLIDE_CY_EMU - 180_000L)
+                            val boxCx = ((nr - nl) * cx).toLong().coerceIn(360_000L, PPTX_SLIDE_CX_EMU - boxOffX)
+                            val boxCy = ((nb - nt) * cy).toLong().coerceIn(180_000L, PPTX_SLIDE_CY_EMU - boxOffY)
+                            val fontSz = ((boxCy / 12_700.0) * 0.72 * 100.0).roundToInt().coerceIn(900, 4800)
+                            appendPptxTextBoxXml(
+                                sb = this,
+                                shapeId = nextShapeId++,
+                                boxName = "TextBox${bIdx + 1}",
+                                offX = boxOffX,
+                                offY = boxOffY,
+                                cx = boxCx,
+                                cy = boxCy,
+                                text = box.text.trim(),
+                                fontSzHundredthsPt = fontSz,
+                                overlayBackdrop = useBackdrop
+                            )
+                        }
+                    } else if (layoutMode == PptxLayoutMode.EDITABLE_TEXT_ONLY) {
+                        appendPptxTextBoxXml(
+                            sb = this,
+                            shapeId = nextShapeId++,
+                            boxName = "EmptySlideNotice",
+                            offX = offX,
+                            offY = offY + cy / 3L,
+                            cx = cx.coerceAtLeast(1_800_000L),
+                            cy = 600_000L,
+                            text = "（第 $num 页未检测到可编辑文字）",
+                            fontSzHundredthsPt = 1800,
+                            overlayBackdrop = false
+                        )
+                    }
+
+                    appendLine("    </p:spTree>")
+                    appendLine("  </p:cSld>")
+                    appendLine("  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>")
+                    append("</p:sld>")
+                }
+
+                val slideRelsXml = buildString {
+                    appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+                    appendLine("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
+                    appendLine("""  <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>""")
+                    if (includeImage) {
+                        appendLine("""  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image$num.jpg"/>""")
+                    }
+                    append("</Relationships>")
+                }
 
                 putUtf8Entry(zos, "ppt/slides/slide$num.xml", slideXml)
                 putUtf8Entry(zos, "ppt/slides/_rels/slide$num.xml.rels", slideRelsXml)
-                putBinaryEntry(zos, "ppt/media/image$num.jpg", jpgBytes)
+                if (includeImage) {
+                    putBinaryEntry(zos, "ppt/media/image$num.jpg", slide.jpegBytes)
+                }
             }
         }
         return baos.toByteArray()
@@ -2296,21 +2478,50 @@ data class LiveEdgeStabilityState(
 class LiveEdgeStabilityTracker(
     private val requiredSteadyFrames: Int = 3,
     private val minIouThreshold: Float = 0.90f,
-    private val maxCornerDrift: Float = 0.035f
+    private val maxCornerDrift: Float = 0.035f,
+    private val autoCaptureCooldownMs: Long = 2200L
 ) {
     private var lastQuad: ScanQuad? = null
     private var steadyCount: Int = 0
+    private var lastAutoCaptureMs: Long = Long.MIN_VALUE
 
+    @Synchronized
     fun reset() {
         lastQuad = null
         steadyCount = 0
+        lastAutoCaptureMs = Long.MIN_VALUE
     }
 
-    fun update(quad: ScanQuad, isValidDocument: Boolean = true): LiveEdgeStabilityState {
+    @Synchronized
+    fun markAutoCaptured(nowMs: Long) {
+        lastAutoCaptureMs = nowMs
+        steadyCount = 0
+    }
+
+    @Synchronized
+    fun isInCooldown(nowMs: Long): Boolean {
+        if (lastAutoCaptureMs == Long.MIN_VALUE || nowMs == Long.MIN_VALUE) return false
+        val elapsed = nowMs - lastAutoCaptureMs
+        return elapsed in 0L until autoCaptureCooldownMs
+    }
+
+    @Synchronized
+    fun cooldownRemainingMs(nowMs: Long): Long {
+        if (!isInCooldown(nowMs)) return 0L
+        return (autoCaptureCooldownMs - (nowMs - lastAutoCaptureMs)).coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun update(
+        quad: ScanQuad,
+        isValidDocument: Boolean = true,
+        nowMs: Long = Long.MIN_VALUE
+    ): LiveEdgeStabilityState {
         val reqFrames = requiredSteadyFrames.coerceAtLeast(1)
         val area = polygonArea(quadToPoints(quad))
         if (!isValidDocument || area < 0.06f) {
-            reset()
+            lastQuad = null
+            steadyCount = 0
             return LiveEdgeStabilityState(
                 isDocumentDetected = false,
                 stabilityScore = 0f,
@@ -2318,6 +2529,25 @@ class LiveEdgeStabilityTracker(
                 requiredSteadyFrames = reqFrames,
                 shouldAutoCapture = false,
                 lockedQuad = ScanQuad.FULL
+            )
+        }
+
+        if (isInCooldown(nowMs)) {
+            val prev = lastQuad
+            val smoothed = if (prev != null && quadIoU(prev, quad) >= minIouThreshold) {
+                blendQuad(prev, quad, 0.35f)
+            } else {
+                quad
+            }
+            lastQuad = smoothed
+            steadyCount = 0
+            return LiveEdgeStabilityState(
+                isDocumentDetected = true,
+                stabilityScore = 0f,
+                steadyFrameCount = 0,
+                requiredSteadyFrames = reqFrames,
+                shouldAutoCapture = false,
+                lockedQuad = smoothed
             )
         }
 
@@ -2792,5 +3022,341 @@ object PdfSecurityEngine {
             error("密码校验已通过，但未能提取到可重构的图片页面")
         }
         Pdf14Exporter.buildPdfFromJpegs(recoveredPages, PdfPageSizeMode.FIT_IMAGE, marginPt = 0.0).getOrThrow()
+    }
+}
+
+// ============================================================================
+// Pure-JVM Cloud Drive OpenAPI JSON Parsers (Aliyun Drive & Baidu Netdisk)
+// ============================================================================
+data class AliyunDriveInfo(
+    val userId: String,
+    val defaultDriveId: String,
+    val resourceDriveId: String,
+    val backupDriveId: String
+) {
+    val preferredDriveId: String
+        get() = resourceDriveId.ifBlank { defaultDriveId.ifBlank { backupDriveId } }
+}
+
+data class AliyunUploadPart(
+    val partNumber: Int,
+    val uploadUrl: String
+)
+
+data class AliyunUploadSession(
+    val fileId: String,
+    val uploadId: String,
+    val rapidUpload: Boolean,
+    val parts: List<AliyunUploadPart>
+)
+
+data class CloudDrivePageResult(
+    val items: List<CloudDriveDocItem>,
+    val nextCursor: String = ""
+)
+
+data class BaiduPrecreateResult(
+    val errno: Int,
+    val uploadId: String,
+    val returnType: Int,
+    val blockIndices: List<Int>,
+    val path: String
+)
+
+object CloudDriveOpenApiParser {
+    const val ALIYUN_OPENAPI_BASE = "https://openapi.alipan.com"
+    const val BAIDU_XPAN_BASE = "https://pan.baidu.com"
+    const val BAIDU_PCS_BASE = "https://d.pcs.baidu.com"
+
+    fun isAliyunOpenApiEndpoint(endpoint: String): Boolean {
+        val t = endpoint.trim().lowercase(Locale.ROOT)
+        if (t.isEmpty()) return true
+        return t.contains("alipan.com") || t.contains("aliyundrive.com")
+    }
+
+    fun isBaiduOpenApiEndpoint(endpoint: String): Boolean {
+        val t = endpoint.trim().lowercase(Locale.ROOT)
+        if (t.isEmpty()) return true
+        return t.contains("pan.baidu.com") || t.contains("pcs.baidu.com") || t.contains("openapi.baidu.com")
+    }
+
+    fun guessDocMimeType(ext: String, isDirectory: Boolean): String {
+        if (isDirectory) return "inode/directory"
+        return when (ext.lowercase(Locale.ROOT).trimStart('.')) {
+            "pdf" -> "application/pdf"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "doc" -> "application/msword"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "xls" -> "application/vnd.ms-excel"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "csv" -> "text/csv"
+            "txt" -> "text/plain"
+            "md" -> "text/markdown"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun parseIso8601Ms(raw: String?): Long {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty()) return 0L
+        return runCatching { Instant.parse(s).toEpochMilli() }.getOrDefault(0L)
+    }
+
+    private fun extractAliyunErrorMessage(obj: JSONObject): String? {
+        val code = obj.optString("code", "").trim()
+        if (code.isEmpty()) return null
+        val msg = obj.optString("message", "").trim()
+        return when {
+            code.contains("AccessTokenInvalid", ignoreCase = true) ||
+                code.contains("AccessTokenExpired", ignoreCase = true) ->
+                "阿里云盘访问令牌已失效或过期，请重新更新 Access Token"
+            code.contains("NotFound", ignoreCase = true) ->
+                "阿里云盘指定目录或文件不存在"
+            msg.isNotEmpty() -> "阿里云盘接口错误 ($code)：$msg"
+            else -> "阿里云盘接口错误 ($code)"
+        }
+    }
+
+    fun parseAliyunDriveInfoJson(json: String): Result<AliyunDriveInfo> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        extractAliyunErrorMessage(obj)?.let { error(it) }
+        val info = AliyunDriveInfo(
+            userId = obj.optString("user_id", "").trim(),
+            defaultDriveId = obj.optString("default_drive_id", "").trim(),
+            resourceDriveId = obj.optString("resource_drive_id", "").trim(),
+            backupDriveId = obj.optString("backup_drive_id", "").trim()
+        )
+        if (info.preferredDriveId.isEmpty()) {
+            error("未能获取阿里云盘空间 ID，请核对 Access Token 权限")
+        }
+        info
+    }
+
+    fun parseAliyunFileListJson(
+        json: String,
+        sourceId: String,
+        currentDir: String
+    ): Result<CloudDrivePageResult> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        extractAliyunErrorMessage(obj)?.let { error(it) }
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val normDir = DocScannerAlgorithms.normalizeRemoteDir(currentDir)
+        val out = mutableListOf<CloudDriveDocItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val fileId = item.optString("file_id", "").trim()
+            val name = item.optString("name", "").trim()
+            if (fileId.isEmpty() || name.isEmpty()) continue
+            val type = item.optString("type", "file").lowercase(Locale.ROOT)
+            val isDir = type == "folder"
+            val childPath = if (normDir == "/") "/$name" else "$normDir/$name"
+            val ext = if (isDir) {
+                ""
+            } else {
+                item.optString("file_extension", "")
+                    .ifBlank { name.substringAfterLast('.', "") }
+                    .lowercase(Locale.ROOT)
+            }
+            val size = if (isDir) 0L else item.optLong("size", 0L).coerceAtLeast(0L)
+            val modMs = parseIso8601Ms(item.optString("updated_at", item.optString("created_at", "")))
+            val mime = item.optString("mime_type", "").trim()
+                .ifEmpty { guessDocMimeType(ext, isDir) }
+            out.add(
+                CloudDriveDocItem(
+                    id = "${sourceId}_ali_$fileId",
+                    sourceId = sourceId,
+                    name = name,
+                    remotePath = childPath,
+                    isDirectory = isDir,
+                    sizeBytes = size,
+                    modifiedMs = modMs,
+                    mimeType = mime,
+                    extension = ext,
+                    providerFileId = fileId
+                )
+            )
+        }
+        val sorted = out.sortedWith(
+            compareByDescending<CloudDriveDocItem> { it.isDirectory }
+                .thenBy { it.name.lowercase(Locale.ROOT) }
+        )
+        CloudDrivePageResult(
+            items = sorted,
+            nextCursor = obj.optString("next_marker", "").trim()
+        )
+    }
+
+    fun parseAliyunDownloadUrlJson(json: String): Result<String> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        extractAliyunErrorMessage(obj)?.let { error(it) }
+        val url = obj.optString("url", "").trim()
+        if (!url.startsWith("https://", ignoreCase = true) && !url.startsWith("http://", ignoreCase = true)) {
+            error("阿里云盘未返回有效文件下载地址")
+        }
+        url
+    }
+
+    fun parseAliyunCreateUploadJson(json: String): Result<AliyunUploadSession> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        extractAliyunErrorMessage(obj)?.let { error(it) }
+        val fileId = obj.optString("file_id", "").trim()
+        val uploadId = obj.optString("upload_id", "").trim()
+        val rapid = obj.optBoolean("rapid_upload", false)
+        val partsArr = obj.optJSONArray("part_info_list") ?: JSONArray()
+        val parts = mutableListOf<AliyunUploadPart>()
+        for (i in 0 until partsArr.length()) {
+            val po = partsArr.optJSONObject(i) ?: continue
+            val pNum = po.optInt("part_number", i + 1)
+            val uUrl = po.optString("upload_url", "").trim()
+            if (uUrl.isNotEmpty()) {
+                parts.add(AliyunUploadPart(partNumber = pNum, uploadUrl = uUrl))
+            }
+        }
+        if (fileId.isEmpty()) error("阿里云盘创建上传任务失败：缺少文件 ID")
+        AliyunUploadSession(
+            fileId = fileId,
+            uploadId = uploadId,
+            rapidUpload = rapid,
+            parts = parts
+        )
+    }
+
+    fun baiduErrnoMessage(errno: Int): String = when (errno) {
+        0 -> "成功"
+        -6 -> "百度网盘访问令牌无效或已过期，请更新 Access Token"
+        -7 -> "文件名包含非法字符，请修改后重试"
+        -8 -> "百度网盘目标位置已存在同名文件"
+        -9 -> "百度网盘目标目录不存在，请检查起始路径（默认 /apps/PinShot）"
+        2 -> "百度网盘请求参数有误，请核对路径与授权范围"
+        111 -> "百度网盘访问令牌已过期，请重新授权"
+        31034 -> "百度网盘接口触发频控，请稍后再试"
+        31066 -> "百度网盘文件不存在或已被移动"
+        else -> "百度网盘接口返回错误码 $errno"
+    }
+
+    fun parseBaiduFileListJson(
+        json: String,
+        sourceId: String,
+        rootPrefix: String = "/"
+    ): Result<List<CloudDriveDocItem>> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        val errno = obj.optInt("errno", 0)
+        if (errno != 0) error(baiduErrnoMessage(errno))
+        val normRoot = DocScannerAlgorithms.normalizeRemoteDir(rootPrefix)
+        val arr = obj.optJSONArray("list") ?: JSONArray()
+        val out = mutableListOf<CloudDriveDocItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val fsId = item.optLong("fs_id", 0L)
+            val fullPath = DocScannerAlgorithms.normalizeRemoteDir(item.optString("path", ""))
+            val name = item.optString("server_filename", "").trim()
+                .ifEmpty { fullPath.substringAfterLast('/') }
+            if (name.isEmpty()) continue
+            val isDir = item.optInt("isdir", 0) == 1
+            val logicalPath = when {
+                normRoot == "/" -> fullPath
+                fullPath.equals(normRoot, ignoreCase = true) -> "/"
+                fullPath.startsWith("$normRoot/", ignoreCase = true) ->
+                    DocScannerAlgorithms.normalizeRemoteDir(fullPath.substring(normRoot.length))
+                else -> fullPath
+            }
+            val ext = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val size = if (isDir) 0L else item.optLong("size", 0L).coerceAtLeast(0L)
+            val modSec = item.optLong("server_mtime", item.optLong("local_mtime", 0L))
+            out.add(
+                CloudDriveDocItem(
+                    id = "${sourceId}_bd_${if (fsId != 0L) fsId.toString() else fullPath.hashCode().toString()}",
+                    sourceId = sourceId,
+                    name = name,
+                    remotePath = logicalPath,
+                    isDirectory = isDir,
+                    sizeBytes = size,
+                    modifiedMs = if (modSec > 0L) modSec * 1000L else 0L,
+                    mimeType = guessDocMimeType(ext, isDir),
+                    extension = ext,
+                    providerFileId = if (fsId != 0L) fsId.toString() else ""
+                )
+            )
+        }
+        out.sortedWith(
+            compareByDescending<CloudDriveDocItem> { it.isDirectory }
+                .thenBy { it.name.lowercase(Locale.ROOT) }
+        )
+    }
+
+    fun parseBaiduFileMetasDownloadUrlJson(json: String): Result<String> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        val errno = obj.optInt("errno", 0)
+        if (errno != 0) error(baiduErrnoMessage(errno))
+        val arr = obj.optJSONArray("list") ?: JSONArray()
+        if (arr.length() == 0) error("百度网盘未返回该文件的下载元信息")
+        val first = arr.getJSONObject(0)
+        val dlink = first.optString("dlink", "").trim()
+        if (!dlink.startsWith("https://", ignoreCase = true) && !dlink.startsWith("http://", ignoreCase = true)) {
+            error("百度网盘未返回有效文件下载链接（请确认授权含基础读取权限）")
+        }
+        dlink
+    }
+
+    fun parseBaiduPrecreateJson(json: String): Result<BaiduPrecreateResult> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        val errno = obj.optInt("errno", 0)
+        if (errno != 0) error(baiduErrnoMessage(errno))
+        val blockArr = obj.optJSONArray("block_list") ?: JSONArray()
+        val blocks = buildList {
+            for (i in 0 until blockArr.length()) {
+                add(blockArr.optInt(i, i))
+            }
+        }
+        BaiduPrecreateResult(
+            errno = errno,
+            uploadId = obj.optString("uploadid", "").trim(),
+            returnType = obj.optInt("return_type", 1),
+            blockIndices = blocks,
+            path = obj.optString("path", "").trim()
+        )
+    }
+
+    fun parseBaiduCreateResultJson(json: String): Result<String> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        val errno = obj.optInt("errno", 0)
+        if (errno != 0) error(baiduErrnoMessage(errno))
+        obj.optString("path", "").trim().ifEmpty { "/" }
+    }
+
+    private fun toHex(bytes: ByteArray, upper: Boolean): String {
+        val alphabet = if (upper) "0123456789ABCDEF" else "0123456789abcdef"
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(alphabet[v ushr 4])
+            sb.append(alphabet[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    fun sha1HexUpper(bytes: ByteArray): String =
+        toHex(MessageDigest.getInstance("SHA-1").digest(bytes), upper = true)
+
+    fun computeBaiduBlockMd5List(bytes: ByteArray, chunkSize: Int = 4 * 1024 * 1024): List<String> {
+        val step = chunkSize.coerceAtLeast(1024)
+        if (bytes.isEmpty()) {
+            return listOf(toHex(MessageDigest.getInstance("MD5").digest(ByteArray(0)), upper = false))
+        }
+        val out = mutableListOf<String>()
+        var offset = 0
+        while (offset < bytes.size) {
+            val len = min(step, bytes.size - offset)
+            val md = MessageDigest.getInstance("MD5")
+            md.update(bytes, offset, len)
+            out.add(toHex(md.digest(), upper = false))
+            offset += len
+        }
+        return out
     }
 }

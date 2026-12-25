@@ -461,3 +461,62 @@ data class StudioAppPreferences(
 
 const val FREE_PIN_LIMIT = 5
 const val MAX_HISTORY_ITEMS = 1000
+
+data class CloudDriveQuickPreset(
+    val id: String,
+    val title: String,
+    val kindWireName: String,
+    val defaultEndpoint: String,
+    val defaultRootPath: String,
+    val accountLabel: String,
+    val secretLabel: String,
+    val setupGuide: String,
+    val usesBearerToken: Boolean = false
+)
+
+val DEFAULT_CLOUD_DRIVE_QUICK_PRESETS: List<CloudDriveQuickPreset> = listOf(
+    CloudDriveQuickPreset(
+        id = "doc_aliyun_direct",
+        title = "阿里云盘（官方直连）",
+        kindWireName = "aliyun_drive",
+        defaultEndpoint = "https://openapi.alipan.com",
+        defaultRootPath = "/",
+        accountLabel = "空间 ID（可选，留空自动获取资源库）",
+        secretLabel = "阿里云盘授权访问令牌（Access Token）",
+        setupGuide = "输入阿里云盘授权 Access Token 即可免桥接直连浏览、下载转换并回传扫描文档（凭据采用本机硬件安全加密存储）",
+        usesBearerToken = true
+    ),
+    CloudDriveQuickPreset(
+        id = "doc_baidu_direct",
+        title = "百度网盘（官方直连）",
+        kindWireName = "baidu_netdisk",
+        defaultEndpoint = "https://pan.baidu.com",
+        defaultRootPath = "/apps/PinShot",
+        accountLabel = "备注名称（选填）",
+        secretLabel = "百度网盘授权访问令牌（Access Token）",
+        setupGuide = "输入百度网盘授权 Access Token 即可直连浏览网盘文档目录、下载转 Office 及上传扫描成品（默认应用目录 /apps/PinShot）",
+        usesBearerToken = true
+    ),
+    CloudDriveQuickPreset(
+        id = "doc_quark_bridge",
+        title = "夸克网盘（WebDAV / 聚合）",
+        kindWireName = "quark_drive",
+        defaultEndpoint = "http://192.168.1.10:5244/dav",
+        defaultRootPath = "/夸克网盘",
+        accountLabel = "WebDAV 用户名",
+        secretLabel = "WebDAV 密码",
+        setupGuide = "通过 OpenList / AList 等标准 WebDAV 网关挂载夸克网盘，填入局域网或 HTTPS 网关地址与挂载目录即可双向同步文档",
+        usesBearerToken = false
+    ),
+    CloudDriveQuickPreset(
+        id = "doc_webdav_nas",
+        title = "NAS / WebDAV（群晖·飞牛·极空间）",
+        kindWireName = "web_dav",
+        defaultEndpoint = "https://nas.local:5006",
+        defaultRootPath = "/Documents",
+        accountLabel = "NAS 账号",
+        secretLabel = "NAS 密码",
+        setupGuide = "支持群晖、威联通、飞牛 fnOS、极空间、坚果云等标准 WebDAV 文档库，手机与电脑无缝同步",
+        usesBearerToken = false
+    )
+)

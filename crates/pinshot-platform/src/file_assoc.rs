@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// Curated list of supported image and design extensions exposed for system association.
 pub const SUPPORTED_PHOTO_ASSOC_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif", "avif", "dng",
-    "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "psd", "svg", "ico", "dxf",
+    "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "psd", "svg", "ico", "dxf", "dwg",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -539,6 +539,7 @@ mod linux_impl {
             "svg" => "image/svg+xml",
             "ico" => "image/vnd.microsoft.icon",
             "dxf" => "image/vnd.dxf",
+            "dwg" => "image/vnd.dwg",
             _ => "image/x-dcraw",
         }
     }
@@ -673,10 +674,16 @@ mod tests {
             "../png".to_string(),
             "PNG".to_string(),
             "dxf".to_string(),
+            ".DWG".to_string(),
         ];
         assert_eq!(
             sanitize_photo_extensions(&input),
-            vec!["jpg".to_string(), "png".to_string(), "dxf".to_string()]
+            vec![
+                "jpg".to_string(),
+                "png".to_string(),
+                "dxf".to_string(),
+                "dwg".to_string(),
+            ]
         );
     }
 }

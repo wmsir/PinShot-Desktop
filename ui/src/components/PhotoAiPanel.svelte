@@ -79,7 +79,7 @@
       id: 'super_res',
       displayName: '画质超清放大包',
       description: '画质超清放大（2× / 4×）与模糊细节修复，放大后纹理更清晰自然',
-      sizeLabel: '约 17 MB',
+      sizeLabel: '5.2 MB',
       fileName: '',
       downloadUrl: '',
       installed: false,
@@ -93,7 +93,7 @@
       id: 'portrait_matte',
       displayName: '发丝级智能抠图包',
       description: '发丝级人像/商品抠图，精细保留发丝、透明玻璃与复杂边缘',
-      sizeLabel: '约 5 MB',
+      sizeLabel: '4.4 MB',
       fileName: '',
       downloadUrl: '',
       installed: false,
@@ -107,7 +107,7 @@
       id: 'smart_inpaint',
       displayName: '复杂背景无痕消除包',
       description: '复杂背景无痕消除，自然补全水印、路人与杂物遮挡区域',
-      sizeLabel: '约 24 MB',
+      sizeLabel: '28.2 MB',
       fileName: '',
       downloadUrl: '',
       installed: false,
@@ -136,17 +136,36 @@
     elapsedMs: number;
   } | null>(null);
 
-  const installedCount = $derived(packs.filter((p) => p.installed).length);
+  const readyCount = $derived(packs.filter((p) => p.installed && p.runtimeReady).length);
 
   function friendlySize(pack: VisionPackStatus): string {
     if (pack.installed && pack.diskBytes > 0) {
       const mb = pack.diskBytes / (1024 * 1024);
       return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(pack.diskBytes / 1024))} KB`;
     }
-    if (pack.id === 'portrait_matte') return '约 5 MB';
-    if (pack.id === 'super_res') return '约 17 MB';
-    if (pack.id === 'smart_inpaint') return '约 24 MB';
-    return pack.sizeLabel;
+    const label = (pack.sizeLabel ?? '').trim();
+    if (label) return label;
+    if (pack.id === 'portrait_matte') return '4.4 MB';
+    if (pack.id === 'super_res') return '5.2 MB';
+    if (pack.id === 'smart_inpaint') return '28.2 MB';
+    return '离线包';
+  }
+
+  function progressStageLabel(stage: string): string {
+    switch (stage) {
+      case 'manifest':
+        return '准备清单';
+      case 'runtime':
+        return '配置组件';
+      case 'downloading':
+        return '下载中';
+      case 'installing':
+        return '校验启用';
+      case 'done':
+        return '已就绪';
+      default:
+        return '处理中';
+    }
   }
 
   async function refreshPacks(): Promise<void> {
@@ -328,8 +347,12 @@
       const updated = await invoke<VisionPackStatus>('download_vision_ai_pack', {
         packId: pack.id,
       });
-      packs = packs.map((p) => (p.id === updated.id ? updated : p));
-      onNotify(`「${updated.displayName}」已就绪，可离线加速处理`);
+      await refreshPacks();
+      onNotify(
+        updated.installed && updated.runtimeReady
+          ? `「${updated.displayName}」已就绪，可立即离线加速处理`
+          : `「${updated.displayName}」已安装完成`
+      );
     } catch (err) {
       errorNotice = err instanceof Error ? err.message : String(err);
     }
@@ -565,7 +588,7 @@
           增强包管理
         </span>
         <div class="ai-sec-right">
-          <span class="ai-count-tag mono">{installedCount}/{packs.length} 已安装</span>
+          <span class="ai-count-tag mono">{readyCount}/{packs.length} 已就绪</span>
           <button
             type="button"
             class="btn-icon ai-mini-icon"
@@ -578,13 +601,14 @@
         </div>
       </div>
       <p class="ai-sec-desc">
-        不下载即可使用内置极速处理；按需下载离线增强包可进一步提升复杂画面效果。
+        默认内置极速引擎开箱即用；点击「一键下载」自动配置离线加速包，无需任何手动设置。
       </p>
 
       <div class="ai-pack-list">
         {#each packs as pack (pack.id)}
           {@const prog = downloadProgress[pack.id]}
-          <div class="ai-pack-item">
+          {@const isDownloading = Boolean(prog && prog.stage !== 'error' && prog.stage !== 'done')}
+          <div class="ai-pack-item" class:ai-pack-ready={pack.installed && pack.runtimeReady}>
             <div class="ai-pack-top">
               <strong class="ai-pack-name">{pack.displayName}</strong>
               <span class="ai-pack-size mono">{friendlySize(pack)}</span>
@@ -592,7 +616,11 @@
             <p class="ai-pack-desc">{pack.description}</p>
 
             {#if prog && prog.stage !== 'error'}
-              <div class="ai-prog-wrap">
+              <div class="ai-prog-wrap" role="status" aria-live="polite">
+                <div class="ai-prog-head">
+                  <span class="ai-prog-stage">{progressStageLabel(prog.stage)}</span>
+                  <span class="ai-prog-pct mono">{prog.percent}%</span>
+                </div>
                 <div class="ai-prog-bar">
                   <div class="ai-prog-fill" style={`width: ${prog.percent}%`}></div>
                 </div>
@@ -601,14 +629,15 @@
             {/if}
 
             <div class="ai-pack-acts">
-              {#if pack.installed}
+              {#if pack.installed && pack.runtimeReady}
                 <span class="ai-installed-pill">
-                  <Icon name="check" size={11} />
-                  已安装
+                  <Icon name="shield-check" size={11} />
+                  已就绪 · 离线加速
                 </span>
                 <button
                   type="button"
                   class="btn btn-sm btn-secondary"
+                  disabled={isDownloading}
                   aria-label={`重新导入本地${pack.displayName}`}
                   onclick={() => handleImportPack(pack)}
                 >
@@ -618,6 +647,32 @@
                 <button
                   type="button"
                   class="btn btn-sm btn-danger"
+                  disabled={isDownloading}
+                  aria-label={`卸载${pack.displayName}并释放磁盘空间`}
+                  onclick={() => handleUninstallPack(pack)}
+                >
+                  <Icon name="trash" size={11} />
+                  释放空间
+                </button>
+              {:else if pack.installed && !pack.runtimeReady}
+                <span class="ai-pending-pill">
+                  <Icon name="alert-triangle" size={11} />
+                  待补全组件
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={isDownloading}
+                  aria-label={`一键补全并启用${pack.displayName}`}
+                  onclick={() => handleDownloadPack(pack)}
+                >
+                  <Icon name={isDownloading ? 'loader' : 'download'} size={11} />
+                  一键补全启用
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  disabled={isDownloading}
                   aria-label={`卸载${pack.displayName}并释放磁盘空间`}
                   onclick={() => handleUninstallPack(pack)}
                 >
@@ -627,21 +682,18 @@
               {:else}
                 <button
                   type="button"
-                  class="btn btn-sm btn-soft"
-                  disabled={Boolean(prog && prog.stage !== 'error')}
-                  aria-label={`在线下载${pack.displayName}`}
+                  class="btn btn-sm btn-primary"
+                  disabled={isDownloading}
+                  aria-label={`一键下载并启用${pack.displayName}`}
                   onclick={() => handleDownloadPack(pack)}
                 >
-                  <Icon
-                    name={prog && prog.stage !== 'error' ? 'loader' : 'download'}
-                    size={11}
-                  />
-                  下载增强包
+                  <Icon name={isDownloading ? 'loader' : 'download'} size={11} />
+                  {isDownloading ? '正在配置…' : '一键下载'}
                 </button>
                 <button
                   type="button"
                   class="btn btn-sm btn-secondary"
-                  disabled={Boolean(prog && prog.stage !== 'error')}
+                  disabled={isDownloading}
                   aria-label={`从本机导入${pack.displayName}`}
                   onclick={() => handleImportPack(pack)}
                 >
@@ -867,6 +919,11 @@
     border-radius: var(--radius-sm);
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
+    transition: border-color 150ms ease;
+  }
+
+  .ai-pack-item.ai-pack-ready {
+    border-color: color-mix(in srgb, var(--status-success) 38%, var(--border-subtle));
   }
 
   .ai-pack-top {
@@ -893,11 +950,32 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ai-prog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  .ai-prog-stage {
+    color: var(--brand-text);
+  }
+
+  .ai-prog-pct {
+    color: var(--text-secondary);
   }
 
   .ai-prog-bar {
     width: 100%;
-    height: 5px;
+    height: 6px;
     border-radius: var(--radius-pill);
     background: var(--bg-input);
     overflow: hidden;
@@ -906,12 +984,14 @@
   .ai-prog-fill {
     height: 100%;
     background: var(--brand-primary);
-    transition: width 150ms ease;
+    border-radius: var(--radius-pill);
+    transition: width 160ms ease;
   }
 
   .ai-prog-text {
     font-size: 10.5px;
     color: var(--text-secondary);
+    line-height: 1.35;
   }
 
   .ai-pack-acts {
@@ -931,5 +1011,17 @@
     font-weight: 600;
     background: var(--status-success-bg);
     color: var(--status-success);
+  }
+
+  .ai-pending-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 7px;
+    border-radius: var(--radius-pill);
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
   }
 </style>

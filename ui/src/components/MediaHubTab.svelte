@@ -4454,6 +4454,8 @@
                 <option value="jellyfin">Jellyfin 媒体服务器</option>
                 <option value="cloud_alist">主流网盘聚合 (夸克/阿里/百度/115 · OpenList)</option>
                 <option value="aliyun_drive">阿里云盘</option>
+                <option value="baidu_netdisk">百度网盘</option>
+                <option value="quark_drive">夸克网盘 (WebDAV / 本地挂载)</option>
                 <option value="one_drive">OneDrive 网盘</option>
               </select>
             </label>
@@ -4465,7 +4467,7 @@
                   placeholder={sourcePresets.find((p) => p.id === editingSource.presetId)?.endpointPlaceholder || 'http://192.168.1.100:5005'}
                   bind:value={editingSource.endpoint}
                 />
-                {#if editingSource.kind === 'local_folder' || editingSource.kind === 'aliyun_drive' || editingSource.kind === 'one_drive'}
+                {#if editingSource.kind === 'local_folder' || editingSource.kind === 'aliyun_drive' || editingSource.kind === 'baidu_netdisk' || editingSource.kind === 'quark_drive' || editingSource.kind === 'one_drive'}
                   <button type="button" class="btn-ghost-sm" aria-label="选择本地目录" onclick={handlePickLocalFolderForSource}>
                     选目录
                   </button>

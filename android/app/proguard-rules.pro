@@ -28,3 +28,12 @@
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.**
+
+# Keep CameraX 1.4.x Camera2 provider, lifecycle bindings & PreviewView classes for R8 release AAB/APK
+-keep class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
+-keep class * implements androidx.camera.core.CameraXConfig$Provider { *; }
+-keep class androidx.camera.camera2.** { *; }
+-keep class androidx.camera.core.** { *; }
+-keep class androidx.camera.lifecycle.** { *; }
+-keep class androidx.camera.view.** { *; }
+-dontwarn androidx.camera.**

@@ -2,21 +2,42 @@
   import { onDestroy, onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
+  import type { MediaSourceConfig, MediaSourcePreset } from '../lib/types';
   import {
     docAutoDetectQuad,
+    docCloudDownloadFile,
+    docCloudListDir,
+    docCloudUploadFile,
     docComposeIdCardA4,
     docCopyFrameToClipboard,
-    docExportDocx,
+    docExportDocxRich,
     docExportEncryptedPdf,
-    docExportPptx,
+    docExportPptxRich,
+    docExportXlsx,
+    docOcrTableExtract,
+    docPdfCompressWatermark,
+    docPdfConvert,
+    docPdfEncrypt,
+    docPdfInspect,
+    docPdfMerge,
+    docPdfSplit,
+    docPdfUnlock,
     docSaveFrameToFile,
     docScanEnhanceFile,
     frameUrl,
+    getMediaSourcePresets,
     isTauriRuntime,
+    listMediaSources,
+    pickDirectoryPath,
+    pickLocalDocumentPath,
     pickLocalImagePath,
+    pickLocalPdfPath,
     pickMultipleImagePaths,
+    pickMultiplePdfPaths,
     pickSaveFilePath,
     pinFrame,
+    saveMediaSource,
+    testMediaSourceConnection,
   } from '../lib/api';
 
   export interface DocPoint {
@@ -47,7 +68,10 @@
     | 'driverLicense'
     | 'householdBook';
 
+  export type PptxLayoutMode = 'editableOverlay' | 'editableTextOnly' | 'imageOnly';
   export type DocSaveFormat = 'png' | 'jpg' | 'pdf' | 'pptx' | 'docx';
+  export type PdfConvertFormat = 'images' | 'docx' | 'xlsx' | 'pptx' | 'markdown';
+  export type CloudDocCategory = 'all' | 'pdf' | 'word' | 'excel' | 'ppt' | 'image';
 
   export interface DocFrameResult {
     frameId: string;
@@ -55,7 +79,59 @@
     height: number;
   }
 
-  type SubTab = 'scan' | 'idcard' | 'convert';
+  export interface DocOcrLineBox {
+    text: string;
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  }
+
+  export interface DocRecognizedTable {
+    rows: string[][];
+    columnCount: number;
+  }
+
+  export interface DocStructuredField {
+    id: string;
+    label: string;
+    value: string;
+    category: string;
+  }
+
+  export interface DocOcrTableExtractResult {
+    rawText: string;
+    formattedText: string;
+    table: DocRecognizedTable | null;
+    extractedFields: DocStructuredField[];
+    markdown: string;
+    csv: string;
+    pageBoxes: DocOcrLineBox[][];
+    charCount: number;
+  }
+
+  export interface PdfSecuritySummary {
+    pageCount: number;
+    encrypted: boolean;
+    pdfVersion: string;
+    title: string;
+    embeddedImageCount: number;
+  }
+
+  export interface DocCloudEntry {
+    id: string;
+    sourceId: string;
+    name: string;
+    path: string;
+    isDir: boolean;
+    sizeBytes: number;
+    modifiedAt: string;
+    ext: string;
+    category: string;
+    downloadUrl: string;
+  }
+
+  type SubTab = 'scan' | 'ocr' | 'pdf' | 'idcloud';
   type CornerKey = 'tl' | 'tr' | 'br' | 'bl';
 
   interface Props {
@@ -83,6 +159,12 @@
     { id: 'eraseBlueRedInk', label: '仅去蓝红笔迹', hint: '精准去除蓝红批改笔迹，保留黑色印刷文字' },
   ];
 
+  const PPTX_MODES: ReadonlyArray<{ id: PptxLayoutMode; label: string; hint: string }> = [
+    { id: 'editableOverlay', label: '图文叠加可编辑', hint: '保留页面底图并在文字位置叠放独立可编辑文本框' },
+    { id: 'editableTextOnly', label: '纯可编辑文字', hint: '按原版坐标生成轻量化纯文本幻灯片，改字更快捷' },
+    { id: 'imageOnly', label: '原样高清图片', hint: '每页整图居中呈现，严格保留复杂版式' },
+  ];
+
   const ID_TEMPLATES: ReadonlyArray<{ id: IdCardLayoutKind; label: string; ratioHint: string }> = [
     { id: 'idCard', label: '身份证', ratioHint: '85.6 × 54 mm' },
     { id: 'passport', label: '护照', ratioHint: '125 × 88 mm' },
@@ -96,13 +178,24 @@
     '内部资料 · 严禁外传',
   ];
 
+  const CLOUD_CATEGORIES: ReadonlyArray<{ id: CloudDocCategory; label: string }> = [
+    { id: 'all', label: '全部' },
+    { id: 'pdf', label: 'PDF' },
+    { id: 'word', label: 'Word' },
+    { id: 'excel', label: 'Excel' },
+    { id: 'ppt', label: 'PPT' },
+    { id: 'image', label: '图片' },
+  ];
+
   let subTab = $state<SubTab>('scan');
   let statusText = $state('');
   let errorText = $state('');
   let busyMessage = $state('');
   let dragOver = $state(false);
 
-  // Sub-tab 1: Smart Scan & Exam Handwriting Removal
+  // =========================================================================
+  // Sub-tab 1: Smart Document Scan, Exam Handwriting Eraser & Signature Pad
+  // =========================================================================
   let scanSourcePath = $state('');
   let scanOrigFrame = $state<DocFrameResult | null>(null);
   let scanResultFrame = $state<DocFrameResult | null>(null);
@@ -114,26 +207,80 @@
   });
   let scanFilter = $state<DocScanFilter>('shadowRemove');
   let scanViewMode = $state<'split' | 'quad' | 'result'>('split');
+  let scanWatermarkText = $state('');
+  let scanSignatureStrokes = $state<DocPoint[][]>([]);
   let scanPdfPassword = $state('');
+  let scanPptxMode = $state<PptxLayoutMode>('editableOverlay');
   let showScanPwd = $state(false);
   let draggingCorner = $state<CornerKey | null>(null);
   let quadStageEl = $state<HTMLDivElement | null>(null);
   let quadImgEl = $state<HTMLImageElement | null>(null);
   let imgBox = $state({ left: 0, top: 0, width: 1, height: 1 });
 
-  // Sub-tab 2: ID Card 1:1 A4 Layout
+  // Signature Pad Modal State
+  let showSignModal = $state(false);
+  let signCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let signDraftStrokes = $state<DocPoint[][]>([]);
+  let signActiveStroke = $state<DocPoint[] | null>(null);
+  let signPlacement = $state<'bottomRight' | 'bottomLeft' | 'center' | 'full'>('bottomRight');
+
+  // =========================================================================
+  // Sub-tab 2: OCR & 2D Table Extraction -> .xlsx / Native Table .docx
+  // =========================================================================
+  let ocrPaths = $state<string[]>([]);
+  let ocrResult = $state<DocOcrTableExtractResult | null>(null);
+  let editableTableRows = $state<string[][]>([]);
+  let editableOcrText = $state('');
+  let xlsxSheetName = $state('识别表格');
+
+  // =========================================================================
+  // Sub-tab 3: PDF Full Toolkit & Multi-Image Batch Converter
+  // =========================================================================
+  let pdfSourcePath = $state('');
+  let pdfSummary = $state<PdfSecuritySummary | null>(null);
+  let pdfSplitRange = $state('1-2');
+  let pdfMergePaths = $state<string[]>([]);
+  let pdfCompressQuality = $state(72);
+  let pdfWatermarkText = $state('');
+  let pdfEncryptPwd = $state('');
+  let pdfUnlockPwd = $state('');
+  let showPdfEncryptPwd = $state(false);
+  let showPdfUnlockPwd = $state(false);
+  let pdfConvertFormat = $state<PdfConvertFormat>('docx');
+  let pdfConvertLayout = $state<PptxLayoutMode>('editableOverlay');
+
+  // Multi-image batch export to Editable Word / Editable PPT / Encrypted PDF
+  let batchPaths = $state<string[]>([]);
+  let batchTitle = $state('扫描文档汇总');
+  let batchRunOcr = $state(true);
+  let batchDocxIncludeImages = $state(true);
+  let batchPptxMode = $state<PptxLayoutMode>('editableOverlay');
+  let batchPdfPassword = $state('');
+  let showBatchPwd = $state(false);
+
+  // =========================================================================
+  // Sub-tab 4: ID Card 1:1 A4 Layout + Cloud Drive Document Library
+  // =========================================================================
   let idFrontPath = $state('');
   let idBackPath = $state('');
   let idLayoutKind = $state<IdCardLayoutKind>('idCard');
   let idWatermark = $state('仅供办理业务使用，他用无效');
   let idResultFrame = $state<DocFrameResult | null>(null);
 
-  // Sub-tab 3: Batch Convert to Word / PPT / Encrypted PDF
-  let batchPaths = $state<string[]>([]);
-  let batchTitle = $state('扫描文档汇总');
-  let batchRunOcr = $state(true);
-  let batchPdfPassword = $state('');
-  let showBatchPwd = $state(false);
+  let cloudSources = $state<MediaSourceConfig[]>([]);
+  let cloudPresets = $state<MediaSourcePreset[]>([]);
+  let activeCloudSourceId = $state('');
+  let cloudDirStack = $state<Array<{ label: string; path: string }>>([{ label: '根目录', path: '/' }]);
+  let cloudEntries = $state<DocCloudEntry[]>([]);
+  let cloudCategory = $state<CloudDocCategory>('all');
+  let cloudSearch = $state('');
+  let showQuickAddCloud = $state(false);
+  let newCloudPresetId = $state('webdav_nas');
+  let newCloudName = $state('');
+  let newCloudEndpoint = $state('');
+  let newCloudRoot = $state('/');
+  let newCloudUser = $state('');
+  let newCloudSecret = $state('');
 
   const activeFilterMeta = $derived(
     SCAN_FILTERS.find((f) => f.id === scanFilter) ?? SCAN_FILTERS[2]
@@ -145,6 +292,62 @@
       (p) => `${(left + p.x * width).toFixed(1)},${(top + p.y * height).toFixed(1)}`
     );
     return pts.join(' ');
+  });
+
+  const editableColCount = $derived.by(() =>
+    editableTableRows.reduce((max, r) => Math.max(max, r.length), 0)
+  );
+
+  const liveTableMarkdown = $derived.by(() => {
+    if (editableTableRows.length === 0) return '';
+    const cols = Math.max(1, editableColCount);
+    const esc = (s: string) => s.replaceAll('|', '\\|').replaceAll('\n', '<br>').trim();
+    const fmt = (row: string[]) =>
+      `| ${Array.from({ length: cols }, (_, i) => esc(row[i] ?? '')).join(' | ')} |`;
+    const head = fmt(editableTableRows[0]);
+    const sep = `| ${Array.from({ length: cols }, () => '---').join(' | ')} |`;
+    const body = editableTableRows.slice(1).map(fmt);
+    return [head, sep, ...body].join('\n');
+  });
+
+  const liveTableCsv = $derived.by(() => {
+    if (editableTableRows.length === 0) return '';
+    const cols = Math.max(1, editableColCount);
+    return editableTableRows
+      .map((row) =>
+        Array.from({ length: cols }, (_, i) => {
+          const cell = row[i] ?? '';
+          return /[",\n\r]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell;
+        }).join(',')
+      )
+      .join('\r\n');
+  });
+
+  const docCloudSources = $derived.by(() =>
+    cloudSources.filter((s) => s.kind !== 'emby' && s.kind !== 'jellyfin')
+  );
+
+  const docCloudPresets = $derived.by(() =>
+    cloudPresets.filter((p) => p.kind !== 'emby' && p.kind !== 'jellyfin')
+  );
+
+  const selectedQuickPreset = $derived(
+    docCloudPresets.find((p) => p.id === newCloudPresetId) ?? docCloudPresets[0] ?? null
+  );
+
+  const currentCloudDir = $derived(
+    cloudDirStack[cloudDirStack.length - 1]?.path ?? '/'
+  );
+
+  const filteredCloudEntries = $derived.by(() => {
+    const q = cloudSearch.trim().toLowerCase();
+    return cloudEntries.filter((entry) => {
+      if (q && !entry.name.toLowerCase().includes(q) && !entry.ext.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (cloudCategory === 'all') return true;
+      return !entry.isDir && entry.category === cloudCategory;
+    });
   });
 
   let unlistenDragDrop: (() => void) | null = null;
@@ -164,6 +367,14 @@
   function fileBaseName(path: string): string {
     const parts = path.split(/[\\/]/);
     return parts[parts.length - 1] || path;
+  }
+
+  function formatBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   function timestampTag(): string {
@@ -199,15 +410,38 @@
     return /\.(png|jpe?g|webp|bmp|gif|tiff?|heic|heif|avif)$/i.test(p.trim());
   }
 
+  function isLikelyPdfPath(p: string): boolean {
+    return /\.pdf$/i.test(p.trim());
+  }
+
   async function handleDroppedPaths(paths: string[]): Promise<void> {
+    const pdfs = paths.filter(isLikelyPdfPath);
     const images = paths.filter(isLikelyImagePath);
-    if (images.length === 0) {
-      notify('请拖入常见图片文件（JPG / PNG / WebP / BMP / HEIC 等）', true);
+
+    if (subTab === 'pdf' && pdfs.length > 0) {
+      if (pdfs.length === 1) {
+        await loadPdfFile(pdfs[0]);
+      } else {
+        const seen = new Set(pdfMergePaths);
+        pdfMergePaths = [...pdfMergePaths, ...pdfs.filter((p) => !seen.has(p))];
+        if (!pdfSourcePath) await loadPdfFile(pdfs[0]);
+        notify(`已加入 ${pdfs.length} 份 PDF 文件`);
+      }
       return;
     }
+
+    if (images.length === 0) {
+      notify('请拖入常见图片或 PDF 文件', true);
+      return;
+    }
+
     if (subTab === 'scan') {
       await loadScanSourceImage(images[0]);
-    } else if (subTab === 'idcard') {
+    } else if (subTab === 'ocr') {
+      const seen = new Set(ocrPaths);
+      ocrPaths = [...ocrPaths, ...images.filter((p) => !seen.has(p))];
+      notify(`已加入 ${images.length} 张待识字图片，当前共 ${ocrPaths.length} 页`);
+    } else if (subTab === 'idcloud') {
       if (!idFrontPath) {
         idFrontPath = images[0];
         if (images.length > 1) idBackPath = images[1];
@@ -217,21 +451,34 @@
       await composeIdCardPreview();
     } else {
       const existing = new Set(batchPaths);
-      const next = [...batchPaths];
-      for (const p of images) {
-        if (!existing.has(p)) {
-          existing.add(p);
-          next.push(p);
-        }
+      batchPaths = [...batchPaths, ...images.filter((p) => !existing.has(p))];
+      notify(`已添加 ${images.length} 张图片到批量转换队列，当前共 ${batchPaths.length} 页`);
+    }
+  }
+
+  async function refreshCloudSources(): Promise<void> {
+    try {
+      const [sources, presets] = await Promise.all([listMediaSources(), getMediaSourcePresets()]);
+      cloudSources = sources;
+      cloudPresets = presets;
+      const validDocs = sources.filter((s) => s.kind !== 'emby' && s.kind !== 'jellyfin');
+      if (validDocs.length > 0 && !validDocs.some((s) => s.id === activeCloudSourceId)) {
+        activeCloudSourceId = validDocs[0].id;
+        cloudDirStack = [{ label: '根目录', path: validDocs[0].rootPath || '/' }];
       }
-      batchPaths = next;
-      notify(`已添加 ${images.length} 张图片，当前共 ${batchPaths.length} 页`);
+      const validPresets = presets.filter((p) => p.kind !== 'emby' && p.kind !== 'jellyfin');
+      if (validPresets.length > 0 && !validPresets.some((p) => p.id === newCloudPresetId)) {
+        applyQuickPresetDefaults(validPresets[0]);
+      }
+    } catch {
+      // Non-fatal in headless preview
     }
   }
 
   onMount(() => {
     const onResize = () => updateQuadImageBounds();
     window.addEventListener('resize', onResize);
+    void refreshCloudSources();
 
     if (isTauriRuntime()) {
       void getCurrentWindow()
@@ -273,7 +520,7 @@
   });
 
   // =========================================================================
-  // Sub-tab 1: Smart Scan & Exam Handwriting Removal Logic
+  // Sub-tab 1: Smart Scan, Handwriting Eraser, Signature Pad & Watermark
   // =========================================================================
 
   async function pickScanImage(): Promise<void> {
@@ -294,7 +541,13 @@
       ]);
       scanQuad = cloneQuad(detected);
       scanOrigFrame = origFrame;
-      const enhanced = await docScanEnhanceFile(path, scanQuad, scanFilter);
+      const enhanced = await docScanEnhanceFile(
+        path,
+        scanQuad,
+        scanFilter,
+        scanSignatureStrokes.length > 0 ? scanSignatureStrokes : null,
+        scanWatermarkText.trim() || null
+      );
       scanResultFrame = enhanced;
       notify(`已自动定位文档边界并应用「${activeFilterMeta.label}」`);
       requestAnimationFrame(() => updateQuadImageBounds());
@@ -339,7 +592,13 @@
     const meta = SCAN_FILTERS.find((f) => f.id === scanFilter);
     busyMessage = `正在执行透视矫正与「${meta?.label ?? '文档增强'}」…`;
     try {
-      const enhanced = await docScanEnhanceFile(scanSourcePath, scanQuad, scanFilter);
+      const enhanced = await docScanEnhanceFile(
+        scanSourcePath,
+        scanQuad,
+        scanFilter,
+        scanSignatureStrokes.length > 0 ? scanSignatureStrokes : null,
+        scanWatermarkText.trim() || null
+      );
       scanResultFrame = enhanced;
     } catch (e) {
       notify(`文档扫描处理失败：${String(e)}`, true);
@@ -374,6 +633,156 @@
     draggingCorner = null;
     if (scanSourcePath) {
       await applyScanEnhancement();
+    }
+  }
+
+  // Signature Modal Helpers
+  function openSignModal(): void {
+    signDraftStrokes = [];
+    signActiveStroke = null;
+    showSignModal = true;
+    requestAnimationFrame(() => redrawSignatureCanvas());
+  }
+
+  function closeSignModal(): void {
+    showSignModal = false;
+    signActiveStroke = null;
+  }
+
+  function redrawSignatureCanvas(): void {
+    if (!signCanvasEl) return;
+    const ctx = signCanvasEl.getContext('2d');
+    if (!ctx) return;
+    const cw = signCanvasEl.width;
+    const ch = signCanvasEl.height;
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, cw, ch);
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath();
+    ctx.moveTo(24, ch * 0.72);
+    ctx.lineTo(cw - 24, ch * 0.72);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const allStrokes = signActiveStroke
+      ? [...signDraftStrokes, signActiveStroke]
+      : signDraftStrokes;
+    for (const stroke of allStrokes) {
+      if (stroke.length === 0) continue;
+      ctx.beginPath();
+      ctx.moveTo(stroke[0].x * cw, stroke[0].y * ch);
+      if (stroke.length === 1) {
+        ctx.lineTo(stroke[0].x * cw + 0.5, stroke[0].y * ch + 0.5);
+      } else {
+        for (let i = 1; i < stroke.length; i += 1) {
+          ctx.lineTo(stroke[i].x * cw, stroke[i].y * ch);
+        }
+      }
+      ctx.stroke();
+    }
+  }
+
+  function signCanvasPoint(e: PointerEvent): DocPoint {
+    if (!signCanvasEl) return { x: 0.5, y: 0.5 };
+    const rect = signCanvasEl.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+    };
+  }
+
+  function onSignPointerDown(e: PointerEvent): void {
+    e.preventDefault();
+    (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+    signActiveStroke = [signCanvasPoint(e)];
+    redrawSignatureCanvas();
+  }
+
+  function onSignPointerMove(e: PointerEvent): void {
+    if (!signActiveStroke) return;
+    signActiveStroke = [...signActiveStroke, signCanvasPoint(e)];
+    redrawSignatureCanvas();
+  }
+
+  function onSignPointerUp(): void {
+    if (!signActiveStroke) return;
+    signDraftStrokes = [...signDraftStrokes, signActiveStroke];
+    signActiveStroke = null;
+    redrawSignatureCanvas();
+  }
+
+  function undoSignStroke(): void {
+    signDraftStrokes = signDraftStrokes.slice(0, -1);
+    redrawSignatureCanvas();
+  }
+
+  function clearSignCanvas(): void {
+    signDraftStrokes = [];
+    signActiveStroke = null;
+    redrawSignatureCanvas();
+  }
+
+  async function applySignatureToScan(): Promise<void> {
+    if (signDraftStrokes.length === 0) {
+      notify('请先在签字板上绘制您的手写签名', true);
+      return;
+    }
+    const box =
+      signPlacement === 'bottomRight'
+        ? { x0: 0.60, y0: 0.78, w: 0.34, h: 0.16 }
+        : signPlacement === 'bottomLeft'
+          ? { x0: 0.06, y0: 0.78, w: 0.34, h: 0.16 }
+          : signPlacement === 'center'
+            ? { x0: 0.30, y0: 0.42, w: 0.40, h: 0.18 }
+            : { x0: 0.05, y0: 0.05, w: 0.90, h: 0.90 };
+
+    const mapped = signDraftStrokes.map((stroke) =>
+      stroke.map((pt) => ({
+        x: box.x0 + pt.x * box.w,
+        y: box.y0 + pt.y * box.h,
+      }))
+    );
+    scanSignatureStrokes = [...scanSignatureStrokes, ...mapped];
+    showSignModal = false;
+    await applyScanEnhancement();
+    notify('已将手写电子签名烧录至扫描成片');
+  }
+
+  async function clearScanSignature(): Promise<void> {
+    scanSignatureStrokes = [];
+    if (scanSourcePath) {
+      await applyScanEnhancement();
+      notify('已清除扫描成片上的电子签名');
+    }
+  }
+
+  async function exportScanAsEditableOffice(kind: 'docx' | 'pptx'): Promise<void> {
+    if (!scanSourcePath) return;
+    const stem = fileBaseName(scanSourcePath).replace(/\.[^.]+$/, '') || '扫描文档';
+    const filterName = kind === 'docx' ? 'Word 文档 (.docx)' : 'PPT 演示文稿 (.pptx)';
+    const target = await pickSaveFilePath(`${stem}_${timestampTag()}.${kind}`, filterName, [kind]);
+    if (!target) return;
+    busyMessage =
+      kind === 'docx'
+        ? '正在识别正文与原生表格并生成可编辑 Word…'
+        : '正在识别文本框坐标并生成可编辑 PPT…';
+    try {
+      const saved =
+        kind === 'docx'
+          ? await docExportDocxRich([scanSourcePath], stem, true, true, target)
+          : await docExportPptxRich([scanSourcePath], stem, scanPptxMode, true, target);
+      notify(`已导出可编辑 ${kind.toUpperCase()}：${saved}`);
+    } catch (e) {
+      notify(`导出 ${kind.toUpperCase()} 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
     }
   }
 
@@ -427,74 +836,347 @@
     }
   }
 
-  // =========================================================================
-  // Sub-tab 2: ID Card 1:1 A4 Layout Logic
-  // =========================================================================
-
-  async function pickIdCardSide(side: 'front' | 'back'): Promise<void> {
-    const title = side === 'front' ? '选择证件正面 / 首页照片' : '选择证件反面 / 副页照片';
-    const picked = await pickLocalImagePath(title);
-    if (!picked) return;
-    if (side === 'front') {
-      idFrontPath = picked;
-    } else {
-      idBackPath = picked;
-    }
-    if (idFrontPath) {
-      await composeIdCardPreview();
-    }
-  }
-
-  async function composeIdCardPreview(): Promise<void> {
-    if (!idFrontPath) {
-      notify('请先选择证件正面照片', true);
+  async function uploadScanResultToCloud(): Promise<void> {
+    if (!scanSourcePath) return;
+    if (docCloudSources.length === 0) {
+      subTab = 'idcloud';
+      showQuickAddCloud = true;
+      notify('请先在「证件与网盘」中接入一个网盘或局域网共享目录', true);
       return;
     }
-    busyMessage = '正在生成 1:1 标准 A4 拼版…';
+    const targetSourceId = activeCloudSourceId || docCloudSources[0].id;
+    busyMessage = '正在上传扫描件至云盘目录…';
     try {
-      const res = await docComposeIdCardA4(
-        idFrontPath,
-        idBackPath.trim() ? idBackPath : null,
-        idLayoutKind,
-        idWatermark
-      );
-      idResultFrame = res;
-      notify('已更新 1:1 标准 A4 拼版预览');
+      const msg = await docCloudUploadFile(targetSourceId, currentCloudDir, scanSourcePath);
+      notify(msg);
     } catch (e) {
-      notify(`证件拼版失败：${String(e)}`, true);
+      notify(`上传云盘失败：${String(e)}`, true);
     } finally {
       busyMessage = '';
     }
   }
 
-  async function selectIdTemplate(kind: IdCardLayoutKind): Promise<void> {
-    idLayoutKind = kind;
-    if (idFrontPath) {
-      await composeIdCardPreview();
+  // =========================================================================
+  // Sub-tab 2: OCR & 2D Table Recognition -> .xlsx / Native Table .docx
+  // =========================================================================
+
+  async function addOcrImages(): Promise<void> {
+    const picked = await pickMultipleImagePaths('选择要识别文字、表格或票据字段的图片');
+    if (picked.length === 0) return;
+    const seen = new Set(ocrPaths);
+    ocrPaths = [...ocrPaths, ...picked.filter((p) => !seen.has(p))];
+    notify(`已加入 ${picked.length} 张图片，当前共 ${ocrPaths.length} 页`);
+  }
+
+  function removeOcrPath(idx: number): void {
+    ocrPaths = ocrPaths.filter((_, i) => i !== idx);
+  }
+
+  async function runOcrTableExtract(): Promise<void> {
+    if (ocrPaths.length === 0) {
+      notify('请先添加至少 1 张需要识字或提取表格的图片', true);
+      return;
+    }
+    busyMessage = `正在离线高精度识别 ${ocrPaths.length} 页文字、表格与证件票据字段…`;
+    try {
+      const res = await docOcrTableExtract(ocrPaths);
+      ocrResult = res;
+      editableOcrText = res.formattedText || res.rawText;
+      if (res.table && res.table.rows.length > 0) {
+        const cols = Math.max(1, res.table.columnCount);
+        editableTableRows = res.table.rows.map((r: string[]) =>
+          Array.from({ length: cols }, (_, i) => r[i] ?? '')
+        );
+      } else {
+        editableTableRows = [];
+      }
+      notify(
+        `识别完成：共 ${res.charCount} 字，提取 ${res.extractedFields.length} 项关键字段${
+          editableTableRows.length > 0 ? `，还原 ${editableTableRows.length}×${editableColCount} 表格` : ''
+        }`
+      );
+    } catch (e) {
+      notify(`识字与表格提取失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
     }
   }
 
-  function printIdCardA4(): void {
-    if (!idResultFrame) return;
-    window.print();
+  function updateTableCell(rowIdx: number, colIdx: number, value: string): void {
+    editableTableRows = editableTableRows.map((row, ri) =>
+      ri === rowIdx ? row.map((cell, ci) => (ci === colIdx ? value : cell)) : row
+    );
+  }
+
+  function addEditableRow(): void {
+    const cols = Math.max(2, editableColCount);
+    editableTableRows = [...editableTableRows, Array.from({ length: cols }, () => '')];
+  }
+
+  function addEditableColumn(): void {
+    if (editableTableRows.length === 0) {
+      editableTableRows = [
+        ['列 1', '列 2'],
+        ['', ''],
+      ];
+      return;
+    }
+    editableTableRows = editableTableRows.map((r, ri) => [
+      ...r,
+      ri === 0 ? `列 ${r.length + 1}` : '',
+    ]);
+  }
+
+  function removeEditableRow(rowIdx: number): void {
+    editableTableRows = editableTableRows.filter((_, i) => i !== rowIdx);
+  }
+
+  async function copyPlainText(text: string, label: string): Promise<void> {
+    if (!text.trim()) {
+      notify(`当前没有可复制的${label}`, true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(`已复制${label}到剪贴板`);
+    } catch (e) {
+      notify(`复制失败：${String(e)}`, true);
+    }
+  }
+
+  async function exportRecognizedXlsx(): Promise<void> {
+    const rows =
+      editableTableRows.length > 0
+        ? editableTableRows
+        : editableOcrText
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .map((l) => [l]);
+    if (rows.length === 0) {
+      notify('当前没有可导出的表格数据', true);
+      return;
+    }
+    const cleanSheet = xlsxSheetName.trim() || '识别表格';
+    const target = await pickSaveFilePath(
+      `${cleanSheet}_${timestampTag()}.xlsx`,
+      'Excel 电子表格 (.xlsx)',
+      ['xlsx']
+    );
+    if (!target) return;
+    busyMessage = '正在生成标准 Excel 电子表格 (.xlsx)…';
+    try {
+      const colCount = rows.reduce((m, r) => Math.max(m, r.length), 1);
+      const saved = await docExportXlsx(cleanSheet, { rows, columnCount: colCount }, target);
+      notify(`已导出 Excel 表格：${saved}`);
+    } catch (e) {
+      notify(`导出 Excel 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function exportOcrNativeTableDocx(): Promise<void> {
+    if (ocrPaths.length === 0) {
+      notify('请先选择待识别图片', true);
+      return;
+    }
+    const cleanName = xlsxSheetName.trim() || '识字表格归档';
+    const target = await pickSaveFilePath(
+      `${cleanName}_${timestampTag()}.docx`,
+      'Word 文档 (.docx)',
+      ['docx']
+    );
+    if (!target) return;
+    busyMessage = '正在生成含原生可编辑表格的 Word 文档…';
+    try {
+      const saved = await docExportDocxRich(ocrPaths, cleanName, true, false, target);
+      notify(`已导出原生表格 Word 文档：${saved}`);
+    } catch (e) {
+      notify(`导出 Word 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
   }
 
   // =========================================================================
-  // Sub-tab 3: Batch Convert to Word / PPT / Encrypted PDF Logic
+  // Sub-tab 3: PDF Full Toolkit & Multi-Image Batch Converter
   // =========================================================================
 
+  async function pickPdfForToolkit(): Promise<void> {
+    const picked = await pickLocalPdfPath('选择要处理的 PDF 文档');
+    if (picked) {
+      await loadPdfFile(picked);
+    }
+  }
+
+  async function loadPdfFile(path: string): Promise<void> {
+    pdfSourcePath = path;
+    busyMessage = '正在检测 PDF 页数与安全状态…';
+    try {
+      const summary = await docPdfInspect(path);
+      pdfSummary = summary;
+      pdfSplitRange = summary.pageCount > 1 ? `1-${Math.min(2, summary.pageCount)}` : '1';
+      notify(
+        `已载入 PDF（共 ${summary.pageCount} 页${summary.encrypted ? ' · 已加密保护' : ''}）`
+      );
+    } catch (e) {
+      pdfSummary = null;
+      notify(`解析 PDF 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runPdfSplit(): Promise<void> {
+    if (!pdfSourcePath) return;
+    const stem = fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '');
+    const target = await pickSaveFilePath(`${stem}_拆分_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+    busyMessage = '正在按页码范围拆分 PDF…';
+    try {
+      const saved = await docPdfSplit(pdfSourcePath, pdfSplitRange.trim(), target);
+      notify(`已拆分并保存 PDF：${saved}`);
+    } catch (e) {
+      notify(`PDF 拆分失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function addMergePdfs(): Promise<void> {
+    const picked = await pickMultiplePdfPaths('选择多份要合并的 PDF 文档');
+    if (picked.length === 0) return;
+    const seen = new Set(pdfMergePaths);
+    pdfMergePaths = [...pdfMergePaths, ...picked.filter((p: string) => !seen.has(p))];
+    notify(`已加入 ${picked.length} 份 PDF，待合并共 ${pdfMergePaths.length} 份`);
+  }
+
+  function moveMergePdf(idx: number, delta: number): void {
+    const target = idx + delta;
+    if (target < 0 || target >= pdfMergePaths.length) return;
+    const next = [...pdfMergePaths];
+    const [moved] = next.splice(idx, 1);
+    next.splice(target, 0, moved);
+    pdfMergePaths = next;
+  }
+
+  async function runPdfMerge(): Promise<void> {
+    if (pdfMergePaths.length < 2) {
+      notify('请至少添加 2 份 PDF 文档再合并', true);
+      return;
+    }
+    const target = await pickSaveFilePath(`合并文档_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+    busyMessage = `正在合并 ${pdfMergePaths.length} 份 PDF 文档…`;
+    try {
+      const saved = await docPdfMerge(pdfMergePaths, target);
+      notify(`已合并并保存 PDF：${saved}`);
+    } catch (e) {
+      notify(`PDF 合并失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runPdfCompressWatermark(): Promise<void> {
+    if (!pdfSourcePath) return;
+    const stem = fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '');
+    const tag = pdfWatermarkText.trim() ? '压缩水印' : '压缩';
+    const target = await pickSaveFilePath(`${stem}_${tag}_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+    busyMessage = '正在执行 PDF 压缩与防盗水印处理…';
+    try {
+      const saved = await docPdfCompressWatermark(
+        pdfSourcePath,
+        pdfCompressQuality,
+        pdfWatermarkText.trim(),
+        target
+      );
+      notify(`已保存处理后的 PDF：${saved}`);
+    } catch (e) {
+      notify(`PDF 压缩加水印失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runPdfEncrypt(): Promise<void> {
+    if (!pdfSourcePath) return;
+    if (!pdfEncryptPwd.trim()) {
+      notify('请输入要设置的 PDF 打开密码', true);
+      return;
+    }
+    const stem = fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '');
+    const target = await pickSaveFilePath(`${stem}_加密_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+    busyMessage = '正在为 PDF 添加 128 位标准打开密码保护…';
+    try {
+      const saved = await docPdfEncrypt(pdfSourcePath, pdfEncryptPwd.trim(), target);
+      notify(`已保存加密保护 PDF：${saved}`);
+    } catch (e) {
+      notify(`PDF 加密失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runPdfUnlock(): Promise<void> {
+    if (!pdfSourcePath) return;
+    const stem = fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '');
+    const target = await pickSaveFilePath(`${stem}_已解锁_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+    busyMessage = '正在验证密码并解除 PDF 加密限制…';
+    try {
+      const saved = await docPdfUnlock(pdfSourcePath, pdfUnlockPwd, target);
+      notify(`已解锁并导出无密码 PDF：${saved}`);
+    } catch (e) {
+      notify(`PDF 解锁失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runPdfConvert(): Promise<void> {
+    if (!pdfSourcePath) return;
+    const stem = fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '') || 'PDF文档';
+    let target: string | null = null;
+    if (pdfConvertFormat === 'images') {
+      target = await pickDirectoryPath('选择导出 PDF 页面图片的目标文件夹');
+    } else {
+      const meta: Record<Exclude<PdfConvertFormat, 'images'>, { ext: string; name: string }> = {
+        docx: { ext: 'docx', name: 'Word 文档 (.docx)' },
+        xlsx: { ext: 'xlsx', name: 'Excel 表格 (.xlsx)' },
+        pptx: { ext: 'pptx', name: 'PPT 演示文稿 (.pptx)' },
+        markdown: { ext: 'md', name: 'Markdown 文档 (.md)' },
+      };
+      const cfg = meta[pdfConvertFormat];
+      target = await pickSaveFilePath(`${stem}_${timestampTag()}.${cfg.ext}`, cfg.name, [cfg.ext]);
+    }
+    if (!target) return;
+
+    busyMessage = `正在将 PDF 转换为 ${pdfConvertFormat.toUpperCase()}…`;
+    try {
+      const saved = await docPdfConvert(
+        pdfSourcePath,
+        pdfConvertFormat,
+        pdfConvertFormat === 'pptx' || pdfConvertFormat === 'docx' ? pdfConvertLayout : null,
+        target
+      );
+      notify(`转换完成：${saved}`);
+    } catch (e) {
+      notify(`PDF 转换失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Multi-Image Batch Converter Logic
   async function addBatchImages(): Promise<void> {
     const picked = await pickMultipleImagePaths('选择要批量转换的多张扫描件或图片');
     if (picked.length === 0) return;
     const seen = new Set(batchPaths);
-    const merged = [...batchPaths];
-    for (const p of picked) {
-      if (!seen.has(p)) {
-        seen.add(p);
-        merged.push(p);
-      }
-    }
-    batchPaths = merged;
+    batchPaths = [...batchPaths, ...picked.filter((p) => !seen.has(p))];
     notify(`已加入 ${picked.length} 张图片，当前共 ${batchPaths.length} 页`);
   }
 
@@ -509,29 +1191,23 @@
     batchPaths = next;
   }
 
-  function removeBatchItem(index: number): void {
-    batchPaths = batchPaths.filter((_, i) => i !== index);
-  }
-
-  function clearBatchItems(): void {
-    batchPaths = [];
-  }
-
   async function exportBatchDocx(): Promise<void> {
-    if (batchPaths.length === 0) {
-      notify('请先添加至少 1 张图片', true);
-      return;
-    }
+    if (batchPaths.length === 0) return;
     const cleanTitle = batchTitle.trim() || '扫描文档汇总';
     const target = await pickSaveFilePath(`${cleanTitle}_${timestampTag()}.docx`, 'Word 文档 (.docx)', ['docx']);
     if (!target) return;
-
     busyMessage = batchRunOcr
-      ? `正在离线识别 ${batchPaths.length} 页文字并封装 Word 文档…`
+      ? `正在离线识别 ${batchPaths.length} 页正文与表格并封装可编辑 Word…`
       : `正在封装 ${batchPaths.length} 页图片到 Word 文档…`;
     try {
-      const saved = await docExportDocx(batchPaths, cleanTitle, batchRunOcr, target);
-      notify(`已导出 Word 文档：${saved}`);
+      const saved = await docExportDocxRich(
+        batchPaths,
+        cleanTitle,
+        batchRunOcr,
+        batchDocxIncludeImages,
+        target
+      );
+      notify(`已导出可编辑 Word 文档：${saved}`);
     } catch (e) {
       notify(`导出 Word 失败：${String(e)}`, true);
     } finally {
@@ -540,18 +1216,20 @@
   }
 
   async function exportBatchPptx(): Promise<void> {
-    if (batchPaths.length === 0) {
-      notify('请先添加至少 1 张图片', true);
-      return;
-    }
+    if (batchPaths.length === 0) return;
     const cleanTitle = batchTitle.trim() || '演示文稿';
     const target = await pickSaveFilePath(`${cleanTitle}_${timestampTag()}.pptx`, 'PPT 演示文稿 (.pptx)', ['pptx']);
     if (!target) return;
-
-    busyMessage = `正在生成 ${batchPaths.length} 页 PPT 演示文稿…`;
+    busyMessage = `正在生成 ${batchPaths.length} 页可编辑 PPT 演示文稿…`;
     try {
-      const saved = await docExportPptx(batchPaths, cleanTitle, target);
-      notify(`已导出 PPT 演示文稿：${saved}`);
+      const saved = await docExportPptxRich(
+        batchPaths,
+        cleanTitle,
+        batchPptxMode,
+        batchRunOcr,
+        target
+      );
+      notify(`已导出可编辑 PPT：${saved}`);
     } catch (e) {
       notify(`导出 PPT 失败：${String(e)}`, true);
     } finally {
@@ -560,16 +1238,15 @@
   }
 
   async function exportBatchPdf(): Promise<void> {
-    if (batchPaths.length === 0) {
-      notify('请先添加至少 1 张图片', true);
-      return;
-    }
+    if (batchPaths.length === 0) return;
     const cleanTitle = batchTitle.trim() || '合成文档';
     const hasPwd = batchPdfPassword.trim().length > 0;
-    const suffix = hasPwd ? '_加密' : '';
-    const target = await pickSaveFilePath(`${cleanTitle}${suffix}_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    const target = await pickSaveFilePath(
+      `${cleanTitle}${hasPwd ? '_加密' : ''}_${timestampTag()}.pdf`,
+      'PDF 文档 (.pdf)',
+      ['pdf']
+    );
     if (!target) return;
-
     busyMessage = hasPwd
       ? `正在生成密码保护的 ${batchPaths.length} 页 PDF…`
       : `正在合并生成 ${batchPaths.length} 页 PDF…`;
@@ -582,6 +1259,213 @@
       busyMessage = '';
     }
   }
+
+  // =========================================================================
+  // Sub-tab 4: ID Card 1:1 A4 Composer + Cloud Drive Document Library
+  // =========================================================================
+
+  async function pickIdCardSide(side: 'front' | 'back'): Promise<void> {
+    const title = side === 'front' ? '选择证件正面 / 首页照片' : '选择证件反面 / 副页照片';
+    const picked = await pickLocalImagePath(title);
+    if (!picked) return;
+    if (side === 'front') idFrontPath = picked;
+    else idBackPath = picked;
+    if (idFrontPath) await composeIdCardPreview();
+  }
+
+  async function composeIdCardPreview(): Promise<void> {
+    if (!idFrontPath) {
+      notify('请先选择证件正面照片', true);
+      return;
+    }
+    busyMessage = '正在生成 1:1 标准 A4 拼版…';
+    try {
+      idResultFrame = await docComposeIdCardA4(
+        idFrontPath,
+        idBackPath.trim() ? idBackPath : null,
+        idLayoutKind,
+        idWatermark
+      );
+      notify('已更新 1:1 标准 A4 拼版预览');
+    } catch (e) {
+      notify(`证件拼版失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function selectIdTemplate(kind: IdCardLayoutKind): Promise<void> {
+    idLayoutKind = kind;
+    if (idFrontPath) await composeIdCardPreview();
+  }
+
+  function printIdCardA4(): void {
+    if (!idResultFrame) return;
+    window.print();
+  }
+
+  function applyQuickPresetDefaults(preset: MediaSourcePreset): void {
+    newCloudPresetId = preset.id;
+    newCloudName = preset.name.split('（')[0].trim();
+    newCloudRoot = preset.rootPathDefault || '/';
+    newCloudEndpoint =
+      preset.id === 'aliyun_drive'
+        ? 'https://openapi.alipan.com'
+        : preset.id === 'baidu_netdisk'
+          ? 'https://pan.baidu.com'
+          : '';
+    newCloudUser = '';
+    newCloudSecret = '';
+  }
+
+  async function loadCloudDirectory(dirPath?: string, pushLabel?: string): Promise<void> {
+    if (!activeCloudSourceId) return;
+    const targetDir = dirPath ?? currentCloudDir;
+    busyMessage = '正在加载云盘文档目录…';
+    try {
+      const list = await docCloudListDir(activeCloudSourceId, targetDir);
+      cloudEntries = list;
+      if (pushLabel) {
+        cloudDirStack = [...cloudDirStack, { label: pushLabel, path: targetDir }];
+      }
+      notify(`已加载目录（共 ${list.length} 项）`);
+    } catch (e) {
+      notify(`读取云盘目录失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function selectCloudSource(sourceId: string): Promise<void> {
+    activeCloudSourceId = sourceId;
+    const src = docCloudSources.find((s) => s.id === sourceId);
+    const root = src?.rootPath?.trim() || '/';
+    cloudDirStack = [{ label: '根目录', path: root }];
+    await loadCloudDirectory(root);
+  }
+
+  async function navigateCloudBreadcrumb(idx: number): Promise<void> {
+    if (idx < 0 || idx >= cloudDirStack.length) return;
+    cloudDirStack = cloudDirStack.slice(0, idx + 1);
+    await loadCloudDirectory(cloudDirStack[idx].path);
+  }
+
+  async function openCloudEntry(entry: DocCloudEntry, action: 'scan' | 'ocr' | 'pdf' | 'download'): Promise<void> {
+    if (entry.isDir) {
+      await loadCloudDirectory(entry.path, entry.name);
+      return;
+    }
+    if (!activeCloudSourceId) return;
+    busyMessage = `正在从网盘下载「${entry.name}」…`;
+    try {
+      const localPath = await docCloudDownloadFile(activeCloudSourceId, entry.path, entry.name);
+      if (action === 'scan') {
+        subTab = 'scan';
+        await loadScanSourceImage(localPath);
+      } else if (action === 'ocr') {
+        subTab = 'ocr';
+        if (!ocrPaths.includes(localPath)) {
+          ocrPaths = [...ocrPaths, localPath];
+        }
+        await runOcrTableExtract();
+      } else if (action === 'pdf') {
+        subTab = 'pdf';
+        await loadPdfFile(localPath);
+      } else {
+        notify(`已下载到本地缓存：${localPath}`);
+      }
+    } catch (e) {
+      notify(`下载云盘文档失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function uploadLocalDocToActiveCloud(): Promise<void> {
+    if (!activeCloudSourceId) {
+      notify('请先选择一个目标网盘或共享目录', true);
+      return;
+    }
+    const localPath = await pickLocalDocumentPath('选择要上传至网盘的文档或扫描件');
+    if (!localPath) return;
+    busyMessage = `正在上传「${fileBaseName(localPath)}」至当前网盘目录…`;
+    try {
+      const msg = await docCloudUploadFile(activeCloudSourceId, currentCloudDir, localPath);
+      notify(msg);
+      await loadCloudDirectory(currentCloudDir);
+    } catch (e) {
+      notify(`上传网盘失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function saveQuickCloudSource(): Promise<void> {
+    const preset = selectedQuickPreset;
+    if (!preset) return;
+    const cfg: MediaSourceConfig = {
+      id: '',
+      name: newCloudName.trim() || preset.name.split('（')[0].trim(),
+      kind: preset.kind,
+      presetId: preset.id,
+      endpoint: newCloudEndpoint.trim(),
+      rootPath: newCloudRoot.trim() || preset.rootPathDefault || '/',
+      username: newCloudUser.trim(),
+      hasSecret: Boolean(newCloudSecret.trim()),
+      tmdbApiKeyConfigured: false,
+      autoScrape: false,
+      enabled: true,
+      lastScannedAt: 0,
+      itemCount: 0,
+    };
+    busyMessage = '正在保存云盘连接配置…';
+    try {
+      const updated = await saveMediaSource(cfg, newCloudSecret.trim() || undefined, false);
+      cloudSources = updated;
+      const added = updated[updated.length - 1];
+      showQuickAddCloud = false;
+      newCloudSecret = '';
+      if (added) {
+        activeCloudSourceId = added.id;
+        cloudDirStack = [{ label: '根目录', path: added.rootPath || '/' }];
+        notify(`已添加网盘连接「${added.name}」`);
+        await loadCloudDirectory(added.rootPath || '/');
+      }
+    } catch (e) {
+      notify(`保存网盘配置失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function testQuickCloudSource(): Promise<void> {
+    const preset = selectedQuickPreset;
+    if (!preset) return;
+    const cfg: MediaSourceConfig = {
+      id: '',
+      name: newCloudName.trim() || preset.name,
+      kind: preset.kind,
+      presetId: preset.id,
+      endpoint: newCloudEndpoint.trim(),
+      rootPath: newCloudRoot.trim() || '/',
+      username: newCloudUser.trim(),
+      hasSecret: Boolean(newCloudSecret.trim()),
+      tmdbApiKeyConfigured: false,
+      autoScrape: false,
+      enabled: true,
+      lastScannedAt: 0,
+      itemCount: 0,
+    };
+    busyMessage = '正在测试云盘连通性…';
+    try {
+      const msg = await testMediaSourceConnection(cfg, newCloudSecret.trim() || undefined);
+      notify(msg);
+    } catch (e) {
+      notify(`连通测试未通过：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
 </script>
 
 <div class="doc-studio-root" class:drag-over={dragOver}>
@@ -589,46 +1473,60 @@
     <div class="studio-header-main">
       <h2 class="studio-header-title">
         <Icon name="scan-text" size={20} />
-        <span>文档扫描与格式转换</span>
+        <span>文档扫描、识字表格与 PDF 工具箱</span>
       </h2>
       <p class="studio-header-sub">
-        自动寻边透视矫正、试卷擦除手写笔迹、证件 1:1 A4 拼版，以及多图一键导出 Word / PPT / 加密保护 PDF（全程本地离线处理）。
+        智能寻边去阴影、试卷去手写与手写电子签名、二维表格转 Excel、PDF 全能拆分合并加解密与多格式互转，并直连主流网盘与局域网文档库。
       </p>
     </div>
 
-    <div class="studio-header-actions" role="tablist" aria-label="文档工作台功能分区">
+    <div class="studio-header-actions doc-subtabs" role="tablist" aria-label="文档工作台四大功能分区">
       <button
         type="button"
         role="tab"
         aria-selected={subTab === 'scan'}
-        aria-label="切换到智能扫描与试卷去手写"
+        aria-label="切换到文档扫描"
         class={`btn btn-sm ${subTab === 'scan' ? 'btn-primary' : 'btn-secondary'}`}
         onclick={() => (subTab = 'scan')}
       >
         <Icon name="sparkles" size={14} />
-        <span>智能扫描 &amp; 试卷去手写</span>
+        <span>文档扫描</span>
       </button>
       <button
         type="button"
         role="tab"
-        aria-selected={subTab === 'idcard'}
-        aria-label="切换到证件一比一 A4 拼版"
-        class={`btn btn-sm ${subTab === 'idcard' ? 'btn-primary' : 'btn-secondary'}`}
-        onclick={() => (subTab = 'idcard')}
+        aria-selected={subTab === 'ocr'}
+        aria-label="切换到识字表格"
+        class={`btn btn-sm ${subTab === 'ocr' ? 'btn-primary' : 'btn-secondary'}`}
+        onclick={() => (subTab = 'ocr')}
       >
-        <Icon name="grid" size={14} />
-        <span>证件 1:1 A4 拼版</span>
+        <Icon name="file-text" size={14} />
+        <span>识字表格</span>
       </button>
       <button
         type="button"
         role="tab"
-        aria-selected={subTab === 'convert'}
-        aria-label="切换到多图转 Word PPT 与加密 PDF"
-        class={`btn btn-sm ${subTab === 'convert' ? 'btn-primary' : 'btn-secondary'}`}
-        onclick={() => (subTab = 'convert')}
+        aria-selected={subTab === 'pdf'}
+        aria-label="切换到 PDF 工具箱"
+        class={`btn btn-sm ${subTab === 'pdf' ? 'btn-primary' : 'btn-secondary'}`}
+        onclick={() => (subTab = 'pdf')}
       >
         <Icon name="layers" size={14} />
-        <span>多图转 Word / PPT / 加密 PDF</span>
+        <span>PDF 工具箱</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={subTab === 'idcloud'}
+        aria-label="切换到证件与网盘"
+        class={`btn btn-sm ${subTab === 'idcloud' ? 'btn-primary' : 'btn-secondary'}`}
+        onclick={() => {
+          subTab = 'idcloud';
+          void refreshCloudSources();
+        }}
+      >
+        <Icon name="cloud" size={14} />
+        <span>证件与网盘</span>
       </button>
     </div>
   </header>
@@ -667,7 +1565,7 @@
   {/if}
 
   <!-- ======================================================================= -->
-  <!-- Sub-tab 1: Smart Scan & Exam Handwriting Removal                        -->
+  <!-- Sub-tab 1: 文档扫描（自动寻边/透视/8滤镜/电子手写签名/防盗水印/直出与上传） -->
   <!-- ======================================================================= -->
   {#if subTab === 'scan'}
     <section class="doc-panel-stack">
@@ -702,12 +1600,34 @@
             <button
               type="button"
               class="btn btn-secondary btn-sm"
-              aria-label="重置为整图范围"
+              aria-label="恢复全图范围"
               onclick={resetFullQuad}
             >
               <Icon name="maximize" size={13} />
               <span>恢复全图</span>
             </button>
+
+            <button
+              type="button"
+              class={`btn btn-sm ${scanSignatureStrokes.length > 0 ? 'btn-soft' : 'btn-secondary'}`}
+              aria-label="打开电子手写签名板"
+              onclick={openSignModal}
+            >
+              <Icon name="edit" size={13} />
+              <span>{scanSignatureStrokes.length > 0 ? '追加手写签名' : '电子手写签名'}</span>
+            </button>
+
+            {#if scanSignatureStrokes.length > 0}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                aria-label="清除当前手写签名"
+                onclick={clearScanSignature}
+              >
+                <Icon name="trash" size={13} />
+                <span>清除签名</span>
+              </button>
+            {/if}
 
             <div class="view-mode-group" role="group" aria-label="预览视图模式">
               <button
@@ -742,7 +1662,7 @@
           <div class="filter-label-row">
             <span class="filter-heading">
               <Icon name="sliders" size={14} />
-              <span>扫描增强与试卷去手写滤镜</span>
+              <span>8 种文档增强与试卷去手写滤镜</span>
             </span>
             <span class="filter-hint">{activeFilterMeta.hint}</span>
           </div>
@@ -761,6 +1681,40 @@
             {/each}
           </div>
         </div>
+
+        {#if scanSourcePath}
+          <div class="inline-wm-bar">
+            <label class="field-label" for="doc-scan-wm">防盗斜向水印：</label>
+            <input
+              id="doc-scan-wm"
+              type="text"
+              class="studio-input studio-input-sm"
+              placeholder="留空不加水印，例如：内部核验专用"
+              bind:value={scanWatermarkText}
+            />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              aria-label="应用防盗水印到扫描成片"
+              onclick={applyScanEnhancement}
+            >
+              应用水印
+            </button>
+            {#each WATERMARK_PRESETS.slice(0, 2) as preset (preset)}
+              <button
+                type="button"
+                class="preset-chip"
+                aria-label={`应用预设水印 ${preset}`}
+                onclick={() => {
+                  scanWatermarkText = preset;
+                  void applyScanEnhancement();
+                }}
+              >
+                {preset}
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
 
       {#if !scanSourcePath}
@@ -770,7 +1724,7 @@
           </div>
           <h3>拖入或选择纸质文档、合同、发票或试卷照片</h3>
           <p>
-            自动识别四角纸张边界进行透视拉直；支持「试卷去手写」与「仅去蓝红笔迹」还原整洁空白题面，并可一键复制、置顶贴图或保存为 PNG / PDF / Word / PPT。
+            自动识别四角纸张边界并透视拉直；内置「试卷去手写」与「仅去蓝红笔迹」还原空白打印题面，支持电子手写签字与防盗水印，并可一键导出可编辑 Word / PPT / 加密 PDF 或直接归档至网盘。
           </p>
           <button
             type="button"
@@ -893,29 +1847,47 @@
                 <button
                   type="button"
                   class="btn btn-soft btn-sm"
-                  aria-label="导出扫描成片为 Word 文档"
-                  onclick={() => saveFrameAs(scanResultFrame, 'docx', 'PinShot_Scan')}
+                  aria-label="导出为可编辑 Word 文档"
+                  onclick={() => exportScanAsEditableOffice('docx')}
                 >
                   <Icon name="download" size={14} />
-                  <span>导出 Word</span>
+                  <span>可编辑 Word</span>
                 </button>
                 <button
                   type="button"
                   class="btn btn-soft btn-sm"
-                  aria-label="导出扫描成片为 PPT 演示文稿"
-                  onclick={() => saveFrameAs(scanResultFrame, 'pptx', 'PinShot_Scan')}
+                  aria-label="导出为可编辑 PPT 演示文稿"
+                  onclick={() => exportScanAsEditableOffice('pptx')}
                 >
                   <Icon name="layers" size={14} />
-                  <span>导出 PPT</span>
+                  <span>可编辑 PPT</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="一键上传扫描原件至网盘"
+                  onclick={uploadScanResultToCloud}
+                >
+                  <Icon name="upload" size={14} />
+                  <span>上传网盘</span>
                 </button>
               </div>
 
               <div class="pwd-inline-field">
+                <select
+                  class="studio-select studio-select-sm"
+                  aria-label="PPT 导出排版模式"
+                  bind:value={scanPptxMode}
+                >
+                  {#each PPTX_MODES as pm (pm.id)}
+                    <option value={pm.id}>{pm.label}</option>
+                  {/each}
+                </select>
                 <Icon name="lock" size={14} />
                 <input
                   type={showScanPwd ? 'text' : 'password'}
                   class="studio-input studio-input-sm"
-                  placeholder="可选：PDF 打开密码（留空不加密）"
+                  placeholder="可选：PDF 打开密码"
                   aria-label="可选 PDF 打开密码"
                   bind:value={scanPdfPassword}
                 />
@@ -936,16 +1908,1079 @@
   {/if}
 
   <!-- ======================================================================= -->
-  <!-- Sub-tab 2: ID Card 1:1 A4 Layout Composer                               -->
+  <!-- Sub-tab 2: 识字表格（批量识字、二维表格编辑、票据字段卡片、导出 .xlsx/.docx） -->
   <!-- ======================================================================= -->
-  {#if subTab === 'idcard'}
+  {#if subTab === 'ocr'}
     <section class="doc-panel-stack">
+      <div class="card toolbar-card">
+        <div class="toolbar-row">
+          <button
+            type="button"
+            class="btn btn-primary"
+            aria-label="添加待识字与提取表格的图片"
+            onclick={addOcrImages}
+          >
+            <Icon name="plus" size={15} />
+            <span>添加识字图片</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-soft"
+            aria-label="开始高精度识字与表格提取"
+            disabled={ocrPaths.length === 0 || Boolean(busyMessage)}
+            onclick={runOcrTableExtract}
+          >
+            <Icon name="sparkles" size={14} />
+            <span>开始识字与表格提取（{ocrPaths.length} 页）</span>
+          </button>
+
+          {#if ocrPaths.length > 0}
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              aria-label="清空已选识字图片"
+              onclick={() => {
+                ocrPaths = [];
+                ocrResult = null;
+                editableTableRows = [];
+                editableOcrText = '';
+              }}
+            >
+              <Icon name="trash" size={13} />
+              <span>清空</span>
+            </button>
+          {/if}
+
+          <div class="toolbar-spacer"></div>
+
+          <input
+            type="text"
+            class="studio-input studio-input-sm"
+            placeholder="工作表名称（如：报销明细）"
+            aria-label="Excel 工作表名称"
+            bind:value={xlsxSheetName}
+          />
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            aria-label="导出为 Excel 电子表格"
+            disabled={(editableTableRows.length === 0 && !editableOcrText.trim()) || Boolean(busyMessage)}
+            onclick={exportRecognizedXlsx}
+          >
+            <Icon name="download" size={13} />
+            <span>导出 Excel (.xlsx)</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-label="导出为含原生表格的 Word 文档"
+            disabled={ocrPaths.length === 0 || Boolean(busyMessage)}
+            onclick={exportOcrNativeTableDocx}
+          >
+            <Icon name="file-text" size={13} />
+            <span>导出原生表格 Word</span>
+          </button>
+        </div>
+
+        {#if ocrPaths.length > 0}
+          <div class="chip-list">
+            {#each ocrPaths as p, idx (p)}
+              <span class="file-chip mono" title={p}>
+                <span>P{idx + 1} · {fileBaseName(p)}</span>
+                <button
+                  type="button"
+                  class="chip-x"
+                  aria-label={`移除第 ${idx + 1} 张识字图片`}
+                  onclick={() => removeOcrPath(idx)}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </span>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      {#if !ocrResult && editableTableRows.length === 0}
+        <div class="card empty-dropzone">
+          <div class="empty-icon-wrap">
+            <Icon name="file-text" size={32} />
+          </div>
+          <h3>批量图片离线高精度识字 &amp; 二维表格转 Excel</h3>
+          <p>
+            拖入或添加财务报表、报销单、电子发票、名片或合同照片，自动还原行列结构并在线编辑单元格，自动提取发票代码、金额、税号、身份证与联系方式等关键字段。
+          </p>
+          <button
+            type="button"
+            class="btn btn-primary"
+            aria-label="选择图片开始识字提取"
+            onclick={addOcrImages}
+          >
+            <Icon name="plus" size={15} />
+            <span>添加图片开始提取</span>
+          </button>
+        </div>
+      {:else}
+        {#if ocrResult && ocrResult.extractedFields.length > 0}
+          <div class="card sub-card">
+            <div class="studio-section-head">
+              <h3 class="studio-section-title">
+                <span class="sec-icon"><Icon name="shield-check" size={15} /></span>
+                <span>证件与发票关键字段提取</span>
+                <span class="studio-count-pill">{ocrResult.extractedFields.length} 项</span>
+              </h3>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="复制全部提取的关键字段"
+                onclick={() =>
+                  copyPlainText(
+                    (ocrResult?.extractedFields ?? [])
+                      .map((f) => `${f.label}：${f.value}`)
+                      .join('\n'),
+                    '全部关键字段'
+                  )}
+              >
+                <Icon name="copy" size={13} />
+                <span>复制全部字段</span>
+              </button>
+            </div>
+            <div class="fields-grid">
+              {#each ocrResult.extractedFields as field (field.id)}
+                <div class="field-card">
+                  <div class="field-card-top">
+                    <span class="field-cat-tag">{field.category}</span>
+                    <strong class="field-card-label">{field.label}</strong>
+                    <button
+                      type="button"
+                      class="btn-icon"
+                      aria-label={`复制字段 ${field.label}`}
+                      onclick={() => copyPlainText(field.value, field.label)}
+                    >
+                      <Icon name="copy" size={12} />
+                    </button>
+                  </div>
+                  <div class="field-card-val mono">{field.value}</div>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <div class="ocr-workspace-grid">
+          <div class="card sub-card">
+            <div class="studio-section-head">
+              <h3 class="studio-section-title">
+                <span class="sec-icon"><Icon name="grid" size={15} /></span>
+                <span>二维表格预览与在线编辑</span>
+                <span class="studio-count-pill">
+                  {editableTableRows.length} 行 × {editableColCount} 列
+                </span>
+              </h3>
+              <div class="batch-head-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="新增一行"
+                  onclick={addEditableRow}
+                >
+                  <Icon name="plus" size={12} />
+                  <span>加行</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="新增一列"
+                  onclick={addEditableColumn}
+                >
+                  <Icon name="plus" size={12} />
+                  <span>加列</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-soft btn-sm"
+                  aria-label="复制 Markdown 表格"
+                  disabled={editableTableRows.length === 0}
+                  onclick={() => copyPlainText(liveTableMarkdown, 'Markdown 表格')}
+                >
+                  <Icon name="copy" size={12} />
+                  <span>Markdown</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-soft btn-sm"
+                  aria-label="复制 CSV 表格数据"
+                  disabled={editableTableRows.length === 0}
+                  onclick={() => copyPlainText(liveTableCsv, 'CSV 表格')}
+                >
+                  <Icon name="copy" size={12} />
+                  <span>CSV</span>
+                </button>
+              </div>
+            </div>
+
+            {#if editableTableRows.length === 0}
+              <div class="batch-empty">
+                <Icon name="grid" size={24} />
+                <p>本次识别未检测到明显多列表格结构，可点击右上角「加行 / 加列」手动建表，或直接导出右侧识别正文。</p>
+              </div>
+            {:else}
+              <div class="table-scroll">
+                <table class="editable-table">
+                  <tbody>
+                    {#each editableTableRows as row, rIdx (rIdx)}
+                      <tr class={rIdx === 0 ? 'header-row' : ''}>
+                        <td class="row-num-cell mono">{rIdx + 1}</td>
+                        {#each row as cell, cIdx (cIdx)}
+                          <td>
+                            <input
+                              type="text"
+                              class="cell-input"
+                              aria-label={`第 ${rIdx + 1} 行第 ${cIdx + 1} 列单元格`}
+                              value={cell}
+                              oninput={(e) =>
+                                updateTableCell(
+                                  rIdx,
+                                  cIdx,
+                                  (e.currentTarget as HTMLInputElement).value
+                                )}
+                            />
+                          </td>
+                        {/each}
+                        <td class="row-del-cell">
+                          <button
+                            type="button"
+                            class="btn-icon"
+                            aria-label={`删除第 ${rIdx + 1} 行`}
+                            onclick={() => removeEditableRow(rIdx)}
+                          >
+                            <Icon name="trash" size={12} />
+                          </button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+          </div>
+
+          <div class="card sub-card">
+            <div class="studio-section-head">
+              <h3 class="studio-section-title">
+                <span class="sec-icon"><Icon name="book-open" size={15} /></span>
+                <span>识别正文段落</span>
+                {#if ocrResult}
+                  <span class="studio-count-pill">{ocrResult.charCount} 字</span>
+                {/if}
+              </h3>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="复制全部识别正文"
+                onclick={() => copyPlainText(editableOcrText, '识别正文')}
+              >
+                <Icon name="copy" size={13} />
+                <span>复制全文</span>
+              </button>
+            </div>
+            <textarea
+              class="ocr-textarea"
+              rows={14}
+              aria-label="可编辑识别正文结果"
+              placeholder="识别后的智能分段正文将显示在这里，支持直接修改与复制…"
+              bind:value={editableOcrText}
+            ></textarea>
+          </div>
+        </div>
+      {/if}
+    </section>
+  {/if}
+
+  <!-- ======================================================================= -->
+  <!-- Sub-tab 3: PDF 工具箱（拆分/合并/压缩加水印/加解密/互转 + 多图转办公文档）   -->
+  <!-- ======================================================================= -->
+  {#if subTab === 'pdf'}
+    <section class="doc-panel-stack">
+      <div class="card sub-card">
+        <div class="studio-section-head">
+          <h3 class="studio-section-title">
+            <span class="sec-icon"><Icon name="file-text" size={15} /></span>
+            <span>PDF 深度工具箱与全格式互转</span>
+          </h3>
+          <div class="batch-head-actions">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              aria-label="选择要处理的 PDF 文件"
+              onclick={pickPdfForToolkit}
+            >
+              <Icon name="folder" size={13} />
+              <span>{pdfSourcePath ? '更换 PDF' : '选择 PDF 文件'}</span>
+            </button>
+            {#if pdfSourcePath}
+              <span class="file-chip mono" title={pdfSourcePath}>
+                {fileBaseName(pdfSourcePath)}
+              </span>
+            {/if}
+          </div>
+        </div>
+
+        {#if pdfSummary}
+          <div class="pdf-meta-strip">
+            <span class="meta-pill">共 {pdfSummary.pageCount} 页</span>
+            <span class="meta-pill mono">PDF {pdfSummary.pdfVersion}</span>
+            <span class="meta-pill">内嵌图像 {pdfSummary.embeddedImageCount} 张</span>
+            <span class={`meta-pill ${pdfSummary.encrypted ? 'pill-warn' : 'pill-ok'}`}>
+              {pdfSummary.encrypted ? '已启用密码保护' : '无密码限制'}
+            </span>
+            {#if pdfSummary.title}
+              <span class="meta-pill">标题：{pdfSummary.title}</span>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="pdf-tools-grid">
+          <!-- 1. PDF Split -->
+          <div class="tool-tile">
+            <div class="tool-tile-head">
+              <Icon name="scissors" size={15} />
+              <strong>PDF 按页拆分</strong>
+            </div>
+            <p class="tool-tile-desc">支持单页、连续区间与混合范围（如 `1-3, 5, 8-`）。</p>
+            <div class="tool-inline-row">
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="例如：1-3, 5"
+                aria-label="PDF 拆分页码范围"
+                bind:value={pdfSplitRange}
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="按页码范围拆分 PDF"
+                disabled={!pdfSourcePath || Boolean(busyMessage)}
+                onclick={runPdfSplit}
+              >
+                拆分导出
+              </button>
+            </div>
+          </div>
+
+          <!-- 2. PDF Compress & Watermark -->
+          <div class="tool-tile">
+            <div class="tool-tile-head">
+              <Icon name="minimize" size={15} />
+              <strong>PDF 压缩 &amp; 防盗水印</strong>
+            </div>
+            <div class="range-row">
+              <span class="field-hint">图像压缩质量：{pdfCompressQuality}%</span>
+              <input
+                type="range"
+                min="30"
+                max="95"
+                step="1"
+                aria-label="PDF 图像压缩质量"
+                bind:value={pdfCompressQuality}
+              />
+            </div>
+            <div class="tool-inline-row">
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="可选：斜向防盗水印文字"
+                aria-label="PDF 防盗水印文字"
+                bind:value={pdfWatermarkText}
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="执行 PDF 压缩与加水印"
+                disabled={!pdfSourcePath || Boolean(busyMessage)}
+                onclick={runPdfCompressWatermark}
+              >
+                压缩导出
+              </button>
+            </div>
+          </div>
+
+          <!-- 3. PDF 128-bit Encrypt -->
+          <div class="tool-tile">
+            <div class="tool-tile-head">
+              <Icon name="lock" size={15} />
+              <strong>PDF 128 位加密</strong>
+            </div>
+            <p class="tool-tile-desc">为现有合同、财报添加标准打开密码保护，主流阅读器通用。</p>
+            <div class="tool-inline-row">
+              <input
+                type={showPdfEncryptPwd ? 'text' : 'password'}
+                class="studio-input studio-input-sm"
+                placeholder="输入新打开密码"
+                aria-label="设置 PDF 加密打开密码"
+                bind:value={pdfEncryptPwd}
+              />
+              <button
+                type="button"
+                class="btn-icon"
+                aria-label={showPdfEncryptPwd ? '隐藏加密密码' : '显示加密密码'}
+                onclick={() => (showPdfEncryptPwd = !showPdfEncryptPwd)}
+              >
+                <Icon name={showPdfEncryptPwd ? 'eye-off' : 'eye'} size={14} />
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="加密导出 PDF"
+                disabled={!pdfSourcePath || !pdfEncryptPwd.trim() || Boolean(busyMessage)}
+                onclick={runPdfEncrypt}
+              >
+                立即加密
+              </button>
+            </div>
+          </div>
+
+          <!-- 4. PDF Password Unlock -->
+          <div class="tool-tile">
+            <div class="tool-tile-head">
+              <Icon name="unlock" size={15} />
+              <strong>PDF 密码解锁</strong>
+            </div>
+            <p class="tool-tile-desc">输入已知打开密码，导出解除密码限制的洁净版 PDF。</p>
+            <div class="tool-inline-row">
+              <input
+                type={showPdfUnlockPwd ? 'text' : 'password'}
+                class="studio-input studio-input-sm"
+                placeholder="输入已知 PDF 密码"
+                aria-label="输入 PDF 解锁密码"
+                bind:value={pdfUnlockPwd}
+              />
+              <button
+                type="button"
+                class="btn-icon"
+                aria-label={showPdfUnlockPwd ? '隐藏解锁密码' : '显示解锁密码'}
+                onclick={() => (showPdfUnlockPwd = !showPdfUnlockPwd)}
+              >
+                <Icon name={showPdfUnlockPwd ? 'eye-off' : 'eye'} size={14} />
+              </button>
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                aria-label="验证密码并解锁 PDF"
+                disabled={!pdfSourcePath || Boolean(busyMessage)}
+                onclick={runPdfUnlock}
+              >
+                解锁导出
+              </button>
+            </div>
+          </div>
+
+          <!-- 5. PDF Multi-Format Convert -->
+          <div class="tool-tile tool-tile-wide">
+            <div class="tool-tile-head">
+              <Icon name="sparkles" size={15} />
+              <strong>PDF 全格式互转（图片 / 可编辑 Word / Excel 表格 / 可编辑 PPT / Markdown）</strong>
+            </div>
+            <div class="tool-inline-row wrap-row">
+              <select
+                class="studio-select"
+                aria-label="选择 PDF 转换目标格式"
+                bind:value={pdfConvertFormat}
+              >
+                <option value="docx">转为可编辑 Word 文档 (.docx)</option>
+                <option value="pptx">转为可编辑 PPT 演示文稿 (.pptx)</option>
+                <option value="xlsx">提取表格为 Excel (.xlsx)</option>
+                <option value="images">逐页导出高清图片文件夹 (.jpg)</option>
+                <option value="markdown">提取正文与表格为 Markdown (.md)</option>
+              </select>
+
+              {#if pdfConvertFormat === 'pptx' || pdfConvertFormat === 'docx'}
+                <select
+                  class="studio-select"
+                  aria-label="选择输出版式模式"
+                  bind:value={pdfConvertLayout}
+                >
+                  {#each PPTX_MODES as pm (pm.id)}
+                    <option value={pm.id}>{pm.label}</option>
+                  {/each}
+                </select>
+              {/if}
+
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="开始执行 PDF 格式转换"
+                disabled={!pdfSourcePath || Boolean(busyMessage)}
+                onclick={runPdfConvert}
+              >
+                <Icon name="download" size={13} />
+                <span>开始转换导出</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 6. Multi-PDF Merge -->
+          <div class="tool-tile tool-tile-wide">
+            <div class="tool-tile-head">
+              <Icon name="layers" size={15} />
+              <strong>多份 PDF 合并（已选 {pdfMergePaths.length} 份）</strong>
+              <div class="toolbar-spacer"></div>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="添加多份待合并 PDF"
+                onclick={addMergePdfs}
+              >
+                <Icon name="plus" size={12} />
+                <span>添加 PDF</span>
+              </button>
+              {#if pdfMergePaths.length > 0}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  aria-label="清空待合并 PDF 列表"
+                  onclick={() => (pdfMergePaths = [])}
+                >
+                  清空
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="合并所选 PDF 文档"
+                disabled={pdfMergePaths.length < 2 || Boolean(busyMessage)}
+                onclick={runPdfMerge}
+              >
+                合并导出 PDF
+              </button>
+            </div>
+            {#if pdfMergePaths.length > 0}
+              <ul class="compact-file-list">
+                {#each pdfMergePaths as p, idx (p)}
+                  <li class="batch-item">
+                    <span class="batch-index mono">#{idx + 1}</span>
+                    <span class="batch-name">{fileBaseName(p)}</span>
+                    <div class="batch-item-controls">
+                      <button
+                        type="button"
+                        class="btn-icon"
+                        aria-label={`上移第 ${idx + 1} 份 PDF`}
+                        disabled={idx === 0}
+                        onclick={() => moveMergePdf(idx, -1)}
+                      >
+                        <Icon name="skip-back" size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-icon"
+                        aria-label={`下移第 ${idx + 1} 份 PDF`}
+                        disabled={idx === pdfMergePaths.length - 1}
+                        onclick={() => moveMergePdf(idx, 1)}
+                      >
+                        <Icon name="skip-forward" size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-icon"
+                        aria-label={`移除第 ${idx + 1} 份 PDF`}
+                        onclick={() => (pdfMergePaths = pdfMergePaths.filter((_, i) => i !== idx))}
+                      >
+                        <Icon name="trash" size={12} />
+                      </button>
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        </div>
+      </div>
+
+      <!-- Multi-Image Batch Convert to Editable Word / Editable PPT / Encrypted PDF -->
+      <div class="convert-grid">
+        <div class="card batch-list-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="image" size={15} /></span>
+              <span>多图批量转可编辑 Word / PPT / 加密 PDF</span>
+              <span class="studio-count-pill">{batchPaths.length} 页</span>
+            </h3>
+            <div class="batch-head-actions">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="添加多张图片或扫描件"
+                onclick={addBatchImages}
+              >
+                <Icon name="plus" size={13} />
+                <span>添加图片</span>
+              </button>
+              {#if batchPaths.length > 0}
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  aria-label="清空全部待转换图片"
+                  onclick={() => (batchPaths = [])}
+                >
+                  <Icon name="trash" size={13} />
+                  <span>清空</span>
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          {#if batchPaths.length === 0}
+            <div class="batch-empty">
+              <Icon name="image" size={26} />
+              <p>点击「添加图片」或直接拖入多张扫描件，调整页序后一键导出含原生表格的可编辑 Word、原生文本框 PPT 或 128 位加密 PDF。</p>
+            </div>
+          {:else}
+            <ul class="batch-items">
+              {#each batchPaths as itemPath, idx (itemPath)}
+                <li class="batch-item">
+                  <span class="batch-index mono">P{idx + 1}</span>
+                  <div class="batch-item-info">
+                    <strong class="batch-name">{fileBaseName(itemPath)}</strong>
+                    <span class="batch-path mono" title={itemPath}>{itemPath}</span>
+                  </div>
+                  <div class="batch-item-controls">
+                    <button
+                      type="button"
+                      class="btn-icon"
+                      aria-label={`将第 ${idx + 1} 页上移`}
+                      disabled={idx === 0}
+                      onclick={() => moveBatchItem(idx, -1)}
+                    >
+                      <Icon name="skip-back" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-icon"
+                      aria-label={`将第 ${idx + 1} 页下移`}
+                      disabled={idx === batchPaths.length - 1}
+                      onclick={() => moveBatchItem(idx, 1)}
+                    >
+                      <Icon name="skip-forward" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-icon"
+                      aria-label={`移除第 ${idx + 1} 页`}
+                      onclick={() => (batchPaths = batchPaths.filter((_, i) => i !== idx))}
+                    >
+                      <Icon name="trash" size={13} />
+                    </button>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+
+        <div class="card batch-options-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="sliders" size={15} /></span>
+              <span>版式模式与批量导出</span>
+            </h3>
+          </div>
+
+          <div class="option-group">
+            <label class="field-label" for="doc-batch-title">文档标题</label>
+            <input
+              id="doc-batch-title"
+              type="text"
+              class="studio-input"
+              placeholder="输入文档标题"
+              bind:value={batchTitle}
+            />
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" bind:checked={batchRunOcr} />
+            <span>启用离线识字（Word 写入正文与原生表格 · PPT 生成定位文本框）</span>
+          </label>
+
+          <label class="checkbox-row">
+            <input type="checkbox" bind:checked={batchDocxIncludeImages} />
+            <span>导出 Word 时同时嵌入原始扫描页图片（取消则仅导出纯文本与表格）</span>
+          </label>
+
+          <div class="option-group">
+            <label class="field-label" for="doc-batch-pptx-mode">PPT 演示文稿排版模式</label>
+            <select
+              id="doc-batch-pptx-mode"
+              class="studio-select"
+              bind:value={batchPptxMode}
+            >
+              {#each PPTX_MODES as pm (pm.id)}
+                <option value={pm.id}>{pm.label} — {pm.hint}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="option-group">
+            <label class="field-label" for="doc-batch-pdf-pwd">PDF 加密打开密码（留空则生成普通 PDF）</label>
+            <div class="pwd-row">
+              <input
+                id="doc-batch-pdf-pwd"
+                type={showBatchPwd ? 'text' : 'password'}
+                class="studio-input"
+                placeholder="可选：设置 128 位 PDF 打开密码"
+                bind:value={batchPdfPassword}
+              />
+              <button
+                type="button"
+                class="btn-icon"
+                aria-label={showBatchPwd ? '隐藏 PDF 加密密码' : '显示 PDF 加密密码'}
+                onclick={() => (showBatchPwd = !showBatchPwd)}
+              >
+                <Icon name={showBatchPwd ? 'eye-off' : 'eye'} size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div class="batch-export-stack">
+            <button
+              type="button"
+              class="btn btn-primary"
+              aria-label="批量导出可编辑 Word 文档"
+              disabled={batchPaths.length === 0 || Boolean(busyMessage)}
+              onclick={exportBatchDocx}
+            >
+              <Icon name="file-text" size={15} />
+              <span>导出可编辑 Word (.docx)</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary"
+              aria-label="批量导出可编辑 PPT 演示文稿"
+              disabled={batchPaths.length === 0 || Boolean(busyMessage)}
+              onclick={exportBatchPptx}
+            >
+              <Icon name="layers" size={15} />
+              <span>导出可编辑 PPT (.pptx)</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-soft"
+              aria-label="批量导出多页或加密 PDF"
+              disabled={batchPaths.length === 0 || Boolean(busyMessage)}
+              onclick={exportBatchPdf}
+            >
+              <Icon name={batchPdfPassword.trim() ? 'lock' : 'download'} size={15} />
+              <span>{batchPdfPassword.trim() ? '导出加密保护 PDF (.pdf)' : '导出多页 PDF (.pdf)'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  {/if}
+
+  <!-- ======================================================================= -->
+  <!-- Sub-tab 4: 证件与网盘（1:1 A4 证件拼版 + 主流网盘/WebDAV/SMB 文档库）      -->
+  <!-- ======================================================================= -->
+  {#if subTab === 'idcloud'}
+    <section class="doc-panel-stack">
+      <!-- Cloud Document Library Panel -->
+      <div class="card sub-card">
+        <div class="studio-section-head">
+          <h3 class="studio-section-title">
+            <span class="sec-icon"><Icon name="cloud" size={15} /></span>
+            <span>云盘与局域网文档库（WebDAV / SMB / 阿里云盘 / 百度网盘 / 夸克网盘）</span>
+          </h3>
+          <div class="batch-head-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              aria-label="快速添加网盘或共享连接"
+              onclick={() => (showQuickAddCloud = !showQuickAddCloud)}
+            >
+              <Icon name="plus" size={13} />
+              <span>{showQuickAddCloud ? '收起接入表单' : '接入新网盘'}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              aria-label="上传本地文档到当前网盘目录"
+              disabled={!activeCloudSourceId || Boolean(busyMessage)}
+              onclick={uploadLocalDocToActiveCloud}
+            >
+              <Icon name="upload" size={13} />
+              <span>上传本地文档</span>
+            </button>
+          </div>
+        </div>
+
+        {#if showQuickAddCloud}
+          <div class="quick-cloud-form">
+            <div class="quick-cloud-row">
+              <div class="option-group">
+                <label class="field-label" for="doc-cloud-preset">网盘 / 协议预设</label>
+                <select
+                  id="doc-cloud-preset"
+                  class="studio-select"
+                  value={newCloudPresetId}
+                  onchange={(e) => {
+                    const id = (e.currentTarget as HTMLSelectElement).value;
+                    const found = docCloudPresets.find((p) => p.id === id);
+                    if (found) applyQuickPresetDefaults(found);
+                  }}
+                >
+                  {#each docCloudPresets as preset (preset.id)}
+                    <option value={preset.id}>{preset.name}</option>
+                  {/each}
+                </select>
+              </div>
+              <div class="option-group">
+                <label class="field-label" for="doc-cloud-name">连接名称</label>
+                <input
+                  id="doc-cloud-name"
+                  type="text"
+                  class="studio-input"
+                  placeholder="如：我的阿里云盘 / 公司 NAS"
+                  bind:value={newCloudName}
+                />
+              </div>
+            </div>
+
+            {#if selectedQuickPreset}
+              <p class="field-hint">{selectedQuickPreset.hint}</p>
+            {/if}
+
+            <div class="quick-cloud-row">
+              <div class="option-group">
+                <label class="field-label" for="doc-cloud-ep">服务地址或本地/SMB路径</label>
+                <input
+                  id="doc-cloud-ep"
+                  type="text"
+                  class="studio-input"
+                  placeholder={selectedQuickPreset?.endpointPlaceholder || 'https://...'}
+                  bind:value={newCloudEndpoint}
+                />
+              </div>
+              <div class="option-group">
+                <label class="field-label" for="doc-cloud-root">默认文档根目录</label>
+                <input
+                  id="doc-cloud-root"
+                  type="text"
+                  class="studio-input"
+                  placeholder={selectedQuickPreset?.rootPathDefault || '/'}
+                  bind:value={newCloudRoot}
+                />
+              </div>
+            </div>
+
+            <div class="quick-cloud-row">
+              <div class="option-group">
+                <label class="field-label" for="doc-cloud-user">
+                  {selectedQuickPreset?.accountLabel || '账号 / Drive ID（可选）'}
+                </label>
+                <input
+                  id="doc-cloud-user"
+                  type="text"
+                  class="studio-input"
+                  placeholder="选填"
+                  bind:value={newCloudUser}
+                />
+              </div>
+              <div class="option-group">
+                <label class="field-label" for="doc-cloud-sec">
+                  {selectedQuickPreset?.secretLabel || 'Access Token / 密码'}
+                </label>
+                <input
+                  id="doc-cloud-sec"
+                  type="password"
+                  class="studio-input"
+                  placeholder="凭据将加密保存于本机系统安全钥匙串"
+                  bind:value={newCloudSecret}
+                />
+              </div>
+            </div>
+
+            <div class="toolbar-row">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="测试云盘连接"
+                disabled={!newCloudEndpoint.trim() || Boolean(busyMessage)}
+                onclick={testQuickCloudSource}
+              >
+                测试连通
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="保存云盘连接并立即浏览"
+                disabled={!newCloudEndpoint.trim() || Boolean(busyMessage)}
+                onclick={saveQuickCloudSource}
+              >
+                保存并打开文档库
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <div class="cloud-toolbar">
+          {#if docCloudSources.length === 0}
+            <span class="field-hint">尚未配置网盘或局域网共享目录，请点击右上角「接入新网盘」快速连接。</span>
+          {:else}
+            <select
+              class="studio-select studio-select-md"
+              aria-label="选择已接入的网盘数据源"
+              value={activeCloudSourceId}
+              onchange={(e) => selectCloudSource((e.currentTarget as HTMLSelectElement).value)}
+            >
+              {#each docCloudSources as src (src.id)}
+                <option value={src.id}>{src.name}</option>
+              {/each}
+            </select>
+
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              aria-label="刷新当前云盘目录"
+              disabled={!activeCloudSourceId || Boolean(busyMessage)}
+              onclick={() => loadCloudDirectory(currentCloudDir)}
+            >
+              <Icon name="refresh" size={13} />
+              <span>刷新目录</span>
+            </button>
+
+            <div class="cloud-cat-pills" role="radiogroup" aria-label="文档分类筛选">
+              {#each CLOUD_CATEGORIES as cat (cat.id)}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={cloudCategory === cat.id}
+                  aria-label={`筛选${cat.label}文档`}
+                  class={`filter-pill ${cloudCategory === cat.id ? 'active' : ''}`}
+                  onclick={() => (cloudCategory = cat.id)}
+                >
+                  {cat.label}
+                </button>
+              {/each}
+            </div>
+
+            <div class="cloud-search-box">
+              <Icon name="search" size={13} />
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="筛选文件名…"
+                aria-label="按名称筛选云盘文档"
+                bind:value={cloudSearch}
+              />
+            </div>
+          {/if}
+        </div>
+
+        {#if docCloudSources.length > 0}
+          <div class="breadcrumb-row">
+            {#each cloudDirStack as crumb, idx (crumb.path + idx)}
+              {#if idx > 0}
+                <Icon name="chevron-right" size={12} />
+              {/if}
+              <button
+                type="button"
+                class="crumb-btn"
+                aria-label={`跳转到目录 ${crumb.label}`}
+                onclick={() => navigateCloudBreadcrumb(idx)}
+              >
+                {crumb.label}
+              </button>
+            {/each}
+          </div>
+
+          {#if filteredCloudEntries.length === 0}
+            <div class="batch-empty">
+              <Icon name="cloud" size={24} />
+              <p>点击「刷新目录」加载云盘文档列表，支持直接下载 PDF/照片到扫描器与转换工具箱。</p>
+            </div>
+          {:else}
+            <ul class="cloud-entry-list">
+              {#each filteredCloudEntries as entry (entry.id + entry.path)}
+                <li class="cloud-entry-row">
+                  <button
+                    type="button"
+                    class="cloud-entry-main"
+                    aria-label={entry.isDir ? `打开文件夹 ${entry.name}` : `下载文件 ${entry.name}`}
+                    onclick={() =>
+                      openCloudEntry(
+                        entry,
+                        entry.isDir
+                          ? 'download'
+                          : entry.category === 'pdf'
+                            ? 'pdf'
+                            : entry.category === 'image'
+                              ? 'scan'
+                              : 'download'
+                      )}
+                  >
+                    <Icon
+                      name={entry.isDir ? 'folder' : entry.category === 'image' ? 'image' : 'file-text'}
+                      size={15}
+                    />
+                    <span class="cloud-entry-name">{entry.name}</span>
+                    {#if !entry.isDir}
+                      <span class="cloud-entry-meta mono">{formatBytes(entry.sizeBytes)}</span>
+                    {/if}
+                  </button>
+
+                  {#if !entry.isDir}
+                    <div class="cloud-entry-actions">
+                      {#if entry.category === 'image'}
+                        <button
+                          type="button"
+                          class="btn btn-soft btn-sm"
+                          aria-label={`下载 ${entry.name} 并进入扫描`}
+                          onclick={() => openCloudEntry(entry, 'scan')}
+                        >
+                          扫描
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          aria-label={`下载 ${entry.name} 并提取表格`}
+                          onclick={() => openCloudEntry(entry, 'ocr')}
+                        >
+                          识字表格
+                        </button>
+                      {:else if entry.category === 'pdf'}
+                        <button
+                          type="button"
+                          class="btn btn-soft btn-sm"
+                          aria-label={`下载 ${entry.name} 到 PDF 工具箱`}
+                          onclick={() => openCloudEntry(entry, 'pdf')}
+                        >
+                          PDF 工具箱
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        aria-label={`下载 ${entry.name} 到本地`}
+                        onclick={() => openCloudEntry(entry, 'download')}
+                      >
+                        <Icon name="download" size={13} />
+                      </button>
+                    </div>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      </div>
+
+      <!-- ID Card 1:1 A4 Layout Panel -->
       <div class="idcard-grid">
         <div class="card idcard-controls">
           <div class="studio-section-head">
             <h3 class="studio-section-title">
               <span class="sec-icon"><Icon name="grid" size={15} /></span>
-              <span>证件模板与防盗水印</span>
+              <span>证件 1:1 A4 拼版与防盗水印</span>
             </h3>
           </div>
 
@@ -1142,181 +3177,92 @@
       </div>
     </section>
   {/if}
+</div>
 
-  <!-- ======================================================================= -->
-  <!-- Sub-tab 3: Multi-Image to Word / PPT / Encrypted PDF                    -->
-  <!-- ======================================================================= -->
-  {#if subTab === 'convert'}
-    <section class="doc-panel-stack">
-      <div class="convert-grid">
-        <div class="card batch-list-card">
-          <div class="studio-section-head">
-            <h3 class="studio-section-title">
-              <span class="sec-icon"><Icon name="layers" size={15} /></span>
-              <span>待转换图片序列</span>
-              <span class="studio-count-pill">{batchPaths.length} 页</span>
-            </h3>
-            <div class="batch-head-actions">
-              <button
-                type="button"
-                class="btn btn-primary btn-sm"
-                aria-label="添加多张图片或扫描件"
-                onclick={addBatchImages}
-              >
-                <Icon name="plus" size={13} />
-                <span>添加图片</span>
-              </button>
-              {#if batchPaths.length > 0}
-                <button
-                  type="button"
-                  class="btn btn-danger btn-sm"
-                  aria-label="清空全部待转换图片"
-                  onclick={clearBatchItems}
-                >
-                  <Icon name="trash" size={13} />
-                  <span>清空</span>
-                </button>
-              {/if}
-            </div>
-          </div>
+<!-- ========================================================================= -->
+<!-- Electronic Hand-Drawn Signature Pad Modal                                 -->
+<!-- ========================================================================= -->
+{#if showSignModal}
+  <div
+    class="sign-modal-backdrop"
+    role="presentation"
+    onkeydown={(e) => {
+      if (e.key === 'Escape') closeSignModal();
+    }}
+  >
+    <div class="card sign-modal" role="dialog" aria-modal="true" aria-label="电子手写签名板">
+      <div class="studio-section-head">
+        <h3 class="studio-section-title">
+          <span class="sec-icon"><Icon name="edit" size={15} /></span>
+          <span>电子手写签名板</span>
+        </h3>
+        <button
+          type="button"
+          class="btn-icon"
+          aria-label="关闭手写签名板"
+          onclick={closeSignModal}
+        >
+          <Icon name="x" size={15} />
+        </button>
+      </div>
 
-          {#if batchPaths.length === 0}
-            <div class="batch-empty">
-              <Icon name="image" size={28} />
-              <p>点击「添加图片」或直接拖入多张文档照片、截图或扫描件，支持调整页序后一键导出 Word / PPT / 加密 PDF。</p>
-            </div>
-          {:else}
-            <ul class="batch-items">
-              {#each batchPaths as itemPath, idx (itemPath)}
-                <li class="batch-item">
-                  <span class="batch-index mono">P{idx + 1}</span>
-                  <div class="batch-item-info">
-                    <strong class="batch-name">{fileBaseName(itemPath)}</strong>
-                    <span class="batch-path mono" title={itemPath}>{itemPath}</span>
-                  </div>
-                  <div class="batch-item-controls">
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      aria-label={`将第 ${idx + 1} 页上移`}
-                      disabled={idx === 0}
-                      onclick={() => moveBatchItem(idx, -1)}
-                    >
-                      <Icon name="skip-back" size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      aria-label={`将第 ${idx + 1} 页下移`}
-                      disabled={idx === batchPaths.length - 1}
-                      onclick={() => moveBatchItem(idx, 1)}
-                    >
-                      <Icon name="skip-forward" size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      aria-label={`移除第 ${idx + 1} 页`}
-                      onclick={() => removeBatchItem(idx)}
-                    >
-                      <Icon name="trash" size={13} />
-                    </button>
-                  </div>
-                </li>
-              {/each}
-            </ul>
-          {/if}
+      <p class="field-hint">使用鼠标或触控笔在下方空白处签名，选择签字落款位置后将无损合成到扫描成片。</p>
+
+      <canvas
+        bind:this={signCanvasEl}
+        width={560}
+        height={220}
+        class="sign-canvas"
+        aria-label="手写签名绘制画布"
+        onpointerdown={onSignPointerDown}
+        onpointermove={onSignPointerMove}
+        onpointerup={onSignPointerUp}
+        onpointercancel={onSignPointerUp}
+      ></canvas>
+
+      <div class="sign-modal-footer">
+        <div class="sign-placement-row">
+          <label class="field-label" for="doc-sign-pos">落款位置：</label>
+          <select id="doc-sign-pos" class="studio-select studio-select-sm" bind:value={signPlacement}>
+            <option value="bottomRight">右下角（推荐合同签字）</option>
+            <option value="bottomLeft">左下角</option>
+            <option value="center">页面居中</option>
+            <option value="full">铺满页面按实际绘制位置</option>
+          </select>
         </div>
-
-        <div class="card batch-options-card">
-          <div class="studio-section-head">
-            <h3 class="studio-section-title">
-              <span class="sec-icon"><Icon name="shield-check" size={15} /></span>
-              <span>导出设置与一键转换</span>
-            </h3>
-          </div>
-
-          <div class="option-group">
-            <label class="field-label" for="doc-batch-title">文档标题（用于 Word 标题与演示文稿属性）</label>
-            <input
-              id="doc-batch-title"
-              type="text"
-              class="studio-input"
-              placeholder="输入文档标题"
-              bind:value={batchTitle}
-            />
-          </div>
-
-          <label class="checkbox-row">
-            <input type="checkbox" bind:checked={batchRunOcr} />
-            <span>导出 Word (.docx) 时同步执行离线文字识别并写入可编辑段落</span>
-          </label>
-
-          <div class="option-group">
-            <label class="field-label" for="doc-batch-pdf-pwd">PDF 加密保护打开密码（留空则生成普通无密 PDF）</label>
-            <div class="pwd-row">
-              <input
-                id="doc-batch-pdf-pwd"
-                type={showBatchPwd ? 'text' : 'password'}
-                class="studio-input"
-                placeholder="设置 PDF 打开密码以保护合同与隐私文档"
-                bind:value={batchPdfPassword}
-              />
-              <button
-                type="button"
-                class="btn-icon"
-                aria-label={showBatchPwd ? '隐藏 PDF 加密密码' : '显示 PDF 加密密码'}
-                onclick={() => (showBatchPwd = !showBatchPwd)}
-              >
-                <Icon name={showBatchPwd ? 'eye-off' : 'eye'} size={15} />
-              </button>
-            </div>
-            <span class="field-hint">
-              {batchPdfPassword.trim()
-                ? '已开启 128 位标准文档打开密码保护，任意主流 PDF 阅读器打开时均需输入此密码。'
-                : '不设置密码将直接合并为高清多页 A4 PDF 文档。'}
-            </span>
-          </div>
-
-          <div class="batch-export-stack">
-            <button
-              type="button"
-              class="btn btn-primary"
-              aria-label="导出为 Word 文档"
-              disabled={batchPaths.length === 0 || Boolean(busyMessage)}
-              onclick={exportBatchDocx}
-            >
-              <Icon name="file-text" size={15} />
-              <span>导出 Word 文档 (.docx)</span>
-            </button>
-
-            <button
-              type="button"
-              class="btn btn-primary"
-              aria-label="导出 PPT 演示文稿"
-              disabled={batchPaths.length === 0 || Boolean(busyMessage)}
-              onclick={exportBatchPptx}
-            >
-              <Icon name="layers" size={15} />
-              <span>导出 PPT 演示文稿 (.pptx)</span>
-            </button>
-
-            <button
-              type="button"
-              class="btn btn-soft"
-              aria-label="导出 PDF 或加密保护 PDF"
-              disabled={batchPaths.length === 0 || Boolean(busyMessage)}
-              onclick={exportBatchPdf}
-            >
-              <Icon name={batchPdfPassword.trim() ? 'lock' : 'download'} size={15} />
-              <span>{batchPdfPassword.trim() ? '导出 PDF 加密保护文档 (.pdf)' : '导出多页 PDF 文档 (.pdf)'}</span>
-            </button>
-          </div>
+        <div class="batch-head-actions">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-label="撤销上一笔"
+            disabled={signDraftStrokes.length === 0}
+            onclick={undoSignStroke}
+          >
+            撤销一笔
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-label="清空签字板"
+            onclick={clearSignCanvas}
+          >
+            清空重写
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            aria-label="确认将手写签名应用到文档"
+            disabled={signDraftStrokes.length === 0}
+            onclick={applySignatureToScan}
+          >
+            <Icon name="check" size={13} />
+            <span>应用签名</span>
+          </button>
         </div>
       </div>
-    </section>
-  {/if}
-</div>
+    </div>
+  </div>
+{/if}
 
 <style>
   .doc-studio-root {
@@ -1335,10 +3281,25 @@
     border-radius: var(--radius-lg);
   }
 
+  .doc-subtabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
   .doc-panel-stack {
     display: flex;
     flex-direction: column;
     gap: 14px;
+  }
+
+  .sub-card {
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
 
   .status-bar {
@@ -1389,6 +3350,20 @@
     flex-wrap: wrap;
   }
 
+  .toolbar-spacer {
+    flex: 1;
+    min-width: 8px;
+  }
+
+  .inline-wm-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
   .file-chip {
     display: inline-flex;
     align-items: center;
@@ -1403,6 +3378,27 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .chip-list {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .chip-x {
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .chip-x:hover {
+    color: var(--status-danger);
   }
 
   .view-mode-group {
@@ -1446,7 +3442,8 @@
     color: var(--text-muted);
   }
 
-  .filter-pills {
+  .filter-pills,
+  .cloud-cat-pills {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1475,7 +3472,7 @@
   }
 
   .empty-dropzone {
-    padding: 40px 24px;
+    padding: 38px 24px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1484,8 +3481,8 @@
   }
 
   .empty-icon-wrap {
-    width: 60px;
-    height: 60px;
+    width: 58px;
+    height: 58px;
     border-radius: var(--radius-lg);
     background: var(--brand-soft);
     color: var(--brand-text);
@@ -1503,7 +3500,7 @@
 
   .empty-dropzone p {
     margin: 0;
-    max-width: 560px;
+    max-width: 580px;
     font-size: 12.5px;
     color: var(--text-muted);
     line-height: 1.55;
@@ -1625,9 +3622,11 @@
     align-items: center;
     gap: 6px;
     color: var(--text-muted);
+    flex-wrap: wrap;
   }
 
-  .studio-input {
+  .studio-input,
+  .studio-select {
     width: 100%;
     height: var(--control-h-md);
     padding: 0 11px;
@@ -1638,10 +3637,339 @@
     font-size: 12.5px;
   }
 
-  .studio-input-sm {
+  .studio-input-sm,
+  .studio-select-sm {
+    width: 195px;
+    height: var(--control-h-sm);
+    font-size: 12px;
+  }
+
+  .studio-select-md {
     width: 220px;
     height: var(--control-h-sm);
     font-size: 12px;
+  }
+
+  /* Sub-tab 2: OCR & Table */
+  .fields-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 8px;
+  }
+
+  .field-card {
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .field-card-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .field-cat-tag {
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .field-card-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex: 1;
+  }
+
+  .field-card-val {
+    font-size: 12.5px;
+    color: var(--text-primary);
+    word-break: break-all;
+  }
+
+  .ocr-workspace-grid {
+    display: grid;
+    grid-template-columns: minmax(340px, 1.35fr) minmax(280px, 0.85fr);
+    gap: 14px;
+    align-items: start;
+  }
+
+  .table-scroll {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+  }
+
+  .editable-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  .editable-table td {
+    border: 1px solid var(--border-subtle);
+    padding: 2px 4px;
+    min-width: 96px;
+  }
+
+  .editable-table tr.header-row td {
+    background: var(--bg-surface-subtle);
+    font-weight: 700;
+  }
+
+  .row-num-cell,
+  .row-del-cell {
+    min-width: 32px !important;
+    width: 32px;
+    text-align: center;
+    color: var(--text-muted);
+    background: var(--bg-surface-subtle);
+  }
+
+  .cell-input {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 4px 5px;
+  }
+
+  .cell-input:focus {
+    outline: 1.5px solid var(--brand-primary);
+    border-radius: 3px;
+    background: var(--bg-card);
+  }
+
+  .ocr-textarea {
+    width: 100%;
+    min-height: 280px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    line-height: 1.6;
+    resize: vertical;
+  }
+
+  /* Sub-tab 3: PDF Toolkit */
+  .pdf-meta-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .meta-pill {
+    padding: 3px 10px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .pill-warn {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+    border-color: transparent;
+  }
+
+  .pill-ok {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    border-color: transparent;
+  }
+
+  .pdf-tools-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .tool-tile {
+    padding: 12px 13px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tool-tile-wide {
+    grid-column: span 2;
+  }
+
+  .tool-tile-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .tool-tile-desc {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .tool-inline-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .wrap-row {
+    flex-wrap: wrap;
+  }
+
+  .wrap-row .studio-select {
+    width: auto;
+    min-width: 210px;
+  }
+
+  .range-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .range-row input[type='range'] {
+    flex: 1;
+  }
+
+  .compact-file-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  /* Sub-tab 4: Cloud Drive & ID Card */
+  .quick-cloud-form {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .quick-cloud-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .cloud-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .cloud-search-box {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-muted);
+  }
+
+  .breadcrumb-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .crumb-btn {
+    background: transparent;
+    border: none;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    color: var(--brand-text);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .crumb-btn:hover {
+    background: var(--brand-soft);
+  }
+
+  .cloud-entry-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 300px;
+    overflow-y: auto;
+  }
+
+  .cloud-entry-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .cloud-entry-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .cloud-entry-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cloud-entry-meta {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .cloud-entry-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .idcard-grid {
@@ -1777,7 +4105,7 @@
 
   .a4-preview-stage {
     width: 100%;
-    height: 480px;
+    height: 460px;
     border-radius: var(--radius-md);
     background: var(--bg-stage);
     border: 1px solid var(--border-subtle);
@@ -1819,17 +4147,18 @@
     padding: 16px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
   }
 
   .batch-head-actions {
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
   .batch-empty {
-    padding: 36px 16px;
+    padding: 28px 16px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1843,7 +4172,7 @@
 
   .batch-empty p {
     margin: 0;
-    max-width: 340px;
+    max-width: 380px;
     font-size: 12px;
   }
 
@@ -1854,7 +4183,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    max-height: 360px;
+    max-height: 340px;
     overflow-y: auto;
   }
 
@@ -1905,6 +4234,7 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    margin-left: auto;
   }
 
   .option-group {
@@ -1932,6 +4262,7 @@
     font-size: 11.5px;
     color: var(--text-muted);
     line-height: 1.45;
+    margin: 0;
   }
 
   .batch-export-stack {
@@ -1942,11 +4273,62 @@
     border-top: 1px solid var(--border-subtle);
   }
 
-  @media (max-width: 860px) {
+  /* Signature Pad Modal */
+  .sign-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(15, 23, 42, 0.56);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .sign-modal {
+    width: min(620px, 96vw);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .sign-canvas {
+    width: 100%;
+    height: 220px;
+    border-radius: var(--radius-md);
+    border: 1.5px solid var(--border-strong);
+    background: #ffffff;
+    cursor: crosshair;
+    touch-action: none;
+  }
+
+  .sign-modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .sign-placement-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  @media (max-width: 900px) {
     .preview-grid.split,
     .idcard-grid,
-    .convert-grid {
+    .convert-grid,
+    .ocr-workspace-grid,
+    .pdf-tools-grid,
+    .quick-cloud-row {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    .tool-tile-wide {
+      grid-column: span 1;
     }
   }
 

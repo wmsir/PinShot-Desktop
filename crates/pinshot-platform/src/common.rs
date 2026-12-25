@@ -1239,7 +1239,7 @@ pub const SUPPORTED_PHOTO_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "bmp", "dib", "gif", "tif", "tiff", "ico", "cur",
     "heic", "heif", "hif", "avif", "svg", "svgz", "tga", "pnm", "ppm", "pgm", "pbm", "pam", "qoi",
     "dds", "hdr", "ff", "psd", "dng", "cr2", "cr3", "nef", "nrw", "arw", "raf", "orf", "rw2",
-    "pef", "srw", "jxr", "wdp", "hdp", "jp2", "j2k", "exr", "icns", "dxf", "eps", "ai",
+    "pef", "srw", "jxr", "wdp", "hdp", "jp2", "j2k", "exr", "icns", "dxf", "dwg", "eps", "ai",
 ];
 
 /// Formats best decoded first via OS-native imaging codecs (Windows WIC / macOS ImageIO).
@@ -1355,6 +1355,21 @@ pub fn detect_photo_format_label(bytes: &[u8], path: Option<&Path>) -> String {
     }
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         return "ICO".to_string();
+    }
+    if bytes.len() >= 6
+        && matches!(
+            &bytes[0..6],
+            b"AC1012"
+                | b"AC1014"
+                | b"AC1015"
+                | b"AC1018"
+                | b"AC1021"
+                | b"AC1024"
+                | b"AC1027"
+                | b"AC1032"
+        )
+    {
+        return "DWG".to_string();
     }
     if let Some(ext) = path
         .and_then(|p| p.extension())
@@ -2997,7 +3012,7 @@ pub fn render_text_card_rgba(text: &str) -> RgbaFrame {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_filled_rect_rgba(
+pub(crate) fn draw_filled_rect_rgba(
     rgba: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,
@@ -3020,7 +3035,7 @@ fn draw_filled_rect_rgba(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_bitmap_text_line(
+pub(crate) fn draw_bitmap_text_line(
     rgba: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,

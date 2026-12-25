@@ -126,12 +126,17 @@ struct DocScannerHubView: View {
 
     @State private var scannedDocs: [ScannedDocumentRecord] = []
     @State private var convertedFiles: [ConvertedFileRecord] = []
+    @State private var docCloudSources: [MediaSourceConfig] = []
 
     @State private var shareTarget: DocShareTarget?
     @State private var cloudUploadDraft: CloudUploadDraft?
 
     @State private var handoffOcrImages: [UIImage] = []
     @State private var handoffOcrToken: Int = 0
+
+    private var effectiveSources: [MediaSourceConfig] {
+        DocScannerNativeEngine.mergedCloudSources(external: sources, docLocal: docCloudSources)
+    }
 
     init(
         initialSubTab: Int = 0,
@@ -200,7 +205,8 @@ struct DocScannerHubView: View {
                         )
                     } else {
                         CloudDocsTabView(
-                            sources: sources,
+                            sources: effectiveSources,
+                            docLocalSources: $docCloudSources,
                             scannedDocs: $scannedDocs,
                             convertedFiles: $convertedFiles,
                             onNotify: { showToast($0) },
@@ -239,8 +245,13 @@ struct DocScannerHubView: View {
         }
         .sheet(item: $cloudUploadDraft) { draft in
             CloudUploadTargetSheet(
-                sources: sources,
+                sources: effectiveSources,
                 draft: draft,
+                onSaveQuickSource: { newSrc in
+                    docCloudSources.removeAll { $0.id == newSrc.id }
+                    docCloudSources.insert(newSrc, at: 0)
+                    DocScannerNativeEngine.saveDocCloudSources(docCloudSources)
+                },
                 onOpenCloudConfig: {
                     cloudUploadDraft = nil
                     onOpenCloudConfig()
@@ -285,6 +296,7 @@ struct DocScannerHubView: View {
     private func reloadVault() {
         scannedDocs = DocScannerNativeEngine.loadScannedDocs()
         convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+        docCloudSources = DocScannerNativeEngine.loadDocCloudSources()
     }
 
     private func showToast(_ msg: String) {
@@ -322,6 +334,8 @@ private struct DocScanTabView: View {
     @State private var docTitle: String = "扫描文档_\(docHubTimestampTag())"
     @State private var watermarkText: String = ""
     @State private var pdfMode: PdfPageSizeMode = .a4Portrait
+    @State private var pptxLayoutMode: PptxLayoutMode = .editableOverlay
+    @State private var docxIncludeImages: Bool = true
     @State private var busyMessage: String = ""
 
     @State private var showCameraScanner: Bool = false
@@ -794,6 +808,27 @@ private struct DocScanTabView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            Divider().overlay(StudioTheme.border)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("PPT 导出模式（支持原生可编辑文本框）")
+                    .font(.caption2.bold())
+                    .foregroundStyle(StudioTheme.brandText)
+                Picker("PPT 导出模式", selection: $pptxLayoutMode) {
+                    ForEach(PptxLayoutMode.allCases, id: \.rawValue) { m in
+                        Text(m.label).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(pptxLayoutMode.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+
+            Toggle("导出 Word 时附带高清原页扫描图", isOn: $docxIncludeImages)
+                .font(.caption)
+                .foregroundStyle(StudioTheme.textMuted)
         }
         .padding(12)
         .background(StudioTheme.card)
@@ -1100,43 +1135,31 @@ private struct DocScanTabView: View {
         let imgs: [UIImage] = pages.map { p -> UIImage in p.processedImage }
         let stem = docHubSafeFileStem(docTitle, fallback: "PinShot_Scan_\(docHubTimestampTag())")
         let fname = "\(stem).docx"
-        busyMessage = "正在识别文字并封装 Word (.docx)…"
+        let includeImgs = docxIncludeImages
+        busyMessage = includeImgs ? "正在识别文字表格并封装图文 Word (.docx)…" : "正在提取标题、正文与原生表格封装纯编辑 Word…"
         Task {
-            let ocrRes = await DocScannerNativeEngine.batchRecognizeOcr(images: imgs, pageBreak: true)
-            let ocrText: String
-            let tables: [RecognizedTable]
-            switch ocrRes {
-            case .success(let parsed):
-                ocrText = parsed.formattedText
-                tables = parsed.table.map { [$0] } ?? []
-            case .failure:
-                ocrText = ""
-                tables = []
-            }
-            let docxData: Data = await Task.detached(priority: .userInitiated) {
-                let paras = ocrText.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                let jpegs: [(data: Data, widthPx: Int, heightPx: Int)] = imgs.compactMap { img -> (data: Data, widthPx: Int, heightPx: Int)? in
-                    guard let d = img.jpegData(compressionQuality: 0.82) else { return nil }
-                    return (data: d, widthPx: max(1, Int(img.size.width)), heightPx: max(1, Int(img.size.height)))
-                }
-                return OfficeOpenXmlExporter.buildDocx(
-                    title: stem,
-                    paragraphs: paras,
-                    tables: tables,
-                    embeddedPageJpegs: jpegs
-                )
-            }.value
-            busyMessage = ""
-            let record = DocScannerNativeEngine.saveExportedFile(
-                studio: studio,
-                data: docxData,
-                fileName: fname,
-                format: "docx",
-                sourceTag: "扫描转 Word"
+            let res = await DocScannerNativeEngine.exportPagesToDocx(
+                title: stem,
+                pages: imgs,
+                includeImages: includeImgs
             )
-            convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
-            onNotify("Word 文档已导出：\(fname)")
-            onShareURL(URL(fileURLWithPath: record.filePath))
+            busyMessage = ""
+            switch res {
+            case .success(let triple):
+                let record = DocScannerNativeEngine.saveExportedFile(
+                    studio: studio,
+                    data: triple.0,
+                    fileName: fname,
+                    format: "docx",
+                    sourceTag: "扫描转 Word"
+                )
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                let tblNote = triple.2 > 0 ? "，还原 \(triple.2) 张原生表格" : ""
+                onNotify("Word 文档已导出：\(fname)（识别 \(triple.1.charCount) 字\(tblNote)）")
+                onShareURL(URL(fileURLWithPath: record.filePath))
+            case .failure(let err):
+                onNotify("导出 Word 失败：\(err.localizedDescription)")
+            }
         }
     }
 
@@ -1145,23 +1168,30 @@ private struct DocScanTabView: View {
         let imgs: [UIImage] = pages.map { p -> UIImage in p.processedImage }
         let stem = docHubSafeFileStem(docTitle, fallback: "PinShot_Slides_\(docHubTimestampTag())")
         let fname = "\(stem).pptx"
-        busyMessage = "正在将 \(imgs.count) 页扫描件封装为 PPT 演示文稿…"
+        let mode = pptxLayoutMode
+        busyMessage = mode == .imageOnly
+            ? "正在将 \(imgs.count) 页扫描件封装为高清 PPT…"
+            : "正在离线识字并生成 \(imgs.count) 页可编辑 PPT（\(mode.label)）…"
         Task {
-            let res = await Task.detached(priority: .userInitiated) {
-                DocScannerNativeEngine.exportPagesToPptx(title: stem, pages: imgs, quality: 86)
-            }.value
+            let res = await DocScannerNativeEngine.exportPagesToEditablePptx(
+                title: stem,
+                pages: imgs,
+                layoutMode: mode,
+                quality: 86
+            )
             busyMessage = ""
             switch res {
-            case .success(let data):
+            case .success(let pair):
                 let record = DocScannerNativeEngine.saveExportedFile(
                     studio: studio,
-                    data: data,
+                    data: pair.0,
                     fileName: fname,
                     format: "pptx",
                     sourceTag: "扫描转 PPT"
                 )
                 convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
-                onNotify("PPT 演示文稿已导出：\(fname)")
+                let boxNote = pair.1 > 0 ? "，含 \(pair.1) 个可编辑文本框" : ""
+                onNotify("PPT 已导出（\(mode.label)）：\(fname)\(boxNote)")
                 onShareURL(URL(fileURLWithPath: record.filePath))
             case .failure(let err):
                 onNotify("导出 PPT 失败：\(err.localizedDescription)")
@@ -1895,6 +1925,7 @@ private struct PdfConverterTabView: View {
 
     @State private var busyMessage: String = ""
     @State private var embedOriginalImagesInDocx: Bool = false
+    @State private var pptxLayoutMode: PptxLayoutMode = .editableOverlay
     @State private var splitRangeSpec: String = "1-3"
     @State private var compressQuality: Double = 62
     @State private var pdfWatermarkText: String = ""
@@ -1990,16 +2021,31 @@ private struct PdfConverterTabView: View {
                 .font(.caption.bold())
                 .foregroundStyle(StudioTheme.brandText)
 
-            Toggle("PDF 转 Word 时同时嵌入高清原页图片", isOn: $embedOriginalImagesInDocx)
+            Toggle("PDF / 多图转 Word 时同时嵌入高清原页图片", isOn: $embedOriginalImagesInDocx)
                 .font(.caption)
                 .foregroundStyle(StudioTheme.textMuted)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("PPT 转换版式")
+                    .font(.caption2.bold())
+                    .foregroundStyle(StudioTheme.textPrimary)
+                Picker("PPT 转换版式", selection: $pptxLayoutMode) {
+                    ForEach(PptxLayoutMode.allCases, id: \.rawValue) { m in
+                        Text(m.label).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(pptxLayoutMode.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                 converterTile("PDF 转高清图片", "逐页渲染并存相册", "photo.on.rectangle") {
                     pendingSingleAction = .toImages
                     showSinglePdfImporter = true
                 }
-                converterTile("PDF 转 Word (.docx)", "提字还原段落表格", "doc.text") {
+                converterTile("PDF 转 Word (.docx)", "标题段落与原生表格", "doc.text") {
                     pendingSingleAction = .toDocx
                     showSinglePdfImporter = true
                 }
@@ -2007,7 +2053,7 @@ private struct PdfConverterTabView: View {
                     pendingSingleAction = .toXlsx
                     showSinglePdfImporter = true
                 }
-                converterTile("PDF 转 PPT (.pptx)", "逐页生成演示文稿", "rectangle.stack") {
+                converterTile("PDF 转 PPT (.pptx)", pptxLayoutMode.label, "rectangle.stack") {
                     pendingSingleAction = .toPptx
                     showSinglePdfImporter = true
                 }
@@ -2358,18 +2404,25 @@ private struct PdfConverterTabView: View {
             }
 
         case .toPptx:
-            busyMessage = "正在将 PDF 逐页生成 PPT 演示文稿 (.pptx)…"
+            let mode = pptxLayoutMode
+            busyMessage = mode == .imageOnly
+                ? "正在将 PDF 逐页生成高清 PPT (.pptx)…"
+                : "正在离线解析 PDF 并生成可编辑 PPT（\(mode.label)）…"
             Task {
-                let res = await Task.detached(priority: .userInitiated) {
-                    DocScannerNativeEngine.convertPdfToPptx(url: localURL, title: stem, quality: 86)
-                }.value
+                let res = await DocScannerNativeEngine.convertPdfToEditablePptx(
+                    url: localURL,
+                    title: stem,
+                    layoutMode: mode,
+                    quality: 86
+                )
                 busyMessage = ""
                 switch res {
-                case .success(let pair):
+                case .success(let triple):
                     let fname = "\(stem).pptx"
-                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "pptx", sourceTag: "PDF 转 PPT")
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: triple.0, fileName: fname, format: "pptx", sourceTag: "PDF 转 PPT")
                     convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
-                    onNotify("PDF 转 PPT 成功（共 \(pair.1) 页）")
+                    let boxNote = triple.2 > 0 ? "，含 \(triple.2) 个可编辑文本框" : ""
+                    onNotify("PDF 转 PPT 成功（共 \(triple.1) 页\(boxNote)）")
                     onShareURL(URL(fileURLWithPath: rec.filePath))
                 case .failure(let err):
                     onNotify("PDF 转 PPT 失败：\(err.localizedDescription)")
@@ -2548,44 +2601,44 @@ private struct PdfConverterTabView: View {
                 }
             } else if target == .pptx {
                 let stem = "PinShot_Slides_\(docHubTimestampTag())"
-                let res = await Task.detached(priority: .userInitiated) {
-                    DocScannerNativeEngine.exportPagesToPptx(title: stem, pages: loaded, quality: 86)
-                }.value
+                let mode = pptxLayoutMode
+                let res = await DocScannerNativeEngine.exportPagesToEditablePptx(
+                    title: stem,
+                    pages: loaded,
+                    layoutMode: mode,
+                    quality: 86
+                )
                 busyMessage = ""
                 switch res {
-                case .success(let data):
+                case .success(let pair):
                     let fname = "\(stem).pptx"
-                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pptx", sourceTag: "多图转 PPT")
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "pptx", sourceTag: "多图转 PPT")
                     convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
-                    onNotify("多图转 PPT 成功（共 \(loaded.count) 页）")
+                    let boxNote = pair.1 > 0 ? "，含 \(pair.1) 个可编辑文本框" : ""
+                    onNotify("多图转 PPT 成功（共 \(loaded.count) 页\(boxNote)）")
                     onShareURL(URL(fileURLWithPath: rec.filePath))
                 case .failure(let err):
                     onNotify("多图转 PPT 失败：\(err.localizedDescription)")
                 }
             } else {
-                let ocr = await DocScannerNativeEngine.batchRecognizeOcr(images: loaded, pageBreak: true)
-                let parsedOcr = try? ocr.get()
-                let text = parsedOcr?.formattedText ?? ""
-                let tbl: RecognizedTable? = parsedOcr?.table
-                let docxData = await Task.detached(priority: .userInitiated) {
-                    let paras = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                    let jpegs: [(data: Data, widthPx: Int, heightPx: Int)] = loaded.compactMap { img -> (data: Data, widthPx: Int, heightPx: Int)? in
-                        guard let d = img.jpegData(compressionQuality: 0.82) else { return nil }
-                        return (data: d, widthPx: max(1, Int(img.size.width)), heightPx: max(1, Int(img.size.height)))
-                    }
-                    return OfficeOpenXmlExporter.buildDocx(
-                        title: "多图汇总文档",
-                        paragraphs: paras,
-                        tables: tbl.map { [$0] } ?? [],
-                        embeddedPageJpegs: jpegs
-                    )
-                }.value
+                let includeImgs = embedOriginalImagesInDocx
+                let res = await DocScannerNativeEngine.exportPagesToDocx(
+                    title: "多图汇总文档",
+                    pages: loaded,
+                    includeImages: includeImgs
+                )
                 busyMessage = ""
-                let fname = "PinShot_Images_\(docHubTimestampTag()).docx"
-                let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: docxData, fileName: fname, format: "docx", sourceTag: "多图转 Word")
-                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
-                onNotify("多图转 Word 成功（共 \(loaded.count) 页）")
-                onShareURL(URL(fileURLWithPath: rec.filePath))
+                switch res {
+                case .success(let triple):
+                    let fname = "PinShot_Images_\(docHubTimestampTag()).docx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: triple.0, fileName: fname, format: "docx", sourceTag: "多图转 Word")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    let tblNote = triple.2 > 0 ? "，含 \(triple.2) 张原生表格" : ""
+                    onNotify("多图转 Word 成功（共 \(loaded.count) 页\(tblNote)）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("多图转 Word 失败：\(err.localizedDescription)")
+                }
             }
         }
     }
@@ -2637,6 +2690,7 @@ private struct CloudDocsTabView: View {
     @EnvironmentObject private var studio: StudioStore
 
     let sources: [MediaSourceConfig]
+    @Binding var docLocalSources: [MediaSourceConfig]
     @Binding var scannedDocs: [ScannedDocumentRecord]
     @Binding var convertedFiles: [ConvertedFileRecord]
     let onNotify: (String) -> Void
@@ -2647,21 +2701,28 @@ private struct CloudDocsTabView: View {
 
     @State private var selectedSourceId: String = ""
     @State private var currentRemoteDir: String = "/"
+    @State private var folderIdByPath: [String: String] = ["/": "root"]
     @State private var remoteItems: [CloudDriveDocItem] = []
     @State private var selectedFilter: CloudDocFilter = .all
     @State private var searchQuery: String = ""
     @State private var busyMessage: String = ""
     @State private var showUploadLocalPickerSheet: Bool = false
+    @State private var quickPresetSheetTarget: MediaSourcePreset?
+    @State private var showSmbFilesImporter: Bool = false
 
     private var selectedSource: MediaSourceConfig? {
         if let found = sources.first(where: { $0.id == selectedSourceId }) {
             return found
         }
-        return sources.first(where: { $0.kind == .webDav || $0.kind == .cloudAlist }) ?? sources.first
+        return sources.first(where: { $0.kind.supportsDocCloudBrowse }) ?? sources.first
     }
 
     private var filteredRemoteItems: [CloudDriveDocItem] {
         DocScannerAlgorithms.filterCloudDocs(remoteItems, filter: selectedFilter, query: searchQuery)
+    }
+
+    private var docQuickPresets: [MediaSourcePreset] {
+        MediaSourceScraper.presets.filter { $0.supportsDocHub && $0.kind != .localFiles }
     }
 
     var body: some View {
@@ -2673,8 +2734,12 @@ private struct CloudDocsTabView: View {
                     busyStatusBar(busyMessage)
                 }
 
-                if selectedSource != nil {
-                    cloudBrowserCard
+                if let src = selectedSource {
+                    if src.kind == .smb {
+                        smbFilesQuickCard(source: src)
+                    } else {
+                        cloudBrowserCard
+                    }
                 }
 
                 localScannedVaultCard
@@ -2686,7 +2751,10 @@ private struct CloudDocsTabView: View {
             if selectedSourceId.isEmpty, let def = selectedSource {
                 selectedSourceId = def.id
                 currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(def.rootPath)
-                refreshCloudDirectory()
+                folderIdByPath = ["/": "root"]
+                if def.kind.supportsDocCloudBrowse {
+                    refreshCloudDirectory()
+                }
             }
         }
         .sheet(isPresented: $showUploadLocalPickerSheet) {
@@ -2700,6 +2768,34 @@ private struct CloudDocsTabView: View {
                 onCancel: { showUploadLocalPickerSheet = false }
             )
         }
+        .sheet(item: $quickPresetSheetTarget) { preset in
+            QuickCloudSourceSheet(
+                initialPreset: preset,
+                onSave: { newSource in
+                    quickPresetSheetTarget = nil
+                    docLocalSources.removeAll { $0.id == newSource.id }
+                    docLocalSources.insert(newSource, at: 0)
+                    DocScannerNativeEngine.saveDocCloudSources(docLocalSources)
+                    selectedSourceId = newSource.id
+                    currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(newSource.rootPath)
+                    folderIdByPath = ["/": "root"]
+                    onNotify("已保存网盘源「\(newSource.name)」，令牌已本地加密存储")
+                    if newSource.kind.supportsDocCloudBrowse {
+                        refreshCloudDirectory(sourceOverride: newSource)
+                    }
+                },
+                onCancel: { quickPresetSheetTarget = nil }
+            )
+        }
+        .fileImporter(
+            isPresented: $showSmbFilesImporter,
+            allowedContentTypes: [.pdf, .image],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                handleImportedSmbFile(url)
+            }
+        }
     }
 
     private var cloudSourceHeaderCard: some View {
@@ -2709,28 +2805,66 @@ private struct CloudDocsTabView: View {
                     Text("网盘 / NAS 文档库")
                         .font(.subheadline.bold())
                         .foregroundStyle(StudioTheme.textPrimary)
-                    Text("直连已配置的 WebDAV / NAS 目录，在线浏览、互转并同步扫描件")
+                    Text("直连阿里云盘、百度网盘、夸克网盘（WebDAV 桥接）与 NAS，在线浏览、互转并直传扫描件")
                         .font(.caption2)
                         .foregroundStyle(StudioTheme.textMuted)
                 }
                 Spacer()
-                Button("去配置网盘/NAS") {
+                Button("影音云盘管理") {
                     onOpenCloudConfig()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
 
+            VStack(alignment: .leading, spacing: 6) {
+                Text("快捷接入主流网盘预设")
+                    .font(.caption2.bold())
+                    .foregroundStyle(StudioTheme.brandText)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(docQuickPresets) { preset in
+                            Button {
+                                quickPresetSheetTarget = preset
+                            } label: {
+                                Label(preset.kind.shortLabel, systemImage: iconForSourceKind(preset.kind))
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(StudioTheme.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(StudioTheme.elevated)
+                                    .overlay(
+                                        Capsule().stroke(StudioTheme.brandText.opacity(0.35), lineWidth: 1)
+                                    )
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+            }
+
             if sources.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("尚未添加 WebDAV 或 NAS 网盘源。点击「去配置网盘/NAS」添加您的群晖、飞牛、坚果云或私有网盘，即可直接互转云端文档。")
+                    Text("尚未接入云盘或 NAS。点击上方「阿里云盘 / 百度网盘 / 夸克网盘 / WebDAV」快捷预设即可一键配置，令牌与密码仅保存在系统安全加密存储中。")
                         .font(.caption)
                         .foregroundStyle(StudioTheme.textMuted)
-                    Button("立即配置网盘 / NAS") {
-                        onOpenCloudConfig()
+                    HStack(spacing: 8) {
+                        Button("立即接入阿里云盘") {
+                            if let p = MediaSourceScraper.preset(for: .aliyunDrive) {
+                                quickPresetSheetTarget = p
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("接入百度网盘") {
+                            if let p = MediaSourceScraper.preset(for: .baiduNetdisk) {
+                                quickPresetSheetTarget = p
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2744,13 +2878,17 @@ private struct CloudDocsTabView: View {
                             Button {
                                 selectedSourceId = src.id
                                 currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(src.rootPath)
-                                refreshCloudDirectory()
+                                folderIdByPath = ["/": "root"]
+                                remoteItems = []
+                                if src.kind.supportsDocCloudBrowse {
+                                    refreshCloudDirectory(sourceOverride: src)
+                                }
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(src.name)
                                         .font(.caption.bold())
                                         .foregroundStyle(isSel ? .white : StudioTheme.textPrimary)
-                                    Text(src.kind.label)
+                                    Text(src.kind.shortLabel)
                                         .font(.system(size: 9))
                                         .foregroundStyle(isSel ? Color.white.opacity(0.85) : StudioTheme.textMuted)
                                         .lineLimit(1)
@@ -2763,11 +2901,93 @@ private struct CloudDocsTabView: View {
                         }
                     }
                 }
+
+                if let active = selectedSource {
+                    HStack(spacing: 8) {
+                        if let preset = MediaSourceScraper.preset(for: active.kind) {
+                            Text(preset.hint)
+                                .font(.caption2)
+                                .foregroundStyle(StudioTheme.textMuted)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        if docLocalSources.contains(where: { $0.id == active.id }) {
+                            Button(role: .destructive) {
+                                DocScannerNativeEngine.deleteDocCloudSource(id: active.id)
+                                docLocalSources.removeAll { $0.id == active.id }
+                                selectedSourceId = ""
+                                remoteItems = []
+                                onNotify("已移除网盘源「\(active.name)」")
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption2)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .accessibilityLabel("移除当前网盘源")
+                        }
+                    }
+                }
             }
         }
         .padding(12)
         .background(StudioTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func smbFilesQuickCard(source: MediaSourceConfig) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "externaldrive.connected.to.line.below")
+                    .foregroundStyle(StudioTheme.brandText)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("SMB 局域网共享：\(source.name)")
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.textPrimary)
+                    Text(source.endpoint.isEmpty ? "smb://局域网地址/共享目录" : source.endpoint)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(StudioTheme.textMuted)
+                        .lineLimit(1)
+                }
+            }
+            Text("在系统「文件」App 中连接此 SMB 共享后，点击下方按钮即可直接挑选局域网 PDF 或图片进行识字、转 Word / 可编辑 PPT；如需应用内一键双向直传，也可添加同台 NAS 的 WebDAV 预设。")
+                .font(.caption2)
+                .foregroundStyle(StudioTheme.textMuted)
+            HStack(spacing: 8) {
+                Button {
+                    showSmbFilesImporter = true
+                } label: {
+                    Label("从系统「文件」打开 SMB 文档", systemImage: "folder.badge.gearshape")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("新增 WebDAV") {
+                    if let p = MediaSourceScraper.preset(for: .webDav) {
+                        quickPresetSheetTarget = p
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func iconForSourceKind(_ kind: MediaSourceKind) -> String {
+        switch kind {
+        case .aliyunDrive: return "cloud.fill"
+        case .baiduNetdisk: return "externaldrive.badge.icloud"
+        case .quarkDrive: return "sparkles"
+        case .webDav: return "server.rack"
+        case .smb: return "network"
+        case .cloudAlist: return "square.stack.3d.up"
+        case .localFiles: return "folder"
+        case .emby, .jellyfin: return "play.tv"
+        }
     }
 
     private var cloudBrowserCard: some View {
@@ -2872,7 +3092,11 @@ private struct CloudDocsTabView: View {
 
                 if item.isDirectory {
                     Button("进入") {
-                        currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(item.remotePath)
+                        let nextDir = DocScannerAlgorithms.normalizeRemoteDir(item.remotePath)
+                        if !item.remoteFileId.isEmpty {
+                            folderIdByPath[nextDir] = item.remoteFileId
+                        }
+                        currentRemoteDir = nextDir
                         refreshCloudDirectory()
                     }
                     .buttonStyle(.bordered)
@@ -2889,24 +3113,32 @@ private struct CloudDocsTabView: View {
             if !item.isDirectory {
                 let ext = item.ext.lowercased()
                 if ext == "pdf" {
-                    HStack(spacing: 6) {
-                        Button("下载转 Word") {
-                            downloadAndProcessCloudItem(item, action: .pdfToDocx)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Button("转 Word") {
+                                downloadAndProcessCloudItem(item, action: .pdfToDocx)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
 
-                        Button("下载转 Excel") {
-                            downloadAndProcessCloudItem(item, action: .pdfToXlsx)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                            Button("转 Excel") {
+                                downloadAndProcessCloudItem(item, action: .pdfToXlsx)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
 
-                        Button("下载转图片") {
-                            downloadAndProcessCloudItem(item, action: .pdfToImages)
+                            Button("转可编辑 PPT") {
+                                downloadAndProcessCloudItem(item, action: .pdfToPptx)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Button("转图片") {
+                                downloadAndProcessCloudItem(item, action: .pdfToImages)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
                     }
                 } else if ["jpg", "jpeg", "png", "heic", "webp", "bmp", "tif", "tiff"].contains(ext) {
                     HStack(spacing: 6) {
@@ -3032,7 +3264,7 @@ private struct CloudDocsTabView: View {
     }
 
     private enum CloudItemDownloadAction {
-        case share, pdfToDocx, pdfToXlsx, pdfToImages, imageToOcr
+        case share, pdfToDocx, pdfToXlsx, pdfToPptx, pdfToImages, imageToOcr
     }
 
     private func iconForCloudItem(_ item: CloudDriveDocItem) -> String {
@@ -3041,6 +3273,7 @@ private struct CloudDocsTabView: View {
         case "pdf": return "doc.richtext.fill"
         case "doc", "docx": return "doc.text.fill"
         case "xls", "xlsx", "csv": return "tablecells.fill"
+        case "ppt", "pptx": return "rectangle.stack.fill"
         case "jpg", "jpeg", "png", "heic", "webp": return "photo.fill"
         default: return "doc.fill"
         }
@@ -3053,16 +3286,24 @@ private struct CloudDocsTabView: View {
         refreshCloudDirectory()
     }
 
-    private func refreshCloudDirectory() {
-        guard let src = selectedSource else { return }
+    private func refreshCloudDirectory(sourceOverride: MediaSourceConfig? = nil) {
+        guard let src = sourceOverride ?? selectedSource else { return }
         let dir = DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir)
+        let folderId = folderIdByPath[dir] ?? ""
         busyMessage = "正在读取网盘目录 \(dir)…"
         Task {
-            let res = await DocScannerNativeEngine.listCloudDriveDirectory(source: src, remoteDir: dir)
+            let res = await DocScannerNativeEngine.listCloudDriveDirectory(
+                source: src,
+                remoteDir: dir,
+                remoteFolderId: folderId
+            )
             busyMessage = ""
             switch res {
             case .success(let items):
                 remoteItems = items
+                for it in items where it.isDirectory && !it.remoteFileId.isEmpty {
+                    folderIdByPath[DocScannerAlgorithms.normalizeRemoteDir(it.remotePath)] = it.remoteFileId
+                }
             case .failure(let err):
                 remoteItems = []
                 onNotify("读取网盘目录失败：\(err.localizedDescription)")
@@ -3076,6 +3317,7 @@ private struct CloudDocsTabView: View {
             return
         }
         let dir = DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir)
+        let folderId = folderIdByPath[dir] ?? ""
         busyMessage = "正在上传 \(fileName) 至 \(src.name)…"
         Task {
             let res = await DocScannerNativeEngine.uploadFileToCloudDrive(
@@ -3083,7 +3325,8 @@ private struct CloudDocsTabView: View {
                 remoteDir: dir,
                 fileName: fileName,
                 data: data,
-                mimeType: mimeType
+                mimeType: mimeType,
+                remoteFolderId: folderId
             )
             busyMessage = ""
             switch res {
@@ -3093,6 +3336,36 @@ private struct CloudDocsTabView: View {
             case .failure(let err):
                 onNotify("上传失败：\(err.localizedDescription)")
             }
+        }
+    }
+
+    private func handleImportedSmbFile(_ url: URL) {
+        guard let localURL = copySecurityScopedFileToTemp(url) else {
+            onNotify("无法读取所选 SMB 共享文档")
+            return
+        }
+        let ext = localURL.pathExtension.lowercased()
+        if ext == "pdf" {
+            let stem = docHubSafeFileStem(url.deletingPathExtension().lastPathComponent, fallback: "SmbDoc")
+            busyMessage = "正在将局域网 PDF 转为 Word (.docx)…"
+            Task {
+                let res = await DocScannerNativeEngine.convertPdfToDocx(url: localURL, title: stem, embedOriginalImages: false)
+                busyMessage = ""
+                switch res {
+                case .success(let pair):
+                    let fname = "\(stem).docx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "docx", sourceTag: "SMB PDF 转 Word")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("SMB 文档已转为 Word：\(fname)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("转换失败：\(err.localizedDescription)")
+                }
+            }
+        } else if let img = UIImage(contentsOfFile: localURL.path) {
+            onSendImageToOcr(img)
+        } else {
+            onShareURL(localURL)
         }
     }
 
@@ -3143,6 +3416,27 @@ private struct CloudDocsTabView: View {
                     onShareURL(URL(fileURLWithPath: rec.filePath))
                 case .failure(let err):
                     onNotify("转 Excel 失败：\(err.localizedDescription)")
+                }
+
+            case .pdfToPptx:
+                busyMessage = "已下载，正在生成可编辑 PPT (.pptx)…"
+                let res = await DocScannerNativeEngine.convertPdfToEditablePptx(
+                    url: localURL,
+                    title: stem,
+                    layoutMode: .editableOverlay,
+                    quality: 86
+                )
+                busyMessage = ""
+                switch res {
+                case .success(let triple):
+                    let fname = "\(stem).pptx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: triple.0, fileName: fname, format: "pptx", sourceTag: "网盘 PDF 转 PPT")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    let boxNote = triple.2 > 0 ? "（含 \(triple.2) 个可编辑文本框）" : ""
+                    onNotify("网盘文档已转为 PPT：\(fname)\(boxNote)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("转 PPT 失败：\(err.localizedDescription)")
                 }
 
             case .pdfToImages:
@@ -3811,11 +4105,267 @@ private struct TextToDocSheet: View {
     }
 }
 
+// MARK: - Quick Cloud Drive Preset Setup Sheet (Aliyun / Baidu / Quark / WebDAV / SMB)
+
+private struct QuickCloudSourceSheet: View {
+    let initialPreset: MediaSourcePreset
+    let onSave: (MediaSourceConfig) -> Void
+    let onCancel: () -> Void
+
+    @State private var activePreset: MediaSourcePreset
+    @State private var name: String
+    @State private var endpoint: String
+    @State private var rootPath: String
+    @State private var account: String = ""
+    @State private var secret: String = ""
+    @State private var revealSecret: Bool = false
+    @State private var validationError: String = ""
+
+    private var availablePresets: [MediaSourcePreset] {
+        MediaSourceScraper.presets.filter { $0.supportsDocHub }
+    }
+
+    init(
+        initialPreset: MediaSourcePreset,
+        onSave: @escaping (MediaSourceConfig) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.initialPreset = initialPreset
+        self.onSave = onSave
+        self.onCancel = onCancel
+        self._activePreset = State(initialValue: initialPreset)
+        self._name = State(initialValue: initialPreset.kind.shortLabel)
+        self._endpoint = State(initialValue: initialPreset.endpointDefault)
+        self._rootPath = State(initialValue: initialPreset.rootPathDefault)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("选择网盘 / NAS 预设")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.brandText)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(availablePresets) { preset in
+                                    let selected = preset.id == activePreset.id
+                                    Button(preset.kind.shortLabel) {
+                                        applyPreset(preset)
+                                    }
+                                    .font(.caption.weight(selected ? .bold : .medium))
+                                    .foregroundStyle(selected ? .white : StudioTheme.textPrimary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                                    .clipShape(Capsule())
+                                }
+                            }
+                        }
+
+                        Text(activePreset.hint)
+                            .font(.caption2)
+                            .foregroundStyle(StudioTheme.textMuted)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(StudioTheme.elevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .padding(12)
+                    .background(StudioTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("连接配置")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.textPrimary)
+
+                        TextField("显示名称（如：工作阿里云盘）", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+
+                        if activePreset.kind != .localFiles {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("服务地址")
+                                    .font(.caption2)
+                                    .foregroundStyle(StudioTheme.textMuted)
+                                TextField(activePreset.endpointPlaceholder, text: $endpoint)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("默认起始目录")
+                                .font(.caption2)
+                                .foregroundStyle(StudioTheme.textMuted)
+                            TextField(activePreset.rootPathDefault, text: $rootPath)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+
+                        if !activePreset.accountLabel.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(activePreset.accountLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(StudioTheme.textMuted)
+                                TextField(activePreset.accountLabel, text: $account)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                            }
+                        }
+
+                        if !activePreset.secretLabel.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(activePreset.secretLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(StudioTheme.textMuted)
+                                HStack(spacing: 8) {
+                                    if revealSecret {
+                                        TextField(activePreset.secretLabel, text: $secret)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.caption)
+                                            .autocorrectionDisabled()
+                                            .textInputAutocapitalization(.never)
+                                    } else {
+                                        SecureField(activePreset.secretLabel, text: $secret)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.caption)
+                                            .autocorrectionDisabled()
+                                            .textInputAutocapitalization(.never)
+                                    }
+                                    Button {
+                                        revealSecret.toggle()
+                                    } label: {
+                                        Image(systemName: revealSecret ? "eye.slash" : "eye")
+                                            .font(.caption)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .accessibilityLabel(revealSecret ? "隐藏令牌或密码" : "显示令牌或密码")
+                                }
+                            }
+                        }
+
+                        if !validationError.isEmpty {
+                            Text(validationError)
+                                .font(.caption2)
+                                .foregroundStyle(StudioTheme.danger)
+                        }
+
+                        Text("访问令牌与账号密码仅由系统本地加密保存，不会明文落盘或上传至第三方。")
+                            .font(.caption2)
+                            .foregroundStyle(StudioTheme.textMuted)
+
+                        Button {
+                            submitSource()
+                        } label: {
+                            Label("保存并启用该网盘源", systemImage: "checkmark.shield.fill")
+                                .font(.callout.bold())
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(12)
+                    .background(StudioTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .padding(14)
+            }
+            .background(StudioTheme.canvas)
+            .navigationTitle("快捷接入网盘 / NAS")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func applyPreset(_ preset: MediaSourcePreset) {
+        activePreset = preset
+        name = preset.kind.shortLabel
+        endpoint = preset.endpointDefault
+        rootPath = preset.rootPathDefault
+        account = ""
+        secret = ""
+        validationError = ""
+    }
+
+    private func submitSource() {
+        validationError = ""
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normRoot = DocScannerAlgorithms.normalizeRemoteDir(rootPath.isEmpty ? activePreset.rootPathDefault : rootPath)
+
+        var resolvedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch activePreset.kind {
+        case .aliyunDrive:
+            if resolvedEndpoint.isEmpty {
+                resolvedEndpoint = CloudDriveOpenApiCodec.defaultAliyunEndpoint
+            }
+            if !CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: resolvedEndpoint) && trimmedSecret.isEmpty {
+                validationError = "请填写阿里云盘访问令牌 (Access Token)"
+                return
+            }
+        case .baiduNetdisk:
+            if resolvedEndpoint.isEmpty {
+                resolvedEndpoint = CloudDriveOpenApiCodec.defaultBaiduEndpoint
+            }
+            if trimmedSecret.isEmpty {
+                validationError = "请填写百度网盘访问令牌 (Access Token)"
+                return
+            }
+        case .quarkDrive, .webDav, .cloudAlist:
+            guard let url = URL(string: resolvedEndpoint),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                validationError = "请输入有效的 http:// 或 https:// WebDAV 地址"
+                return
+            }
+        case .smb:
+            let normSmb = MediaSourceScraper.normalizeSmbURL(resolvedEndpoint)
+            guard !normSmb.isEmpty else {
+                validationError = "请输入有效的 SMB 局域网地址，例如 smb://192.168.1.10/Documents"
+                return
+            }
+            resolvedEndpoint = normSmb
+        case .localFiles:
+            resolvedEndpoint = ""
+        case .emby, .jellyfin:
+            break
+        }
+
+        let cfg = MediaSourceConfig(
+            id: "doc_src_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(5))",
+            name: trimmedName.isEmpty ? activePreset.kind.shortLabel : trimmedName,
+            kind: activePreset.kind,
+            endpoint: resolvedEndpoint,
+            rootPath: normRoot,
+            username: trimmedAccount,
+            secret: trimmedSecret
+        )
+        onSave(cfg)
+    }
+}
+
 // MARK: - Cloud Upload Target Sheet
 
 private struct CloudUploadTargetSheet: View {
     let sources: [MediaSourceConfig]
     let draft: CloudUploadDraft
+    let onSaveQuickSource: (MediaSourceConfig) -> Void
     let onOpenCloudConfig: () -> Void
     let onClose: () -> Void
     let onNotify: (String) -> Void
@@ -3823,10 +4373,17 @@ private struct CloudUploadTargetSheet: View {
     @State private var selectedSourceId: String = ""
     @State private var remoteDir: String = "/PinShotDocs"
     @State private var uploading: Bool = false
+    @State private var quickPresetTarget: MediaSourcePreset?
+    @State private var localAddedSources: [MediaSourceConfig] = []
+
+    private var uploadableSources: [MediaSourceConfig] {
+        DocScannerNativeEngine.mergedCloudSources(external: sources, docLocal: localAddedSources)
+            .filter { $0.kind.supportsDocCloudBrowse }
+    }
 
     private var selectedSource: MediaSourceConfig? {
-        sources.first(where: { $0.id == selectedSourceId })
-            ?? sources.first(where: { $0.kind == .webDav || $0.kind == .cloudAlist })
+        uploadableSources.first(where: { $0.id == selectedSourceId })
+            ?? uploadableSources.first
             ?? sources.first
     }
 
@@ -3847,13 +4404,24 @@ private struct CloudUploadTargetSheet: View {
                     .background(StudioTheme.card)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                    if sources.isEmpty {
+                    if uploadableSources.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("暂未配置网盘或 NAS 数据源，请前往「全能影音 → 云盘/NAS」添加 WebDAV 地址后再上传。")
+                            Text("暂未配置支持直传的网盘源。可一键接入阿里云盘、百度网盘、夸克网盘（WebDAV 桥接）或私有 NAS。")
                                 .font(.caption)
                                 .foregroundStyle(StudioTheme.textMuted)
-                            Button("前往配置网盘 / NAS", action: onOpenCloudConfig)
+                            HStack(spacing: 8) {
+                                Button("接入阿里云盘 / 百度") {
+                                    if let p = MediaSourceScraper.preset(for: .aliyunDrive) {
+                                        quickPresetTarget = p
+                                    }
+                                }
                                 .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+
+                                Button("影音云盘管理", action: onOpenCloudConfig)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3861,11 +4429,22 @@ private struct CloudUploadTargetSheet: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("选择目标网盘 / NAS")
-                                .font(.caption.bold())
-                                .foregroundStyle(StudioTheme.textPrimary)
+                            HStack {
+                                Text("选择目标网盘 / NAS")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(StudioTheme.textPrimary)
+                                Spacer()
+                                Button("+ 新增网盘") {
+                                    if let p = MediaSourceScraper.preset(for: .aliyunDrive) {
+                                        quickPresetTarget = p
+                                    }
+                                }
+                                .font(.caption2.bold())
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
 
-                            ForEach(sources) { src in
+                            ForEach(uploadableSources) { src in
                                 let isSel = selectedSource?.id == src.id
                                 Button {
                                     selectedSourceId = src.id
@@ -3876,7 +4455,7 @@ private struct CloudUploadTargetSheet: View {
                                             Text(src.name)
                                                 .font(.caption.bold())
                                                 .foregroundStyle(StudioTheme.textPrimary)
-                                            Text("\(src.kind.label) · \(src.endpoint)")
+                                            Text("\(src.kind.label)\(src.endpoint.isEmpty ? "" : " · \(src.endpoint)")")
                                                 .font(.caption2)
                                                 .foregroundStyle(StudioTheme.textMuted)
                                                 .lineLimit(1)
@@ -3934,6 +4513,20 @@ private struct CloudUploadTargetSheet: View {
                 selectedSourceId = def.id
                 remoteDir = DocScannerAlgorithms.normalizeRemoteDir(def.rootPath)
             }
+        }
+        .sheet(item: $quickPresetTarget) { preset in
+            QuickCloudSourceSheet(
+                initialPreset: preset,
+                onSave: { newSrc in
+                    quickPresetTarget = nil
+                    localAddedSources.removeAll { $0.id == newSrc.id }
+                    localAddedSources.insert(newSrc, at: 0)
+                    onSaveQuickSource(newSrc)
+                    selectedSourceId = newSrc.id
+                    remoteDir = DocScannerAlgorithms.normalizeRemoteDir(newSrc.rootPath)
+                },
+                onCancel: { quickPresetTarget = nil }
+            )
         }
     }
 

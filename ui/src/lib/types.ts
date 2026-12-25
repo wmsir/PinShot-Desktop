@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.13.0';
+export const APP_VERSION = '1.14.0';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -2248,6 +2248,7 @@ export const SUPPORTED_PHOTO_EXTENSIONS: readonly string[] = [
   'exr',
   'icns',
   'dxf',
+  'dwg',
   'eps',
   'ai',
 ];
@@ -2483,6 +2484,8 @@ export type MediaSourceKind =
   | 'jellyfin'
   | 'cloud_alist'
   | 'aliyun_drive'
+  | 'baidu_netdisk'
+  | 'quark_drive'
   | 'one_drive';
 
 export interface ProbedAudioTrack {
@@ -2869,8 +2872,64 @@ export type DocScanFilter =
 
 export type IdCardLayoutKind = 'idCard' | 'passport' | 'driverLicense' | 'householdBook';
 
+export type PptxLayoutMode = 'editableOverlay' | 'editableTextOnly' | 'imageOnly';
+
+export type PdfConvertFormat = 'images' | 'docx' | 'xlsx' | 'pptx' | 'markdown';
+
 export interface DocFrameResult {
   frameId: string;
   width: number;
   height: number;
+}
+
+export interface DocOcrLineBox {
+  text: string;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface DocRecognizedTable {
+  rows: string[][];
+  columnCount: number;
+}
+
+export interface DocStructuredField {
+  id: string;
+  label: string;
+  value: string;
+  category: string;
+}
+
+export interface DocOcrTableExtractResult {
+  rawText: string;
+  formattedText: string;
+  table: DocRecognizedTable | null;
+  extractedFields: DocStructuredField[];
+  markdown: string;
+  csv: string;
+  pageBoxes: DocOcrLineBox[][];
+  charCount: number;
+}
+
+export interface PdfSecuritySummary {
+  pageCount: number;
+  encrypted: boolean;
+  pdfVersion: string;
+  title: string;
+  embeddedImageCount: number;
+}
+
+export interface DocCloudEntry {
+  id: string;
+  sourceId: string;
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+  modifiedAt: string;
+  ext: string;
+  category: string;
+  downloadUrl: string;
 }

@@ -128,15 +128,22 @@ import {
   type VocabCardItem,
   type WhisperEngineStatus,
   type WordLookupResult,
+  type DocCloudEntry,
   type DocFrameResult,
+  type DocOcrTableExtractResult,
+  type DocPoint,
   type DocQuad,
+  type DocRecognizedTable,
   type DocScanFilter,
   type FileAssociationStatus,
   type IdCardLayoutKind,
   type LiveAssistState,
+  type PdfConvertFormat,
+  type PdfSecuritySummary,
   type PhotoAiProcessResult,
   type PhotoPrivacyStripResult,
   type PhotoProMetadata,
+  type PptxLayoutMode,
   type SharePageOptions,
   type VisionPackId,
   type VisionPackStatus,
@@ -3374,9 +3381,17 @@ export async function docAutoDetectQuad(filePath: string): Promise<DocQuad> {
 export async function docScanEnhanceFile(
   filePath: string,
   quad: DocQuad,
-  filter: DocScanFilter
+  filter: DocScanFilter,
+  signatureStrokes?: DocPoint[][] | null,
+  watermarkText?: string | null
 ): Promise<DocFrameResult> {
-  return invoke<DocFrameResult>('doc_scan_enhance_file', { filePath, quad, filter });
+  return invoke<DocFrameResult>('doc_scan_enhance_file', {
+    filePath,
+    quad,
+    filter,
+    signatureStrokes: signatureStrokes ?? null,
+    watermarkText: watermarkText ?? null,
+  });
 }
 
 export async function docComposeIdCardA4(
@@ -3429,4 +3444,185 @@ export async function docSaveFrameToFile(
 
 export async function docCopyFrameToClipboard(frameId: string): Promise<void> {
   await invoke<void>('doc_copy_frame_to_clipboard', { frameId });
+}
+
+export async function docOcrTableExtract(imagePaths: string[]): Promise<DocOcrTableExtractResult> {
+  return invoke<DocOcrTableExtractResult>('doc_ocr_table_extract', { imagePaths });
+}
+
+export async function docExportXlsx(
+  sheetName: string,
+  table: DocRecognizedTable,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_export_xlsx', { sheetName, table, targetPath });
+}
+
+export async function docExportPptxRich(
+  imagePaths: string[],
+  title: string,
+  mode: PptxLayoutMode | string,
+  runOcr: boolean,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_export_pptx_rich', {
+    imagePaths,
+    title,
+    mode,
+    runOcr,
+    targetPath,
+  });
+}
+
+export async function docExportDocxRich(
+  imagePaths: string[],
+  title: string,
+  runOcr: boolean,
+  includeImages: boolean,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_export_docx_rich', {
+    imagePaths,
+    title,
+    runOcr,
+    includeImages,
+    targetPath,
+  });
+}
+
+export async function docPdfInspect(pdfPath: string): Promise<PdfSecuritySummary> {
+  return invoke<PdfSecuritySummary>('doc_pdf_inspect', { pdfPath });
+}
+
+export async function docPdfSplit(
+  pdfPath: string,
+  pageRange: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_pdf_split', { pdfPath, pageRange, targetPath });
+}
+
+export async function docPdfMerge(pdfPaths: string[], targetPath: string): Promise<string> {
+  return invoke<string>('doc_pdf_merge', { pdfPaths, targetPath });
+}
+
+export async function docPdfCompressWatermark(
+  pdfPath: string,
+  quality: number,
+  watermarkText: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_pdf_compress_watermark', {
+    pdfPath,
+    quality,
+    watermarkText,
+    targetPath,
+  });
+}
+
+export async function docPdfEncrypt(
+  pdfPath: string,
+  password: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_pdf_encrypt', { pdfPath, password, targetPath });
+}
+
+export async function docPdfUnlock(
+  pdfPath: string,
+  password: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_pdf_unlock', { pdfPath, password, targetPath });
+}
+
+export async function docPdfConvert(
+  pdfPath: string,
+  targetFormat: PdfConvertFormat | string,
+  layoutMode: PptxLayoutMode | string | null,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_pdf_convert', {
+    pdfPath,
+    targetFormat,
+    layoutMode,
+    targetPath,
+  });
+}
+
+export async function docCloudListDir(
+  sourceId: string,
+  dirPath: string
+): Promise<DocCloudEntry[]> {
+  return invoke<DocCloudEntry[]>('doc_cloud_list_dir', { sourceId, dirPath });
+}
+
+export async function docCloudDownloadFile(
+  sourceId: string,
+  remotePath: string,
+  fileName: string
+): Promise<string> {
+  return invoke<string>('doc_cloud_download_file', { sourceId, remotePath, fileName });
+}
+
+export async function docCloudUploadFile(
+  sourceId: string,
+  remoteDir: string,
+  localPath: string
+): Promise<string> {
+  return invoke<string>('doc_cloud_upload_file', { sourceId, remoteDir, localPath });
+}
+
+export async function pickLocalPdfPath(title = '选择 PDF 文档'): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    title,
+    multiple: false,
+    directory: false,
+    filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export async function pickMultiplePdfPaths(title = '选择多个 PDF 文档'): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const selected = await openFileDialog({
+    title,
+    multiple: true,
+    directory: false,
+    filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === 'string' && p.length > 0);
+  }
+  return [];
+}
+
+export async function pickLocalDocumentPath(title = '选择要上传的文档或图片'): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    title,
+    multiple: false,
+    directory: false,
+    filters: [
+      {
+        name: '文档与图片文件',
+        extensions: [
+          'pdf',
+          'docx',
+          'doc',
+          'xlsx',
+          'xls',
+          'pptx',
+          'ppt',
+          'md',
+          'txt',
+          'ofd',
+          ...SUPPORTED_PHOTO_EXTENSIONS,
+        ],
+      },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
 }

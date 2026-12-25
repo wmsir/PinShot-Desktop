@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import PDFKit
 import PinShotCore
@@ -24,9 +25,33 @@ private final class DocCloudSameOriginRedirectDelegate: NSObject, URLSessionTask
     }
 }
 
+private final class DocCloudCdnRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let next = request.url,
+              let scheme = next.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        if let origUA = task.originalRequest?.value(forHTTPHeaderField: "User-Agent"), !origUA.isEmpty {
+            sanitized.setValue(origUA, forHTTPHeaderField: "User-Agent")
+        }
+        completionHandler(sanitized)
+    }
+}
+
 enum DocScannerNativeEngine {
     private static let scannedDocsKey = "pinshot_doc_scanner_docs_v1"
     private static let convertedFilesKey = "pinshot_doc_converter_files_v1"
+    private static let docCloudSourcesKey = "pinshot_doc_cloud_sources_v1"
     private static let maxWebDavXmlBytes = 8 * 1024 * 1024
     private static let maxCloudDownloadBytes = 80 * 1024 * 1024
 
@@ -35,6 +60,13 @@ enum DocScannerNativeEngine {
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 90
         return URLSession(configuration: cfg, delegate: DocCloudSameOriginRedirectDelegate(), delegateQueue: nil)
+    }()
+
+    private static let cdnSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        return URLSession(configuration: cfg, delegate: DocCloudCdnRedirectDelegate(), delegateQueue: nil)
     }()
 
     // MARK: - 1. Auto Boundary Detection, Perspective Warp & 8 Scan Filters
@@ -447,6 +479,110 @@ enum DocScannerNativeEngine {
         return exportPagesToPdf(pages: pages, mode: .fitImage, quality: quality, watermarkText: watermarkText)
     }
 
+    static func recognizePerPageOcrBoxes(images: [UIImage]) async -> [[OcrLineBox]] {
+        var perPage: [[OcrLineBox]] = []
+        perPage.reserveCapacity(images.count)
+        for img in images {
+            let res = await recognizeStructuredOcr(image: img)
+            if case .success(let parsed) = res {
+                perPage.append(parsed.lines)
+            } else {
+                perPage.append([])
+            }
+        }
+        return perPage
+    }
+
+    static func exportPagesToDocx(
+        title: String,
+        pages: [UIImage],
+        includeImages: Bool = true
+    ) async -> Result<(Data, OcrStructuredResult, Int), Error> {
+        guard !pages.isEmpty else {
+            return .failure(makeError(129, "导出 Word 需要至少 1 页图像"))
+        }
+
+        var rawParts: [String] = []
+        var fmtParts: [String] = []
+        var allLines: [OcrLineBox] = []
+        var allTables: [RecognizedTable] = []
+        var allFields: [StructuredDocField] = []
+        var seenFieldKeys = Set<String>()
+
+        for (idx, img) in pages.enumerated() {
+            let res = await recognizeStructuredOcr(image: img)
+            if case .success(let pageRes) = res {
+                if !pageRes.rawText.isEmpty {
+                    rawParts.append(pageRes.rawText)
+                }
+                if !pageRes.formattedText.isEmpty {
+                    let header = pages.count > 1 ? "--- 第 \(idx + 1) 页 ---\n" : ""
+                    fmtParts.append(header + pageRes.formattedText)
+                }
+                let yOffset = Double(idx)
+                for box in pageRes.lines {
+                    allLines.append(OcrLineBox(
+                        text: box.text,
+                        left: box.left,
+                        top: box.top + yOffset,
+                        right: box.right,
+                        bottom: box.bottom + yOffset
+                    ))
+                }
+                if let pageTable = pageRes.table, !pageTable.rows.isEmpty {
+                    allTables.append(pageTable)
+                }
+                for f in pageRes.extractedFields {
+                    let key = "\(f.label)|\(f.value)"
+                    if seenFieldKeys.insert(key).inserted {
+                        allFields.append(f)
+                    }
+                }
+            }
+        }
+
+        let combinedRaw = rawParts.joined(separator: "\n\n")
+        let combinedFmt = fmtParts.joined(separator: "\n\n")
+        let charCount = combinedFmt.filter { !$0.isWhitespace && !$0.isNewline }.count
+        let structured = OcrStructuredResult(
+            rawText: combinedRaw,
+            formattedText: combinedFmt,
+            lines: allLines,
+            table: allTables.first,
+            extractedFields: allFields,
+            charCount: charCount
+        )
+
+        let paragraphs = combinedFmt
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let embedded: [(data: Data, widthPx: Int, heightPx: Int)]
+        if includeImages {
+            embedded = pages.compactMap { img -> (data: Data, widthPx: Int, heightPx: Int)? in
+                let norm = StudioImageEngine.normalizeOrientation(img, maxDimension: 1800)
+                guard let jpg = norm.jpegData(compressionQuality: 0.82) else { return nil }
+                return (
+                    data: jpg,
+                    widthPx: max(1, Int(norm.size.width.rounded())),
+                    heightPx: max(1, Int(norm.size.height.rounded()))
+                )
+            }
+        } else {
+            embedded = []
+        }
+
+        let docxData = OfficeOpenXmlExporter.buildDocx(
+            title: title,
+            paragraphs: paragraphs,
+            tables: allTables,
+            embeddedPageJpegs: embedded,
+            includeImages: includeImages
+        )
+        return .success((docxData, structured, allTables.count))
+    }
+
     static func convertPdfToDocx(
         url: URL,
         title: String,
@@ -457,14 +593,56 @@ enum DocScannerNativeEngine {
             return .failure(makeError(130, "无法读取 PDF 页面，转换 Word 失败"))
         }
 
-        let ocrRes = await batchRecognizeOcr(images: pages, pageBreak: true)
-        var structured: OcrStructuredResult
-        switch ocrRes {
-        case .success(let res):
-            structured = res
-        case .failure(let err):
-            return .failure(err)
+        var rawParts: [String] = []
+        var fmtParts: [String] = []
+        var allLines: [OcrLineBox] = []
+        var allTables: [RecognizedTable] = []
+        var allFields: [StructuredDocField] = []
+        var seenFieldKeys = Set<String>()
+
+        for (idx, img) in pages.enumerated() {
+            let res = await recognizeStructuredOcr(image: img)
+            switch res {
+            case .failure(let err):
+                return .failure(err)
+            case .success(let pageRes):
+                if !pageRes.rawText.isEmpty {
+                    rawParts.append(pageRes.rawText)
+                }
+                if !pageRes.formattedText.isEmpty {
+                    let header = pages.count > 1 ? "--- 第 \(idx + 1) 页 ---\n" : ""
+                    fmtParts.append(header + pageRes.formattedText)
+                }
+                let yOffset = Double(idx)
+                for box in pageRes.lines {
+                    allLines.append(OcrLineBox(
+                        text: box.text,
+                        left: box.left,
+                        top: box.top + yOffset,
+                        right: box.right,
+                        bottom: box.bottom + yOffset
+                    ))
+                }
+                if let pageTable = pageRes.table, !pageTable.rows.isEmpty {
+                    allTables.append(pageTable)
+                }
+                for f in pageRes.extractedFields {
+                    let key = "\(f.label)|\(f.value)"
+                    if seenFieldKeys.insert(key).inserted {
+                        allFields.append(f)
+                    }
+                }
+            }
         }
+
+        var structured = OcrStructuredResult(
+            rawText: rawParts.joined(separator: "\n\n"),
+            formattedText: fmtParts.joined(separator: "\n\n"),
+            lines: allLines,
+            table: allTables.first,
+            extractedFields: allFields,
+            charCount: fmtParts.joined(separator: "\n\n").filter { !$0.isWhitespace && !$0.isNewline }.count
+        )
 
         // If OCR returned empty on a vector PDF, fallback to embedded PDF text
         if structured.formattedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -488,7 +666,6 @@ enum DocScannerNativeEngine {
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        let tables: [RecognizedTable] = structured.table.map { [$0] } ?? []
 
         var embedded: [(data: Data, widthPx: Int, heightPx: Int)] = []
         if embedOriginalImages {
@@ -506,8 +683,9 @@ enum DocScannerNativeEngine {
         let docxData = OfficeOpenXmlExporter.buildDocx(
             title: title,
             paragraphs: paragraphs,
-            tables: tables,
-            embeddedPageJpegs: embedded
+            tables: allTables,
+            embeddedPageJpegs: embedded,
+            includeImages: embedOriginalImages
         )
         return .success((docxData, structured))
     }
@@ -546,7 +724,9 @@ enum DocScannerNativeEngine {
     static func exportPagesToPptx(
         title: String,
         pages: [UIImage],
-        quality: Int = 86
+        quality: Int = 86,
+        pageOcrBoxes: [[OcrLineBox]] = [],
+        layoutMode: PptxLayoutMode = .imageOnly
     ) -> Result<Data, Error> {
         guard !pages.isEmpty else {
             return .failure(makeError(132, "导出演示文稿需要至少 1 张页面图像"))
@@ -556,7 +736,13 @@ enum DocScannerNativeEngine {
         slides.reserveCapacity(pages.count)
         for img in pages.prefix(50) {
             let norm = StudioImageEngine.normalizeOrientation(img, maxDimension: 2000)
-            if let jpg = norm.jpegData(compressionQuality: q) {
+            if layoutMode == .editableTextOnly {
+                slides.append((
+                    data: Data(),
+                    widthPx: max(1, Int(norm.size.width.rounded())),
+                    heightPx: max(1, Int(norm.size.height.rounded()))
+                ))
+            } else if let jpg = norm.jpegData(compressionQuality: q) {
                 slides.append((
                     data: jpg,
                     widthPx: max(1, Int(norm.size.width.rounded())),
@@ -567,8 +753,44 @@ enum DocScannerNativeEngine {
         guard !slides.isEmpty else {
             return .failure(makeError(133, "页面图像编码失败，无法生成演示文稿"))
         }
-        let pptxData = OfficeOpenXmlExporter.buildPptx(title: title, slideJpegs: slides)
+        let pptxData = OfficeOpenXmlExporter.buildPptx(
+            title: title,
+            slideJpegs: slides,
+            pageOcrBoxes: pageOcrBoxes,
+            layoutMode: layoutMode
+        )
         return .success(pptxData)
+    }
+
+    static func exportPagesToEditablePptx(
+        title: String,
+        pages: [UIImage],
+        layoutMode: PptxLayoutMode = .editableOverlay,
+        quality: Int = 86
+    ) async -> Result<(Data, Int), Error> {
+        guard !pages.isEmpty else {
+            return .failure(makeError(132, "导出演示文稿需要至少 1 张页面图像"))
+        }
+        let capped = Array(pages.prefix(50))
+        let pageBoxes: [[OcrLineBox]]
+        if layoutMode == .imageOnly {
+            pageBoxes = []
+        } else {
+            pageBoxes = await recognizePerPageOcrBoxes(images: capped)
+        }
+        let boxCount = pageBoxes.reduce(0) { $0 + $1.count }
+        switch exportPagesToPptx(
+            title: title,
+            pages: capped,
+            quality: quality,
+            pageOcrBoxes: pageBoxes,
+            layoutMode: layoutMode
+        ) {
+        case .success(let data):
+            return .success((data, boxCount))
+        case .failure(let err):
+            return .failure(err)
+        }
     }
 
     static func convertPdfToPptx(
@@ -581,9 +803,28 @@ enum DocScannerNativeEngine {
         guard !pages.isEmpty else {
             return .failure(makeError(134, "无法读取 PDF 页面，转换 PPT 失败"))
         }
-        switch exportPagesToPptx(title: title, pages: pages, quality: quality) {
+        switch exportPagesToPptx(title: title, pages: pages, quality: quality, pageOcrBoxes: [], layoutMode: .imageOnly) {
         case .success(let data):
             return .success((data, pages.count))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    static func convertPdfToEditablePptx(
+        url: URL,
+        title: String,
+        layoutMode: PptxLayoutMode = .editableOverlay,
+        quality: Int = 86,
+        maxPages: Int = 30
+    ) async -> Result<(Data, Int, Int), Error> {
+        let pages = renderPdfPages(url: url, maxPages: maxPages, maxEdge: 1600)
+        guard !pages.isEmpty else {
+            return .failure(makeError(134, "无法读取 PDF 页面，转换 PPT 失败"))
+        }
+        switch await exportPagesToEditablePptx(title: title, pages: pages, layoutMode: layoutMode, quality: quality) {
+        case .success(let pair):
+            return .success((pair.0, pages.count, pair.1))
         case .failure(let err):
             return .failure(err)
         }
@@ -808,24 +1049,200 @@ enum DocScannerNativeEngine {
         return record
     }
 
-    // MARK: - 6. Cloud Drive / NAS WebDAV Document Browser, Upload & Download
+    // MARK: - 6. Cloud Drive / NAS Document Sources (Keychain-Backed) & Multi-Provider APIs
+
+    static func loadDocCloudSources() -> [MediaSourceConfig] {
+        guard let data = UserDefaults.standard.data(forKey: docCloudSourcesKey),
+              let raw = try? JSONDecoder().decode([MediaSourceConfig].self, from: data) else {
+            return []
+        }
+        return raw.map { src in
+            let stored = KeychainSecretStore.getSecret(forKey: "doc_cloud_sec_\(src.id)")
+            var copy = src
+            copy.secret = stored.isEmpty ? src.secret : stored
+            return copy
+        }
+    }
+
+    static func saveDocCloudSources(_ sources: [MediaSourceConfig]) {
+        let sanitized: [MediaSourceConfig] = sources.map { src in
+            KeychainSecretStore.setSecret(src.secret, forKey: "doc_cloud_sec_\(src.id)")
+            var copy = src
+            copy.secret = ""
+            copy.tmdbApiKey = ""
+            return copy
+        }
+        if let data = try? JSONEncoder().encode(sanitized) {
+            UserDefaults.standard.set(data, forKey: docCloudSourcesKey)
+        }
+    }
+
+    static func deleteDocCloudSource(id: String) {
+        KeychainSecretStore.removeSecret(forKey: "doc_cloud_sec_\(id)")
+        let remaining = loadDocCloudSources().filter { $0.id != id }
+        saveDocCloudSources(remaining)
+    }
+
+    static func mergedCloudSources(
+        external: [MediaSourceConfig],
+        docLocal: [MediaSourceConfig]
+    ) -> [MediaSourceConfig] {
+        var seen = Set<String>()
+        var merged: [MediaSourceConfig] = []
+        for src in docLocal + external {
+            if seen.insert(src.id).inserted {
+                merged.append(src)
+            }
+        }
+        return merged
+    }
 
     static func listCloudDriveDirectory(
         source: MediaSourceConfig,
-        remoteDir: String = "/"
+        remoteDir: String = "/",
+        remoteFolderId: String = ""
     ) async -> Result<[CloudDriveDocItem], Error> {
         let normDir = DocScannerAlgorithms.normalizeRemoteDir(remoteDir)
 
-        if source.kind == .localFiles {
+        switch source.kind {
+        case .localFiles:
             return listLocalDocumentsDirectory(source: source, remoteDir: normDir)
-        }
-        guard source.kind == .webDav || source.kind == .cloudAlist else {
-            return .failure(makeError(140, "当前网盘文档库支持 WebDAV / 网盘聚合（OpenList / AList）与本机文件源，请在网盘配置中添加 WebDAV 地址"))
-        }
 
+        case .aliyunDrive:
+            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: source.endpoint) {
+                return await listWebDavDirectory(source: source, normDir: normDir)
+            }
+            return await listAliyunDriveDirectory(source: source, normDir: normDir, hintFolderId: remoteFolderId)
+
+        case .baiduNetdisk:
+            return await listBaiduNetdiskDirectory(source: source, normDir: normDir)
+
+        case .webDav, .cloudAlist, .quarkDrive:
+            return await listWebDavDirectory(source: source, normDir: normDir)
+
+        case .smb:
+            return .failure(makeError(140, "局域网 SMB 共享请点击下方「从系统文件打开」挂载访问，或在 NAS 中开启 WebDAV 服务以支持直连浏览与上传"))
+
+        case .emby, .jellyfin:
+            return .failure(makeError(140, "当前选中的是影音媒体库，文档库请切换阿里云盘、百度网盘、夸克网盘或 WebDAV 源"))
+        }
+    }
+
+    static func uploadFileToCloudDrive(
+        source: MediaSourceConfig,
+        remoteDir: String,
+        fileName: String,
+        data: Data,
+        mimeType: String,
+        remoteFolderId: String = ""
+    ) async -> Result<String, Error> {
+        let safeName = sanitizeFileName(fileName, fallbackExt: "bin")
+        let normDir = DocScannerAlgorithms.normalizeRemoteDir(remoteDir)
+        let remotePath = normDir == "/" ? "/\(safeName)" : "\(normDir)/\(safeName)"
+
+        switch source.kind {
+        case .localFiles:
+            guard let baseDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                return .failure(makeError(150, "无法访问本机文档目录"))
+            }
+            let targetDir = normDir == "/" ? baseDir : baseDir.appendingPathComponent(String(normDir.dropFirst()), isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                let dest = targetDir.appendingPathComponent(safeName)
+                try data.write(to: dest, options: .atomic)
+                return .success(dest.path)
+            } catch {
+                return .failure(makeError(151, "写入本机目录失败：\(error.localizedDescription)"))
+            }
+
+        case .aliyunDrive:
+            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: source.endpoint) {
+                return await uploadWebDavFile(source: source, remotePath: remotePath, data: data, mimeType: mimeType)
+            }
+            return await uploadAliyunDriveFile(
+                source: source,
+                normDir: normDir,
+                fileName: safeName,
+                data: data,
+                hintFolderId: remoteFolderId
+            )
+
+        case .baiduNetdisk:
+            return await uploadBaiduNetdiskFile(
+                source: source,
+                remotePath: remotePath,
+                fileName: safeName,
+                data: data
+            )
+
+        case .webDav, .cloudAlist, .quarkDrive:
+            return await uploadWebDavFile(source: source, remotePath: remotePath, data: data, mimeType: mimeType)
+
+        case .smb:
+            return .failure(makeError(152, "SMB 局域网共享请使用「系统分享」存入系统「文件」中的共享目录，或配置 NAS WebDAV 源一键直传"))
+
+        case .emby, .jellyfin:
+            return .failure(makeError(152, "当前媒体源不支持文档上传，请选择阿里云盘、百度网盘、夸克网盘或 WebDAV 源"))
+        }
+    }
+
+    static func downloadCloudDriveFile(
+        studio: StudioStore,
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem
+    ) async -> Result<URL, Error> {
+        guard !item.isDirectory else {
+            return .failure(makeError(160, "所选项目是文件夹，请选择具体文档下载"))
+        }
+        let safeName = sanitizeFileName(item.name, fallbackExt: item.ext.isEmpty ? "bin" : item.ext)
+        let dir = studio.exportsDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent("cloud_\(Int(Date().timeIntervalSince1970))_\(safeName)")
+
+        switch source.kind {
+        case .localFiles:
+            guard let baseDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                return .failure(makeError(161, "无法访问本机文档目录"))
+            }
+            let rel = DocScannerAlgorithms.normalizeRemoteDir(item.remotePath)
+            let srcURL = rel == "/" ? baseDir : baseDir.appendingPathComponent(String(rel.dropFirst()))
+            do {
+                let bytes = try Data(contentsOf: srcURL)
+                try bytes.write(to: dest, options: .atomic)
+                return .success(dest)
+            } catch {
+                return .failure(makeError(162, "读取本机文件失败：\(error.localizedDescription)"))
+            }
+
+        case .aliyunDrive:
+            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: source.endpoint) {
+                return await downloadWebDavFile(source: source, item: item, dest: dest)
+            }
+            return await downloadAliyunDriveFile(source: source, item: item, dest: dest)
+
+        case .baiduNetdisk:
+            return await downloadBaiduNetdiskFile(source: source, item: item, dest: dest)
+
+        case .webDav, .cloudAlist, .quarkDrive:
+            return await downloadWebDavFile(source: source, item: item, dest: dest)
+
+        case .smb, .emby, .jellyfin:
+            return .failure(makeError(163, "当前网盘源暂不支持直接下载文档"))
+        }
+    }
+
+    // MARK: - WebDAV Operations
+
+    private static func listWebDavDirectory(
+        source: MediaSourceConfig,
+        normDir: String
+    ) async -> Result<[CloudDriveDocItem], Error> {
         let cleanEndpoint = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let (targetURL, basePathPrefix) = buildCloudWebDavURL(endpoint: cleanEndpoint, remotePath: normDir, trailingSlash: true) else {
-            return .failure(makeError(141, "网盘地址格式无效，请检查 http:// 或 https:// 配置"))
+            let hint = source.kind == .quarkDrive
+                ? "请先填写夸克网盘的 OpenList / AList WebDAV 桥接地址（如 http://192.168.1.10:5244/dav）"
+                : "网盘地址格式无效，请检查 http:// 或 https:// 配置"
+            return .failure(makeError(141, hint))
         }
 
         var req = URLRequest(url: targetURL)
@@ -858,36 +1275,12 @@ enum DocScannerNativeEngine {
         }
     }
 
-    static func uploadFileToCloudDrive(
+    private static func uploadWebDavFile(
         source: MediaSourceConfig,
-        remoteDir: String,
-        fileName: String,
+        remotePath: String,
         data: Data,
         mimeType: String
     ) async -> Result<String, Error> {
-        let safeName = sanitizeFileName(fileName, fallbackExt: "bin")
-        let normDir = DocScannerAlgorithms.normalizeRemoteDir(remoteDir)
-        let remotePath = normDir == "/" ? "/\(safeName)" : "\(normDir)/\(safeName)"
-
-        if source.kind == .localFiles {
-            guard let baseDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-                return .failure(makeError(150, "无法访问本机文档目录"))
-            }
-            let targetDir = normDir == "/" ? baseDir : baseDir.appendingPathComponent(String(normDir.dropFirst()), isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                let dest = targetDir.appendingPathComponent(safeName)
-                try data.write(to: dest, options: .atomic)
-                return .success(dest.path)
-            } catch {
-                return .failure(makeError(151, "写入本机目录失败：\(error.localizedDescription)"))
-            }
-        }
-
-        guard source.kind == .webDav || source.kind == .cloudAlist else {
-            return .failure(makeError(152, "当前网盘源暂不支持上传，请选择 WebDAV 或网盘聚合源"))
-        }
-
         let cleanEndpoint = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let (targetURL, _) = buildCloudWebDavURL(endpoint: cleanEndpoint, remotePath: remotePath, trailingSlash: false) else {
             return .failure(makeError(153, "网盘上传路径无效"))
@@ -911,38 +1304,11 @@ enum DocScannerNativeEngine {
         }
     }
 
-    static func downloadCloudDriveFile(
-        studio: StudioStore,
+    private static func downloadWebDavFile(
         source: MediaSourceConfig,
-        item: CloudDriveDocItem
+        item: CloudDriveDocItem,
+        dest: URL
     ) async -> Result<URL, Error> {
-        guard !item.isDirectory else {
-            return .failure(makeError(160, "所选项目是文件夹，请选择具体文档下载"))
-        }
-        let safeName = sanitizeFileName(item.name, fallbackExt: item.ext.isEmpty ? "bin" : item.ext)
-        let dir = studio.exportsDir
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent("cloud_\(Int(Date().timeIntervalSince1970))_\(safeName)")
-
-        if source.kind == .localFiles {
-            guard let baseDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-                return .failure(makeError(161, "无法访问本机文档目录"))
-            }
-            let rel = DocScannerAlgorithms.normalizeRemoteDir(item.remotePath)
-            let srcURL = rel == "/" ? baseDir : baseDir.appendingPathComponent(String(rel.dropFirst()))
-            do {
-                let bytes = try Data(contentsOf: srcURL)
-                try bytes.write(to: dest, options: .atomic)
-                return .success(dest)
-            } catch {
-                return .failure(makeError(162, "读取本机文件失败：\(error.localizedDescription)"))
-            }
-        }
-
-        guard source.kind == .webDav || source.kind == .cloudAlist else {
-            return .failure(makeError(163, "当前网盘源暂不支持文档下载"))
-        }
-
         let cleanEndpoint = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let (targetURL, _) = buildCloudWebDavURL(endpoint: cleanEndpoint, remotePath: item.remotePath, trailingSlash: false) else {
             return .failure(makeError(164, "网盘文件地址无效"))
@@ -965,6 +1331,642 @@ enum DocScannerNativeEngine {
             return .success(dest)
         } catch {
             return .failure(makeError(167, "下载网盘文件失败：\(error.localizedDescription)"))
+        }
+    }
+
+    // MARK: - Aliyun Drive OpenAPI (openapi.alipan.com)
+
+    private static func aliyunPostJson(
+        baseURL: String,
+        path: String,
+        token: String,
+        body: Data
+    ) async -> Result<Data, Error> {
+        guard let url = URL(string: "\(baseURL)\(path)") else {
+            return .failure(makeError(180, "阿里云盘服务地址无效"))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return .failure(makeError(181, "阿里云盘未返回有效网络响应"))
+            }
+            if !(200...299).contains(http.statusCode) {
+                if let apiErr = CloudDriveOpenApiCodec.parseAliyunApiError(data) {
+                    return .failure(apiErr)
+                }
+                return .failure(makeError(182, "阿里云盘请求失败 (HTTP \(http.statusCode))"))
+            }
+            return .success(data)
+        } catch {
+            return .failure(makeError(183, "连接阿里云盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func resolveAliyunDriveId(
+        source: MediaSourceConfig,
+        baseURL: String,
+        token: String
+    ) async -> Result<String, Error> {
+        let manual = source.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !manual.isEmpty {
+            return .success(manual)
+        }
+        let infoRes = await aliyunPostJson(
+            baseURL: baseURL,
+            path: "/adrive/v1.0/user/getDriveInfo",
+            token: token,
+            body: Data("{}".utf8)
+        )
+        switch infoRes {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let data):
+            switch CloudDriveOpenApiCodec.parseAliyunDriveInfoJSON(data) {
+            case .success(let info):
+                return .success(info.preferredDriveId)
+            case .failure(let apiErr):
+                return .failure(apiErr)
+            }
+        }
+    }
+
+    private static func resolveAliyunFolderId(
+        baseURL: String,
+        token: String,
+        driveId: String,
+        normDir: String,
+        hintFolderId: String,
+        createIfMissing: Bool
+    ) async -> Result<String, Error> {
+        if !hintFolderId.isEmpty {
+            return .success(hintFolderId)
+        }
+        if normDir == "/" {
+            return .success("root")
+        }
+        let byPathBody = CloudDriveOpenApiCodec.buildAliyunGetByPathRequestBody(driveId: driveId, filePath: normDir)
+        let byPathRes = await aliyunPostJson(
+            baseURL: baseURL,
+            path: "/adrive/v1.0/openFile/get_by_path",
+            token: token,
+            body: byPathBody
+        )
+        if case .success(let data) = byPathRes,
+           case .success(let foundId) = CloudDriveOpenApiCodec.parseAliyunFileIdJSON(data) {
+            return .success(foundId)
+        }
+        guard createIfMissing else {
+            if case .failure(let err) = byPathRes { return .failure(err) }
+            return .failure(makeError(184, "阿里云盘中未找到目录 \(normDir)"))
+        }
+
+        // Recursively create missing directory segments
+        let segments = normDir.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        var curParentId = "root"
+        var curPath = ""
+        for seg in segments {
+            curPath += "/\(seg)"
+            let probeBody = CloudDriveOpenApiCodec.buildAliyunGetByPathRequestBody(driveId: driveId, filePath: curPath)
+            let probeRes = await aliyunPostJson(
+                baseURL: baseURL,
+                path: "/adrive/v1.0/openFile/get_by_path",
+                token: token,
+                body: probeBody
+            )
+            if case .success(let data) = probeRes,
+               case .success(let existingId) = CloudDriveOpenApiCodec.parseAliyunFileIdJSON(data) {
+                curParentId = existingId
+                continue
+            }
+            let createBody = CloudDriveOpenApiCodec.buildAliyunCreateFolderRequestBody(
+                driveId: driveId,
+                parentFileId: curParentId,
+                name: seg
+            )
+            let createRes = await aliyunPostJson(
+                baseURL: baseURL,
+                path: "/adrive/v1.0/openFile/create",
+                token: token,
+                body: createBody
+            )
+            switch createRes {
+            case .failure(let err):
+                return .failure(err)
+            case .success(let data):
+                switch CloudDriveOpenApiCodec.parseAliyunFileIdJSON(data) {
+                case .success(let newId):
+                    curParentId = newId
+                case .failure(let apiErr):
+                    return .failure(apiErr)
+                }
+            }
+        }
+        return .success(curParentId)
+    }
+
+    private static func listAliyunDriveDirectory(
+        source: MediaSourceConfig,
+        normDir: String,
+        hintFolderId: String
+    ) async -> Result<[CloudDriveDocItem], Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else {
+            return .failure(makeError(185, "请先为阿里云盘填写访问令牌 (Access Token)"))
+        }
+        let baseURL = CloudDriveOpenApiCodec.resolveAliyunBaseURL(source.endpoint)
+        let driveRes = await resolveAliyunDriveId(source: source, baseURL: baseURL, token: token)
+        guard case .success(let driveId) = driveRes else {
+            if case .failure(let err) = driveRes { return .failure(err) }
+            return .failure(makeError(186, "无法获取阿里云盘空间 ID"))
+        }
+
+        let folderRes = await resolveAliyunFolderId(
+            baseURL: baseURL,
+            token: token,
+            driveId: driveId,
+            normDir: normDir,
+            hintFolderId: hintFolderId,
+            createIfMissing: false
+        )
+        guard case .success(let parentFileId) = folderRes else {
+            if case .failure(let err) = folderRes { return .failure(err) }
+            return .failure(makeError(187, "无法定位阿里云盘目录"))
+        }
+
+        let body = CloudDriveOpenApiCodec.buildAliyunListRequestBody(
+            driveId: driveId,
+            parentFileId: parentFileId,
+            limit: 100
+        )
+        let listRes = await aliyunPostJson(
+            baseURL: baseURL,
+            path: "/adrive/v1.0/openFile/list",
+            token: token,
+            body: body
+        )
+        switch listRes {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let data):
+            switch CloudDriveOpenApiCodec.parseAliyunFileListJSON(data, sourceId: source.id, currentRemoteDir: normDir) {
+            case .success(let parsed):
+                return .success(parsed.items)
+            case .failure(let apiErr):
+                return .failure(apiErr)
+            }
+        }
+    }
+
+    private static func downloadAliyunDriveFile(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dest: URL
+    ) async -> Result<URL, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else {
+            return .failure(makeError(188, "请先为阿里云盘填写访问令牌 (Access Token)"))
+        }
+        let baseURL = CloudDriveOpenApiCodec.resolveAliyunBaseURL(source.endpoint)
+        let driveRes = await resolveAliyunDriveId(source: source, baseURL: baseURL, token: token)
+        guard case .success(let driveId) = driveRes else {
+            if case .failure(let err) = driveRes { return .failure(err) }
+            return .failure(makeError(189, "无法获取阿里云盘空间 ID"))
+        }
+
+        var fileId = item.remoteFileId
+        if fileId.isEmpty {
+            let probeBody = CloudDriveOpenApiCodec.buildAliyunGetByPathRequestBody(driveId: driveId, filePath: item.remotePath)
+            let probeRes = await aliyunPostJson(
+                baseURL: baseURL,
+                path: "/adrive/v1.0/openFile/get_by_path",
+                token: token,
+                body: probeBody
+            )
+            if case .success(let data) = probeRes,
+               case .success(let resolvedId) = CloudDriveOpenApiCodec.parseAliyunFileIdJSON(data) {
+                fileId = resolvedId
+            }
+        }
+        guard !fileId.isEmpty else {
+            return .failure(makeError(190, "未能获取阿里云盘文件标识，请刷新目录后重试"))
+        }
+
+        let dlReqBody = CloudDriveOpenApiCodec.buildAliyunDownloadUrlRequestBody(driveId: driveId, fileId: fileId)
+        let dlUrlRes = await aliyunPostJson(
+            baseURL: baseURL,
+            path: "/adrive/v1.0/openFile/getDownloadUrl",
+            token: token,
+            body: dlReqBody
+        )
+        guard case .success(let urlJsonData) = dlUrlRes else {
+            if case .failure(let err) = dlUrlRes { return .failure(err) }
+            return .failure(makeError(191, "获取阿里云盘下载地址失败"))
+        }
+        let parsedUrl = CloudDriveOpenApiCodec.parseAliyunDownloadUrlJSON(urlJsonData)
+        guard case .success(let urlStr) = parsedUrl, let downloadURL = URL(string: urlStr) else {
+            if case .failure(let apiErr) = parsedUrl { return .failure(apiErr) }
+            return .failure(makeError(192, "阿里云盘下载地址无效"))
+        }
+
+        var req = URLRequest(url: downloadURL)
+        req.httpMethod = "GET"
+        do {
+            let (data, resp) = try await cdnSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(makeError(193, "下载阿里云盘文件失败 (HTTP \(code))"))
+            }
+            guard data.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(194, "文件体积超过 80MB 移动端处理上限"))
+            }
+            try data.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(195, "下载阿里云盘文件失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func uploadAliyunDriveFile(
+        source: MediaSourceConfig,
+        normDir: String,
+        fileName: String,
+        data: Data,
+        hintFolderId: String
+    ) async -> Result<String, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else {
+            return .failure(makeError(196, "请先为阿里云盘填写访问令牌 (Access Token)"))
+        }
+        let baseURL = CloudDriveOpenApiCodec.resolveAliyunBaseURL(source.endpoint)
+        let driveRes = await resolveAliyunDriveId(source: source, baseURL: baseURL, token: token)
+        guard case .success(let driveId) = driveRes else {
+            if case .failure(let err) = driveRes { return .failure(err) }
+            return .failure(makeError(197, "无法获取阿里云盘空间 ID"))
+        }
+
+        let folderRes = await resolveAliyunFolderId(
+            baseURL: baseURL,
+            token: token,
+            driveId: driveId,
+            normDir: normDir,
+            hintFolderId: hintFolderId,
+            createIfMissing: true
+        )
+        guard case .success(let parentFileId) = folderRes else {
+            if case .failure(let err) = folderRes { return .failure(err) }
+            return .failure(makeError(198, "无法准备阿里云盘目标目录"))
+        }
+
+        let chunkSize = 10 * 1024 * 1024
+        let partCount = max(1, (data.count + chunkSize - 1) / chunkSize)
+        let sha1Hex = Insecure.SHA1.hash(data: data).map { String(format: "%02X", $0) }.joined()
+        let createBody = CloudDriveOpenApiCodec.buildAliyunCreateUploadRequestBody(
+            driveId: driveId,
+            parentFileId: parentFileId,
+            fileName: fileName,
+            sizeBytes: Int64(data.count),
+            partCount: partCount,
+            sha1Hex: sha1Hex
+        )
+        let createRes = await aliyunPostJson(
+            baseURL: baseURL,
+            path: "/adrive/v1.0/openFile/create",
+            token: token,
+            body: createBody
+        )
+        guard case .success(let createData) = createRes else {
+            if case .failure(let err) = createRes { return .failure(err) }
+            return .failure(makeError(199, "创建阿里云盘上传任务失败"))
+        }
+
+        let sessionRes = CloudDriveOpenApiCodec.parseAliyunCreateUploadJSON(createData)
+        guard case .success(let session) = sessionRes else {
+            if case .failure(let apiErr) = sessionRes { return .failure(apiErr) }
+            return .failure(makeError(200, "解析阿里云盘上传凭证失败"))
+        }
+
+        let remotePath = normDir == "/" ? "/\(fileName)" : "\(normDir)/\(fileName)"
+        if session.rapidUpload {
+            return .success(remotePath)
+        }
+
+        let sortedParts = session.parts.sorted { $0.partNumber < $1.partNumber }
+        guard sortedParts.count >= partCount else {
+            return .failure(makeError(201, "阿里云盘返回的分片上传地址不完整"))
+        }
+
+        for idx in 0..<partCount {
+            let start = idx * chunkSize
+            let end = min(data.count, start + chunkSize)
+            let slice = start < end ? data.subdata(in: start..<end) : Data()
+            guard let partURL = URL(string: sortedParts[idx].uploadUrl) else {
+                return .failure(makeError(202, "阿里云盘分片上传地址无效"))
+            }
+            var putReq = URLRequest(url: partURL)
+            putReq.httpMethod = "PUT"
+            putReq.httpBody = slice
+            do {
+                let (_, putResp) = try await cdnSession.data(for: putReq)
+                guard let http = putResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    let code = (putResp as? HTTPURLResponse)?.statusCode ?? -1
+                    return .failure(makeError(203, "阿里云盘分片 \(idx + 1) 上传失败 (HTTP \(code))"))
+                }
+            } catch {
+                return .failure(makeError(204, "阿里云盘数据上传中断：\(error.localizedDescription)"))
+            }
+        }
+
+        let completeBody = CloudDriveOpenApiCodec.buildAliyunCompleteUploadRequestBody(
+            driveId: driveId,
+            fileId: session.fileId,
+            uploadId: session.uploadId
+        )
+        let completeRes = await aliyunPostJson(
+            baseURL: baseURL,
+            path: "/adrive/v1.0/openFile/complete",
+            token: token,
+            body: completeBody
+        )
+        switch completeRes {
+        case .success:
+            return .success(remotePath)
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    // MARK: - Baidu Netdisk OpenAPI (pan.baidu.com/rest/2.0/xpan/* + d.pcs.baidu.com)
+
+    private static func listBaiduNetdiskDirectory(
+        source: MediaSourceConfig,
+        normDir: String
+    ) async -> Result<[CloudDriveDocItem], Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else {
+            return .failure(makeError(210, "请先为百度网盘填写访问令牌 (Access Token)"))
+        }
+        guard let url = CloudDriveOpenApiCodec.buildBaiduListURL(
+            baseEndpoint: source.endpoint,
+            dir: normDir,
+            accessToken: token,
+            start: 0,
+            limit: 100
+        ) else {
+            return .failure(makeError(211, "百度网盘目录查询地址无效"))
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("pan.baidu.com", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(makeError(212, "读取百度网盘目录失败 (HTTP \(code))"))
+            }
+            switch CloudDriveOpenApiCodec.parseBaiduFileListJSON(data, sourceId: source.id) {
+            case .success(let items):
+                return .success(items)
+            case .failure(let apiErr):
+                return .failure(apiErr)
+            }
+        } catch {
+            return .failure(makeError(213, "连接百度网盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func downloadBaiduNetdiskFile(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dest: URL
+    ) async -> Result<URL, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else {
+            return .failure(makeError(214, "请先为百度网盘填写访问令牌 (Access Token)"))
+        }
+
+        var targetFsId = item.fsId
+        if targetFsId <= 0, let parsed = Int64(item.remoteFileId), parsed > 0 {
+            targetFsId = parsed
+        }
+        if targetFsId <= 0 {
+            let parent = DocScannerAlgorithms.parentRemoteDir(item.remotePath)
+            if case .success(let siblings) = await listBaiduNetdiskDirectory(source: source, normDir: parent),
+               let matched = siblings.first(where: { $0.remotePath == item.remotePath && $0.fsId > 0 }) {
+                targetFsId = matched.fsId
+            }
+        }
+        guard targetFsId > 0 else {
+            return .failure(makeError(215, "未能获取百度网盘文件编号，请刷新目录后重试"))
+        }
+
+        guard let metaURL = CloudDriveOpenApiCodec.buildBaiduFileMetasURL(
+            baseEndpoint: source.endpoint,
+            fsId: targetFsId,
+            accessToken: token
+        ) else {
+            return .failure(makeError(216, "百度网盘文件查询地址无效"))
+        }
+
+        var metaReq = URLRequest(url: metaURL)
+        metaReq.httpMethod = "GET"
+        metaReq.setValue("pan.baidu.com", forHTTPHeaderField: "User-Agent")
+
+        let dlink: String
+        do {
+            let (metaData, metaResp) = try await cloudSession.data(for: metaReq)
+            guard let http = metaResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (metaResp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(makeError(217, "查询百度网盘下载链接失败 (HTTP \(code))"))
+            }
+            switch CloudDriveOpenApiCodec.parseBaiduFileMetasDlinkJSON(metaData) {
+            case .success(let link):
+                dlink = link
+            case .failure(let apiErr):
+                return .failure(apiErr)
+            }
+        } catch {
+            return .failure(makeError(218, "查询百度网盘文件失败：\(error.localizedDescription)"))
+        }
+
+        guard let dlURL = CloudDriveOpenApiCodec.buildBaiduDlinkDownloadURL(dlink: dlink, accessToken: token) else {
+            return .failure(makeError(219, "百度网盘下载地址格式无效"))
+        }
+
+        var dlReq = URLRequest(url: dlURL)
+        dlReq.httpMethod = "GET"
+        dlReq.setValue("pan.baidu.com", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, resp) = try await cdnSession.data(for: dlReq)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(makeError(220, "下载百度网盘文件失败 (HTTP \(code))"))
+            }
+            guard data.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(221, "文件体积超过 80MB 移动端处理上限"))
+            }
+            try data.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(222, "下载百度网盘文件失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func uploadBaiduNetdiskFile(
+        source: MediaSourceConfig,
+        remotePath: String,
+        fileName: String,
+        data: Data
+    ) async -> Result<String, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else {
+            return .failure(makeError(223, "请先为百度网盘填写访问令牌 (Access Token)"))
+        }
+
+        let sliceSize = 4 * 1024 * 1024
+        var slices: [Data] = []
+        if data.isEmpty {
+            slices.append(Data())
+        } else {
+            var offset = 0
+            while offset < data.count {
+                let end = min(data.count, offset + sliceSize)
+                slices.append(data.subdata(in: offset..<end))
+                offset = end
+            }
+        }
+
+        let md5List: [String] = slices.map { slice in
+            Insecure.MD5.hash(data: slice).map { String(format: "%02x", $0) }.joined()
+        }
+        guard let blockListData = try? JSONSerialization.data(withJSONObject: md5List),
+              let blockListJson = String(data: blockListData, encoding: .utf8) else {
+            return .failure(makeError(224, "生成百度网盘分片校验列表失败"))
+        }
+
+        // Step 1: Precreate
+        guard let precreateURL = CloudDriveOpenApiCodec.buildBaiduPrecreateURL(
+            baseEndpoint: source.endpoint,
+            accessToken: token
+        ) else {
+            return .failure(makeError(225, "百度网盘预上传地址无效"))
+        }
+        var preReq = URLRequest(url: precreateURL)
+        preReq.httpMethod = "POST"
+        preReq.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        preReq.setValue("pan.baidu.com", forHTTPHeaderField: "User-Agent")
+        preReq.httpBody = CloudDriveOpenApiCodec.buildFormURLEncodedBody([
+            ("path", remotePath),
+            ("size", String(data.count)),
+            ("isdir", "0"),
+            ("autoinit", "1"),
+            ("rtype", "1"),
+            ("block_list", blockListJson)
+        ])
+
+        let session: BaiduPrecreateSession
+        do {
+            let (preData, preResp) = try await cloudSession.data(for: preReq)
+            guard let http = preResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (preResp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(makeError(226, "百度网盘预上传失败 (HTTP \(code))"))
+            }
+            switch CloudDriveOpenApiCodec.parseBaiduPrecreateJSON(preData) {
+            case .success(let s):
+                session = s
+            case .failure(let apiErr):
+                return .failure(apiErr)
+            }
+        } catch {
+            return .failure(makeError(227, "百度网盘预上传失败：\(error.localizedDescription)"))
+        }
+
+        if session.returnType == 2 {
+            return .success(session.path.isEmpty ? remotePath : session.path)
+        }
+        guard !session.uploadId.isEmpty else {
+            return .failure(makeError(228, "百度网盘未返回上传会话编号"))
+        }
+
+        // Step 2: Upload each needed slice to d.pcs.baidu.com/rest/2.0/pcs/superfile2
+        let targetIndices = session.blockList.isEmpty ? Array(0..<slices.count) : session.blockList
+        for partSeq in targetIndices {
+            guard partSeq >= 0, partSeq < slices.count else { continue }
+            guard let sliceURL = CloudDriveOpenApiCodec.buildBaiduSuperfileUploadURL(
+                remotePath: remotePath,
+                uploadId: session.uploadId,
+                partSeq: partSeq,
+                accessToken: token
+            ) else {
+                return .failure(makeError(229, "百度网盘分片上传地址无效"))
+            }
+            let boundary = "PinShotBoundary-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            var formBody = Data()
+            formBody.append(Data("--\(boundary)\r\n".utf8))
+            formBody.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".utf8))
+            formBody.append(Data("Content-Type: application/octet-stream\r\n\r\n".utf8))
+            formBody.append(slices[partSeq])
+            formBody.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+            var sliceReq = URLRequest(url: sliceURL)
+            sliceReq.httpMethod = "POST"
+            sliceReq.httpBody = formBody
+            sliceReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            sliceReq.setValue("pan.baidu.com", forHTTPHeaderField: "User-Agent")
+
+            do {
+                let (_, sliceResp) = try await cdnSession.data(for: sliceReq)
+                guard let http = sliceResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    let code = (sliceResp as? HTTPURLResponse)?.statusCode ?? -1
+                    return .failure(makeError(230, "百度网盘分片 \(partSeq + 1) 上传失败 (HTTP \(code))"))
+                }
+            } catch {
+                return .failure(makeError(231, "百度网盘分片上传失败：\(error.localizedDescription)"))
+            }
+        }
+
+        // Step 3: Create / Finalize
+        guard let createURL = CloudDriveOpenApiCodec.buildBaiduCreateURL(
+            baseEndpoint: source.endpoint,
+            accessToken: token
+        ) else {
+            return .failure(makeError(232, "百度网盘合并文件地址无效"))
+        }
+        var createReq = URLRequest(url: createURL)
+        createReq.httpMethod = "POST"
+        createReq.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        createReq.setValue("pan.baidu.com", forHTTPHeaderField: "User-Agent")
+        createReq.httpBody = CloudDriveOpenApiCodec.buildFormURLEncodedBody([
+            ("path", remotePath),
+            ("size", String(data.count)),
+            ("isdir", "0"),
+            ("uploadid", session.uploadId),
+            ("rtype", "1"),
+            ("block_list", blockListJson)
+        ])
+
+        do {
+            let (createData, createResp) = try await cloudSession.data(for: createReq)
+            guard let http = createResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (createResp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(makeError(233, "百度网盘合并提交失败 (HTTP \(code))"))
+            }
+            switch CloudDriveOpenApiCodec.parseBaiduCreateFileJSON(createData) {
+            case .success(let finalPath):
+                return .success(finalPath.isEmpty ? remotePath : finalPath)
+            case .failure(let apiErr):
+                return .failure(apiErr)
+            }
+        } catch {
+            return .failure(makeError(234, "百度网盘合并提交失败：\(error.localizedDescription)"))
         }
     }
 

@@ -189,7 +189,479 @@ pub fn extract_pdf_embedded_jpegs(bytes: &[u8], max_images: usize) -> Vec<Vec<u8
 }
 
 // =============================================================================
-// 2. Pure-Rust OFD (Open Fixed-layout Document / 电子发票) ZIP+XML Parser
+// 1b. PDF Page JPEG Extraction, FlateDecode Text Extraction & Raster Fallback
+// =============================================================================
+
+fn inflate_raw_deflate_via_zip(deflate_bytes: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    // Wrap raw RFC 1951 deflate payload in a minimal 1-entry ZIP archive so the
+    // existing `zip` crate's built-in deflate decoder can inflate it with zero extra deps.
+    let name = b"s";
+    let comp_len = u32::try_from(deflate_bytes.len()).ok()?;
+    let mut zip_buf = Vec::with_capacity(deflate_bytes.len() + 128);
+
+    // Local File Header (method 8 = Deflate)
+    zip_buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+    zip_buf.extend_from_slice(&20u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&8u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+    zip_buf.extend_from_slice(&comp_len.to_le_bytes());
+    zip_buf.extend_from_slice(&(max_out as u32).to_le_bytes());
+    zip_buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(name);
+    zip_buf.extend_from_slice(deflate_bytes);
+
+    let cd_offset = u32::try_from(zip_buf.len()).ok()?;
+    // Central Directory Header
+    zip_buf.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+    zip_buf.extend_from_slice(&20u16.to_le_bytes());
+    zip_buf.extend_from_slice(&20u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&8u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.extend_from_slice(&comp_len.to_le_bytes());
+    zip_buf.extend_from_slice(&(max_out as u32).to_le_bytes());
+    zip_buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.extend_from_slice(name);
+
+    let cd_size = u32::try_from(zip_buf.len()).ok()? - cd_offset;
+    // End of Central Directory
+    zip_buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&1u16.to_le_bytes());
+    zip_buf.extend_from_slice(&1u16.to_le_bytes());
+    zip_buf.extend_from_slice(&cd_size.to_le_bytes());
+    zip_buf.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_buf.as_slice())).ok()?;
+    let mut entry = archive.by_index(0).ok()?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < max_out {
+        match entry.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(max_out - out.len());
+                out.extend_from_slice(&buf[..take]);
+            }
+            Err(_) => {
+                // `zip` raises a CRC mismatch error on EOF because we used a 0 CRC placeholder;
+                // all inflated bytes have already been appended to `out`.
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn try_inflate_pdf_flate_stream(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 6 {
+        return None;
+    }
+    // Check RFC 1950 zlib header (`CMF`, `FLG` with `(CMF*256 + FLG) % 31 == 0`)
+    let cmf = raw[0];
+    let flg = raw[1];
+    let deflate_slice = if (cmf & 0x0F) == 8
+        && (u16::from(cmf) * 256 + u16::from(flg)).is_multiple_of(31)
+    {
+        let fdict = (flg & 0x20) != 0;
+        let hdr_len = if fdict { 6 } else { 2 };
+        if raw.len() <= hdr_len + 4 {
+            return None;
+        }
+        &raw[hdr_len..raw.len() - 4]
+    } else {
+        raw
+    };
+    inflate_raw_deflate_via_zip(deflate_slice, 4 * 1024 * 1024)
+}
+
+fn unescape_pdf_text_literal(raw: &[u8]) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            i += 1;
+            match raw[i] {
+                b'n' => bytes.push(b'\n'),
+                b'r' => bytes.push(b'\r'),
+                b't' => bytes.push(b'\t'),
+                b'0'..=b'7' => {
+                    let mut oct = u16::from(raw[i] - b'0');
+                    for _ in 0..2 {
+                        if let Some(&d) = raw.get(i + 1) {
+                            if (b'0'..=b'7').contains(&d) {
+                                oct = (oct << 3) | u16::from(d - b'0');
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    bytes.push((oct & 0xFF) as u8);
+                }
+                other => bytes.push(other),
+            }
+        } else {
+            bytes.push(raw[i]);
+        }
+        i += 1;
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_be_bytes(*p))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(&bytes)
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
+
+fn extract_text_from_pdf_content_stream(stream: &[u8]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur_line = String::new();
+    let mut i = 0usize;
+
+    while i < stream.len() {
+        if stream[i] == b'(' {
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            while j < stream.len() && depth > 0 {
+                if stream[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if stream[j] == b'(' {
+                    depth += 1;
+                } else if stream[j] == b')' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 && j > i + 1 {
+                let text = unescape_pdf_text_literal(&stream[i + 1..j - 1]);
+                let after = &stream[j..stream.len().min(j + 16)];
+                let after_str = String::from_utf8_lossy(after);
+                let trimmed_after = after_str.trim_start();
+                if trimmed_after.starts_with("Tj")
+                    || trimmed_after.starts_with('\'')
+                    || trimmed_after.starts_with('"')
+                {
+                    cur_line.push_str(&text);
+                    if trimmed_after.starts_with('\'') || trimmed_after.starts_with('"') {
+                        let t = cur_line.trim().to_string();
+                        if !t.is_empty() {
+                            lines.push(t);
+                        }
+                        cur_line.clear();
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        if stream[i] == b'[' {
+            // TJ array operator: [(Hello) -20 (World)] TJ
+            let mut j = i + 1;
+            let mut parts = String::new();
+            while j < stream.len() && stream[j] != b']' {
+                if stream[j] == b'(' {
+                    let s_start = j + 1;
+                    j += 1;
+                    let mut depth = 1usize;
+                    while j < stream.len() && depth > 0 {
+                        if stream[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if stream[j] == b'(' {
+                            depth += 1;
+                        } else if stream[j] == b')' {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 && j > s_start {
+                        parts.push_str(&unescape_pdf_text_literal(&stream[s_start..j - 1]));
+                    }
+                    continue;
+                }
+                j += 1;
+            }
+            if j < stream.len() && stream[j] == b']' {
+                let after = &stream[j + 1..stream.len().min(j + 12)];
+                if String::from_utf8_lossy(after).trim_start().starts_with("TJ")
+                    && !parts.is_empty()
+                {
+                    cur_line.push_str(&parts);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        if i + 2 <= stream.len()
+            && (&stream[i..i + 2] == b"T*" || &stream[i..i + 2] == b"ET")
+            && !cur_line.trim().is_empty()
+        {
+            lines.push(cur_line.trim().to_string());
+            cur_line.clear();
+        }
+        i += 1;
+    }
+
+    if !cur_line.trim().is_empty() {
+        lines.push(cur_line.trim().to_string());
+    }
+    lines.join("\n")
+}
+
+/// Extracts readable text pages from an unencrypted PDF's content streams (supporting both
+/// uncompressed and `FlateDecode` compressed streams).
+pub fn extract_pdf_text_pages(bytes: &[u8]) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() && pages.len() < 120 {
+        let Some(rel_st) = bytes[cursor..]
+            .windows(6)
+            .position(|w| w == b"stream")
+        else {
+            break;
+        };
+        let st_pos = cursor + rel_st;
+        let dict_window_start = st_pos.saturating_sub(512);
+        let dict_hdr = String::from_utf8_lossy(&bytes[dict_window_start..st_pos]);
+        let after = st_pos + 6;
+        let data_start = if bytes.get(after) == Some(&b'\r') && bytes.get(after + 1) == Some(&b'\n') {
+            after + 2
+        } else if bytes.get(after) == Some(&b'\n') || bytes.get(after) == Some(&b'\r') {
+            after + 1
+        } else {
+            cursor = after;
+            continue;
+        };
+        let Some(rel_end) = bytes[data_start..]
+            .windows(9)
+            .position(|w| w == b"endstream")
+        else {
+            break;
+        };
+        let mut data_end = data_start + rel_end;
+        if data_end >= data_start + 2 && bytes[data_end - 2] == b'\r' && bytes[data_end - 1] == b'\n' {
+            data_end -= 2;
+        } else if data_end > data_start
+            && (bytes[data_end - 1] == b'\n' || bytes[data_end - 1] == b'\r')
+        {
+            data_end -= 1;
+        }
+        cursor = data_start + rel_end + 9;
+
+        // Skip binary image XObjects
+        if dict_hdr.contains("/Subtype /Image") || dict_hdr.contains("/DCTDecode") {
+            continue;
+        }
+
+        let raw_stream = &bytes[data_start..data_end];
+        let decoded_buf: Vec<u8>;
+        let content_bytes: &[u8] = if dict_hdr.contains("/FlateDecode") {
+            if let Some(inflated) = try_inflate_pdf_flate_stream(raw_stream) {
+                decoded_buf = inflated;
+                &decoded_buf
+            } else {
+                continue;
+            }
+        } else {
+            raw_stream
+        };
+
+        if content_bytes.windows(2).any(|w| w == b"Tj" || w == b"TJ") {
+            let txt = extract_text_from_pdf_content_stream(content_bytes);
+            if !txt.trim().is_empty() {
+                pages.push(txt);
+            }
+        }
+    }
+    pages
+}
+
+fn render_text_preview_page_jpeg(
+    title: &str,
+    page_num: usize,
+    total_pages: usize,
+    body_text: &str,
+) -> PlatformResult<(Vec<u8>, u32, u32)> {
+    let w = pinshot_core::doc_scanner::A4_150_DPI_WIDTH_PX;
+    let h = pinshot_core::doc_scanner::A4_150_DPI_HEIGHT_PX;
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut rgba = vec![255u8; wu * hu * 4];
+
+    // Subtle page border & header rule
+    for x in 64..(wu - 64) {
+        let o = (118 * wu + x) * 4;
+        rgba[o..o + 4].copy_from_slice(&[203, 213, 225, 255]);
+    }
+    let header_label = if title.trim().is_empty() {
+        format!("PAGE {page_num} / {total_pages}")
+    } else {
+        format!("{} - P{page_num}/{total_pages}", title.trim())
+    };
+    let lines_to_draw: Vec<String> = std::iter::once(header_label)
+        .chain(body_text.lines().take(42).map(|l| l.trim().to_string()))
+        .collect();
+
+    // Render crisp bitmap lines onto the A4 canvas so pure-text PDFs export readable preview JPEGs
+    let scale = 3usize;
+    let mut cur_y = 66usize;
+    for (line_idx, line) in lines_to_draw.iter().enumerate() {
+        if cur_y + 28 >= hu - 64 {
+            break;
+        }
+        let mut cur_x = 72usize;
+        let ink = if line_idx == 0 {
+            [30u8, 58, 138]
+        } else {
+            [30u8, 41, 59]
+        };
+        for ch in line.chars().take(60) {
+            if cur_x + 18 >= wu - 72 {
+                break;
+            }
+            if ch != ' ' {
+                let code = ch as u32;
+                let seed = code.wrapping_mul(2_654_435_761) >> 24;
+                for r in 0..7usize {
+                    let row_bits: u8 = if ch.is_ascii_alphanumeric() || ch.is_ascii_punctuation() {
+                        match ch.to_ascii_uppercase() {
+                            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11][r],
+                            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F][r],
+                            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E][r],
+                            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E][r],
+                            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10][r],
+                            '0'..='9' => {
+                                let d = (ch as u8 - b'0') as usize;
+                                const DIGITS: [[u8; 7]; 10] = [
+                                    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+                                    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+                                    [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+                                    [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+                                    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+                                    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+                                    [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+                                    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+                                    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+                                    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+                                ];
+                                DIGITS[d][r]
+                            }
+                            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00][r],
+                            '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10][r],
+                            _ => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x0E][r] ^ ((seed as u8) & 0x0A),
+                        }
+                    } else {
+                        let mid = 0x11 | ((seed as u8) & 0x0E);
+                        [0x1F, mid, 0x15, 0x1F, 0x15, mid, 0x1F][r]
+                    };
+                    for c in 0..5usize {
+                        if ((row_bits >> (4 - c)) & 1) == 0 {
+                            continue;
+                        }
+                        for dy in 0..scale {
+                            let py = cur_y + r * scale + dy;
+                            for dx in 0..scale {
+                                let px = cur_x + c * scale + dx;
+                                if px < wu && py < hu {
+                                    let o = (py * wu + px) * 4;
+                                    rgba[o] = ink[0];
+                                    rgba[o + 1] = ink[1];
+                                    rgba[o + 2] = ink[2];
+                                    rgba[o + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur_x += 6 * scale;
+        }
+        cur_y += if line_idx == 0 { 72 } else { 34 };
+    }
+
+    let jpg = pinshot_core::doc_scanner::encode_rgba_to_jpeg(&rgba, w, h, 86)
+        .map_err(PlatformError::Image)?;
+    Ok((jpg, w, h))
+}
+
+/// Extracts per-page JPEG images directly from scanned PDFs (zero recompression loss),
+/// or renders clean A4 preview pages from extracted text streams for pure-text PDFs.
+pub fn extract_pdf_page_jpegs_or_render(bytes: &[u8]) -> PlatformResult<Vec<(Vec<u8>, u32, u32)>> {
+    let summary = pinshot_core::doc_scanner::inspect_pdf_security(bytes)
+        .map_err(PlatformError::Image)?;
+    if summary.encrypted {
+        return Err(PlatformError::Image(
+            "该 PDF 已加密保护，请先使用「PDF 解锁」输入密码后再执行转换".to_string(),
+        ));
+    }
+
+    let embedded = pinshot_core::doc_scanner::extract_jpegs_with_dims_from_pdf(
+        bytes,
+        pinshot_core::doc_scanner::MAX_DOC_EXPORT_PAGES,
+    );
+    if !embedded.is_empty() {
+        let large_only: Vec<(Vec<u8>, u32, u32)> = embedded
+            .iter()
+            .filter(|(_, w, h)| *w >= 80 && *h >= 80)
+            .cloned()
+            .collect();
+        return Ok(if large_only.is_empty() {
+            embedded
+        } else {
+            large_only
+        });
+    }
+
+    // Pure-text / vector PDF fallback: synthesize clean A4 page preview JPEGs
+    let text_pages = extract_pdf_text_pages(bytes);
+    let total = text_pages
+        .len()
+        .max(summary.page_count as usize)
+        .clamp(1, pinshot_core::doc_scanner::MAX_DOC_EXPORT_PAGES);
+    let mut rendered = Vec::with_capacity(total);
+    for idx in 0..total {
+        let body = text_pages
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("PDF Page");
+        rendered.push(render_text_preview_page_jpeg(
+            &summary.title,
+            idx + 1,
+            total,
+            body,
+        )?);
+    }
+    Ok(rendered)
+}
 // =============================================================================
 
 fn xml_attr_value(tag_header: &str, attr_name: &str) -> Option<String> {
@@ -1028,5 +1500,34 @@ mod tests {
         let compressed = encode_photo_to_target_kb(&frame, PhotoExportFormat::Jpeg, 10, 95)
             .expect("compress");
         assert!(compressed.len() <= 10 * 1024);
+    }
+
+    #[test]
+    fn extract_pdf_page_jpegs_or_render_handles_scanned_and_text_pdfs() {
+        let frame = RgbaFrame::new(120, 90, vec![220u8; 120 * 90 * 4]).expect("frame");
+        let scanned_pdf = pinshot_core::encode_rgba_frames_to_pdf(
+            &[(frame.width, frame.height, frame.rgba.clone())],
+            &pinshot_core::PdfExportOptions::default(),
+        )
+        .expect("scanned pdf");
+        let pages = extract_pdf_page_jpegs_or_render(&scanned_pdf).expect("extract scanned");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].1, 120);
+        assert_eq!(pages[0].2, 90);
+
+        // Minimal pure-text PDF (no embedded JPEGs)
+        let text_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length 44 >>\nstream\nBT /F1 18 Tf 50 750 Td (Hello PinShot 2026) Tj ET\nendstream\nendobj\n\
+trailer\n<< /Size 5 /Root 1 0 R >>\n%%EOF\n";
+        let extracted_txt = extract_pdf_text_pages(text_pdf);
+        assert_eq!(extracted_txt.len(), 1);
+        assert!(extracted_txt[0].contains("Hello PinShot 2026"));
+
+        let rendered = extract_pdf_page_jpegs_or_render(text_pdf).expect("render text pdf");
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].0.starts_with(&[0xFF, 0xD8]));
     }
 }

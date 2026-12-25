@@ -248,6 +248,28 @@ public struct ConvertedFileRecord: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum PptxLayoutMode: String, CaseIterable, Codable, Sendable {
+    case editableOverlay = "editable_overlay"
+    case editableTextOnly = "editable_text_only"
+    case imageOnly = "image_only"
+
+    public var label: String {
+        switch self {
+        case .editableOverlay: return "图文双层可编辑"
+        case .editableTextOnly: return "纯文字可编辑"
+        case .imageOnly: return "原图高清版"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .editableOverlay: return "保留原页背景并在原位叠加可编辑文本框"
+        case .editableTextOnly: return "白底纯原生文本框排版，便于二次编辑"
+        case .imageOnly: return "整页高清图片展示，严格保持原始版面"
+        }
+    }
+}
+
 public struct CloudDriveDocItem: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var sourceId: String
@@ -258,6 +280,12 @@ public struct CloudDriveDocItem: Identifiable, Codable, Equatable, Sendable {
     public var modifiedMs: Int64
     public var mimeType: String
     public var ext: String
+    public var remoteFileId: String
+    public var fsId: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case id, sourceId, name, remotePath, isDirectory, sizeBytes, modifiedMs, mimeType, ext, remoteFileId, fsId
+    }
 
     public init(
         id: String,
@@ -268,7 +296,9 @@ public struct CloudDriveDocItem: Identifiable, Codable, Equatable, Sendable {
         sizeBytes: Int64,
         modifiedMs: Int64,
         mimeType: String,
-        ext: String
+        ext: String,
+        remoteFileId: String = "",
+        fsId: Int64 = 0
     ) {
         self.id = id
         self.sourceId = sourceId
@@ -279,6 +309,38 @@ public struct CloudDriveDocItem: Identifiable, Codable, Equatable, Sendable {
         self.modifiedMs = modifiedMs
         self.mimeType = mimeType
         self.ext = ext
+        self.remoteFileId = remoteFileId
+        self.fsId = fsId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.sourceId = try c.decode(String.self, forKey: .sourceId)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.remotePath = try c.decode(String.self, forKey: .remotePath)
+        self.isDirectory = try c.decode(Bool.self, forKey: .isDirectory)
+        self.sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        self.modifiedMs = try c.decode(Int64.self, forKey: .modifiedMs)
+        self.mimeType = try c.decode(String.self, forKey: .mimeType)
+        self.ext = try c.decode(String.self, forKey: .ext)
+        self.remoteFileId = try c.decodeIfPresent(String.self, forKey: .remoteFileId) ?? ""
+        self.fsId = try c.decodeIfPresent(Int64.self, forKey: .fsId) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(sourceId, forKey: .sourceId)
+        try c.encode(name, forKey: .name)
+        try c.encode(remotePath, forKey: .remotePath)
+        try c.encode(isDirectory, forKey: .isDirectory)
+        try c.encode(sizeBytes, forKey: .sizeBytes)
+        try c.encode(modifiedMs, forKey: .modifiedMs)
+        try c.encode(mimeType, forKey: .mimeType)
+        try c.encode(ext, forKey: .ext)
+        try c.encode(remoteFileId, forKey: .remoteFileId)
+        try c.encode(fsId, forKey: .fsId)
     }
 }
 
@@ -2322,11 +2384,15 @@ public enum OfficeOpenXmlExporter {
         title: String,
         paragraphs: [String],
         tables: [RecognizedTable] = [],
-        embeddedPageJpegs: [(data: Data, widthPx: Int, heightPx: Int)] = []
+        embeddedPageJpegs: [(data: Data, widthPx: Int, heightPx: Int)] = [],
+        includeImages: Bool = true
     ) -> Data {
         var entries: [(path: String, data: Data)] = []
 
-        let hasImages = !embeddedPageJpegs.isEmpty
+        let activeImages = includeImages
+            ? embeddedPageJpegs.filter { !$0.data.isEmpty && $0.widthPx > 0 && $0.heightPx > 0 }
+            : []
+        let hasImages = !activeImages.isEmpty
         var contentTypes = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -2354,20 +2420,21 @@ public enum OfficeOpenXmlExporter {
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
         """
-        for idx in 0..<embeddedPageJpegs.count {
+        for idx in 0..<activeImages.count {
             let n = idx + 1
             docRels += "\n  <Relationship Id=\"rIdImg\(n)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image\(n).jpg\"/>"
         }
         docRels += "\n</Relationships>"
 
+        let fontDecl = "<w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"PingFang SC\"/>"
         var bodyXml = ""
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanTitle.isEmpty {
             bodyXml += """
             <w:p>
-              <w:pPr><w:spacing w:after="200"/></w:pPr>
+              <w:pPr><w:spacing w:after="240"/></w:pPr>
               <w:r>
-                <w:rPr><w:b/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr>
+                <w:rPr>\(fontDecl)<w:b/><w:color w:val="0F172A"/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr>
                 <w:t xml:space="preserve">\(escapeXml(cleanTitle))</w:t>
               </w:r>
             </w:p>
@@ -2376,34 +2443,80 @@ public enum OfficeOpenXmlExporter {
 
         for para in paragraphs {
             let subLines = para.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            for line in subLines {
-                bodyXml += """
-                <w:p>
-                  <w:pPr><w:spacing w:after="120" w:line="300" w:lineRule="auto"/></w:pPr>
-                  <w:r>
-                    <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
-                    <w:t xml:space="preserve">\(escapeXml(line))</w:t>
-                  </w:r>
-                </w:p>
-                """
+            for rawLine in subLines {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("### ") {
+                    let heading = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                    bodyXml += """
+                    <w:p>
+                      <w:pPr><w:spacing w:before="160" w:after="80"/><w:keepNext/></w:pPr>
+                      <w:r>
+                        <w:rPr>\(fontDecl)<w:b/><w:color w:val="1E293B"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>
+                        <w:t xml:space="preserve">\(escapeXml(heading))</w:t>
+                      </w:r>
+                    </w:p>
+                    """
+                } else if trimmed.hasPrefix("## ") || (trimmed.hasPrefix("--- ") && trimmed.hasSuffix(" ---")) {
+                    let heading = trimmed.hasPrefix("## ")
+                        ? String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                        : trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "- "))
+                    bodyXml += """
+                    <w:p>
+                      <w:pPr><w:spacing w:before="220" w:after="100"/><w:keepNext/></w:pPr>
+                      <w:r>
+                        <w:rPr>\(fontDecl)<w:b/><w:color w:val="1E3A8A"/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr>
+                        <w:t xml:space="preserve">\(escapeXml(heading))</w:t>
+                      </w:r>
+                    </w:p>
+                    """
+                } else if trimmed.hasPrefix("# ") {
+                    let heading = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                    bodyXml += """
+                    <w:p>
+                      <w:pPr><w:spacing w:before="240" w:after="120"/><w:keepNext/></w:pPr>
+                      <w:r>
+                        <w:rPr>\(fontDecl)<w:b/><w:color w:val="0F172A"/><w:sz w:val="30"/><w:szCs w:val="30"/></w:rPr>
+                        <w:t xml:space="preserve">\(escapeXml(heading))</w:t>
+                      </w:r>
+                    </w:p>
+                    """
+                } else {
+                    bodyXml += """
+                    <w:p>
+                      <w:pPr><w:spacing w:after="120" w:line="300" w:lineRule="auto"/></w:pPr>
+                      <w:r>
+                        <w:rPr>\(fontDecl)<w:color w:val="0F172A"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+                        <w:t xml:space="preserve">\(escapeXml(rawLine))</w:t>
+                      </w:r>
+                    </w:p>
+                    """
+                }
             }
         }
 
         for table in tables where !table.rows.isEmpty {
             let cols = max(1, max(table.columnCount, table.rows.map(\.count).max() ?? 1))
-            let colW = max(900, 9000 / cols)
+            let totalTableWidth = 9638
+            let colW = max(900, totalTableWidth / cols)
             bodyXml += """
             <w:tbl>
               <w:tblPr>
-                <w:tblW w:w="9000" w:type="dxa"/>
+                <w:tblW w:w="\(totalTableWidth)" w:type="dxa"/>
                 <w:tblBorders>
-                  <w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
-                  <w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
-                  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
-                  <w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                  <w:top w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
+                  <w:left w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
+                  <w:bottom w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
+                  <w:right w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
                   <w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
                   <w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
                 </w:tblBorders>
+                <w:tblCellMar>
+                  <w:top w:w="80" w:type="dxa"/>
+                  <w:left w:w="120" w:type="dxa"/>
+                  <w:bottom w:w="80" w:type="dxa"/>
+                  <w:right w:w="120" w:type="dxa"/>
+                </w:tblCellMar>
+                <w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>
               </w:tblPr>
               <w:tblGrid>
             """
@@ -2413,14 +2526,23 @@ public enum OfficeOpenXmlExporter {
             bodyXml += "</w:tblGrid>"
             for (rowIdx, row) in table.rows.enumerated() {
                 let padded = row + Array(repeating: "", count: max(0, cols - row.count))
-                bodyXml += "<w:tr>"
+                let isHeader = rowIdx == 0
+                let trPr = isHeader ? "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>" : "<w:trPr><w:cantSplit/></w:trPr>"
+                bodyXml += "<w:tr>\(trPr)"
                 for cell in padded {
-                    let shd = rowIdx == 0 ? "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>" : ""
-                    let bold = rowIdx == 0 ? "<w:b/>" : ""
+                    let shd: String
+                    if isHeader {
+                        shd = "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E2E8F0\"/>"
+                    } else if rowIdx % 2 == 0 {
+                        shd = "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F8FAFC\"/>"
+                    } else {
+                        shd = ""
+                    }
+                    let bold = isHeader ? "<w:b/>" : ""
                     bodyXml += """
                     <w:tc>
-                      <w:tcPr><w:tcW w:w="\(colW)" w:type="dxa"/>\(shd)</w:tcPr>
-                      <w:p><w:r><w:rPr>\(bold)<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">\(escapeXml(cell))</w:t></w:r></w:p>
+                      <w:tcPr><w:tcW w:w="\(colW)" w:type="dxa"/>\(shd)<w:vAlign w:val="center"/></w:tcPr>
+                      <w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr>\(fontDecl)\(bold)<w:color w:val="0F172A"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">\(escapeXml(cell))</w:t></w:r></w:p>
                     </w:tc>
                     """
                 }
@@ -2429,7 +2551,7 @@ public enum OfficeOpenXmlExporter {
             bodyXml += "</w:tbl><w:p/>"
         }
 
-        for (idx, img) in embeddedPageJpegs.enumerated() {
+        for (idx, img) in activeImages.enumerated() {
             let n = idx + 1
             let maxCx: Double = 5_760_000.0
             let maxCy: Double = 8_200_000.0
@@ -2491,7 +2613,7 @@ public enum OfficeOpenXmlExporter {
         entries.append(("_rels/.rels", Data(rootRels.utf8)))
         entries.append(("word/_rels/document.xml.rels", Data(docRels.utf8)))
         entries.append(("word/document.xml", Data(documentXml.utf8)))
-        for (idx, img) in embeddedPageJpegs.enumerated() {
+        for (idx, img) in activeImages.enumerated() {
             entries.append(("word/media/image\(idx + 1).jpg", img.data))
         }
         return MinimalZipWriter.buildArchive(entries: entries)
@@ -2642,9 +2764,22 @@ public enum OfficeOpenXmlExporter {
 
     public static func buildPptx(
         title: String,
-        slideJpegs: [(data: Data, widthPx: Int, heightPx: Int)]
+        slideJpegs: [(data: Data, widthPx: Int, heightPx: Int)],
+        pageOcrBoxes: [[OcrLineBox]] = [],
+        layoutMode: PptxLayoutMode = .editableOverlay
     ) -> Data {
         let validSlides = slideJpegs.filter { !$0.data.isEmpty && $0.widthPx > 0 && $0.heightPx > 0 }
+        let slideCount: Int
+        switch layoutMode {
+        case .imageOnly:
+            slideCount = validSlides.count
+        case .editableOverlay:
+            slideCount = max(validSlides.count, pageOcrBoxes.count)
+        case .editableTextOnly:
+            slideCount = max(slideJpegs.count, pageOcrBoxes.count)
+        }
+        let anyEmbeddedImages = (layoutMode != .editableTextOnly) && !validSlides.isEmpty
+
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeTitle = escapeXml(trimmedTitle.isEmpty ? "演示文稿" : trimmedTitle)
         let slideCx: Int64 = 12_192_000
@@ -2655,8 +2790,13 @@ public enum OfficeOpenXmlExporter {
         <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
           <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
           <Default Extension="xml" ContentType="application/xml"/>
-          <Default Extension="jpg" ContentType="image/jpeg"/>
-          <Default Extension="jpeg" ContentType="image/jpeg"/>
+        """
+        if anyEmbeddedImages {
+            contentTypes += "\n  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>"
+            contentTypes += "\n  <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>"
+        }
+        contentTypes += """
+
           <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
           <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
           <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
@@ -2664,7 +2804,7 @@ public enum OfficeOpenXmlExporter {
           <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
           <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
         """
-        for idx in 0..<validSlides.count {
+        for idx in 0..<slideCount {
             let n = idx + 1
             contentTypes += "\n  <Override PartName=\"/ppt/slides/slide\(n).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
         }
@@ -2691,7 +2831,7 @@ public enum OfficeOpenXmlExporter {
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
           <Application>PinShot</Application>
-          <Slides>\(validSlides.count)</Slides>
+          <Slides>\(slideCount)</Slides>
         </Properties>
         """
 
@@ -2706,7 +2846,7 @@ public enum OfficeOpenXmlExporter {
         <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
           <Relationship Id="rIdMaster1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
         """
-        for idx in 0..<validSlides.count {
+        for idx in 0..<slideCount {
             let n = idx + 1
             presXml += "\n    <p:sldId id=\"\(255 + n)\" r:id=\"rIdSlide\(n)\"/>"
             presRels += "\n  <Relationship Id=\"rIdSlide\(n)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide\(n).xml\"/>"
@@ -2813,55 +2953,196 @@ public enum OfficeOpenXmlExporter {
         let availW = Double(slideCx) - marginEmu * 2.0
         let availH = Double(slideCy) - marginEmu * 2.0
 
-        for (idx, slide) in validSlides.enumerated() {
+        for idx in 0..<slideCount {
             let n = idx + 1
-            let pw = Double(max(1, slide.widthPx))
-            let ph = Double(max(1, slide.heightPx))
-            let scale = min(availW / pw, availH / ph)
-            let cx = max(914_400, min(slideCx, Int64((pw * scale).rounded())))
-            let cy = max(914_400, min(slideCy, Int64((ph * scale).rounded())))
-            let offX = (slideCx - cx) / 2
-            let offY = (slideCy - cy) / 2
+            let slideImg: (data: Data, widthPx: Int, heightPx: Int)? = idx < validSlides.count ? validSlides[idx] : nil
+            let dimSource: (widthPx: Int, heightPx: Int)?
+            if let img = slideImg {
+                dimSource = (widthPx: img.widthPx, heightPx: img.heightPx)
+            } else if idx < slideJpegs.count && slideJpegs[idx].widthPx > 0 && slideJpegs[idx].heightPx > 0 {
+                dimSource = (widthPx: slideJpegs[idx].widthPx, heightPx: slideJpegs[idx].heightPx)
+            } else {
+                dimSource = nil
+            }
+
+            let offX: Int64
+            let offY: Int64
+            let cx: Int64
+            let cy: Int64
+            if let dims = dimSource {
+                let pw = Double(max(1, dims.widthPx))
+                let ph = Double(max(1, dims.heightPx))
+                let scale = min(availW / pw, availH / ph)
+                cx = max(914_400, min(slideCx, Int64((pw * scale).rounded())))
+                cy = max(914_400, min(slideCy, Int64((ph * scale).rounded())))
+                offX = (slideCx - cx) / 2
+                offY = (slideCy - cy) / 2
+            } else {
+                offX = 360_000
+                offY = 300_000
+                cx = slideCx - 720_000
+                cy = slideCy - 600_000
+            }
+
+            let shouldEmbedImage = (layoutMode != .editableTextOnly) && (slideImg != nil)
+            var shapesXml = ""
+            var nextShapeId = 2
+
+            if shouldEmbedImage {
+                shapesXml += """
+                      <p:pic>
+                        <p:nvPicPr>
+                          <p:cNvPr id="\(nextShapeId)" name="SlideImage\(n)"/>
+                          <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
+                          <p:nvPr/>
+                        </p:nvPicPr>
+                        <p:blipFill>
+                          <a:blip r:embed="rIdImg1"/>
+                          <a:stretch><a:fillRect/></a:stretch>
+                        </p:blipFill>
+                        <p:spPr>
+                          <a:xfrm><a:off x="\(offX)" y="\(offY)"/><a:ext cx="\(cx)" cy="\(cy)"/></a:xfrm>
+                          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                        </p:spPr>
+                      </p:pic>
+                """
+                nextShapeId += 1
+            }
+
+            if layoutMode != .imageOnly {
+                let rawBoxes = idx < pageOcrBoxes.count ? pageOcrBoxes[idx] : []
+                let validBoxes = rawBoxes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if !validBoxes.isEmpty {
+                    let fillXml = shouldEmbedImage
+                        ? "<a:solidFill><a:srgbClr val=\"FFFFFF\"><a:alpha val=\"90000\"/></a:srgbClr></a:solidFill>"
+                        : "<a:noFill/>"
+                    for box in validBoxes {
+                        let cleanText = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let l = box.left.isFinite ? max(0.0, min(0.99, box.left)) : 0.05
+                        let t = box.top.isFinite ? max(0.0, min(0.99, box.top)) : 0.05
+                        let r = box.right.isFinite ? max(l + 0.01, min(1.0, box.right)) : min(1.0, l + 0.30)
+                        let b = box.bottom.isFinite ? max(t + 0.01, min(1.0, box.bottom)) : min(1.0, t + 0.05)
+
+                        let boxX = max(0, min(slideCx - 240_000, offX + Int64((l * Double(cx)).rounded())))
+                        let boxY = max(0, min(slideCy - 180_000, offY + Int64((t * Double(cy)).rounded())))
+                        let rawW = Int64(((r - l) * Double(cx) * 1.06).rounded())
+                        let rawH = Int64(((b - t) * Double(cy)).rounded())
+                        let boxW = max(240_000, min(slideCx - boxX, rawW))
+                        let boxH = max(180_000, min(slideCy - boxY, rawH))
+
+                        let rawPt = (Double(boxH) / 12_700.0) * 0.72
+                        let clampedPt = max(9.0, min(44.0, rawPt))
+                        let szVal = Int((clampedPt * 100.0).rounded())
+                        let boldAttr = clampedPt >= 22.0 ? " b=\"1\"" : ""
+
+                        shapesXml += """
+
+                              <p:sp>
+                                <p:nvSpPr>
+                                  <p:cNvPr id="\(nextShapeId)" name="TextBox \(nextShapeId)"/>
+                                  <p:cNvSpPr txBox="1"/>
+                                  <p:nvPr/>
+                                </p:nvSpPr>
+                                <p:spPr>
+                                  <a:xfrm><a:off x="\(boxX)" y="\(boxY)"/><a:ext cx="\(boxW)" cy="\(boxH)"/></a:xfrm>
+                                  <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                                  \(fillXml)
+                                  <a:ln><a:noFill/></a:ln>
+                                </p:spPr>
+                                <p:txBody>
+                                  <a:bodyPr wrap="square" lIns="25400" tIns="12700" rIns="25400" bIns="12700" rtlCol="0" anchor="ctr">
+                                    <a:normAutofit/>
+                                  </a:bodyPr>
+                                  <a:lstStyle/>
+                                  <a:p>
+                                    <a:r>
+                                      <a:rPr lang="zh-CN" sz="\(szVal)"\(boldAttr) dirty="0">
+                                        <a:solidFill><a:srgbClr val="0F172A"/></a:solidFill>
+                                        <a:latin typeface="Calibri"/>
+                                        <a:ea typeface="PingFang SC"/>
+                                      </a:rPr>
+                                      <a:t>\(escapeXml(cleanText))</a:t>
+                                    </a:r>
+                                    <a:endParaRPr lang="zh-CN" sz="\(szVal)"/>
+                                  </a:p>
+                                </p:txBody>
+                              </p:sp>
+                        """
+                        nextShapeId += 1
+                    }
+                } else if layoutMode == .editableTextOnly {
+                    let phX = offX + 180_000
+                    let phY = offY + 180_000
+                    let phW = max(1_200_000, cx - 360_000)
+                    let phH: Int64 = 480_000
+                    shapesXml += """
+
+                          <p:sp>
+                            <p:nvSpPr>
+                              <p:cNvPr id="\(nextShapeId)" name="TextBox \(nextShapeId)"/>
+                              <p:cNvSpPr txBox="1"/>
+                              <p:nvPr/>
+                            </p:nvSpPr>
+                            <p:spPr>
+                              <a:xfrm><a:off x="\(phX)" y="\(phY)"/><a:ext cx="\(phW)" cy="\(phH)"/></a:xfrm>
+                              <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                              <a:noFill/>
+                              <a:ln><a:noFill/></a:ln>
+                            </p:spPr>
+                            <p:txBody>
+                              <a:bodyPr wrap="square" lIns="25400" tIns="12700" rIns="25400" bIns="12700" rtlCol="0" anchor="ctr">
+                                <a:normAutofit/>
+                              </a:bodyPr>
+                              <a:lstStyle/>
+                              <a:p>
+                                <a:r>
+                                  <a:rPr lang="zh-CN" sz="1600" dirty="0">
+                                    <a:solidFill><a:srgbClr val="64748B"/></a:solidFill>
+                                    <a:latin typeface="Calibri"/>
+                                    <a:ea typeface="PingFang SC"/>
+                                  </a:rPr>
+                                  <a:t>（本页未检测到可编辑文字）</a:t>
+                                </a:r>
+                                <a:endParaRPr lang="zh-CN" sz="1600"/>
+                              </a:p>
+                            </p:txBody>
+                          </p:sp>
+                    """
+                    nextShapeId += 1
+                }
+            }
+
+            let slideBgXml = layoutMode == .editableTextOnly
+                ? "\n    <p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>"
+                : ""
 
             let slideXml = """
             <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-              <p:cSld>
+              <p:cSld>\(slideBgXml)
                 <p:spTree>
                   <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
                   <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
-                  <p:pic>
-                    <p:nvPicPr>
-                      <p:cNvPr id="2" name="SlideImage\(n)"/>
-                      <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
-                      <p:nvPr/>
-                    </p:nvPicPr>
-                    <p:blipFill>
-                      <a:blip r:embed="rIdImg1"/>
-                      <a:stretch><a:fillRect/></a:stretch>
-                    </p:blipFill>
-                    <p:spPr>
-                      <a:xfrm><a:off x="\(offX)" y="\(offY)"/><a:ext cx="\(cx)" cy="\(cy)"/></a:xfrm>
-                      <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
-                    </p:spPr>
-                  </p:pic>
+            \(shapesXml)
                 </p:spTree>
               </p:cSld>
               <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
             </p:sld>
             """
 
-            let slideRels = """
+            var slideRels = """
             <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
               <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
-              <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image\(n).jpg"/>
-            </Relationships>
             """
+            if shouldEmbedImage, let img = slideImg {
+                slideRels += "\n  <Relationship Id=\"rIdImg1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image\(n).jpg\"/>"
+                entries.append(("ppt/media/image\(n).jpg", img.data))
+            }
+            slideRels += "\n</Relationships>"
 
             entries.append(("ppt/slides/slide\(n).xml", Data(slideXml.utf8)))
             entries.append(("ppt/slides/_rels/slide\(n).xml.rels", Data(slideRels.utf8)))
-            entries.append(("ppt/media/image\(n).jpg", slide.data))
         }
 
         return MinimalZipWriter.buildArchive(entries: entries)
@@ -3134,5 +3415,625 @@ public struct LiveEdgeStabilityTracker: Sendable {
             br: mix(a.br, b.br),
             bl: mix(a.bl, b.bl)
         )
+    }
+}
+
+// MARK: - Cloud Drive OpenAPI Codec (Aliyun Drive & Baidu Netdisk)
+
+public struct CloudDriveApiError: Error, LocalizedError, Equatable, Sendable {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
+}
+
+public struct AliyunDriveInfo: Equatable, Sendable {
+    public let userId: String
+    public let defaultDriveId: String
+    public let resourceDriveId: String
+    public let backupDriveId: String
+
+    public init(userId: String, defaultDriveId: String, resourceDriveId: String, backupDriveId: String) {
+        self.userId = userId
+        self.defaultDriveId = defaultDriveId
+        self.resourceDriveId = resourceDriveId
+        self.backupDriveId = backupDriveId
+    }
+
+    public var preferredDriveId: String {
+        if !defaultDriveId.isEmpty { return defaultDriveId }
+        if !resourceDriveId.isEmpty { return resourceDriveId }
+        return backupDriveId
+    }
+}
+
+public struct AliyunFileListResult: Equatable, Sendable {
+    public let items: [CloudDriveDocItem]
+    public let nextMarker: String
+
+    public init(items: [CloudDriveDocItem], nextMarker: String) {
+        self.items = items
+        self.nextMarker = nextMarker
+    }
+}
+
+public struct AliyunUploadPartInfo: Equatable, Sendable {
+    public let partNumber: Int
+    public let uploadUrl: String
+
+    public init(partNumber: Int, uploadUrl: String) {
+        self.partNumber = partNumber
+        self.uploadUrl = uploadUrl
+    }
+}
+
+public struct AliyunUploadSession: Equatable, Sendable {
+    public let fileId: String
+    public let uploadId: String
+    public let rapidUpload: Bool
+    public let parts: [AliyunUploadPartInfo]
+
+    public init(fileId: String, uploadId: String, rapidUpload: Bool, parts: [AliyunUploadPartInfo]) {
+        self.fileId = fileId
+        self.uploadId = uploadId
+        self.rapidUpload = rapidUpload
+        self.parts = parts
+    }
+}
+
+public struct BaiduPrecreateSession: Equatable, Sendable {
+    public let path: String
+    public let uploadId: String
+    public let returnType: Int
+    public let blockList: [Int]
+
+    public init(path: String, uploadId: String, returnType: Int, blockList: [Int]) {
+        self.path = path
+        self.uploadId = uploadId
+        self.returnType = returnType
+        self.blockList = blockList
+    }
+}
+
+public enum CloudDriveOpenApiCodec {
+    public static let defaultAliyunEndpoint = "https://openapi.alipan.com"
+    public static let defaultBaiduEndpoint = "https://pan.baidu.com"
+    public static let defaultBaiduUploadEndpoint = "https://d.pcs.baidu.com"
+
+    // MARK: Aliyun Drive OpenAPI Helpers
+
+    public static func normalizeBearerToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("bearer ") {
+            return String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
+    public static func isAliyunWebDavBridge(endpoint: String) -> Bool {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        if host == "openapi.alipan.com" || host.hasSuffix(".alipan.com") || host.hasSuffix(".aliyundrive.com") {
+            return false
+        }
+        return true
+    }
+
+    public static func resolveAliyunBaseURL(_ endpoint: String) -> String {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmed.isEmpty { return defaultAliyunEndpoint }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            return defaultAliyunEndpoint
+        }
+        return trimmed
+    }
+
+    public static func buildAliyunListRequestBody(
+        driveId: String,
+        parentFileId: String = "root",
+        limit: Int = 100,
+        marker: String = ""
+    ) -> Data {
+        var payload: [String: Any] = [
+            "drive_id": driveId,
+            "parent_file_id": parentFileId.isEmpty ? "root" : parentFileId,
+            "limit": max(1, min(100, limit)),
+            "order_by": "updated_at",
+            "order_direction": "DESC"
+        ]
+        if !marker.isEmpty {
+            payload["marker"] = marker
+        }
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
+    public static func buildAliyunGetByPathRequestBody(driveId: String, filePath: String) -> Data {
+        let normPath = DocScannerAlgorithms.normalizeRemoteDir(filePath)
+        let payload: [String: Any] = [
+            "drive_id": driveId,
+            "file_path": normPath
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
+    public static func buildAliyunDownloadUrlRequestBody(driveId: String, fileId: String, expireSec: Int = 900) -> Data {
+        let payload: [String: Any] = [
+            "drive_id": driveId,
+            "file_id": fileId,
+            "expire_sec": max(60, min(115200, expireSec))
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
+    public static func buildAliyunCreateFolderRequestBody(driveId: String, parentFileId: String, name: String) -> Data {
+        let payload: [String: Any] = [
+            "drive_id": driveId,
+            "parent_file_id": parentFileId.isEmpty ? "root" : parentFileId,
+            "name": name,
+            "type": "folder",
+            "check_name_mode": "refuse"
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
+    public static func buildAliyunCreateUploadRequestBody(
+        driveId: String,
+        parentFileId: String,
+        fileName: String,
+        sizeBytes: Int64,
+        partCount: Int = 1,
+        sha1Hex: String = ""
+    ) -> Data {
+        let count = max(1, min(10000, partCount))
+        let parts: [[String: Any]] = (1...count).map { ["part_number": $0] }
+        var payload: [String: Any] = [
+            "drive_id": driveId,
+            "parent_file_id": parentFileId.isEmpty ? "root" : parentFileId,
+            "name": fileName,
+            "type": "file",
+            "check_name_mode": "auto_rename",
+            "size": max(0, sizeBytes),
+            "part_info_list": parts
+        ]
+        if !sha1Hex.isEmpty {
+            payload["content_hash"] = sha1Hex.uppercased()
+            payload["content_hash_name"] = "sha1"
+        }
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
+    public static func buildAliyunCompleteUploadRequestBody(driveId: String, fileId: String, uploadId: String) -> Data {
+        let payload: [String: Any] = [
+            "drive_id": driveId,
+            "file_id": fileId,
+            "upload_id": uploadId
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
+    public static func parseAliyunApiError(_ data: Data) -> CloudDriveApiError? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = root["code"] as? String,
+              !code.isEmpty else {
+            return nil
+        }
+        let rawMsg = (root["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch code {
+        case "AccessTokenInvalid", "AccessTokenExpired":
+            return CloudDriveApiError(code: code, message: "阿里云盘访问令牌无效或已过期，请更新访问令牌后重试")
+        case "NotFound.File", "NotFound.FileId":
+            return CloudDriveApiError(code: code, message: "阿里云盘中未找到对应目录或文件")
+        case "PermissionDenied", "ForbiddenFileInTheRecycleBin":
+            return CloudDriveApiError(code: code, message: "阿里云盘无权访问该路径，请确认授权范围")
+        default:
+            let detail = rawMsg.isEmpty ? code : "\(code)：\(rawMsg)"
+            return CloudDriveApiError(code: code, message: "阿里云盘请求失败（\(detail)）")
+        }
+    }
+
+    public static func parseAliyunDriveInfoJSON(_ data: Data) -> Result<AliyunDriveInfo, CloudDriveApiError> {
+        if let err = parseAliyunApiError(data) { return .failure(err) }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(CloudDriveApiError(code: "INVALID_JSON", message: "无法解析阿里云盘空间信息"))
+        }
+        let info = AliyunDriveInfo(
+            userId: (root["user_id"] as? String) ?? "",
+            defaultDriveId: (root["default_drive_id"] as? String) ?? "",
+            resourceDriveId: (root["resource_drive_id"] as? String) ?? "",
+            backupDriveId: (root["backup_drive_id"] as? String) ?? ""
+        )
+        guard !info.preferredDriveId.isEmpty else {
+            return .failure(CloudDriveApiError(code: "MISSING_DRIVE_ID", message: "阿里云盘未返回有效空间 ID，请核对访问令牌权限"))
+        }
+        return .success(info)
+    }
+
+    public static func parseAliyunFileIdJSON(_ data: Data) -> Result<String, CloudDriveApiError> {
+        if let err = parseAliyunApiError(data) { return .failure(err) }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let fileId = root["file_id"] as? String,
+              !fileId.isEmpty else {
+            return .failure(CloudDriveApiError(code: "MISSING_FILE_ID", message: "阿里云盘未返回有效目录或文件标识"))
+        }
+        return .success(fileId)
+    }
+
+    public static func parseAliyunFileListJSON(
+        _ data: Data,
+        sourceId: String,
+        currentRemoteDir: String
+    ) -> Result<AliyunFileListResult, CloudDriveApiError> {
+        if let err = parseAliyunApiError(data) { return .failure(err) }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawItems = root["items"] as? [[String: Any]] else {
+            return .failure(CloudDriveApiError(code: "INVALID_JSON", message: "无法解析阿里云盘目录列表"))
+        }
+        let normDir = DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir)
+        let nextMarker = (root["next_marker"] as? String) ?? ""
+        var out: [CloudDriveDocItem] = []
+        out.reserveCapacity(rawItems.count)
+
+        for (idx, obj) in rawItems.enumerated() {
+            let name = ((obj["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            let fileId = (obj["file_id"] as? String) ?? ""
+            let typeStr = ((obj["type"] as? String) ?? "file").lowercased()
+            let isDir = typeStr == "folder"
+            let sizeBytes = extractInt64(obj["size"])
+            let extRaw = ((obj["file_extension"] as? String) ?? "").lowercased()
+            let ext = isDir ? "" : (extRaw.isEmpty ? (name as NSString).pathExtension.lowercased() : extRaw)
+            let mimeRaw = ((obj["mime_type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let mime = isDir ? "inode/directory" : (mimeRaw.isEmpty ? inferDocMimeType(forExt: ext) : mimeRaw)
+            let modMs = parseIso8601Ms((obj["updated_at"] as? String) ?? "")
+            let relPath = normDir == "/" ? "/\(name)" : "\(normDir)/\(name)"
+
+            out.append(CloudDriveDocItem(
+                id: "\(sourceId)_ali_\(fileId.isEmpty ? String(idx) : fileId)",
+                sourceId: sourceId,
+                name: name,
+                remotePath: relPath,
+                isDirectory: isDir,
+                sizeBytes: max(0, sizeBytes),
+                modifiedMs: modMs,
+                mimeType: mime,
+                ext: ext,
+                remoteFileId: fileId,
+                fsId: 0
+            ))
+        }
+        let sorted = DocScannerAlgorithms.filterCloudDocs(out, filter: .all, query: "")
+        return .success(AliyunFileListResult(items: sorted, nextMarker: nextMarker))
+    }
+
+    public static func parseAliyunDownloadUrlJSON(_ data: Data) -> Result<String, CloudDriveApiError> {
+        if let err = parseAliyunApiError(data) { return .failure(err) }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let urlStr = (root["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: urlStr),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return .failure(CloudDriveApiError(code: "MISSING_DOWNLOAD_URL", message: "阿里云盘未返回有效文件下载地址"))
+        }
+        return .success(urlStr)
+    }
+
+    public static func parseAliyunCreateUploadJSON(_ data: Data) -> Result<AliyunUploadSession, CloudDriveApiError> {
+        if let err = parseAliyunApiError(data) { return .failure(err) }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let fileId = root["file_id"] as? String,
+              !fileId.isEmpty else {
+            return .failure(CloudDriveApiError(code: "INVALID_UPLOAD_SESSION", message: "阿里云盘创建上传任务失败"))
+        }
+        let uploadId = (root["upload_id"] as? String) ?? ""
+        let rapidUpload = (root["rapid_upload"] as? Bool) ?? false
+        var parts: [AliyunUploadPartInfo] = []
+        if let rawParts = root["part_info_list"] as? [[String: Any]] {
+            for p in rawParts {
+                let pNum = Int(extractInt64(p["part_number"]))
+                let uUrl = (p["upload_url"] as? String) ?? ""
+                if pNum > 0 && !uUrl.isEmpty {
+                    parts.append(AliyunUploadPartInfo(partNumber: pNum, uploadUrl: uUrl))
+                }
+            }
+        }
+        return .success(AliyunUploadSession(fileId: fileId, uploadId: uploadId, rapidUpload: rapidUpload, parts: parts))
+    }
+
+    // MARK: Baidu Netdisk OpenAPI Helpers
+
+    public static func resolveBaiduBaseURL(_ endpoint: String) -> String {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmed.isEmpty { return defaultBaiduEndpoint }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            return defaultBaiduEndpoint
+        }
+        return trimmed
+    }
+
+    public static func baiduErrnoMessage(_ errno: Int) -> String {
+        switch errno {
+        case 0: return "成功"
+        case -6: return "百度网盘访问令牌无效或已过期，请更新访问令牌"
+        case -7: return "文件名或目录名包含非法字符"
+        case -8: return "目标目录已存在同名文件"
+        case -9: return "百度网盘中不存在该目录或文件"
+        case 2: return "请求参数有误，请核对目录路径"
+        case 111: return "百度网盘访问令牌已失效，请重新授权"
+        case 31024: return "无写入权限，请确认应用目录权限（通常为 /apps/应用名）"
+        case 31034: return "请求频率过高，请稍后重试"
+        default: return "百度网盘返回错误码 \(errno)"
+        }
+    }
+
+    public static func buildBaiduListURL(
+        baseEndpoint: String = defaultBaiduEndpoint,
+        dir: String,
+        accessToken: String,
+        start: Int = 0,
+        limit: Int = 100
+    ) -> URL? {
+        let base = resolveBaiduBaseURL(baseEndpoint)
+        guard var comps = URLComponents(string: "\(base)/rest/2.0/xpan/file") else { return nil }
+        let normDir = DocScannerAlgorithms.normalizeRemoteDir(dir)
+        comps.queryItems = [
+            URLQueryItem(name: "method", value: "list"),
+            URLQueryItem(name: "dir", value: normDir),
+            URLQueryItem(name: "order", value: "time"),
+            URLQueryItem(name: "desc", value: "1"),
+            URLQueryItem(name: "start", value: String(max(0, start))),
+            URLQueryItem(name: "limit", value: String(max(1, min(1000, limit)))),
+            URLQueryItem(name: "web", value: "0"),
+            URLQueryItem(name: "access_token", value: normalizeBearerToken(accessToken))
+        ]
+        return comps.url
+    }
+
+    public static func buildBaiduFileMetasURL(
+        baseEndpoint: String = defaultBaiduEndpoint,
+        fsId: Int64,
+        accessToken: String
+    ) -> URL? {
+        guard fsId > 0 else { return nil }
+        let base = resolveBaiduBaseURL(baseEndpoint)
+        guard var comps = URLComponents(string: "\(base)/rest/2.0/xpan/multimedia") else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "method", value: "filemetas"),
+            URLQueryItem(name: "fsids", value: "[\(fsId)]"),
+            URLQueryItem(name: "dlink", value: "1"),
+            URLQueryItem(name: "access_token", value: normalizeBearerToken(accessToken))
+        ]
+        return comps.url
+    }
+
+    public static func buildBaiduDlinkDownloadURL(dlink: String, accessToken: String) -> URL? {
+        let clean = dlink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var comps = URLComponents(string: clean),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        var qItems = comps.queryItems ?? []
+        if !qItems.contains(where: { $0.name == "access_token" }) {
+            qItems.append(URLQueryItem(name: "access_token", value: normalizeBearerToken(accessToken)))
+        }
+        comps.queryItems = qItems
+        return comps.url
+    }
+
+    public static func buildBaiduPrecreateURL(
+        baseEndpoint: String = defaultBaiduEndpoint,
+        accessToken: String
+    ) -> URL? {
+        let base = resolveBaiduBaseURL(baseEndpoint)
+        guard var comps = URLComponents(string: "\(base)/rest/2.0/xpan/file") else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "method", value: "precreate"),
+            URLQueryItem(name: "access_token", value: normalizeBearerToken(accessToken))
+        ]
+        return comps.url
+    }
+
+    public static func buildBaiduSuperfileUploadURL(
+        uploadEndpoint: String = defaultBaiduUploadEndpoint,
+        remotePath: String,
+        uploadId: String,
+        partSeq: Int,
+        accessToken: String
+    ) -> URL? {
+        let base = uploadEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var comps = URLComponents(string: "\(base.isEmpty ? defaultBaiduUploadEndpoint : base)/rest/2.0/pcs/superfile2") else {
+            return nil
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "method", value: "upload"),
+            URLQueryItem(name: "access_token", value: normalizeBearerToken(accessToken)),
+            URLQueryItem(name: "type", value: "tmpfile"),
+            URLQueryItem(name: "path", value: DocScannerAlgorithms.normalizeRemoteDir(remotePath)),
+            URLQueryItem(name: "uploadid", value: uploadId),
+            URLQueryItem(name: "partseq", value: String(max(0, partSeq)))
+        ]
+        return comps.url
+    }
+
+    public static func buildBaiduCreateURL(
+        baseEndpoint: String = defaultBaiduEndpoint,
+        accessToken: String
+    ) -> URL? {
+        let base = resolveBaiduBaseURL(baseEndpoint)
+        guard var comps = URLComponents(string: "\(base)/rest/2.0/xpan/file") else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "method", value: "create"),
+            URLQueryItem(name: "access_token", value: normalizeBearerToken(accessToken))
+        ]
+        return comps.url
+    }
+
+    public static func percentEncodeFormComponent(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    public static func buildFormURLEncodedBody(_ pairs: [(String, String)]) -> Data {
+        let encoded = pairs.map { "\(percentEncodeFormComponent($0.0))=\(percentEncodeFormComponent($0.1))" }
+            .joined(separator: "&")
+        return Data(encoded.utf8)
+    }
+
+    public static func parseBaiduFileListJSON(
+        _ data: Data,
+        sourceId: String
+    ) -> Result<[CloudDriveDocItem], CloudDriveApiError> {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(CloudDriveApiError(code: "INVALID_JSON", message: "无法解析百度网盘目录列表"))
+        }
+        let errno = Int(extractInt64(root["errno"]))
+        if errno != 0 {
+            return .failure(CloudDriveApiError(code: String(errno), message: baiduErrnoMessage(errno)))
+        }
+        let rawList = (root["list"] as? [[String: Any]]) ?? []
+        var out: [CloudDriveDocItem] = []
+        out.reserveCapacity(rawList.count)
+
+        for (idx, obj) in rawList.enumerated() {
+            let rawPath = ((obj["path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let normPath = DocScannerAlgorithms.normalizeRemoteDir(rawPath)
+            let serverName = ((obj["server_filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = serverName.isEmpty ? (normPath as NSString).lastPathComponent : serverName
+            guard !name.isEmpty, name != "/" else { continue }
+            let fsId = extractInt64(obj["fs_id"])
+            let isDir = extractInt64(obj["isdir"]) != 0 || ((obj["isdir"] as? Bool) ?? false)
+            let sizeBytes = extractInt64(obj["size"])
+            let mtimeSec = extractInt64(obj["server_mtime"])
+            let ext = isDir ? "" : (name as NSString).pathExtension.lowercased()
+            let mime = isDir ? "inode/directory" : inferDocMimeType(forExt: ext)
+
+            out.append(CloudDriveDocItem(
+                id: "\(sourceId)_bd_\(fsId > 0 ? String(fsId) : String(idx))",
+                sourceId: sourceId,
+                name: name,
+                remotePath: normPath,
+                isDirectory: isDir,
+                sizeBytes: max(0, sizeBytes),
+                modifiedMs: mtimeSec > 0 ? mtimeSec * 1000 : 0,
+                mimeType: mime,
+                ext: ext,
+                remoteFileId: fsId > 0 ? String(fsId) : "",
+                fsId: fsId
+            ))
+        }
+        return .success(DocScannerAlgorithms.filterCloudDocs(out, filter: .all, query: ""))
+    }
+
+    public static func parseBaiduFileMetasDlinkJSON(_ data: Data) -> Result<String, CloudDriveApiError> {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(CloudDriveApiError(code: "INVALID_JSON", message: "无法解析百度网盘文件元数据"))
+        }
+        let errno = Int(extractInt64(root["errno"]))
+        if errno != 0 {
+            return .failure(CloudDriveApiError(code: String(errno), message: baiduErrnoMessage(errno)))
+        }
+        guard let list = root["list"] as? [[String: Any]],
+              let first = list.first,
+              let dlink = (first["dlink"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dlink.isEmpty else {
+            return .failure(CloudDriveApiError(code: "MISSING_DLINK", message: "百度网盘未返回该文件的下载链接"))
+        }
+        return .success(dlink)
+    }
+
+    public static func parseBaiduPrecreateJSON(_ data: Data) -> Result<BaiduPrecreateSession, CloudDriveApiError> {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(CloudDriveApiError(code: "INVALID_JSON", message: "无法解析百度网盘预上传响应"))
+        }
+        let errno = Int(extractInt64(root["errno"]))
+        if errno != 0 {
+            return .failure(CloudDriveApiError(code: String(errno), message: baiduErrnoMessage(errno)))
+        }
+        let path = (root["path"] as? String) ?? ""
+        let uploadId = (root["uploadid"] as? String) ?? ""
+        let returnType = Int(extractInt64(root["return_type"]))
+        var blocks: [Int] = []
+        if let arr = root["block_list"] as? [Any] {
+            for item in arr {
+                blocks.append(Int(extractInt64(item)))
+            }
+        }
+        return .success(BaiduPrecreateSession(path: path, uploadId: uploadId, returnType: returnType, blockList: blocks))
+    }
+
+    public static func parseBaiduCreateFileJSON(_ data: Data) -> Result<String, CloudDriveApiError> {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(CloudDriveApiError(code: "INVALID_JSON", message: "无法解析百度网盘文件合并响应"))
+        }
+        let errno = Int(extractInt64(root["errno"]))
+        if errno != 0 {
+            return .failure(CloudDriveApiError(code: String(errno), message: baiduErrnoMessage(errno)))
+        }
+        let path = (root["path"] as? String) ?? ""
+        return .success(path)
+    }
+
+    // MARK: Private JSON Parsing Utilities
+
+    private static func extractInt64(_ raw: Any?) -> Int64 {
+        if let v = raw as? Int64 { return v }
+        if let v = raw as? Int { return Int64(v) }
+        if let v = raw as? NSNumber { return v.int64Value }
+        if let s = raw as? String, let v = Int64(s) { return v }
+        return 0
+    }
+
+    private static func parseIso8601Ms(_ raw: String) -> Int64 {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        for fmt in ["yyyy-MM-dd'T'HH:mm:ss.SSSZ", "yyyy-MM-dd'T'HH:mm:ssZ"] {
+            df.dateFormat = fmt
+            if let dt = df.date(from: trimmed) {
+                return Int64(dt.timeIntervalSince1970 * 1000.0)
+            }
+        }
+        return 0
+    }
+
+    private static func inferDocMimeType(forExt ext: String) -> String {
+        switch ext.lowercased() {
+        case "pdf": return "application/pdf"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "xls": return "application/vnd.ms-excel"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "ppt": return "application/vnd.ms-powerpoint"
+        case "csv": return "text/csv"
+        case "txt": return "text/plain"
+        case "md": return "text/markdown"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "heic": return "image/heic"
+        case "webp": return "image/webp"
+        default: return "application/octet-stream"
+        }
     }
 }

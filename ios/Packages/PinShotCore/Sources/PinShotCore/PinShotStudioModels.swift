@@ -567,3 +567,137 @@ public struct StudioAppPreferences: Codable, Equatable, Sendable {
     public var teleprompterMirror: Bool = false
     public init() {}
 }
+
+public struct MediaSourcePreset: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var kind: MediaSourceKind
+    public var category: String
+    public var endpointDefault: String
+    public var endpointPlaceholder: String
+    public var rootPathDefault: String
+    public var accountLabel: String
+    public var secretLabel: String
+    public var hint: String
+    public var supportsDocHub: Bool
+
+    public init(
+        id: String,
+        name: String,
+        kind: MediaSourceKind,
+        category: String,
+        endpointDefault: String,
+        endpointPlaceholder: String,
+        rootPathDefault: String,
+        accountLabel: String,
+        secretLabel: String,
+        hint: String,
+        supportsDocHub: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.category = category
+        self.endpointDefault = endpointDefault
+        self.endpointPlaceholder = endpointPlaceholder
+        self.rootPathDefault = rootPathDefault
+        self.accountLabel = accountLabel
+        self.secretLabel = secretLabel
+        self.hint = hint
+        self.supportsDocHub = supportsDocHub
+    }
+}
+
+public let defaultMediaSourcePresets: [MediaSourcePreset] = [
+    MediaSourcePreset(
+        id: "aliyun_drive",
+        name: "阿里云盘（官方直连）",
+        kind: .aliyunDrive,
+        category: "主流网盘",
+        endpointDefault: "https://openapi.alipan.com",
+        endpointPlaceholder: "https://openapi.alipan.com",
+        rootPathDefault: "/",
+        accountLabel: "云盘空间 ID（留空自动识别）",
+        secretLabel: "访问令牌 (Access Token)",
+        hint: "填写阿里云盘访问令牌后，可直接浏览目录、下载文档转换为 Word/Excel/PPT 并一键上传扫描件；令牌由系统安全加密保存。",
+        supportsDocHub: true
+    ),
+    MediaSourcePreset(
+        id: "baidu_netdisk",
+        name: "百度网盘（官方直连）",
+        kind: .baiduNetdisk,
+        category: "主流网盘",
+        endpointDefault: "https://pan.baidu.com",
+        endpointPlaceholder: "https://pan.baidu.com",
+        rootPathDefault: "/",
+        accountLabel: "账号备注（可留空）",
+        secretLabel: "访问令牌 (Access Token)",
+        hint: "填写百度网盘访问令牌后，支持直连浏览云端目录、下载文档互转与分片直传扫描成品；令牌由系统安全加密保存。",
+        supportsDocHub: true
+    ),
+    MediaSourcePreset(
+        id: "quark_drive",
+        name: "夸克网盘（WebDAV 桥接）",
+        kind: .quarkDrive,
+        category: "主流网盘",
+        endpointDefault: "",
+        endpointPlaceholder: "http://192.168.1.10:5244/dav",
+        rootPathDefault: "/夸克网盘",
+        accountLabel: "桥接网关用户名",
+        secretLabel: "桥接网关密码",
+        hint: "填写 OpenList / AList 挂载的夸克网盘 WebDAV 地址，即可在文档库中直接浏览、下载转换并回传成品。",
+        supportsDocHub: true
+    ),
+    MediaSourcePreset(
+        id: "webdav_nas",
+        name: "NAS WebDAV（群晖 / 飞牛 / 极空间 / 坚果云）",
+        kind: .webDav,
+        category: "NAS / 私有云",
+        endpointDefault: "",
+        endpointPlaceholder: "https://nas.example.com:5006 或 https://dav.jianguoyun.com/dav",
+        rootPathDefault: "/",
+        accountLabel: "WebDAV 用户名",
+        secretLabel: "密码 / 应用专用密码",
+        hint: "兼容群晖 DSM、飞牛 fnOS、威联通、极空间、坚果云与 Nextcloud，支持文档双向同步与在线转换。",
+        supportsDocHub: true
+    ),
+    MediaSourcePreset(
+        id: "smb_lan",
+        name: "SMB2/SMB3 局域网共享",
+        kind: .smb,
+        category: "NAS / 局域网",
+        endpointDefault: "",
+        endpointPlaceholder: "smb://192.168.1.10/Documents",
+        rootPathDefault: "/",
+        accountLabel: "SMB 用户名（可留空）",
+        secretLabel: "SMB 密码",
+        hint: "局域网共享支持影音直连；移动端文档可通过系统「文件」App 挂载 SMB 共享后直接导入转换，或在 NAS 开启 WebDAV 直连。",
+        supportsDocHub: true
+    ),
+    MediaSourcePreset(
+        id: "cloud_alist",
+        name: "多网盘聚合（OpenList / AList）",
+        kind: .cloudAlist,
+        category: "主流网盘",
+        endpointDefault: "",
+        endpointPlaceholder: "http://192.168.1.10:5244/dav",
+        rootPathDefault: "/",
+        accountLabel: "聚合服务用户名",
+        secretLabel: "聚合服务密码",
+        hint: "一站式接入 OpenList / AList 挂载的阿里云盘、百度网盘、夸克网盘、115 与天翼云盘目录。",
+        supportsDocHub: true
+    ),
+    MediaSourcePreset(
+        id: "local_files",
+        name: "本机文档目录",
+        kind: .localFiles,
+        category: "本机存储",
+        endpointDefault: "",
+        endpointPlaceholder: "本机应用文档目录（无需填写地址）",
+        rootPathDefault: "/",
+        accountLabel: "",
+        secretLabel: "",
+        hint: "直接浏览和管理本机文档目录中的 PDF、Word、Excel 与扫描归档文件。",
+        supportsDocHub: true
+    )
+]

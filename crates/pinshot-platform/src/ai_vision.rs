@@ -1,24 +1,34 @@
 use crate::common::{now_epoch_ms, PlatformError, PlatformResult, RgbaFrame};
 use crate::ocr_preprocess::resize_rgba_bicubic;
-use crate::ppocr_engine::{ppocr_model_dir, sha256_hex_bytes, ORT_RUNTIME_LIB_NAME};
+use crate::ppocr_engine::{
+    ppocr_model_dir, sha256_hex_bytes, InstalledPpOcrMeta, ORT_RUNTIME_LIB_NAME,
+};
 use image::{imageops::FilterType, RgbaImage};
 use ort::{
     environment::Environment,
     session::{builder::GraphOptimizationLevel, Session},
-    value::Tensor,
+    value::{Outlet, Tensor, TensorElementType},
 };
 use pinshot_core::types::RectArea;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use zip::ZipArchive;
 
 pub const DEFAULT_VISION_PACK_BASE_URL: &str = "https://fwpt.cn/downloads/pinshot-models";
+pub const DEFAULT_VISION_MANIFEST_URL: &str =
+    "https://fwpt.cn/downloads/pinshot-models/manifest.json";
 pub const MAX_VISION_PACK_BYTES: u64 = 160 * 1024 * 1024;
+pub const MAX_VISION_RUNTIME_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SUPER_RES_EDGE: u32 = 4096;
+pub const SUPER_RES_TILE_SIZE: usize = 256;
+pub const SUPER_RES_TILE_OVERLAP: usize = 24;
 
 const PACK_META_FILE: &str = "vision_packs_meta.json";
+const PPOCR_META_FILE: &str = "installed.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,9 +80,9 @@ impl VisionPackId {
 
     pub fn size_label(self) -> &'static str {
         match self {
-            Self::SuperRes => "~17 MB",
-            Self::PortraitMatte => "~4.7 MB",
-            Self::SmartInpaint => "~24 MB",
+            Self::SuperRes => "5.2 MB",
+            Self::PortraitMatte => "4.4 MB",
+            Self::SmartInpaint => "28.2 MB",
         }
     }
 
@@ -106,6 +116,44 @@ pub struct VisionPackStatus {
     pub installed_at: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VisionManifestPackEntry {
+    pub id: String,
+    pub file_name: String,
+    pub url: String,
+    #[serde(alias = "bytes", alias = "size_bytes")]
+    pub size_bytes: u64,
+    pub size_label: String,
+    pub sha256: String,
+    pub license: String,
+    pub scale: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VisionManifestRuntimeEntry {
+    pub file_name: String,
+    pub url: String,
+    #[serde(alias = "bytes", alias = "size_bytes")]
+    pub size_bytes: u64,
+    pub size_label: String,
+    pub sha256: String,
+    pub runtime_lib: String,
+    pub runtime_lib_sha256: String,
+    pub runtime_lib_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VisionPacksManifest {
+    pub version: String,
+    pub ort_api_version: u32,
+    pub updated_at: String,
+    pub packs: HashMap<String, VisionManifestPackEntry>,
+    pub runtimes: HashMap<String, VisionManifestRuntimeEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct StoredVisionPackEntry {
@@ -117,14 +165,17 @@ struct StoredVisionPackEntry {
 #[serde(rename_all = "camelCase", default)]
 struct StoredVisionPacksMeta {
     pub packs: HashMap<String, StoredVisionPackEntry>,
+    pub runtime_lib_sha256: String,
+    pub runtime_installed_at: u64,
+    pub manifest_size_labels: HashMap<String, String>,
 }
 
 struct CachedVisionSession {
     model_path: PathBuf,
+    model_sha256: String,
     session: Session,
 }
 
-static VISION_ORT_ENV: OnceLock<Mutex<Option<&'static Environment>>> = OnceLock::new();
 static VISION_SESSIONS: OnceLock<Mutex<HashMap<VisionPackId, CachedVisionSession>>> =
     OnceLock::new();
 
@@ -136,37 +187,209 @@ pub fn vision_models_dir(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("vision_models")
 }
 
-fn find_ort_runtime_lib(app_data_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        vision_models_dir(app_data_dir).join(ORT_RUNTIME_LIB_NAME),
-        ppocr_model_dir(app_data_dir).join(ORT_RUNTIME_LIB_NAME),
-    ];
-    for candidate in candidates {
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && meta.len() > 1024 {
-                return Some(candidate);
-            }
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn runtime_lib_candidates_with_expected_sha(app_data_dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::with_capacity(2);
+
+    let vdir = vision_models_dir(app_data_dir);
+    let vlib = vdir.join(ORT_RUNTIME_LIB_NAME);
+    if fs::metadata(&vlib).is_ok_and(|m| m.is_file() && m.len() > 1024) {
+        let meta = load_meta(&vdir);
+        if is_valid_sha256_hex(&meta.runtime_lib_sha256) {
+            out.push((vlib, meta.runtime_lib_sha256));
+        }
+    }
+
+    let odir = ppocr_model_dir(app_data_dir);
+    let olib = odir.join(ORT_RUNTIME_LIB_NAME);
+    if fs::metadata(&olib).is_ok_and(|m| m.is_file() && m.len() > 1024) {
+        let ppocr_sha = fs::read_to_string(odir.join(PPOCR_META_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str::<InstalledPpOcrMeta>(&s).ok())
+            .map(|m| m.runtime_lib_sha256)
+            .unwrap_or_default();
+        if is_valid_sha256_hex(&ppocr_sha) {
+            out.push((olib, ppocr_sha));
+        }
+    }
+
+    out
+}
+
+/// Fast check returning an installed runtime library path that has a recorded SHA-256 digest.
+pub fn find_ort_runtime_lib(app_data_dir: &Path) -> Option<PathBuf> {
+    runtime_lib_candidates_with_expected_sha(app_data_dir)
+        .into_iter()
+        .next()
+        .map(|(path, _)| path)
+}
+
+/// Verifies the on-disk SHA-256 digest of any candidate runtime library before loading it.
+pub fn verify_ort_runtime_lib(app_data_dir: &Path) -> Option<PathBuf> {
+    for (candidate, expected_sha) in runtime_lib_candidates_with_expected_sha(app_data_dir) {
+        let Ok(bytes) = fs::read(&candidate) else {
+            continue;
+        };
+        if sha256_hex_bytes(&bytes).eq_ignore_ascii_case(expected_sha.trim()) {
+            return Some(candidate);
         }
     }
     None
 }
 
-fn ensure_vision_ort_env(runtime_lib_path: &Path) -> PlatformResult<&'static Environment> {
-    let slot = VISION_ORT_ENV.get_or_init(|| Mutex::new(None));
-    let mut guard = slot
-        .lock()
-        .map_err(|_| PlatformError::Image("视觉增强运行环境锁异常".to_string()))?;
-    if let Some(env) = *guard {
-        return Ok(env);
+/// Verifies SHA-256 checksums and installs the platform runtime library (either raw shared library
+/// bytes or a ZIP archive containing `ORT_RUNTIME_LIB_NAME`) into `<app_data_dir>/vision_models/`.
+pub fn install_vision_runtime_from_bytes(
+    app_data_dir: &Path,
+    payload_bytes: &[u8],
+    expected_archive_sha256: Option<&str>,
+    expected_lib_sha256: Option<&str>,
+) -> PlatformResult<PathBuf> {
+    if payload_bytes.len() <= 64 {
+        return Err(PlatformError::Storage(
+            "离线加速组件内容不完整或已损坏，无法安装".to_string(),
+        ));
     }
-    let env = ort::init_from(runtime_lib_path)
-        .map_err(|e| PlatformError::Image(format!("加载视觉增强运行库失败: {e}")))?
-        .with_name("pinshot-vision")
-        .build()
-        .map_err(|e| PlatformError::Image(format!("初始化视觉增强环境失败: {e}")))?;
-    let leaked: &'static Environment = Box::leak(Box::new(env));
-    *guard = Some(leaked);
-    Ok(leaked)
+    if (payload_bytes.len() as u64) > MAX_VISION_RUNTIME_BYTES {
+        return Err(PlatformError::Storage(
+            "离线加速组件体积超出安全上限，已中止安装".to_string(),
+        ));
+    }
+
+    if let Some(exp) = expected_archive_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_sha256_hex(exp) {
+            return Err(PlatformError::Storage(
+                "离线加速组件缺少有效校验指纹，已拒绝安装".to_string(),
+            ));
+        }
+        let actual = sha256_hex_bytes(payload_bytes);
+        if !actual.eq_ignore_ascii_case(exp) {
+            return Err(PlatformError::Storage(
+                "离线加速组件完整性校验失败，请重试下载".to_string(),
+            ));
+        }
+    }
+
+    let lib_bytes: Vec<u8> = if payload_bytes.starts_with(b"PK\x03\x04") {
+        let cursor = Cursor::new(payload_bytes);
+        let mut archive = ZipArchive::new(cursor).map_err(|e| {
+            PlatformError::Storage(format!("无法解压离线加速组件压缩包: {e}"))
+        })?;
+        let mut extracted: Option<Vec<u8>> = None;
+        for idx in 0..archive.len() {
+            let file = archive
+                .by_index(idx)
+                .map_err(|e| PlatformError::Storage(format!("读取加速组件压缩包条目失败: {e}")))?;
+            if file.is_dir() {
+                continue;
+            }
+            let raw_name = file.name().replace('\\', "/");
+            if raw_name.contains("..") {
+                return Err(PlatformError::Storage(
+                    "检测到非法压缩包路径，已拒绝解压".to_string(),
+                ));
+            }
+            let file_name = Path::new(&raw_name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if file_name != ORT_RUNTIME_LIB_NAME {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(file.size().min(16 * 1024 * 1024) as usize);
+            file.take(MAX_VISION_RUNTIME_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| PlatformError::Storage(format!("解压加速组件失败: {e}")))?;
+            if (buf.len() as u64) > MAX_VISION_RUNTIME_BYTES || buf.len() <= 1024 {
+                return Err(PlatformError::Storage(
+                    "离线加速组件文件体积异常，已拒绝安装".to_string(),
+                ));
+            }
+            extracted = Some(buf);
+            break;
+        }
+        extracted.ok_or_else(|| {
+            PlatformError::Storage("离线加速组件包缺少当前系统所需的运行文件".to_string())
+        })?
+    } else {
+        if payload_bytes.len() <= 1024 {
+            return Err(PlatformError::Storage(
+                "离线加速组件内容不完整或已损坏，无法安装".to_string(),
+            ));
+        }
+        payload_bytes.to_vec()
+    };
+
+    let lib_sha = sha256_hex_bytes(&lib_bytes);
+    if let Some(exp_lib) = expected_lib_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_sha256_hex(exp_lib) || !lib_sha.eq_ignore_ascii_case(exp_lib) {
+            return Err(PlatformError::Storage(
+                "离线加速组件核心文件校验不通过，已拒绝安装".to_string(),
+            ));
+        }
+    }
+
+    let dir = vision_models_dir(app_data_dir);
+    fs::create_dir_all(&dir)
+        .map_err(|e| PlatformError::Storage(format!("创建增强包存储目录失败: {e}")))?;
+
+    let final_path = dir.join(ORT_RUNTIME_LIB_NAME);
+    let part_path = dir.join(format!(
+        ".{}.{}.part",
+        ORT_RUNTIME_LIB_NAME,
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&part_path, &lib_bytes)
+        .map_err(|e| PlatformError::Storage(format!("写入加速组件临时文件失败: {e}")))?;
+
+    if fs::rename(&part_path, &final_path).is_err() {
+        let copy_res = fs::copy(&part_path, &final_path);
+        let _ = fs::remove_file(&part_path);
+        if let Err(copy_err) = copy_res {
+            // If the runtime library is already loaded in-process on Windows and its on-disk hash
+            // already matches the verified digest, keep the active on-disk binary intact.
+            let existing_matches = fs::read(&final_path)
+                .map(|existing| sha256_hex_bytes(&existing).eq_ignore_ascii_case(&lib_sha))
+                .unwrap_or(false);
+            if !existing_matches {
+                return Err(PlatformError::Storage(format!(
+                    "保存离线加速组件失败: {copy_err}"
+                )));
+            }
+        }
+    }
+
+    let mut meta = load_meta(&dir);
+    meta.runtime_lib_sha256 = lib_sha;
+    meta.runtime_installed_at = now_epoch_ms();
+    save_meta(&dir, &meta);
+    Ok(final_path)
+}
+
+pub fn save_manifest_size_hints(app_data_dir: &Path, manifest: &VisionPacksManifest) {
+    let dir = vision_models_dir(app_data_dir);
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut meta = load_meta(&dir);
+    for (key, entry) in &manifest.packs {
+        if !entry.size_label.trim().is_empty() {
+            meta.manifest_size_labels
+                .insert(key.clone(), entry.size_label.trim().to_string());
+        }
+    }
+    save_meta(&dir, &meta);
+}
+
+fn ensure_vision_ort_env(runtime_lib_path: &Path) -> PlatformResult<&'static Environment> {
+    crate::ppocr_engine::ensure_shared_ort_env(runtime_lib_path)
 }
 
 fn load_meta(dir: &Path) -> StoredVisionPacksMeta {
@@ -200,11 +423,18 @@ pub fn inspect_vision_pack(app_data_dir: &Path, pack_id: VisionPackId) -> Vision
         _ => (false, 0),
     };
 
+    let size_label = meta
+        .manifest_size_labels
+        .get(pack_id.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| pack_id.size_label().to_string());
+
     VisionPackStatus {
         id: pack_id,
         display_name: pack_id.display_name().to_string(),
         description: pack_id.description().to_string(),
-        size_label: pack_id.size_label().to_string(),
+        size_label,
         file_name: pack_id.file_name().to_string(),
         download_url: pack_id.default_download_url(),
         installed,
@@ -236,6 +466,15 @@ pub fn install_vision_pack_from_file(
     pack_id: VisionPackId,
     local_path: &Path,
 ) -> PlatformResult<VisionPackStatus> {
+    install_vision_pack_from_file_verified(app_data_dir, pack_id, local_path, None)
+}
+
+pub fn install_vision_pack_from_file_verified(
+    app_data_dir: &Path,
+    pack_id: VisionPackId,
+    local_path: &Path,
+    expected_sha256: Option<&str>,
+) -> PlatformResult<VisionPackStatus> {
     let meta = fs::metadata(local_path)
         .map_err(|e| PlatformError::Storage(format!("无法读取所选增强包文件: {e}")))?;
     if !meta.is_file() {
@@ -256,13 +495,33 @@ pub fn install_vision_pack_from_file(
 
     let bytes = fs::read(local_path)
         .map_err(|e| PlatformError::Storage(format!("读取本地增强包文件失败: {e}")))?;
-    install_vision_pack_from_bytes(app_data_dir, pack_id, &bytes)
+    install_vision_pack_from_bytes_verified(app_data_dir, pack_id, &bytes, expected_sha256)
 }
 
 pub fn install_vision_pack_from_bytes(
     app_data_dir: &Path,
     pack_id: VisionPackId,
     bytes: &[u8],
+) -> PlatformResult<VisionPackStatus> {
+    install_vision_pack_from_bytes_verified(app_data_dir, pack_id, bytes, None)
+}
+
+fn looks_like_text_error_payload(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .copied()
+        .take(64)
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(16)
+        .collect::<Vec<u8>>();
+    trimmed.starts_with(b"<") || trimmed.starts_with(b"{") || trimmed.starts_with(b"[")
+}
+
+pub fn install_vision_pack_from_bytes_verified(
+    app_data_dir: &Path,
+    pack_id: VisionPackId,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
 ) -> PlatformResult<VisionPackStatus> {
     if bytes.len() <= 64 {
         return Err(PlatformError::Storage(
@@ -273,6 +532,25 @@ pub fn install_vision_pack_from_bytes(
         return Err(PlatformError::Storage(
             "增强包体积超出安全上限，已中止安装".to_string(),
         ));
+    }
+    if looks_like_text_error_payload(bytes) {
+        return Err(PlatformError::Storage(
+            "所选增强包格式无效，请重新下载或选择正确的离线增强包文件".to_string(),
+        ));
+    }
+
+    let actual_sha = sha256_hex_bytes(bytes);
+    if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_sha256_hex(exp) {
+            return Err(PlatformError::Storage(
+                "远端增强包清单缺少有效完整性指纹，已拒绝安装".to_string(),
+            ));
+        }
+        if !actual_sha.eq_ignore_ascii_case(exp) {
+            return Err(PlatformError::Storage(
+                "增强包完整性校验未通过，文件可能已损坏，请重试下载".to_string(),
+            ));
+        }
     }
 
     let dir = vision_models_dir(app_data_dir);
@@ -300,7 +578,7 @@ pub fn install_vision_pack_from_bytes(
     stored.packs.insert(
         pack_id.as_str().to_string(),
         StoredVisionPackEntry {
-            sha256: sha256_hex_bytes(bytes),
+            sha256: actual_sha,
             installed_at: now_epoch_ms(),
         },
     );
@@ -334,33 +612,50 @@ fn with_vision_session<T, F>(
 where
     F: FnOnce(&mut Session) -> Option<T>,
 {
-    let runtime_lib = find_ort_runtime_lib(app_data_dir)?;
-    let model_path = vision_models_dir(app_data_dir).join(pack_id.file_name());
+    let runtime_lib = verify_ort_runtime_lib(app_data_dir)?;
+    let dir = vision_models_dir(app_data_dir);
+    let model_path = dir.join(pack_id.file_name());
     if !model_path.is_file() || fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0) <= 64 {
         return None;
     }
 
+    let stored = load_meta(&dir);
+    let expected_model_sha = stored
+        .packs
+        .get(pack_id.as_str())
+        .map(|e| e.sha256.trim().to_string())
+        .filter(|s| is_valid_sha256_hex(s))?;
+
     let env = ensure_vision_ort_env(&runtime_lib).ok()?;
     let mut map = session_map().lock().ok()?;
     let needs_load = match map.get(&pack_id) {
-        Some(cached) => cached.model_path != model_path,
+        Some(cached) => {
+            cached.model_path != model_path
+                || !cached.model_sha256.eq_ignore_ascii_case(&expected_model_sha)
+        }
         None => true,
     };
     if needs_load {
+        let model_bytes = fs::read(&model_path).ok()?;
+        let actual_model_sha = sha256_hex_bytes(&model_bytes);
+        if !actual_model_sha.eq_ignore_ascii_case(&expected_model_sha) {
+            return None;
+        }
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 6))
             .unwrap_or(4);
         let mut builder = Session::builder(env)
             .ok()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(GraphOptimizationLevel::All)
             .ok()?
             .with_intra_threads(threads)
             .ok()?;
-        let session = builder.commit_from_file(&model_path).ok()?;
+        let session = builder.commit_from_memory(&model_bytes).ok()?;
         map.insert(
             pack_id,
             CachedVisionSession {
                 model_path,
+                model_sha256: actual_model_sha,
                 session,
             },
         );
@@ -560,52 +855,398 @@ fn edge_aware_unsharp_rgba(frame: &RgbaFrame, amount: f32) -> RgbaFrame {
     }
 }
 
-fn run_super_res_session_single(session: &mut Session, tile: &RgbaFrame) -> Option<RgbaFrame> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuperResInputKind {
+    Rgb3,
+    LumaY1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SuperResInputSpec {
+    kind: SuperResInputKind,
+    fixed_height: Option<usize>,
+    fixed_width: Option<usize>,
+}
+
+fn parse_super_res_input_spec(shape: &[i64]) -> Option<SuperResInputSpec> {
+    if shape.len() != 4 {
+        return None;
+    }
+    let kind = match shape[1] {
+        1 => SuperResInputKind::LumaY1,
+        3 | ..=0 => SuperResInputKind::Rgb3,
+        _ => return None,
+    };
+    let fixed_height = usize::try_from(shape[2]).ok().filter(|&v| v > 0);
+    let fixed_width = usize::try_from(shape[3]).ok().filter(|&v| v > 0);
+    Some(SuperResInputSpec {
+        kind,
+        fixed_height,
+        fixed_width,
+    })
+}
+
+fn inspect_super_res_input_spec(inputs: &[Outlet]) -> Option<SuperResInputSpec> {
+    let shape = inputs.first()?.dtype().tensor_shape()?;
+    parse_super_res_input_spec(shape)
+}
+
+/// Computes overlapping 1D tile `(start, len)` spans covering `[0, total)` with at least
+/// `overlap` pixels of overlap between adjacent tiles.
+fn plan_1d_tiles(total: usize, tile_size: usize, overlap: usize) -> Vec<(usize, usize)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let eff_tile = tile_size.max(1);
+    if total <= eff_tile {
+        return vec![(0, total)];
+    }
+    let step = eff_tile.saturating_sub(overlap.min(eff_tile / 2)).max(1);
+    let mut tiles = Vec::new();
+    let mut start = 0usize;
+    loop {
+        if start + eff_tile >= total {
+            let final_start = total - eff_tile;
+            if tiles.last().copied() != Some((final_start, eff_tile)) {
+                tiles.push((final_start, eff_tile));
+            }
+            break;
+        }
+        tiles.push((start, eff_tile));
+        start += step;
+    }
+    tiles
+}
+
+/// Computes smooth raised-cosine feather weights in `(0.0, 1.0]` for a tile span `[start, start+len)`
+/// inside `[0, total)`. Outer image edges stay at `1.0` so boundaries never darken.
+fn compute_tile_feather_weights_1d(
+    start: usize,
+    len: usize,
+    total: usize,
+    feather_px: usize,
+) -> Vec<f32> {
+    let mut weights = vec![1.0f32; len];
+    let f = feather_px.min(len / 2);
+    if f == 0 {
+        return weights;
+    }
+    let inv_f = 1.0f32 / (f as f32);
+    if start > 0 {
+        for (i, slot) in weights.iter_mut().take(f).enumerate() {
+            let t = ((i as f32) + 0.5) * inv_f;
+            *slot = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+        }
+    }
+    if start + len < total {
+        for (i, slot) in weights.iter_mut().rev().take(f).enumerate() {
+            let t = ((i as f32) + 0.5) * inv_f;
+            let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+            *slot = (*slot).min(w);
+        }
+    }
+    weights
+}
+
+fn crop_tile_rgba(frame: &RgbaFrame, x0: usize, y0: usize, tw: usize, th: usize) -> Option<RgbaFrame> {
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    if tw == 0 || th == 0 || x0 + tw > src_w || y0 + th > src_h {
+        return None;
+    }
+    let mut rgba = vec![0u8; tw * th * 4];
+    for row in 0..th {
+        let src_off = ((y0 + row) * src_w + x0) * 4;
+        let dst_off = row * tw * 4;
+        rgba[dst_off..dst_off + tw * 4].copy_from_slice(&frame.rgba[src_off..src_off + tw * 4]);
+    }
+    RgbaFrame::new(tw as u32, th as u32, rgba).ok()
+}
+
+fn replicate_pad_rgba(frame: &RgbaFrame, target_w: usize, target_h: usize) -> Option<RgbaFrame> {
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    if sw == target_w && sh == target_h {
+        return Some(frame.clone());
+    }
+    if sw == 0 || sh == 0 || target_w < sw || target_h < sh {
+        return None;
+    }
+    let mut rgba = vec![0u8; target_w * target_h * 4];
+    for y in 0..target_h {
+        let sy = y.min(sh - 1);
+        for x in 0..target_w {
+            let sx = x.min(sw - 1);
+            let si = (sy * sw + sx) * 4;
+            let di = (y * target_w + x) * 4;
+            rgba[di..di + 4].copy_from_slice(&frame.rgba[si..si + 4]);
+        }
+    }
+    RgbaFrame::new(target_w as u32, target_h as u32, rgba).ok()
+}
+
+fn run_super_res_session_tile_inner(
+    session: &mut Session,
+    tile: &RgbaFrame,
+    kind: SuperResInputKind,
+) -> Option<RgbaFrame> {
     let w = tile.width as usize;
     let h = tile.height as usize;
     let plane = w * h;
-    let mut input_data = vec![0.0f32; 3 * plane];
     let inv255 = 1.0f32 / 255.0f32;
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let si = (row + x) * 4;
-            let di = row + x;
-            input_data[di] = f32::from(tile.rgba[si]) * inv255;
-            input_data[plane + di] = f32::from(tile.rgba[si + 1]) * inv255;
-            input_data[2 * plane + di] = f32::from(tile.rgba[si + 2]) * inv255;
+    let pixels = tile.rgba.as_chunks::<4>().0;
+
+    match kind {
+        SuperResInputKind::Rgb3 => {
+            let mut input_data = vec![0.0f32; 3 * plane];
+            for (di, px) in pixels.iter().enumerate() {
+                input_data[di] = f32::from(px[0]) * inv255;
+                input_data[plane + di] = f32::from(px[1]) * inv255;
+                input_data[2 * plane + di] = f32::from(px[2]) * inv255;
+            }
+            let tensor = Tensor::from_array((vec![1usize, 3, h, w], input_data)).ok()?;
+            let outputs = session.run(ort::inputs![tensor]).ok()?;
+            let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
+            let dims: &[i64] = out_shape;
+            if dims.len() < 4 || dims[1] < 3 {
+                return None;
+            }
+            let oh = usize::try_from(dims[2]).ok()?;
+            let ow = usize::try_from(dims[3]).ok()?;
+            if ow == 0
+                || oh == 0
+                || ow > MAX_SUPER_RES_EDGE as usize
+                || oh > MAX_SUPER_RES_EDGE as usize
+            {
+                return None;
+            }
+            let out_plane = ow * oh;
+            if out_slice.len() < 3 * out_plane {
+                return None;
+            }
+            let max_abs = out_slice
+                .iter()
+                .take(3 * out_plane)
+                .copied()
+                .fold(0.0f32, |acc, v| acc.max(v.abs()));
+            let out_scale = if max_abs > 2.5 { 1.0f32 } else { 255.0f32 };
+
+            let alpha_resized = resize_rgba_lanczos3(tile, ow as u32, oh as u32);
+            let alpha_px = alpha_resized.rgba.as_chunks::<4>().0;
+            let mut out_rgba = vec![255u8; out_plane * 4];
+            for (i, dst_px) in out_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                dst_px[0] = (out_slice[i] * out_scale).round().clamp(0.0, 255.0) as u8;
+                dst_px[1] =
+                    (out_slice[out_plane + i] * out_scale).round().clamp(0.0, 255.0) as u8;
+                dst_px[2] =
+                    (out_slice[2 * out_plane + i] * out_scale).round().clamp(0.0, 255.0) as u8;
+                dst_px[3] = alpha_px[i][3];
+            }
+            RgbaFrame::new(ow as u32, oh as u32, out_rgba).ok()
+        }
+        SuperResInputKind::LumaY1 => {
+            let mut y_data = vec![0.0f32; plane];
+            for (di, px) in pixels.iter().enumerate() {
+                let r = f32::from(px[0]) * inv255;
+                let g = f32::from(px[1]) * inv255;
+                let b = f32::from(px[2]) * inv255;
+                y_data[di] = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+            }
+            let tensor = Tensor::from_array((vec![1usize, 1, h, w], y_data)).ok()?;
+            let outputs = session.run(ort::inputs![tensor]).ok()?;
+            let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
+            let dims: &[i64] = out_shape;
+            if dims.len() < 4 || dims[1] < 1 {
+                return None;
+            }
+            let oh = usize::try_from(dims[2]).ok()?;
+            let ow = usize::try_from(dims[3]).ok()?;
+            if ow == 0
+                || oh == 0
+                || ow > MAX_SUPER_RES_EDGE as usize
+                || oh > MAX_SUPER_RES_EDGE as usize
+            {
+                return None;
+            }
+            let out_plane = ow * oh;
+            if out_slice.len() < out_plane {
+                return None;
+            }
+            let max_abs = out_slice
+                .iter()
+                .take(out_plane)
+                .copied()
+                .fold(0.0f32, |acc, v| acc.max(v.abs()));
+            let y_inv_scale = if max_abs > 2.5 { inv255 } else { 1.0f32 };
+
+            // Upscale chroma (Cb, Cr) and alpha smoothly via Lanczos3, then merge with SR Y'.
+            let chroma_ref = resize_rgba_lanczos3(tile, ow as u32, oh as u32);
+            let chroma_px = chroma_ref.rgba.as_chunks::<4>().0;
+            let mut out_rgba = vec![255u8; out_plane * 4];
+            for (i, dst_px) in out_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let r0 = f32::from(chroma_px[i][0]) * inv255;
+                let g0 = f32::from(chroma_px[i][1]) * inv255;
+                let b0 = f32::from(chroma_px[i][2]) * inv255;
+                let cb = -0.168_736 * r0 - 0.331_264 * g0 + 0.5 * b0;
+                let cr = 0.5 * r0 - 0.418_688 * g0 - 0.081_312 * b0;
+                let y_sr = (out_slice[i] * y_inv_scale).clamp(0.0, 1.0);
+                let r = (y_sr + 1.402 * cr).clamp(0.0, 1.0) * 255.0;
+                let g = (y_sr - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 1.0) * 255.0;
+                let b = (y_sr + 1.772 * cb).clamp(0.0, 1.0) * 255.0;
+                dst_px[0] = r.round() as u8;
+                dst_px[1] = g.round() as u8;
+                dst_px[2] = b.round() as u8;
+                dst_px[3] = chroma_px[i][3];
+            }
+            RgbaFrame::new(ow as u32, oh as u32, out_rgba).ok()
         }
     }
-    let tensor = Tensor::from_array((vec![1usize, 3, h, w], input_data)).ok()?;
-    let outputs = session.run(ort::inputs![tensor]).ok()?;
-    let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
-    let dims: &[i64] = out_shape;
-    if dims.len() < 4 || dims[1] < 3 {
+}
+
+fn run_super_res_session_tile(
+    session: &mut Session,
+    tile: &RgbaFrame,
+    spec: SuperResInputSpec,
+) -> Option<RgbaFrame> {
+    if let (Some(fh), Some(fw)) = (spec.fixed_height, spec.fixed_width) {
+        let sw = tile.width as usize;
+        let sh = tile.height as usize;
+        if sw == fw && sh == fh {
+            return run_super_res_session_tile_inner(session, tile, spec.kind);
+        }
+        if sw <= fw && sh <= fh {
+            let padded = replicate_pad_rgba(tile, fw, fh)?;
+            let out_padded = run_super_res_session_tile_inner(session, &padded, spec.kind)?;
+            let crop_w = ((out_padded.width as usize) * sw)
+                .div_ceil(fw)
+                .clamp(1, out_padded.width as usize);
+            let crop_h = ((out_padded.height as usize) * sh)
+                .div_ceil(fh)
+                .clamp(1, out_padded.height as usize);
+            return crop_tile_rgba(&out_padded, 0, 0, crop_w, crop_h);
+        }
+        let resized_in = resize_rgba_bicubic(tile, fw as u32, fh as u32);
+        return run_super_res_session_tile_inner(session, &resized_in, spec.kind);
+    }
+    run_super_res_session_tile_inner(session, tile, spec.kind)
+}
+
+fn blend_tiled_super_res<F>(
+    frame: &RgbaFrame,
+    tile_w: usize,
+    tile_h: usize,
+    overlap: usize,
+    mut run_tile: F,
+) -> Option<RgbaFrame>
+where
+    F: FnMut(&RgbaFrame) -> Option<RgbaFrame>,
+{
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    if src_w == 0 || src_h == 0 {
         return None;
     }
-    let oh = usize::try_from(dims[2]).ok()?;
-    let ow = usize::try_from(dims[3]).ok()?;
-    if ow == 0 || oh == 0 || ow > MAX_SUPER_RES_EDGE as usize || oh > MAX_SUPER_RES_EDGE as usize {
-        return None;
+    if src_w <= tile_w && src_h <= tile_h {
+        return run_tile(frame);
     }
-    let out_plane = ow * oh;
-    if out_slice.len() < 3 * out_plane {
+
+    let x_tiles = plan_1d_tiles(src_w, tile_w, overlap);
+    let y_tiles = plan_1d_tiles(src_h, tile_h, overlap);
+    if x_tiles.is_empty() || y_tiles.is_empty() {
         return None;
     }
 
-    let alpha_resized = resize_rgba_lanczos3(tile, ow as u32, oh as u32);
-    let mut out_rgba = vec![255u8; out_plane * 4];
-    for i in 0..out_plane {
-        let r = (out_slice[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        let g = (out_slice[out_plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        let b = (out_slice[2 * out_plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        let off = i * 4;
-        out_rgba[off] = r;
-        out_rgba[off + 1] = g;
-        out_rgba[off + 2] = b;
-        out_rgba[off + 3] = alpha_resized.rgba[off + 3];
+    let mut acc_r: Vec<f32> = Vec::new();
+    let mut acc_g: Vec<f32> = Vec::new();
+    let mut acc_b: Vec<f32> = Vec::new();
+    let mut acc_w: Vec<f32> = Vec::new();
+    let mut full_out_w = 0usize;
+    let mut full_out_h = 0usize;
+    let mut scale_x = 0.0f64;
+    let mut scale_y = 0.0f64;
+
+    for &(ty, th) in &y_tiles {
+        for &(tx, tw) in &x_tiles {
+            let sub = crop_tile_rgba(frame, tx, ty, tw, th)?;
+            let out_sub = run_tile(&sub)?;
+            let osw = out_sub.width as usize;
+            let osh = out_sub.height as usize;
+            if osw == 0 || osh == 0 {
+                return None;
+            }
+
+            if acc_w.is_empty() {
+                scale_x = (osw as f64) / (tw as f64);
+                scale_y = (osh as f64) / (th as f64);
+                full_out_w = ((src_w as f64) * scale_x).round().max(1.0) as usize;
+                full_out_h = ((src_h as f64) * scale_y).round().max(1.0) as usize;
+                if full_out_w > MAX_SUPER_RES_EDGE as usize
+                    || full_out_h > MAX_SUPER_RES_EDGE as usize
+                {
+                    return None;
+                }
+                let total_out = full_out_w.checked_mul(full_out_h)?;
+                acc_r = vec![0.0f32; total_out];
+                acc_g = vec![0.0f32; total_out];
+                acc_b = vec![0.0f32; total_out];
+                acc_w = vec![0.0f32; total_out];
+            }
+
+            let dst_x0 = ((tx as f64) * scale_x)
+                .round()
+                .clamp(0.0, full_out_w.saturating_sub(osw) as f64) as usize;
+            let dst_y0 = ((ty as f64) * scale_y)
+                .round()
+                .clamp(0.0, full_out_h.saturating_sub(osh) as f64) as usize;
+            let feather_x = ((overlap as f64) * scale_x).round().max(4.0) as usize;
+            let feather_y = ((overlap as f64) * scale_y).round().max(4.0) as usize;
+
+            let wx = compute_tile_feather_weights_1d(dst_x0, osw, full_out_w, feather_x);
+            let wy = compute_tile_feather_weights_1d(dst_y0, osh, full_out_h, feather_y);
+
+            let sub_px = out_sub.rgba.as_chunks::<4>().0;
+            for (ly, &weight_y) in wy.iter().enumerate() {
+                let gy = dst_y0 + ly;
+                if gy >= full_out_h {
+                    break;
+                }
+                let src_row = ly * osw;
+                let dst_row = gy * full_out_w + dst_x0;
+                for (lx, &weight_x) in wx.iter().enumerate() {
+                    let gx = dst_x0 + lx;
+                    if gx >= full_out_w {
+                        break;
+                    }
+                    let w_xy = weight_y * weight_x;
+                    let px = sub_px[src_row + lx];
+                    let di = dst_row + lx;
+                    acc_r[di] += f32::from(px[0]) * w_xy;
+                    acc_g[di] += f32::from(px[1]) * w_xy;
+                    acc_b[di] += f32::from(px[2]) * w_xy;
+                    acc_w[di] += w_xy;
+                }
+            }
+        }
     }
-    RgbaFrame::new(ow as u32, oh as u32, out_rgba).ok()
+
+    let alpha_full = resize_rgba_lanczos3(frame, full_out_w as u32, full_out_h as u32);
+    let alpha_px = alpha_full.rgba.as_chunks::<4>().0;
+    let mut out_rgba = vec![255u8; full_out_w * full_out_h * 4];
+    for (i, dst_px) in out_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let w_sum = acc_w[i];
+        if w_sum > 1e-6 {
+            let inv = 1.0f32 / w_sum;
+            dst_px[0] = (acc_r[i] * inv).round().clamp(0.0, 255.0) as u8;
+            dst_px[1] = (acc_g[i] * inv).round().clamp(0.0, 255.0) as u8;
+            dst_px[2] = (acc_b[i] * inv).round().clamp(0.0, 255.0) as u8;
+        } else {
+            dst_px[0] = alpha_px[i][0];
+            dst_px[1] = alpha_px[i][1];
+            dst_px[2] = alpha_px[i][2];
+        }
+        dst_px[3] = alpha_px[i][3];
+    }
+    RgbaFrame::new(full_out_w as u32, full_out_h as u32, out_rgba).ok()
 }
 
 fn try_super_res_ai_pack(
@@ -614,12 +1255,40 @@ fn try_super_res_ai_pack(
     target_w: u32,
     target_h: u32,
 ) -> Option<RgbaFrame> {
-    if frame.width > 1024 || frame.height > 1024 {
+    if frame.width == 0
+        || frame.height == 0
+        || frame.width > MAX_SUPER_RES_EDGE
+        || frame.height > MAX_SUPER_RES_EDGE
+    {
         return None;
     }
+
+    // Keep tiled neural output bounded within MAX_SUPER_RES_EDGE (4096px) by pre-scaling
+    // oversized source frames whose 2x output would otherwise exceed the 4096px ceiling.
+    let work_frame: RgbaFrame = if frame.width.saturating_mul(2) > MAX_SUPER_RES_EDGE
+        || frame.height.saturating_mul(2) > MAX_SUPER_RES_EDGE
+    {
+        let pre_w = target_w.div_ceil(2).clamp(1, MAX_SUPER_RES_EDGE / 2);
+        let pre_h = target_h.div_ceil(2).clamp(1, MAX_SUPER_RES_EDGE / 2);
+        resize_rgba_lanczos3(frame, pre_w, pre_h)
+    } else {
+        frame.clone()
+    };
+
     let upscaled = with_vision_session(app_data_dir, VisionPackId::SuperRes, |session| {
-        run_super_res_session_single(session, frame)
+        let spec = inspect_super_res_input_spec(session.inputs())?;
+        let tile_w = spec.fixed_width.unwrap_or(SUPER_RES_TILE_SIZE).clamp(64, 512);
+        let tile_h = spec.fixed_height.unwrap_or(SUPER_RES_TILE_SIZE).clamp(64, 512);
+        let overlap = if spec.fixed_width.is_some() || spec.fixed_height.is_some() {
+            (tile_w.min(tile_h) / 8).clamp(8, 32)
+        } else {
+            SUPER_RES_TILE_OVERLAP
+        };
+        blend_tiled_super_res(&work_frame, tile_w, tile_h, overlap, |tile| {
+            run_super_res_session_tile(session, tile, spec)
+        })
     })?;
+
     if upscaled.width == target_w && upscaled.height == target_h {
         Some(upscaled)
     } else {
@@ -949,55 +1618,130 @@ fn guided_filter_alpha(guide_luma: &[f32], alpha: &[f32], w: usize, h: usize, ra
     refined
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatteNormMode {
+    ImageNet,
+    NegOneToOne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MatteInputSpec {
+    fixed_height: Option<usize>,
+    fixed_width: Option<usize>,
+    norm: MatteNormMode,
+}
+
+fn parse_matte_input_spec(shape: &[i64]) -> Option<MatteInputSpec> {
+    if shape.len() != 4 {
+        return None;
+    }
+    if shape[1] > 0 && shape[1] != 3 {
+        return None;
+    }
+    let fixed_height = usize::try_from(shape[2])
+        .ok()
+        .filter(|&v| (64..=1024).contains(&v));
+    let fixed_width = usize::try_from(shape[3])
+        .ok()
+        .filter(|&v| (64..=1024).contains(&v));
+    let norm = match (fixed_height, fixed_width) {
+        (Some(512), Some(512)) | (None, None) => MatteNormMode::NegOneToOne,
+        _ => MatteNormMode::ImageNet,
+    };
+    Some(MatteInputSpec {
+        fixed_height,
+        fixed_width,
+        norm,
+    })
+}
+
+fn resolve_matte_working_dims(frame_w: u32, frame_h: u32, spec: MatteInputSpec) -> (u32, u32) {
+    if let (Some(fh), Some(fw)) = (spec.fixed_height, spec.fixed_width) {
+        return (fw as u32, fh as u32);
+    }
+    let max_edge = 512.0f64;
+    let w = f64::from(frame_w.max(1));
+    let h = f64::from(frame_h.max(1));
+    let scale = (max_edge / w.max(h)).min(1.0);
+    let rw = (((w * scale) / 32.0).round() as u32).saturating_mul(32).clamp(256, 512);
+    let rh = (((h * scale) / 32.0).round() as u32).saturating_mul(32).clamp(256, 512);
+    (rw, rh)
+}
+
 fn try_portrait_matte_ai_pack(
     app_data_dir: &Path,
     frame: &RgbaFrame,
     feather_px: f32,
 ) -> Option<RgbaFrame> {
-    let model_side = 320u32;
-    let resized = resize_rgba_bicubic(frame, model_side, model_side);
-    let side = model_side as usize;
-    let plane = side * side;
-    let mut input = vec![0.0f32; 3 * plane];
-    let inv255 = 1.0f32 / 255.0f32;
-    for i in 0..plane {
-        let off = i * 4;
-        input[i] = (f32::from(resized.rgba[off]) * inv255 - 0.485) / 0.229;
-        input[plane + i] = (f32::from(resized.rgba[off + 1]) * inv255 - 0.456) / 0.224;
-        input[2 * plane + i] = (f32::from(resized.rgba[off + 2]) * inv255 - 0.406) / 0.225;
-    }
-
     let mask_small: (usize, usize, Vec<f32>) =
         with_vision_session(app_data_dir, VisionPackId::PortraitMatte, |session| {
-            let tensor = Tensor::from_array((vec![1usize, 3, side, side], input)).ok()?;
+            let first_input = session.inputs().first()?;
+            let spec = parse_matte_input_spec(first_input.dtype().tensor_shape()?)?;
+            let (in_w, in_h) = resolve_matte_working_dims(frame.width, frame.height, spec);
+            let resized = resize_rgba_bicubic(frame, in_w, in_h);
+            let iw = in_w as usize;
+            let ih = in_h as usize;
+            let plane = iw * ih;
+            let mut input = vec![0.0f32; 3 * plane];
+            let inv255 = 1.0f32 / 255.0f32;
+            let resized_px = resized.rgba.as_chunks::<4>().0;
+            for (i, px) in resized_px.iter().enumerate() {
+                let r = f32::from(px[0]) * inv255;
+                let g = f32::from(px[1]) * inv255;
+                let b = f32::from(px[2]) * inv255;
+                match spec.norm {
+                    MatteNormMode::ImageNet => {
+                        input[i] = (r - 0.485) / 0.229;
+                        input[plane + i] = (g - 0.456) / 0.224;
+                        input[2 * plane + i] = (b - 0.406) / 0.225;
+                    }
+                    MatteNormMode::NegOneToOne => {
+                        input[i] = r * 2.0 - 1.0;
+                        input[plane + i] = g * 2.0 - 1.0;
+                        input[2 * plane + i] = b * 2.0 - 1.0;
+                    }
+                }
+            }
+
+            let tensor = Tensor::from_array((vec![1usize, 3, ih, iw], input)).ok()?;
             let outputs = session.run(ort::inputs![tensor]).ok()?;
             let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
             let dims: &[i64] = out_shape;
-            let (mh, mw) = if dims.len() >= 4 {
+            let (ch, mh, mw) = if dims.len() >= 4 {
                 (
+                    usize::try_from(dims[1]).ok()?,
                     usize::try_from(dims[2]).ok()?,
                     usize::try_from(dims[3]).ok()?,
                 )
             } else if dims.len() == 3 {
                 (
+                    1usize,
                     usize::try_from(dims[1]).ok()?,
                     usize::try_from(dims[2]).ok()?,
                 )
             } else {
                 return None;
             };
-            if mw == 0 || mh == 0 || out_slice.len() < mw * mh {
+            let mask_len = mw.checked_mul(mh)?;
+            if mask_len == 0 || out_slice.len() < mask_len {
                 return None;
             }
+            // If a 2-channel segmentation model outputs [bg, fg], read foreground channel 1.
+            let channel_slice = if ch == 2 && out_slice.len() >= 2 * mask_len {
+                &out_slice[mask_len..2 * mask_len]
+            } else {
+                &out_slice[..mask_len]
+            };
+
             let mut min_v = f32::MAX;
             let mut max_v = f32::MIN;
-            for &v in &out_slice[..mw * mh] {
+            for &v in channel_slice {
                 min_v = min_v.min(v);
                 max_v = max_v.max(v);
             }
             let needs_sigmoid = min_v < -0.05 || max_v > 1.05;
-            let mut probs = Vec::with_capacity(mw * mh);
-            for &v in &out_slice[..mw * mh] {
+            let mut probs = Vec::with_capacity(mask_len);
+            for &v in channel_slice {
                 let p = if needs_sigmoid {
                     1.0 / (1.0 + (-v).exp())
                 } else {
@@ -1034,20 +1778,17 @@ fn try_portrait_matte_ai_pack(
 
     let radius = (feather_px.round() as usize).clamp(1, 8);
     let mut guide = vec![0.0f32; w * h];
-    for (i, slot) in guide.iter_mut().enumerate() {
-        let off = i * 4;
-        *slot = (0.299 * f32::from(frame.rgba[off])
-            + 0.587 * f32::from(frame.rgba[off + 1])
-            + 0.114 * f32::from(frame.rgba[off + 2]))
-            / 255.0;
+    for (slot, px) in guide.iter_mut().zip(frame.rgba.as_chunks::<4>().0.iter()) {
+        *slot =
+            (0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]))
+                / 255.0;
     }
     let refined = guided_filter_alpha(&guide, &alpha, w, h, radius);
 
     let mut out = frame.rgba.clone();
-    for (i, &ref_alpha) in refined.iter().enumerate() {
-        let off = i * 4;
-        let orig_a = f32::from(out[off + 3]) / 255.0;
-        out[off + 3] = (orig_a * ref_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    for (dst_px, &ref_alpha) in out.as_chunks_mut::<4>().0.iter_mut().zip(refined.iter()) {
+        let orig_a = f32::from(dst_px[3]) / 255.0;
+        dst_px[3] = (orig_a * ref_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
     }
     RgbaFrame::new(frame.width, frame.height, out).ok()
 }
@@ -1251,6 +1992,131 @@ fn clamp_mask_rect(frame: &RgbaFrame, rect: RectArea) -> Option<(usize, usize, u
     Some((x0 as usize, y0 as usize, x1 as usize, y1 as usize))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InpaintInputMode {
+    /// Two `Uint8` tensors (`image [1, 3, H, W]` RGB 0..255 + `mask [1, 1, H, W]` 255=keep, 0=fill),
+    /// matching MI-GAN ONNX pipeline (`migan.onnx` / `migan_pipeline_v2.onnx`).
+    TwoInputUint8 { mask_first: bool },
+    /// Two `Float32` tensors (`image [1, 3, H, W]` 0..1 + `mask [1, 1, H, W]` 1=fill, 0=keep),
+    /// matching LaMa-style ONNX models.
+    TwoInputFloat32 { mask_first: bool },
+    /// Single `Float32` 4-channel tensor (`[1, 4, H, W]` = RGB + mask).
+    SingleInput4ChFloat32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InpaintInputSpec {
+    mode: InpaintInputMode,
+    fixed_height: Option<usize>,
+    fixed_width: Option<usize>,
+}
+
+fn parse_inpaint_input_spec(
+    specs: &[(&str, TensorElementType, &[i64])],
+) -> Option<InpaintInputSpec> {
+    if specs.len() >= 2 {
+        let (n0, t0, s0) = specs[0];
+        let (_, t1, s1) = specs[1];
+        if s0.len() != 4 || s1.len() != 4 {
+            return None;
+        }
+        let mask_first = s0[1] == 1
+            || (s1[1] == 3 && s0[1] != 3)
+            || n0.to_ascii_lowercase().contains("mask");
+        let img_shape = if mask_first { s1 } else { s0 };
+        let fixed_height = usize::try_from(img_shape[2])
+            .ok()
+            .filter(|&v| (64..=1024).contains(&v));
+        let fixed_width = usize::try_from(img_shape[3])
+            .ok()
+            .filter(|&v| (64..=1024).contains(&v));
+        let is_u8 = t0 == TensorElementType::Uint8 && t1 == TensorElementType::Uint8;
+        let mode = if is_u8 {
+            InpaintInputMode::TwoInputUint8 { mask_first }
+        } else {
+            InpaintInputMode::TwoInputFloat32 { mask_first }
+        };
+        return Some(InpaintInputSpec {
+            mode,
+            fixed_height,
+            fixed_width,
+        });
+    }
+    if specs.len() == 1 {
+        let (_, _, s0) = specs[0];
+        if s0.len() != 4 {
+            return None;
+        }
+        let fixed_height = usize::try_from(s0[2])
+            .ok()
+            .filter(|&v| (64..=1024).contains(&v));
+        let fixed_width = usize::try_from(s0[3])
+            .ok()
+            .filter(|&v| (64..=1024).contains(&v));
+        return Some(InpaintInputSpec {
+            mode: InpaintInputMode::SingleInput4ChFloat32,
+            fixed_height,
+            fixed_width,
+        });
+    }
+    None
+}
+
+fn inspect_inpaint_input_spec(inputs: &[Outlet]) -> Option<InpaintInputSpec> {
+    let mut descriptors = Vec::with_capacity(inputs.len().min(2));
+    for inp in inputs.iter().take(2) {
+        let ty = inp.dtype().tensor_type()?;
+        let shape = inp.dtype().tensor_shape()?;
+        descriptors.push((inp.name(), ty, shape.as_ref()));
+    }
+    parse_inpaint_input_spec(&descriptors)
+}
+
+fn extract_inpaint_output_frame(outputs: &ort::session::SessionOutputs<'_>) -> Option<RgbaFrame> {
+    if let Ok((out_shape, out_slice)) = outputs[0].try_extract_tensor::<u8>() {
+        let dims: &[i64] = out_shape;
+        if dims.len() >= 4 && dims[1] >= 3 {
+            let oh = usize::try_from(dims[2]).ok()?;
+            let ow = usize::try_from(dims[3]).ok()?;
+            let oplane = ow.checked_mul(oh)?;
+            if oplane > 0 && out_slice.len() >= 3 * oplane {
+                let mut rgba = vec![255u8; oplane * 4];
+                for (i, dst_px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    dst_px[0] = out_slice[i];
+                    dst_px[1] = out_slice[oplane + i];
+                    dst_px[2] = out_slice[2 * oplane + i];
+                }
+                return RgbaFrame::new(ow as u32, oh as u32, rgba).ok();
+            }
+        }
+    }
+
+    let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
+    let dims: &[i64] = out_shape;
+    if dims.len() < 4 || dims[1] < 3 {
+        return None;
+    }
+    let oh = usize::try_from(dims[2]).ok()?;
+    let ow = usize::try_from(dims[3]).ok()?;
+    let oplane = ow.checked_mul(oh)?;
+    if oplane == 0 || out_slice.len() < 3 * oplane {
+        return None;
+    }
+    let max_val = out_slice
+        .iter()
+        .take(3 * oplane)
+        .copied()
+        .fold(0.0f32, f32::max);
+    let scale_out = if max_val > 2.0 { 1.0f32 } else { 255.0f32 };
+    let mut rgba = vec![255u8; oplane * 4];
+    for (i, dst_px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        dst_px[0] = (out_slice[i] * scale_out).round().clamp(0.0, 255.0) as u8;
+        dst_px[1] = (out_slice[oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
+        dst_px[2] = (out_slice[2 * oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
+    }
+    RgbaFrame::new(ow as u32, oh as u32, rgba).ok()
+}
+
 fn try_inpaint_ai_pack(
     app_data_dir: &Path,
     frame: &RgbaFrame,
@@ -1263,7 +2129,7 @@ fn try_inpaint_ai_pack(
     let h = frame.height as usize;
     let mw = x1 - x0;
     let mh = y1 - y0;
-    let pad = mw.max(mh).clamp(48, 192);
+    let pad = mw.max(mh).clamp(96, 256);
     let cx0 = x0.saturating_sub(pad);
     let cy0 = y0.saturating_sub(pad);
     let cx1 = (x1 + pad).min(w);
@@ -1274,95 +2140,136 @@ fn try_inpaint_ai_pack(
         return None;
     }
 
-    let model_side = 256usize;
-    let mut crop_rgba = vec![0u8; cw * ch * 4];
-    for row in 0..ch {
-        let src_start = ((cy0 + row) * w + cx0) * 4;
-        let dst_start = row * cw * 4;
-        crop_rgba[dst_start..dst_start + cw * 4]
-            .copy_from_slice(&frame.rgba[src_start..src_start + cw * 4]);
-    }
-    let crop_frame = RgbaFrame::new(cw as u32, ch as u32, crop_rgba).ok()?;
-    let resized = resize_rgba_bicubic(&crop_frame, model_side as u32, model_side as u32);
-
-    let plane = model_side * model_side;
-    let mut img_chw = vec![0.0f32; 3 * plane];
-    let mut mask_chw = vec![0.0f32; plane];
-    let inv255 = 1.0f32 / 255.0f32;
-
-    for y in 0..model_side {
-        let sy = cy0 + (y * ch) / model_side;
-        for x in 0..model_side {
-            let sx = cx0 + (x * cw) / model_side;
-            let idx = y * model_side + x;
-            let off = idx * 4;
-            let in_mask = sx >= x0 && sx < x1 && sy >= y0 && sy < y1;
-            mask_chw[idx] = if in_mask { 1.0 } else { 0.0 };
-            if in_mask {
-                img_chw[idx] = 0.0;
-                img_chw[plane + idx] = 0.0;
-                img_chw[2 * plane + idx] = 0.0;
-            } else {
-                img_chw[idx] = f32::from(resized.rgba[off]) * inv255;
-                img_chw[plane + idx] = f32::from(resized.rgba[off + 1]) * inv255;
-                img_chw[2 * plane + idx] = f32::from(resized.rgba[off + 2]) * inv255;
-            }
-        }
-    }
+    let crop_frame = crop_tile_rgba(frame, cx0, cy0, cw, ch)?;
 
     let pred_frame: RgbaFrame =
         with_vision_session(app_data_dir, VisionPackId::SmartInpaint, |session| {
-            let extract_frame = |outputs: ort::session::SessionOutputs<'_>| -> Option<RgbaFrame> {
-                let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
-                let dims: &[i64] = out_shape;
-                if dims.len() < 4 || dims[1] < 3 {
-                    return None;
+            let spec = inspect_inpaint_input_spec(session.inputs())?;
+            match spec.mode {
+                InpaintInputMode::TwoInputUint8 { mask_first } => {
+                    let (in_w, in_h) = match (spec.fixed_width, spec.fixed_height) {
+                        (Some(fw), Some(fh)) => (fw, fh),
+                        _ => {
+                            let longest = cw.max(ch);
+                            if longest > 1024 {
+                                let ratio = 1024.0 / (longest as f64);
+                                (
+                                    ((cw as f64) * ratio).round().clamp(16.0, 1024.0) as usize,
+                                    ((ch as f64) * ratio).round().clamp(16.0, 1024.0) as usize,
+                                )
+                            } else {
+                                (cw, ch)
+                            }
+                        }
+                    };
+                    let work = if in_w == cw && in_h == ch {
+                        crop_frame.clone()
+                    } else {
+                        resize_rgba_bicubic(&crop_frame, in_w as u32, in_h as u32)
+                    };
+                    let plane = in_w * in_h;
+                    let mut img_u8 = vec![0u8; 3 * plane];
+                    let mut mask_u8 = vec![255u8; plane];
+                    let work_px = work.rgba.as_chunks::<4>().0;
+                    for y in 0..in_h {
+                        let sy = cy0 + (y * ch) / in_h;
+                        let row = y * in_w;
+                        for x in 0..in_w {
+                            let sx = cx0 + (x * cw) / in_w;
+                            let idx = row + x;
+                            let px = work_px[idx];
+                            img_u8[idx] = px[0];
+                            img_u8[plane + idx] = px[1];
+                            img_u8[2 * plane + idx] = px[2];
+                            if sx >= x0 && sx < x1 && sy >= y0 && sy < y1 {
+                                mask_u8[idx] = 0;
+                            }
+                        }
+                    }
+                    let img_t = Tensor::from_array((vec![1usize, 3, in_h, in_w], img_u8)).ok()?;
+                    let mask_t =
+                        Tensor::from_array((vec![1usize, 1, in_h, in_w], mask_u8)).ok()?;
+                    let outputs = if mask_first {
+                        session.run(ort::inputs![mask_t, img_t]).ok()?
+                    } else {
+                        session.run(ort::inputs![img_t, mask_t]).ok()?
+                    };
+                    extract_inpaint_output_frame(&outputs)
                 }
-                let oh = usize::try_from(dims[2]).ok()?;
-                let ow = usize::try_from(dims[3]).ok()?;
-                let oplane = ow * oh;
-                if oplane == 0 || out_slice.len() < 3 * oplane {
-                    return None;
+                InpaintInputMode::TwoInputFloat32 { mask_first } => {
+                    let in_w = spec.fixed_width.unwrap_or(512);
+                    let in_h = spec.fixed_height.unwrap_or(512);
+                    let resized = resize_rgba_bicubic(&crop_frame, in_w as u32, in_h as u32);
+                    let plane = in_w * in_h;
+                    let mut img_chw = vec![0.0f32; 3 * plane];
+                    let mut mask_chw = vec![0.0f32; plane];
+                    let inv255 = 1.0f32 / 255.0f32;
+                    let resized_px = resized.rgba.as_chunks::<4>().0;
+                    for y in 0..in_h {
+                        let sy = cy0 + (y * ch) / in_h;
+                        let row = y * in_w;
+                        for x in 0..in_w {
+                            let sx = cx0 + (x * cw) / in_w;
+                            let idx = row + x;
+                            let in_mask = sx >= x0 && sx < x1 && sy >= y0 && sy < y1;
+                            if in_mask {
+                                mask_chw[idx] = 1.0;
+                            } else {
+                                let px = resized_px[idx];
+                                img_chw[idx] = f32::from(px[0]) * inv255;
+                                img_chw[plane + idx] = f32::from(px[1]) * inv255;
+                                img_chw[2 * plane + idx] = f32::from(px[2]) * inv255;
+                            }
+                        }
+                    }
+                    let img_t =
+                        Tensor::from_array((vec![1usize, 3, in_h, in_w], img_chw)).ok()?;
+                    let mask_t =
+                        Tensor::from_array((vec![1usize, 1, in_h, in_w], mask_chw)).ok()?;
+                    let outputs = if mask_first {
+                        session.run(ort::inputs![mask_t, img_t]).ok()?
+                    } else {
+                        session.run(ort::inputs![img_t, mask_t]).ok()?
+                    };
+                    extract_inpaint_output_frame(&outputs)
                 }
-                let max_val = out_slice
-                    .iter()
-                    .take(3 * oplane)
-                    .copied()
-                    .fold(0.0f32, f32::max);
-                let scale_out = if max_val > 2.0 { 1.0 } else { 255.0 };
-                let mut rgba = vec![255u8; oplane * 4];
-                for i in 0..oplane {
-                    rgba[i * 4] = (out_slice[i] * scale_out).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] =
-                        (out_slice[oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] =
-                        (out_slice[2 * oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
+                InpaintInputMode::SingleInput4ChFloat32 => {
+                    let in_w = spec.fixed_width.unwrap_or(256);
+                    let in_h = spec.fixed_height.unwrap_or(256);
+                    let resized = resize_rgba_bicubic(&crop_frame, in_w as u32, in_h as u32);
+                    let plane = in_w * in_h;
+                    let mut combined = vec![0.0f32; 4 * plane];
+                    let inv255 = 1.0f32 / 255.0f32;
+                    let resized_px = resized.rgba.as_chunks::<4>().0;
+                    for y in 0..in_h {
+                        let sy = cy0 + (y * ch) / in_h;
+                        let row = y * in_w;
+                        for x in 0..in_w {
+                            let sx = cx0 + (x * cw) / in_w;
+                            let idx = row + x;
+                            let in_mask = sx >= x0 && sx < x1 && sy >= y0 && sy < y1;
+                            if in_mask {
+                                combined[3 * plane + idx] = 1.0;
+                            } else {
+                                let px = resized_px[idx];
+                                combined[idx] = f32::from(px[0]) * inv255;
+                                combined[plane + idx] = f32::from(px[1]) * inv255;
+                                combined[2 * plane + idx] = f32::from(px[2]) * inv255;
+                            }
+                        }
+                    }
+                    let t4 = Tensor::from_array((vec![1usize, 4, in_h, in_w], combined)).ok()?;
+                    let outputs = session.run(ort::inputs![t4]).ok()?;
+                    extract_inpaint_output_frame(&outputs)
                 }
-                RgbaFrame::new(ow as u32, oh as u32, rgba).ok()
-            };
-
-            let img_t = Tensor::from_array((vec![1usize, 3, model_side, model_side], img_chw.clone())).ok()?;
-            let mask_t = Tensor::from_array((vec![1usize, 1, model_side, model_side], mask_chw.clone())).ok()?;
-
-            let two_input_res = {
-                match session.run(ort::inputs![img_t, mask_t]) {
-                    Ok(out) => extract_frame(out),
-                    Err(_) => None,
-                }
-            };
-            if let Some(frame) = two_input_res {
-                return Some(frame);
             }
-
-            let mut combined = Vec::with_capacity(4 * plane);
-            combined.extend_from_slice(&img_chw);
-            combined.extend_from_slice(&mask_chw);
-            let t4 = Tensor::from_array((vec![1usize, 4, model_side, model_side], combined)).ok()?;
-            let out4 = session.run(ort::inputs![t4]).ok()?;
-            extract_frame(out4)
         })?;
 
-    let back = resize_rgba_bicubic(&pred_frame, cw as u32, ch as u32);
+    let back = if pred_frame.width as usize == cw && pred_frame.height as usize == ch {
+        pred_frame
+    } else {
+        resize_rgba_bicubic(&pred_frame, cw as u32, ch as u32)
+    };
     let mut out = frame.rgba.clone();
     for y in y0..y1 {
         let ly = y - cy0;
@@ -1806,5 +2713,337 @@ mod tests {
         assert!(!after_remove.installed);
         assert_eq!(after_remove.disk_bytes, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vision_manifest_deserializes_packs_and_runtimes() {
+        let json = r#"{
+            "version": "pinshot-vision-2026.1",
+            "ortApiVersion": 20,
+            "packs": {
+                "super_res": {
+                    "id": "super_res",
+                    "fileName": "pinshot_superres_x2.onnx",
+                    "url": "https://fwpt.cn/downloads/pinshot-models/pinshot_superres_x2.onnx",
+                    "sizeBytes": 5500000,
+                    "sizeLabel": "5.3 MB",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            },
+            "runtimes": {
+                "windows-x64": {
+                    "fileName": "ort-runtime-windows-x64.zip",
+                    "url": "https://fwpt.cn/downloads/pinshot-models/ort-runtime-windows-x64.zip",
+                    "sizeBytes": 4500000,
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "runtimeLib": "onnxruntime.dll",
+                    "runtimeLibSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+            }
+        }"#;
+        let parsed: VisionPacksManifest =
+            serde_json::from_str(json).expect("manifest parses cleanly");
+        assert_eq!(parsed.version, "pinshot-vision-2026.1");
+        assert_eq!(parsed.packs["super_res"].size_label, "5.3 MB");
+        assert_eq!(
+            parsed.runtimes["windows-x64"].runtime_lib,
+            "onnxruntime.dll"
+        );
+    }
+
+    #[test]
+    fn runtime_lib_install_verifies_sha256_and_supports_zip_and_raw() {
+        let dir = temp_test_dir("runtime");
+        assert!(find_ort_runtime_lib(&dir).is_none());
+        assert!(verify_ort_runtime_lib(&dir).is_none());
+
+        let raw_lib: Vec<u8> = (0..4096usize)
+            .map(|i| ((i.wrapping_mul(73).wrapping_add(19)) ^ (i >> 3)) as u8)
+            .collect();
+        let raw_sha = sha256_hex_bytes(&raw_lib);
+
+        // Wrong expected SHA-256 must fail
+        let bad_sha = "0".repeat(64);
+        assert!(
+            install_vision_runtime_from_bytes(&dir, &raw_lib, Some(&bad_sha), None).is_err()
+        );
+
+        // Build a valid ZIP archive containing ORT_RUNTIME_LIB_NAME
+        let mut zip_buf = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file(ORT_RUNTIME_LIB_NAME, opts)
+                .expect("start zip entry");
+            zw.write_all(&raw_lib).expect("write zip entry");
+            zw.finish().expect("finish zip");
+        }
+        let zip_sha = sha256_hex_bytes(&zip_buf);
+
+        let installed_path = install_vision_runtime_from_bytes(
+            &dir,
+            &zip_buf,
+            Some(&zip_sha),
+            Some(&raw_sha),
+        )
+        .expect("zip runtime install succeeds");
+        assert!(installed_path.is_file());
+        assert!(find_ort_runtime_lib(&dir).is_some());
+        assert!(verify_ort_runtime_lib(&dir).is_some());
+        assert!(inspect_vision_pack(&dir, VisionPackId::SuperRes).runtime_ready);
+
+        // Tampering with the on-disk runtime library must fail SHA-256 verification
+        let mut tampered = raw_lib.clone();
+        tampered[128] ^= 0xFF;
+        fs::write(&installed_path, &tampered).expect("tamper runtime");
+        assert!(verify_ort_runtime_lib(&dir).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vision_pack_install_verified_rejects_bad_sha256_and_html_error() {
+        let dir = temp_test_dir("verify_pack");
+        let html_err = b"<html><body>404 Not Found</body></html>                                        ";
+        assert!(install_vision_pack_from_bytes_verified(
+            &dir,
+            VisionPackId::SuperRes,
+            html_err,
+            None,
+        )
+        .is_err());
+
+        let payload = vec![0x08u8; 2048];
+        let good_sha = sha256_hex_bytes(&payload);
+        let bad_sha = "f".repeat(64);
+        assert!(install_vision_pack_from_bytes_verified(
+            &dir,
+            VisionPackId::SuperRes,
+            &payload,
+            Some(&bad_sha),
+        )
+        .is_err());
+
+        let ok = install_vision_pack_from_bytes_verified(
+            &dir,
+            VisionPackId::SuperRes,
+            &payload,
+            Some(&good_sha),
+        )
+        .expect("verified install succeeds");
+        assert!(ok.installed);
+        assert_eq!(ok.sha256, good_sha);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn super_res_input_spec_detects_rgb3_and_luma_y1() {
+        let rgb_dyn = parse_super_res_input_spec(&[1, 3, -1, -1]).expect("rgb dyn");
+        assert_eq!(rgb_dyn.kind, SuperResInputKind::Rgb3);
+        assert_eq!(rgb_dyn.fixed_height, None);
+        assert_eq!(rgb_dyn.fixed_width, None);
+
+        let espcn = parse_super_res_input_spec(&[1, 1, 224, 224]).expect("espcn y1");
+        assert_eq!(espcn.kind, SuperResInputKind::LumaY1);
+        assert_eq!(espcn.fixed_height, Some(224));
+        assert_eq!(espcn.fixed_width, Some(224));
+
+        assert!(parse_super_res_input_spec(&[1, 4, 256, 256]).is_none());
+    }
+
+    #[test]
+    fn super_res_tiled_blending_covers_large_frame_seamlessly() {
+        let spans = plan_1d_tiles(600, 256, 24);
+        assert!(spans.len() >= 3);
+        assert_eq!(spans.first().unwrap().0, 0);
+        let last = spans.last().unwrap();
+        assert_eq!(last.0 + last.1, 600);
+        for pair in spans.windows(2) {
+            let overlap = (pair[0].0 + pair[0].1).saturating_sub(pair[1].0);
+            assert!(overlap >= 24, "expected >=24 overlap, got {overlap}");
+        }
+
+        let w_left_edge = compute_tile_feather_weights_1d(0, 64, 128, 16);
+        assert!((w_left_edge[0] - 1.0).abs() < 1e-6);
+        assert!(w_left_edge[63] > 0.0 && w_left_edge[63] < 0.2);
+
+        // Synthetic 340x300 smooth gradient with semi-transparent alpha
+        let w = 340u32;
+        let h = 300u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = ((x * 200) / w) as u8;
+                rgba[off + 1] = ((y * 200) / h) as u8;
+                rgba[off + 2] = 140;
+                rgba[off + 3] = 220;
+            }
+        }
+        let frame = RgbaFrame::new(w, h, rgba).expect("valid frame");
+        let stitched = blend_tiled_super_res(&frame, 160, 160, 24, |tile| {
+            Some(resize_rgba_lanczos3(tile, tile.width * 2, tile.height * 2))
+        })
+        .expect("tiled blend succeeds");
+        assert_eq!(stitched.width, 680);
+        assert_eq!(stitched.height, 600);
+        // Check seam column around x=310..330 has smooth blue=140 and alpha=220 with zero seam dip
+        for y in [10usize, 300, 580] {
+            for x in [0usize, 310, 320, 330, 679] {
+                let off = (y * 680 + x) * 4;
+                assert!(
+                    (i32::from(stitched.rgba[off + 2]) - 140).abs() <= 2,
+                    "seam artifact at ({x},{y}): B={}",
+                    stitched.rgba[off + 2]
+                );
+                assert_eq!(stitched.rgba[off + 3], 220);
+            }
+        }
+    }
+
+    #[test]
+    fn matte_and_inpaint_input_specs_adapt_dynamically() {
+        let u2netp = parse_matte_input_spec(&[1, 3, 320, 320]).expect("u2netp");
+        assert_eq!(u2netp.norm, MatteNormMode::ImageNet);
+        assert_eq!(resolve_matte_working_dims(1920, 1080, u2netp), (320, 320));
+
+        let modnet_dyn = parse_matte_input_spec(&[1, 3, -1, -1]).expect("modnet dyn");
+        assert_eq!(modnet_dyn.norm, MatteNormMode::NegOneToOne);
+        let (mw, mh) = resolve_matte_working_dims(1920, 1080, modnet_dyn);
+        assert_eq!(mw, 512);
+        assert!(mh.is_multiple_of(32));
+        assert!((256..=512).contains(&mh));
+
+        let migan = parse_inpaint_input_spec(&[
+            ("image", TensorElementType::Uint8, &[1, 3, -1, -1]),
+            ("mask", TensorElementType::Uint8, &[1, 1, -1, -1]),
+        ])
+        .expect("migan");
+        assert_eq!(
+            migan.mode,
+            InpaintInputMode::TwoInputUint8 { mask_first: false }
+        );
+        assert_eq!(migan.fixed_width, None);
+
+        let lama_rev = parse_inpaint_input_spec(&[
+            ("mask", TensorElementType::Float32, &[1, 1, 512, 512]),
+            ("image", TensorElementType::Float32, &[1, 3, 512, 512]),
+        ])
+        .expect("lama");
+        assert_eq!(
+            lama_rev.mode,
+            InpaintInputMode::TwoInputFloat32 { mask_first: true }
+        );
+        assert_eq!(lama_rev.fixed_width, Some(512));
+
+        let single4 = parse_inpaint_input_spec(&[
+            ("input", TensorElementType::Float32, &[1, 4, 256, 256]),
+        ])
+        .expect("single4");
+        assert_eq!(single4.mode, InpaintInputMode::SingleInput4ChFloat32);
+        assert_eq!(single4.fixed_height, Some(256));
+    }
+
+    #[test]
+    #[ignore = "Requires PINSHOT_E2E_MODELS_DIR with real ONNX models and ORT runtime zip"]
+    fn real_onnx_end_to_end_all_three_vision_packs() {
+        let Ok(src_dir_str) = std::env::var("PINSHOT_E2E_MODELS_DIR") else {
+            return;
+        };
+        let src_dir = PathBuf::from(src_dir_str);
+        let app_dir = temp_test_dir("real_e2e");
+
+        let rt_bytes = fs::read(src_dir.join("ort-runtime-windows-x64.zip"))
+            .expect("read real ort-runtime-windows-x64.zip");
+        let rt_sha = sha256_hex_bytes(&rt_bytes);
+        install_vision_runtime_from_bytes(&app_dir, &rt_bytes, Some(&rt_sha), None)
+            .expect("install real ORT runtime zip");
+        assert!(verify_ort_runtime_lib(&app_dir).is_some());
+        for pack in VisionPackId::ALL {
+            let p = src_dir.join(pack.file_name());
+            let bytes = fs::read(&p).expect("read real onnx model");
+            let sha = sha256_hex_bytes(&bytes);
+            let st = install_vision_pack_from_file_verified(&app_dir, pack, &p, Some(&sha))
+                .expect("install real onnx pack");
+            assert!(st.installed && st.runtime_ready);
+        }
+
+        // 1. Tiled 2x Super-Res (> 256px to exercise multi-tile seam blending with real EDSR-2x!)
+        let sr_w = 280u32;
+        let sr_h = 270u32;
+        let mut sr_rgba = vec![255u8; (sr_w * sr_h * 4) as usize];
+        for (i, px) in sr_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (i as u32) % sr_w;
+            px[0] = if x < sr_w / 2 { 190 } else { 60 };
+            px[1] = 110;
+            px[2] = 75;
+            px[3] = 255;
+        }
+        let sr_frame = RgbaFrame::new(sr_w, sr_h, sr_rgba).expect("sr frame");
+        let (sr_out, sr_used_ai) =
+            enhance_super_resolution_rgba(&app_dir, &sr_frame, 2, 0.2).expect("real sr ok");
+        assert!(sr_used_ai, "SuperRes must use real AI pack");
+        assert_eq!((sr_out.width, sr_out.height), (sr_w * 2, sr_h * 2));
+
+        // 2. Portrait / subject matting with real U2NetP
+        let m_w = 128u32;
+        let m_h = 128u32;
+        let mut m_rgba = vec![245u8; (m_w * m_h * 4) as usize];
+        for y in 28..100 {
+            for x in 28..100 {
+                let off = ((y * m_w + x) * 4) as usize;
+                m_rgba[off] = 35;
+                m_rgba[off + 1] = 65;
+                m_rgba[off + 2] = 180;
+                m_rgba[off + 3] = 255;
+            }
+        }
+        let m_frame = RgbaFrame::new(m_w, m_h, m_rgba).expect("matte frame");
+        let (m_out, m_used_ai) =
+            compute_hair_level_alpha_matte_rgba(&app_dir, &m_frame, 2.0).expect("real matte ok");
+        assert!(m_used_ai, "PortraitMatte must use real AI pack");
+        assert_eq!((m_out.width, m_out.height), (m_w, m_h));
+
+        // 3. Smart inpaint with real MI-GAN 512 uint8
+        let i_w = 256u32;
+        let i_h = 256u32;
+        let mut i_rgba = vec![255u8; (i_w * i_h * 4) as usize];
+        for px in i_rgba.as_chunks_mut::<4>().0.iter_mut() {
+            px[0] = 50;
+            px[1] = 145;
+            px[2] = 205;
+            px[3] = 255;
+        }
+        for y in 110..146 {
+            for x in 110..146 {
+                let off = ((y * i_w + x) * 4) as usize;
+                i_rgba[off] = 250;
+                i_rgba[off + 1] = 10;
+                i_rgba[off + 2] = 10;
+            }
+        }
+        let i_frame = RgbaFrame::new(i_w, i_h, i_rgba).expect("inpaint frame");
+        let (i_out, i_used_ai) = exemplar_inpaint_region_rgba(
+            &app_dir,
+            &i_frame,
+            RectArea {
+                x: 110,
+                y: 110,
+                width: 36,
+                height: 36,
+            },
+        )
+        .expect("real inpaint ok");
+        assert!(i_used_ai, "SmartInpaint must use real AI pack");
+        let center_off = ((128 * i_w + 128) * 4) as usize;
+        assert!(
+            i_out.rgba[center_off] < 120,
+            "red stamp should be erased, got R={}",
+            i_out.rgba[center_off]
+        );
+
+        let _ = fs::remove_dir_all(&app_dir);
     }
 }
