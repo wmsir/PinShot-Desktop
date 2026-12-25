@@ -18,6 +18,7 @@ struct StudioLaunchpadView: View {
     @Binding var selectedTab: Int
     @Binding var bannerMessage: String
     var onOpenStandaloneViewer: () -> Void = {}
+    var onOpenDocScanner: (Int) -> Void = { _ in }
 
     @State private var activeSheet: IosStudioSheet?
     @State private var pendingSingleTool: IosStudioSheet = .annotate
@@ -37,9 +38,10 @@ struct StudioLaunchpadView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: 12) {
                     heroCard
+                    docScannerFeaturedCard
                     toolboxCard
                     screenRecordCard
                     quickCountersRow
@@ -189,6 +191,72 @@ struct StudioLaunchpadView: View {
         .padding(14)
         .background(StudioTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var docScannerFeaturedCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.viewfinder")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(StudioTheme.brandText)
+                        Text("文档扫描与格式转换")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(StudioTheme.textPrimary)
+                    }
+                    Text("连拍自动纠偏 · 8 种增强滤镜 · 高精度识字表格 · PDF/Word/Excel 互转 · 网盘同步")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                Spacer()
+                Button("进入") {
+                    onOpenDocScanner(0)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                docShortcutTile("文档扫描", "连拍纠偏·证件A4", "doc.viewfinder") { onOpenDocScanner(0) }
+                docShortcutTile("识字表格", "提字校对·转Excel", "tablecells") { onOpenDocScanner(1) }
+                docShortcutTile("PDF 转换", "Word·合并拆分压缩", "arrow.triangle.2.circlepath") { onOpenDocScanner(2) }
+                docShortcutTile("网盘文档", "NAS 同步·本地库", "icloud.and.arrow.up") { onOpenDocScanner(3) }
+            }
+        }
+        .padding(14)
+        .background(StudioTheme.card)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(StudioTheme.brandPrimary.opacity(0.35), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func docShortcutTile(_ title: String, _ sub: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(StudioTheme.brandText)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(sub)
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(StudioTheme.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
     }
 
     private var toolboxCard: some View {

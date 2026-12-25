@@ -158,7 +158,7 @@ jobs:
 
       - name: Run Android Play & Direct JVM unit tests, Debug APKs & R8 Play AAB
         working-directory: android
-        run: gradle testPlayDebugUnitTest testDirectDebugUnitTest assemblePlayDebug assembleDirectDebug bundlePlayRelease --no-daemon --stacktrace
+        run: gradle testPlayDebugUnitTest testDirectDebugUnitTest assemblePlayDebug assembleDirectDebug bundlePlayRelease --no-daemon --max-workers=2 --stacktrace
 
   ios-check:
     name: iOS / iPadOS SwiftPM Unit Tests & Xcode Build (MobileVLCKit + StoreKit 2)

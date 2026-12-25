@@ -62,6 +62,8 @@ struct PinShotRootView: View {
 
     @State private var selectedTab: Int = 0
     @State private var standalonePhotoViewerMode: Bool = false
+    @State private var showDocScannerHub: Bool = false
+    @State private var docScannerInitialTab: Int = 0
     @State private var pinsHistorySubTab: Int = 0
     @State private var mediaSubTab: Int = 0
     @State private var posterFilter: String = "ALL"
@@ -156,7 +158,11 @@ struct PinShotRootView: View {
                         StudioLaunchpadView(
                             selectedTab: $selectedTab,
                             bannerMessage: $bannerMessage,
-                            onOpenStandaloneViewer: { standalonePhotoViewerMode = true }
+                            onOpenStandaloneViewer: { standalonePhotoViewerMode = true },
+                            onOpenDocScanner: { initialTab in
+                                docScannerInitialTab = initialTab
+                                showDocScannerHub = true
+                            }
                         )
                             .tabItem { Label("工作台", systemImage: "camera.viewfinder") }
                             .tag(0)
@@ -264,6 +270,19 @@ struct PinShotRootView: View {
             }
         } message: {
             Text("此操作将永久删除已保存的历史作品、贴图与剪贴板记录、图床与云盘/NAS 凭据、海报墙索引、续播进度、生词本及偏好设置，且无法撤销。")
+        }
+        .fullScreenCover(isPresented: $showDocScannerHub) {
+            DocScannerHubView(
+                initialSubTab: docScannerInitialTab,
+                sources: sources,
+                bannerMessage: $bannerMessage,
+                onClose: { showDocScannerHub = false },
+                onOpenCloudConfig: {
+                    showDocScannerHub = false
+                    selectedTab = 3
+                    mediaSubTab = 2
+                }
+            )
         }
     }
 

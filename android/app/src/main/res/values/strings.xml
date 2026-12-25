@@ -1,6 +1,8 @@
 <resources>
     <string name="app_name">瞬贴 PinShot</string>
-    <string name="app_tagline">极速看图 · 截图标注 · 全能影音 · 离线识字</string>
+    <string name="app_tagline">极速看图 · 截图标注 · 文档扫描 · 全能影音</string>
     <string name="shortcut_viewer_short">极速看图</string>
     <string name="shortcut_viewer_long">独立启动瞬贴极速看图</string>
+    <string name="shortcut_doc_scanner_short">文档扫描</string>
+    <string name="shortcut_doc_scanner_long">快速启动瞬贴文档扫描与格式转换</string>
 </resources>

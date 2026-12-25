@@ -1,0 +1,3919 @@
+import PhotosUI
+import PinShotCore
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+#if canImport(VisionKit)
+import VisionKit
+#endif
+
+// MARK: - Helper Models & File Utilities
+
+private struct DocShareTarget: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct CloudUploadDraft: Identifiable {
+    let id = UUID()
+    let data: Data
+    let fileName: String
+    let mimeType: String
+}
+
+private struct ActiveScanPage: Identifiable {
+    let id: String
+    var originalImage: UIImage
+    var processedImage: UIImage
+    var quad: ScanQuad
+    var filter: ScanEnhanceFilter
+    var rotationDeg: Int
+    var signatureStrokes: [[NormPoint]]
+}
+
+private enum PdfConverterSingleAction: String {
+    case toImages
+    case toDocx
+    case toXlsx
+    case toTextMd
+    case split
+    case compressWatermark
+}
+
+private enum MultiImageTargetFormat: String {
+    case pdf
+    case docx
+}
+
+private func docHubTimestampTag() -> String {
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "yyyyMMdd_HHmmss"
+    return df.string(from: Date())
+}
+
+private func docHubSafeFileStem(_ raw: String, fallback: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let base = trimmed.isEmpty ? fallback : trimmed
+    let invalid = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n")
+    let cleaned = base.components(separatedBy: invalid).joined(separator: "_")
+    return cleaned.isEmpty ? fallback : cleaned
+}
+
+private func docHubFormatBytes(_ bytes: Int64) -> String {
+    if bytes <= 0 { return "0 B" }
+    let kb = Double(bytes) / 1024.0
+    if kb < 1024.0 { return String(format: "%.1f KB", kb) }
+    let mb = kb / 1024.0
+    if mb < 1024.0 { return String(format: "%.2f MB", mb) }
+    return String(format: "%.2f GB", mb / 1024.0)
+}
+
+private func docHubMimeType(forExt ext: String) -> String {
+    switch ext.lowercased() {
+    case "pdf": return "application/pdf"
+    case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    case "csv": return "text/csv; charset=utf-8"
+    case "md": return "text/markdown; charset=utf-8"
+    case "txt": return "text/plain; charset=utf-8"
+    case "jpg", "jpeg": return "image/jpeg"
+    case "png": return "image/png"
+    default: return "application/octet-stream"
+    }
+}
+
+private func copySecurityScopedFileToTemp(_ url: URL) -> URL? {
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer {
+        if accessed {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+    let ext = url.pathExtension.isEmpty ? "dat" : url.pathExtension
+    let dst = FileManager.default.temporaryDirectory
+        .appendingPathComponent("pinshot_doc_\(UUID().uuidString.prefix(8)).\(ext)")
+    do {
+        if FileManager.default.fileExists(atPath: dst.path) {
+            try FileManager.default.removeItem(at: dst)
+        }
+        try FileManager.default.copyItem(at: url, to: dst)
+        return dst
+    } catch {
+        return nil
+    }
+}
+
+// MARK: - Main Hub Container
+
+struct DocScannerHubView: View {
+    @EnvironmentObject private var studio: StudioStore
+
+    let initialSubTab: Int
+    let sources: [MediaSourceConfig]
+    @Binding var bannerMessage: String
+    let onClose: () -> Void
+    let onOpenCloudConfig: () -> Void
+
+    @State private var subTab: Int
+    @State private var localToast: String = ""
+    @State private var toastDismissTask: Task<Void, Never>?
+
+    @State private var scannedDocs: [ScannedDocumentRecord] = []
+    @State private var convertedFiles: [ConvertedFileRecord] = []
+
+    @State private var shareTarget: DocShareTarget?
+    @State private var cloudUploadDraft: CloudUploadDraft?
+
+    @State private var handoffOcrImages: [UIImage] = []
+    @State private var handoffOcrToken: Int = 0
+
+    init(
+        initialSubTab: Int = 0,
+        sources: [MediaSourceConfig],
+        bannerMessage: Binding<String>,
+        onClose: @escaping () -> Void,
+        onOpenCloudConfig: @escaping () -> Void
+    ) {
+        self.initialSubTab = initialSubTab
+        self.sources = sources
+        self._bannerMessage = bannerMessage
+        self.onClose = onClose
+        self.onOpenCloudConfig = onOpenCloudConfig
+        self._subTab = State(initialValue: max(0, min(3, initialSubTab)))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if !localToast.isEmpty {
+                    toastBanner
+                }
+
+                Picker("功能切换", selection: $subTab) {
+                    Text("文档扫描").tag(0)
+                    Text("识字表格").tag(1)
+                    Text("PDF 转换").tag(2)
+                    Text("网盘文档").tag(3)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(StudioTheme.canvas)
+
+                Divider().overlay(StudioTheme.border)
+
+                Group {
+                    if subTab == 0 {
+                        DocScanTabView(
+                            scannedDocs: $scannedDocs,
+                            convertedFiles: $convertedFiles,
+                            onNotify: { showToast($0) },
+                            onShareURL: { shareTarget = DocShareTarget(url: $0) },
+                            onRequestCloudUpload: { draft in cloudUploadDraft = draft },
+                            onSendToOcr: { imgs in
+                                handoffOcrImages = imgs
+                                handoffOcrToken += 1
+                                subTab = 1
+                            }
+                        )
+                    } else if subTab == 1 {
+                        OcrTableTabView(
+                            convertedFiles: $convertedFiles,
+                            incomingImages: handoffOcrImages,
+                            incomingToken: handoffOcrToken,
+                            onNotify: { showToast($0) },
+                            onShareURL: { shareTarget = DocShareTarget(url: $0) },
+                            onRequestCloudUpload: { draft in cloudUploadDraft = draft }
+                        )
+                    } else if subTab == 2 {
+                        PdfConverterTabView(
+                            convertedFiles: $convertedFiles,
+                            onNotify: { showToast($0) },
+                            onShareURL: { shareTarget = DocShareTarget(url: $0) },
+                            onRequestCloudUpload: { draft in cloudUploadDraft = draft }
+                        )
+                    } else {
+                        CloudDocsTabView(
+                            sources: sources,
+                            scannedDocs: $scannedDocs,
+                            convertedFiles: $convertedFiles,
+                            onNotify: { showToast($0) },
+                            onShareURL: { shareTarget = DocShareTarget(url: $0) },
+                            onRequestCloudUpload: { draft in cloudUploadDraft = draft },
+                            onOpenCloudConfig: onOpenCloudConfig,
+                            onSendImageToOcr: { img in
+                                handoffOcrImages = [img]
+                                handoffOcrToken += 1
+                                subTab = 1
+                            }
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(StudioTheme.canvas)
+            }
+            .background(StudioTheme.canvas)
+            .navigationTitle("文档扫描与转换")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭", action: onClose)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            reloadVault()
+        }
+        .onChange(of: initialSubTab) { newVal in
+            subTab = max(0, min(3, newVal))
+        }
+        .sheet(item: $shareTarget) { target in
+            DocHubShareSheet(url: target.url)
+        }
+        .sheet(item: $cloudUploadDraft) { draft in
+            CloudUploadTargetSheet(
+                sources: sources,
+                draft: draft,
+                onOpenCloudConfig: {
+                    cloudUploadDraft = nil
+                    onOpenCloudConfig()
+                },
+                onClose: { cloudUploadDraft = nil },
+                onNotify: { showToast($0) }
+            )
+        }
+    }
+
+    private var toastBanner: some View {
+        HStack(spacing: 8) {
+            Text(localToast)
+                .font(.caption)
+                .foregroundStyle(StudioTheme.brandText)
+                .lineLimit(2)
+            Spacer()
+            Button {
+                toastDismissTask?.cancel()
+                localToast = ""
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(StudioTheme.brandText)
+                    .frame(width: 24, height: 24)
+            }
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .background(StudioTheme.brandPrimary.opacity(0.16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(StudioTheme.brandText.opacity(0.35), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+    }
+
+    private func reloadVault() {
+        scannedDocs = DocScannerNativeEngine.loadScannedDocs()
+        convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+    }
+
+    private func showToast(_ msg: String) {
+        localToast = msg
+        bannerMessage = msg
+        toastDismissTask?.cancel()
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            if localToast == msg {
+                localToast = ""
+            }
+        }
+    }
+}
+
+// MARK: - Tab 0: Document Scanner & Multi-Page Enhancement
+
+private struct DocScanTabView: View {
+    @EnvironmentObject private var studio: StudioStore
+
+    @Binding var scannedDocs: [ScannedDocumentRecord]
+    @Binding var convertedFiles: [ConvertedFileRecord]
+    let onNotify: (String) -> Void
+    let onShareURL: (URL) -> Void
+    let onRequestCloudUpload: (CloudUploadDraft) -> Void
+    let onSendToOcr: ([UIImage]) -> Void
+
+    @State private var pages: [ActiveScanPage] = []
+    @State private var selectedIndex: Int = 0
+    @State private var isEditingQuad: Bool = false
+    @State private var docTitle: String = "扫描文档_\(docHubTimestampTag())"
+    @State private var watermarkText: String = ""
+    @State private var pdfMode: PdfPageSizeMode = .a4Portrait
+    @State private var busyMessage: String = ""
+
+    @State private var showCameraScanner: Bool = false
+    @State private var showAlbumPicker: Bool = false
+    @State private var albumPickerItems: [PhotosPickerItem] = []
+    @State private var showIdCardSheet: Bool = false
+    @State private var showSignatureSheet: Bool = false
+
+    private var currentPage: ActiveScanPage? {
+        guard !pages.isEmpty, selectedIndex >= 0, selectedIndex < pages.count else { return nil }
+        return pages[selectedIndex]
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 12) {
+                captureToolbarCard
+
+                if !busyMessage.isEmpty {
+                    busyStatusBar(busyMessage)
+                }
+
+                if let page = currentPage {
+                    previewStageCard(page: page)
+                    filterStripCard(page: page)
+                    multiPageStripCard
+                    documentOptionsCard
+                    exportActionsCard
+                } else {
+                    emptyScannerCard
+                }
+            }
+            .padding(12)
+        }
+        .photosPicker(
+            isPresented: $showAlbumPicker,
+            selection: $albumPickerItems,
+            maxSelectionCount: 20,
+            matching: .images
+        )
+        .onChange(of: albumPickerItems) { items in
+            guard !items.isEmpty else { return }
+            let snapshot = items
+            albumPickerItems = []
+            importAlbumItems(snapshot)
+        }
+        .fullScreenCover(isPresented: $showCameraScanner) {
+            DocumentCameraScannerSheet(
+                onScanPages: { captured in
+                    showCameraScanner = false
+                    appendScannedImages(captured, autoDetectBorders: false)
+                },
+                onCancel: {
+                    showCameraScanner = false
+                },
+                onError: { err in
+                    showCameraScanner = false
+                    onNotify("相机扫描异常：\(err)")
+                }
+            )
+        }
+        .sheet(isPresented: $showIdCardSheet) {
+            IdCardComposerSheet(
+                onAddPage: { composed in
+                    showIdCardSheet = false
+                    let item = ActiveScanPage(
+                        id: UUID().uuidString,
+                        originalImage: composed,
+                        processedImage: composed,
+                        quad: .full,
+                        filter: .original,
+                        rotationDeg: 0,
+                        signatureStrokes: []
+                    )
+                    pages.append(item)
+                    selectedIndex = pages.count - 1
+                    isEditingQuad = false
+                    onNotify("证件双面 A4 已加入当前文档")
+                },
+                onShareURL: onShareURL,
+                onNotify: onNotify,
+                onRecordCreated: { rec in
+                    convertedFiles.insert(rec, at: 0)
+                }
+            )
+        }
+        .sheet(isPresented: $showSignatureSheet) {
+            SignaturePadSheet(
+                initialStrokes: currentPage?.signatureStrokes ?? [],
+                onApply: { strokes in
+                    showSignatureSheet = false
+                    applySignatureStrokes(strokes)
+                },
+                onCancel: { showSignatureSheet = false }
+            )
+        }
+    }
+
+    private var captureToolbarCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("高清文档扫描工作台")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(StudioTheme.textPrimary)
+                    Text("自动寻边纠偏 · 8 种专业滤镜 · 证件双面 A4 · 电子签名防盗水印")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                Spacer()
+                if !pages.isEmpty {
+                    Text("\(pages.count) 页")
+                        .font(.caption2.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(StudioTheme.brandPrimary.opacity(0.18))
+                        .clipShape(Capsule())
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    if DocumentCameraScannerSheet.isSupported {
+                        showCameraScanner = true
+                    } else {
+                        onNotify("当前设备不支持文档连拍相机，已为您切换相册批量导入")
+                        showAlbumPicker = true
+                    }
+                } label: {
+                    Label("相机连拍扫描", systemImage: "doc.viewfinder")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(StudioTheme.brandPrimary)
+
+                Button {
+                    showAlbumPicker = true
+                } label: {
+                    Label("相册批量导入", systemImage: "photo.stack")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showIdCardSheet = true
+                } label: {
+                    Label("证件双面 A4", systemImage: "person.text.rectangle")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var emptyScannerCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "doc.viewfinder")
+                .font(.system(size: 40))
+                .foregroundStyle(StudioTheme.brandText)
+            Text("开始扫描合同、票据、讲义或证件")
+                .font(.subheadline.bold())
+                .foregroundStyle(StudioTheme.textPrimary)
+            Text("支持多页连拍、相册批量导入，自动识别边缘透视矫正，一键去阴影增白、擦除试卷手写笔迹或保留红章。")
+                .font(.caption)
+                .foregroundStyle(StudioTheme.textMuted)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button("立即相册导入") {
+                    showAlbumPicker = true
+                }
+                .buttonStyle(.borderedProminent)
+                Button("制作证件 A4") {
+                    showIdCardSheet = true
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(24)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func previewStageCard(page: ActiveScanPage) -> some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("第 \(selectedIndex + 1) / \(pages.count) 页 · \(page.filter.label)")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.textPrimary)
+                Spacer()
+                Button(isEditingQuad ? "完成调边" : "四角透视调边") {
+                    if isEditingQuad {
+                        isEditingQuad = false
+                        reprocessPage(at: selectedIndex)
+                    } else {
+                        isEditingQuad = true
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if isEditingQuad {
+                QuadCornerOverlayView(
+                    image: page.originalImage,
+                    quad: Binding(
+                        get: {
+                            guard selectedIndex >= 0, selectedIndex < pages.count else { return .full }
+                            return pages[selectedIndex].quad
+                        },
+                        set: { newQuad in
+                            guard selectedIndex >= 0, selectedIndex < pages.count else { return }
+                            pages[selectedIndex].quad = newQuad
+                        }
+                    )
+                )
+                .frame(height: 310)
+                .background(StudioTheme.stage)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                HStack(spacing: 8) {
+                    Button("自动找边") {
+                        autoDetectCurrentQuad()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("恢复全图") {
+                        guard selectedIndex < pages.count else { return }
+                        pages[selectedIndex].quad = .full
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("应用透视裁切") {
+                        isEditingQuad = false
+                        reprocessPage(at: selectedIndex)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            } else {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(uiImage: page.processedImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 320)
+                        .background(StudioTheme.stage)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    if !page.signatureStrokes.isEmpty {
+                        Text("已签批")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(StudioTheme.brandPrimary.opacity(0.85))
+                            .clipShape(Capsule())
+                            .padding(8)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func filterStripCard(page: ActiveScanPage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("扫描增强滤镜（8 种场景算法）")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.brandText)
+                Spacer()
+                Button("应用全部页") {
+                    applyFilterToAllPages(page.filter)
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ScanEnhanceFilter.allCases, id: \.rawValue) { f in
+                        let active = page.filter == f
+                        Button {
+                            guard selectedIndex < pages.count else { return }
+                            pages[selectedIndex].filter = f
+                            reprocessPage(at: selectedIndex)
+                        } label: {
+                            Text(f.label)
+                                .font(.caption.weight(active ? .bold : .medium))
+                                .foregroundStyle(active ? .white : StudioTheme.textPrimary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(active ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var multiPageStripCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("页面管理（共 \(pages.count) 页）")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.textPrimary)
+                Spacer()
+                Button("清空全部", role: .destructive) {
+                    pages = []
+                    selectedIndex = 0
+                    isEditingQuad = false
+                }
+                .font(.caption2)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(pages.enumerated()), id: \.element.id) { idx, item in
+                        let isSel = idx == selectedIndex
+                        Button {
+                            selectedIndex = idx
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(uiImage: item.processedImage)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 62, height: 82)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(isSel ? StudioTheme.brandPrimary : StudioTheme.border, lineWidth: isSel ? 2.5 : 1)
+                                    )
+                                Text("P\(idx + 1)")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(isSel ? StudioTheme.brandText : StudioTheme.textMuted)
+                            }
+                        }
+                    }
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        moveCurrentPage(delta: -1)
+                    } label: {
+                        Label("左移", systemImage: "arrow.left")
+                    }
+                    .disabled(selectedIndex <= 0)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        moveCurrentPage(delta: 1)
+                    } label: {
+                        Label("右移", systemImage: "arrow.right")
+                    }
+                    .disabled(selectedIndex >= pages.count - 1)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        rotateCurrentPage()
+                    } label: {
+                        Label("旋转 90°", systemImage: "rotate.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        showSignatureSheet = true
+                    } label: {
+                        Label("电子签名", systemImage: "pencil.tip")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button(role: .destructive) {
+                        deleteCurrentPage()
+                    } label: {
+                        Label("删除页", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var documentOptionsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("文档命名与防盗水印")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            TextField("文档标题（用于 PDF/Word 导出文件名）", text: $docTitle)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+
+            HStack(spacing: 8) {
+                TextField("防盗水印文字（留空不加，如：仅限本人办理业务使用）", text: $watermarkText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button("应用水印") {
+                    reprocessAllPages()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Picker("PDF 版面规格", selection: $pdfMode) {
+                ForEach(PdfPageSizeMode.allCases, id: \.rawValue) { m in
+                    Text(m.label).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var exportActionsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("导出与分发")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.brandText)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                Button {
+                    exportMultiPagePdf(shareAfter: false, uploadAfter: false)
+                } label: {
+                    Label("导出多页 PDF", systemImage: "doc.richtext")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    exportScannedDocx()
+                } label: {
+                    Label("导出 Word (.docx)", systemImage: "doc.text")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(StudioTheme.elevated)
+
+                Button {
+                    saveAllPagesToPhotos()
+                } label: {
+                    Label("存系统相册", systemImage: "photo.badge.arrow.down")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    saveToLocalScanVault()
+                } label: {
+                    Label("保存到本地扫描库", systemImage: "folder.badge.plus")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    exportMultiPagePdf(shareAfter: false, uploadAfter: true)
+                } label: {
+                    Label("一键上传网盘", systemImage: "icloud.and.arrow.up")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    exportMultiPagePdf(shareAfter: true, uploadAfter: false)
+                } label: {
+                    Label("系统分享 PDF", systemImage: "square.and.arrow.up")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Button {
+                let imgs: [UIImage] = pages.map { p -> UIImage in p.processedImage }
+                onSendToOcr(imgs)
+            } label: {
+                Label("送入「识字表格」提取文字与表格", systemImage: "text.viewfinder")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - Scanner Logic
+
+    private func importAlbumItems(_ items: [PhotosPickerItem]) {
+        busyMessage = "正在导入并自动识别文档边界…"
+        Task {
+            var loaded: [UIImage] = []
+            for it in items {
+                if let data = try? await it.loadTransferable(type: Data.self),
+                   let img = UIImage(data: data) {
+                    loaded.append(img)
+                }
+            }
+            if loaded.isEmpty {
+                busyMessage = ""
+                onNotify("未能读取所选相册图片")
+                return
+            }
+            appendScannedImages(loaded, autoDetectBorders: true)
+        }
+    }
+
+    private func appendScannedImages(_ images: [UIImage], autoDetectBorders: Bool) {
+        guard !images.isEmpty else { return }
+        let wm = watermarkText
+        busyMessage = "正在优化扫描画质（共 \(images.count) 页）…"
+        Task {
+            let processed: [ActiveScanPage] = await Task.detached(priority: .userInitiated) {
+                var results: [ActiveScanPage] = []
+                for raw in images {
+                    let norm = StudioImageEngine.normalizeOrientation(raw, maxDimension: 2200)
+                    let quad = autoDetectBorders ? DocScannerNativeEngine.autoDetectQuad(in: norm) : .full
+                    let filter: ScanEnhanceFilter = .documentWhiten
+                    let enhanced = DocScannerNativeEngine.warpAndEnhancePage(
+                        source: norm,
+                        quad: quad,
+                        filter: filter,
+                        rotationDeg: 0,
+                        watermarkText: wm,
+                        signatureStrokes: [],
+                        maxEdge: 1800
+                    )
+                    results.append(
+                        ActiveScanPage(
+                            id: UUID().uuidString,
+                            originalImage: norm,
+                            processedImage: enhanced,
+                            quad: quad,
+                            filter: filter,
+                            rotationDeg: 0,
+                            signatureStrokes: []
+                        )
+                    )
+                }
+                return results
+            }.value
+            busyMessage = ""
+            let firstNew = pages.count
+            pages.append(contentsOf: processed)
+            selectedIndex = min(firstNew, max(0, pages.count - 1))
+            isEditingQuad = false
+            onNotify("已添加 \(processed.count) 页扫描件，可继续调边或切换滤镜")
+        }
+    }
+
+    private func autoDetectCurrentQuad() {
+        guard selectedIndex < pages.count else { return }
+        let src = pages[selectedIndex].originalImage
+        let idx = selectedIndex
+        busyMessage = "正在智能检测文档四角边界…"
+        Task {
+            let detected = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.autoDetectQuad(in: src)
+            }.value
+            busyMessage = ""
+            if idx < pages.count {
+                pages[idx].quad = detected
+                onNotify("已自动定位文档四边角点")
+            }
+        }
+    }
+
+    private func reprocessPage(at index: Int) {
+        guard index >= 0, index < pages.count else { return }
+        let snapshot = pages[index]
+        let wm = watermarkText
+        busyMessage = "正在应用扫描增强…"
+        Task {
+            let outImg = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.warpAndEnhancePage(
+                    source: snapshot.originalImage,
+                    quad: snapshot.quad,
+                    filter: snapshot.filter,
+                    rotationDeg: snapshot.rotationDeg,
+                    watermarkText: wm,
+                    signatureStrokes: snapshot.signatureStrokes,
+                    maxEdge: 1800
+                )
+            }.value
+            busyMessage = ""
+            if index < pages.count, pages[index].id == snapshot.id {
+                pages[index].processedImage = outImg
+            }
+        }
+    }
+
+    private func reprocessAllPages() {
+        guard !pages.isEmpty else { return }
+        let snapshot = pages
+        let wm = watermarkText
+        busyMessage = "正在批量刷新全部 \(snapshot.count) 页…"
+        Task {
+            let updated: [UIImage] = await Task.detached(priority: .userInitiated) {
+                snapshot.map { page -> UIImage in
+                    DocScannerNativeEngine.warpAndEnhancePage(
+                        source: page.originalImage,
+                        quad: page.quad,
+                        filter: page.filter,
+                        rotationDeg: page.rotationDeg,
+                        watermarkText: wm,
+                        signatureStrokes: page.signatureStrokes,
+                        maxEdge: 1800
+                    )
+                }
+            }.value
+            busyMessage = ""
+            for i in 0..<min(pages.count, updated.count) {
+                pages[i].processedImage = updated[i]
+            }
+            onNotify("已更新全部 \(updated.count) 页增强效果与水印")
+        }
+    }
+
+    private func applyFilterToAllPages(_ filter: ScanEnhanceFilter) {
+        for i in pages.indices {
+            pages[i].filter = filter
+        }
+        reprocessAllPages()
+    }
+
+    private func moveCurrentPage(delta: Int) {
+        let target = selectedIndex + delta
+        guard selectedIndex >= 0, selectedIndex < pages.count, target >= 0, target < pages.count else { return }
+        pages.swapAt(selectedIndex, target)
+        selectedIndex = target
+    }
+
+    private func rotateCurrentPage() {
+        guard selectedIndex >= 0, selectedIndex < pages.count else { return }
+        pages[selectedIndex].rotationDeg = (pages[selectedIndex].rotationDeg + 90) % 360
+        reprocessPage(at: selectedIndex)
+    }
+
+    private func deleteCurrentPage() {
+        guard selectedIndex >= 0, selectedIndex < pages.count else { return }
+        pages.remove(at: selectedIndex)
+        if selectedIndex >= pages.count {
+            selectedIndex = max(0, pages.count - 1)
+        }
+        if pages.isEmpty { isEditingQuad = false }
+    }
+
+    private func applySignatureStrokes(_ strokes: [[NormPoint]]) {
+        guard selectedIndex >= 0, selectedIndex < pages.count else { return }
+        pages[selectedIndex].signatureStrokes = strokes
+        reprocessPage(at: selectedIndex)
+        onNotify(strokes.isEmpty ? "已清除本页电子签名" : "电子签名已叠加至当前页")
+    }
+
+    private func exportMultiPagePdf(shareAfter: Bool, uploadAfter: Bool) {
+        guard !pages.isEmpty else { return }
+        let imgs: [UIImage] = pages.map { p -> UIImage in p.processedImage }
+        let mode = pdfMode
+        let wm = watermarkText
+        let stem = docHubSafeFileStem(docTitle, fallback: "PinShot_Scan_\(docHubTimestampTag())")
+        let fname = "\(stem).pdf"
+        busyMessage = "正在生成高清多页 PDF…"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.exportPagesToPdf(pages: imgs, mode: mode, quality: 86, watermarkText: wm)
+            }.value
+            busyMessage = ""
+            switch res {
+            case .success(let data):
+                let record = DocScannerNativeEngine.saveExportedFile(
+                    studio: studio,
+                    data: data,
+                    fileName: fname,
+                    format: "pdf",
+                    sourceTag: "文档扫描"
+                )
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                if uploadAfter {
+                    onRequestCloudUpload(CloudUploadDraft(data: data, fileName: fname, mimeType: "application/pdf"))
+                } else if shareAfter {
+                    onShareURL(URL(fileURLWithPath: record.filePath))
+                } else {
+                    onNotify("多页 PDF 已保存：\(fname)（\(docHubFormatBytes(record.sizeBytes))）")
+                }
+            case .failure(let err):
+                onNotify("导出 PDF 失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private func exportScannedDocx() {
+        guard !pages.isEmpty else { return }
+        let imgs: [UIImage] = pages.map { p -> UIImage in p.processedImage }
+        let stem = docHubSafeFileStem(docTitle, fallback: "PinShot_Scan_\(docHubTimestampTag())")
+        let fname = "\(stem).docx"
+        busyMessage = "正在识别文字并封装 Word (.docx)…"
+        Task {
+            let ocrRes = await DocScannerNativeEngine.batchRecognizeOcr(images: imgs, pageBreak: true)
+            let ocrText: String
+            let tables: [RecognizedTable]
+            switch ocrRes {
+            case .success(let parsed):
+                ocrText = parsed.formattedText
+                tables = parsed.table.map { [$0] } ?? []
+            case .failure:
+                ocrText = ""
+                tables = []
+            }
+            let docxData: Data = await Task.detached(priority: .userInitiated) {
+                let paras = ocrText.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                let jpegs: [(data: Data, widthPx: Int, heightPx: Int)] = imgs.compactMap { img -> (data: Data, widthPx: Int, heightPx: Int)? in
+                    guard let d = img.jpegData(compressionQuality: 0.82) else { return nil }
+                    return (data: d, widthPx: max(1, Int(img.size.width)), heightPx: max(1, Int(img.size.height)))
+                }
+                return OfficeOpenXmlExporter.buildDocx(
+                    title: stem,
+                    paragraphs: paras,
+                    tables: tables,
+                    embeddedPageJpegs: jpegs
+                )
+            }.value
+            busyMessage = ""
+            let record = DocScannerNativeEngine.saveExportedFile(
+                studio: studio,
+                data: docxData,
+                fileName: fname,
+                format: "docx",
+                sourceTag: "扫描转 Word"
+            )
+            convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+            onNotify("Word 文档已导出：\(fname)")
+            onShareURL(URL(fileURLWithPath: record.filePath))
+        }
+    }
+
+    private func saveAllPagesToPhotos() {
+        guard !pages.isEmpty else { return }
+        let imgs: [UIImage] = pages.map { p -> UIImage in p.processedImage }
+        busyMessage = "正在保存到系统相册…"
+        Task {
+            var okCount = 0
+            for img in imgs {
+                if case .success = await StudioImageEngine.saveImageToPhotos(img) {
+                    okCount += 1
+                }
+            }
+            busyMessage = ""
+            onNotify(okCount > 0 ? "已保存 \(okCount) / \(imgs.count) 页到系统相册" : "未能保存到相册，请检查相册权限")
+        }
+    }
+
+    private func saveToLocalScanVault() {
+        guard !pages.isEmpty else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var savedItems: [ScannedPageItem] = []
+        for p in pages {
+            let origPath = studio.writeImageFile(p.originalImage, prefix: "scan_orig", format: .jpeg, quality: 88)?.path ?? ""
+            let procPath = studio.writeImageFile(p.processedImage, prefix: "scan_proc", format: .jpeg, quality: 90)?.path ?? origPath
+            savedItems.append(
+                ScannedPageItem(
+                    id: p.id,
+                    originalPath: origPath,
+                    processedPath: procPath,
+                    quad: p.quad,
+                    filter: p.filter,
+                    rotationDeg: p.rotationDeg,
+                    ocrText: ""
+                )
+            )
+        }
+        let rec = ScannedDocumentRecord(
+            id: "doc_\(nowMs)_\(UUID().uuidString.prefix(5))",
+            title: docHubSafeFileStem(docTitle, fallback: "扫描文档"),
+            folderName: "默认文档",
+            pages: savedItems,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            watermarkText: watermarkText
+        )
+        var all = DocScannerNativeEngine.loadScannedDocs()
+        all.insert(rec, at: 0)
+        DocScannerNativeEngine.saveScannedDocs(all)
+        scannedDocs = all
+        onNotify("已保存到本地扫描库（共 \(savedItems.count) 页），可在「网盘文档」标签页查看")
+    }
+}
+
+// MARK: - Tab 1: High-Precision OCR, Proofreading, Editable Table & Structured Fields
+
+private struct OcrTableTabView: View {
+    @EnvironmentObject private var studio: StudioStore
+
+    @Binding var convertedFiles: [ConvertedFileRecord]
+    let incomingImages: [UIImage]
+    let incomingToken: Int
+    let onNotify: (String) -> Void
+    let onShareURL: (URL) -> Void
+    let onRequestCloudUpload: (CloudUploadDraft) -> Void
+
+    @State private var sourceImages: [UIImage] = []
+    @State private var pageBreak: Bool = true
+    @State private var editableText: String = ""
+    @State private var translatedText: String = ""
+    @State private var editableRows: [[String]] = []
+    @State private var extractedFields: [StructuredDocField] = []
+    @State private var busyMessage: String = ""
+
+    @State private var showSinglePicker: Bool = false
+    @State private var singlePickerItem: PhotosPickerItem?
+    @State private var showBatchPicker: Bool = false
+    @State private var batchPickerItems: [PhotosPickerItem] = []
+
+    private var currentTable: RecognizedTable? {
+        guard !editableRows.isEmpty else { return nil }
+        let colCount = editableRows.map { row -> Int in row.count }.max() ?? 0
+        guard colCount > 0 else { return nil }
+        let normalized: [[String]] = editableRows.map { row -> [String] in
+            if row.count == colCount { return row }
+            return row + Array(repeating: "", count: colCount - row.count)
+        }
+        return RecognizedTable(rows: normalized, columnCount: colCount)
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 12) {
+                ocrInputCard
+
+                if !busyMessage.isEmpty {
+                    busyStatusBar(busyMessage)
+                }
+
+                proofreadEditorCard
+
+                if !translatedText.isEmpty {
+                    translationResultCard
+                }
+
+                editableTableCard
+
+                if !extractedFields.isEmpty {
+                    structuredFieldsCard
+                }
+            }
+            .padding(12)
+        }
+        .photosPicker(isPresented: $showSinglePicker, selection: $singlePickerItem, matching: .images)
+        .photosPicker(isPresented: $showBatchPicker, selection: $batchPickerItems, maxSelectionCount: 20, matching: .images)
+        .onChange(of: singlePickerItem) { item in
+            guard let item else { return }
+            singlePickerItem = nil
+            Task {
+                if let d = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: d) {
+                    sourceImages = [img]
+                    await runOcr(on: [img])
+                } else {
+                    onNotify("读取图片失败")
+                }
+            }
+        }
+        .onChange(of: batchPickerItems) { items in
+            guard !items.isEmpty else { return }
+            let snapshot = items
+            batchPickerItems = []
+            Task {
+                var loaded: [UIImage] = []
+                for it in snapshot {
+                    if let d = try? await it.loadTransferable(type: Data.self), let img = UIImage(data: d) {
+                        loaded.append(img)
+                    }
+                }
+                guard !loaded.isEmpty else {
+                    onNotify("未能读取所选图片")
+                    return
+                }
+                sourceImages = loaded
+                await runOcr(on: loaded)
+            }
+        }
+        .onChange(of: incomingToken) { _ in
+            guard !incomingImages.isEmpty else { return }
+            sourceImages = incomingImages
+            Task {
+                await runOcr(on: incomingImages)
+            }
+        }
+        .onAppear {
+            if !incomingImages.isEmpty && sourceImages.isEmpty && editableText.isEmpty {
+                sourceImages = incomingImages
+                Task {
+                    await runOcr(on: incomingImages)
+                }
+            }
+        }
+    }
+
+    private var ocrInputCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("高精度离线识字与表格还原")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(StudioTheme.textPrimary)
+                    Text("自动还原段落、二维表格与票据字段，支持批量最多 20 页")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                Spacer()
+                if !sourceImages.isEmpty {
+                    Text("已选 \(sourceImages.count) 页")
+                        .font(.caption2.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(StudioTheme.brandPrimary.opacity(0.18))
+                        .clipShape(Capsule())
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    showSinglePicker = true
+                } label: {
+                    Label("单图识字提表", systemImage: "text.viewfinder")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    showBatchPicker = true
+                } label: {
+                    Label("批量多图 (≤20)", systemImage: "photo.stack")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Toggle("多页识别结果自动插入分页分隔线", isOn: $pageBreak)
+                .font(.caption)
+                .foregroundStyle(StudioTheme.textMuted)
+
+            if !sourceImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(sourceImages.enumerated()), id: \.offset) { idx, img in
+                            Image(uiImage: img)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 52, height: 66)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .overlay(
+                                    Text("\(idx + 1)")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(3)
+                                        .background(Color.black.opacity(0.6))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4)),
+                                    alignment: .bottomTrailing
+                                )
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var proofreadEditorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("校对与编辑文本")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.textPrimary)
+                Spacer()
+                Text("\(editableText.count) 字")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+
+            TextEditor(text: $editableText)
+                .font(.callout)
+                .foregroundStyle(StudioTheme.textPrimary)
+                .scrollContentBackground(.hidden)
+                .padding(8)
+                .frame(minHeight: 160)
+                .background(StudioTheme.stage)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(StudioTheme.border, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button("规范标点与空格") {
+                        editableText = DocScannerAlgorithms.cleanAndFormatOcrText(
+                            editableText,
+                            addCjkSpacing: true,
+                            normalizePunctuation: true,
+                            removeBlankLines: true
+                        )
+                        onNotify("已完成标点规范与中英文混排整理")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("复制全文") {
+                        UIPasteboard.general.string = editableText
+                        onNotify("已复制全部文字到剪贴板")
+                    }
+                    .disabled(editableText.isEmpty)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("翻译对照") {
+                        runTranslate()
+                    }
+                    .disabled(editableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("导出 TXT") {
+                    exportPlainText(format: "txt")
+                }
+                .disabled(editableText.isEmpty)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+
+                Button("导出 MD") {
+                    exportPlainText(format: "md")
+                }
+                .disabled(editableText.isEmpty && currentTable == nil)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+
+                Button("导出 Word") {
+                    exportOcrToDocx()
+                }
+                .disabled(editableText.isEmpty && currentTable == nil)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var translationResultCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("译文对照结果")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.success)
+                Spacer()
+                Button("复制译文") {
+                    UIPasteboard.general.string = translatedText
+                    onNotify("已复制译文")
+                }
+                .font(.caption2)
+                Button("收起") {
+                    translatedText = ""
+                }
+                .font(.caption2)
+                .foregroundStyle(StudioTheme.textMuted)
+            }
+            Text(translatedText)
+                .font(.caption)
+                .foregroundStyle(StudioTheme.textPrimary)
+                .textSelection(.enabled)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(StudioTheme.stage)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var editableTableCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("可编辑识别表格")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.brandText)
+                Spacer()
+                if editableRows.isEmpty {
+                    Button("+ 新建空白表格") {
+                        editableRows = [["项目", "内容", "备注"], ["", "", ""]]
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                } else {
+                    Button("+ 加行") { addTableRow() }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    Button("+ 加列") { addTableColumn() }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    Button("清空", role: .destructive) { editableRows = [] }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+            }
+
+            if editableRows.isEmpty {
+                Text("导入含表格的图片后将自动解析为可编辑网格，也可点击右上角手动新建表格并导出 Excel / CSV。")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+            } else {
+                let colCount = max(1, editableRows.map { r -> Int in r.count }.max() ?? 1)
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(spacing: 4) {
+                        ForEach(0..<editableRows.count, id: \.self) { rIdx in
+                            HStack(spacing: 4) {
+                                Text("\(rIdx + 1)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(StudioTheme.textMuted)
+                                    .frame(width: 22)
+
+                                ForEach(0..<colCount, id: \.self) { cIdx in
+                                    TextField(
+                                        rIdx == 0 ? "列 \(cIdx + 1)" : "",
+                                        text: cellBinding(row: rIdx, col: cIdx)
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(StudioTheme.textPrimary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .frame(width: 112, alignment: .leading)
+                                    .background(rIdx == 0 ? StudioTheme.brandPrimary.opacity(0.22) : StudioTheme.elevated)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(StudioTheme.border, lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                }
+
+                                if editableRows.count > 1 {
+                                    Button(role: .destructive) {
+                                        if rIdx < editableRows.count {
+                                            editableRows.remove(at: rIdx)
+                                        }
+                                    } label: {
+                                        Image(systemName: "minus.circle")
+                                            .font(.caption)
+                                            .foregroundStyle(StudioTheme.danger)
+                                    }
+                                    .accessibilityLabel("删除第 \(rIdx + 1) 行")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    Button {
+                        exportTableXlsx(uploadAfter: false)
+                    } label: {
+                        Label("导出 Excel (.xlsx)", systemImage: "tablecells")
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        exportTableCsv()
+                    } label: {
+                        Label("导出 CSV", systemImage: "doc.plaintext")
+                            .font(.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        if let tbl = currentTable {
+                            UIPasteboard.general.string = DocScannerAlgorithms.tableToMarkdown(tbl)
+                            onNotify("Markdown 表格已复制到剪贴板")
+                        }
+                    } label: {
+                        Label("复制 MD 表格", systemImage: "doc.on.clipboard")
+                            .font(.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        exportTableXlsx(uploadAfter: true)
+                    } label: {
+                        Label("上传 Excel 到网盘", systemImage: "icloud.and.arrow.up")
+                            .font(.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var structuredFieldsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("智能提取票据 / 证照关键字段（\(extractedFields.count) 项）")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.proText)
+                Spacer()
+                Button("复制全部") {
+                    let all = extractedFields
+                        .map { f -> String in "\(f.label)：\(f.value)" }
+                        .joined(separator: "\n")
+                    UIPasteboard.general.string = all
+                    onNotify("已复制全部结构化字段")
+                }
+                .font(.caption2)
+            }
+
+            ForEach(extractedFields) { field in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(field.category)
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(StudioTheme.brandText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(StudioTheme.brandPrimary.opacity(0.16))
+                                .clipShape(Capsule())
+                            Text(field.label)
+                                .font(.caption2)
+                                .foregroundStyle(StudioTheme.textMuted)
+                        }
+                        Text(field.value)
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .textSelection(.enabled)
+                    }
+                    Spacer()
+                    Button("复制") {
+                        UIPasteboard.general.string = field.value
+                        onNotify("已复制 \(field.label)")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(8)
+                .background(StudioTheme.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - OCR & Table Logic
+
+    private func runOcr(on images: [UIImage]) async {
+        guard !images.isEmpty else { return }
+        busyMessage = "正在离线高精度识别文字与表格（共 \(images.count) 页）…"
+        let res: Result<OcrStructuredResult, Error>
+        if images.count == 1 {
+            res = await DocScannerNativeEngine.recognizeStructuredOcr(image: images[0])
+        } else {
+            res = await DocScannerNativeEngine.batchRecognizeOcr(images: images, pageBreak: pageBreak)
+        }
+        busyMessage = ""
+        switch res {
+        case .success(let parsed):
+            editableText = parsed.formattedText
+            editableRows = parsed.table?.rows ?? []
+            extractedFields = parsed.extractedFields
+            translatedText = ""
+            let tblHint = parsed.table.map { "，检测到 \($0.rows.count) 行表格" } ?? ""
+            onNotify("识别完成：共 \(parsed.charCount) 字\(tblHint)")
+        case .failure(let err):
+            onNotify("识字失败：\(err.localizedDescription)")
+        }
+    }
+
+    private func runTranslate() {
+        let content = editableText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        guard !studio.translateEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            onNotify("请先在「设置/Pro」中配置自定义翻译接口地址")
+            return
+        }
+        busyMessage = "正在调用已配置翻译接口进行对照翻译…"
+        Task {
+            let res = await CloudUploadAndTranslateService.translateText(
+                content,
+                endpoint: studio.translateEndpoint,
+                apiKey: studio.translateApiKey,
+                model: studio.translateModel
+            )
+            busyMessage = ""
+            switch res {
+            case .success(let output):
+                translatedText = output
+                onNotify("翻译对照已完成")
+            case .failure(let err):
+                onNotify("翻译失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private func cellBinding(row: Int, col: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard row >= 0, row < editableRows.count, col >= 0, col < editableRows[row].count else { return "" }
+                return editableRows[row][col]
+            },
+            set: { newVal in
+                guard row >= 0, row < editableRows.count else { return }
+                if col >= editableRows[row].count {
+                    editableRows[row].append(contentsOf: Array(repeating: "", count: col - editableRows[row].count + 1))
+                }
+                editableRows[row][col] = newVal
+            }
+        )
+    }
+
+    private func addTableRow() {
+        let cols = max(1, editableRows.map { r -> Int in r.count }.max() ?? 3)
+        editableRows.append(Array(repeating: "", count: cols))
+    }
+
+    private func addTableColumn() {
+        if editableRows.isEmpty {
+            editableRows = [["列 1"], [""]]
+            return
+        }
+        for i in editableRows.indices {
+            editableRows[i].append(i == 0 ? "列 \(editableRows[i].count + 1)" : "")
+        }
+    }
+
+    private func exportPlainText(format: String) {
+        var content = editableText
+        if format == "md", let tbl = currentTable {
+            let mdTable = DocScannerAlgorithms.tableToMarkdown(tbl)
+            if !content.isEmpty { content += "\n\n" }
+            content += mdTable
+        }
+        let data = Data(content.utf8)
+        let fname = "PinShot_Text_\(docHubTimestampTag()).\(format)"
+        let rec = DocScannerNativeEngine.saveExportedFile(
+            studio: studio,
+            data: data,
+            fileName: fname,
+            format: format,
+            sourceTag: "识字表格"
+        )
+        convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+        onNotify("已导出 \(fname)")
+        onShareURL(URL(fileURLWithPath: rec.filePath))
+    }
+
+    private func exportOcrToDocx() {
+        let text = editableText
+        let tbl = currentTable
+        let fname = "PinShot_OCR_\(docHubTimestampTag()).docx"
+        busyMessage = "正在生成 Word (.docx)…"
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                let paras = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                return OfficeOpenXmlExporter.buildDocx(
+                    title: "瞬贴识字文档",
+                    paragraphs: paras,
+                    tables: tbl.map { [$0] } ?? [],
+                    embeddedPageJpegs: []
+                )
+            }.value
+            busyMessage = ""
+            let rec = DocScannerNativeEngine.saveExportedFile(
+                studio: studio,
+                data: data,
+                fileName: fname,
+                format: "docx",
+                sourceTag: "识字转 Word"
+            )
+            convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+            onNotify("已导出 Word 文档：\(fname)")
+            onShareURL(URL(fileURLWithPath: rec.filePath))
+        }
+    }
+
+    private func exportTableXlsx(uploadAfter: Bool) {
+        guard let tbl = currentTable else { return }
+        let fname = "PinShot_Table_\(docHubTimestampTag()).xlsx"
+        busyMessage = "正在生成 Excel (.xlsx)…"
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                OfficeOpenXmlExporter.buildXlsx(sheetName: "识别表格", table: tbl)
+            }.value
+            busyMessage = ""
+            let rec = DocScannerNativeEngine.saveExportedFile(
+                studio: studio,
+                data: data,
+                fileName: fname,
+                format: "xlsx",
+                sourceTag: "表格转 Excel"
+            )
+            convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+            if uploadAfter {
+                onRequestCloudUpload(CloudUploadDraft(data: data, fileName: fname, mimeType: docHubMimeType(forExt: "xlsx")))
+            } else {
+                onNotify("Excel 已导出：\(fname)")
+                onShareURL(URL(fileURLWithPath: rec.filePath))
+            }
+        }
+    }
+
+    private func exportTableCsv() {
+        guard let tbl = currentTable else { return }
+        let data = DocScannerAlgorithms.tableToCsvData(tbl)
+        let fname = "PinShot_Table_\(docHubTimestampTag()).csv"
+        let rec = DocScannerNativeEngine.saveExportedFile(
+            studio: studio,
+            data: data,
+            fileName: fname,
+            format: "csv",
+            sourceTag: "表格转 CSV"
+        )
+        convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+        onNotify("CSV 已导出（含 UTF-8 BOM）：\(fname)")
+        onShareURL(URL(fileURLWithPath: rec.filePath))
+    }
+}
+
+// MARK: - Tab 2: All-In-One PDF & Office Format Converter
+
+private struct PdfConverterTabView: View {
+    @EnvironmentObject private var studio: StudioStore
+
+    @Binding var convertedFiles: [ConvertedFileRecord]
+    let onNotify: (String) -> Void
+    let onShareURL: (URL) -> Void
+    let onRequestCloudUpload: (CloudUploadDraft) -> Void
+
+    @State private var busyMessage: String = ""
+    @State private var embedOriginalImagesInDocx: Bool = false
+    @State private var splitRangeSpec: String = "1-3"
+    @State private var compressQuality: Double = 62
+    @State private var pdfWatermarkText: String = ""
+    @State private var renderedPdfThumbs: [UIImage] = []
+
+    @State private var pendingSingleAction: PdfConverterSingleAction = .toDocx
+    @State private var showSinglePdfImporter: Bool = false
+    @State private var showMultiPdfImporter: Bool = false
+    @State private var pendingMultiImageFormat: MultiImageTargetFormat = .pdf
+    @State private var showMultiImagePicker: Bool = false
+    @State private var multiImageItems: [PhotosPickerItem] = []
+    @State private var showTextToDocSheet: Bool = false
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 12) {
+                if !busyMessage.isEmpty {
+                    busyStatusBar(busyMessage)
+                }
+
+                pdfFormatConvertCard
+                pdfEditToolsCard
+                textAndImageConvertCard
+
+                if !renderedPdfThumbs.isEmpty {
+                    renderedPagesPreviewCard
+                }
+
+                recentConvertedFilesCard
+            }
+            .padding(12)
+        }
+        .background(
+            ZStack {
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fileImporter(
+                        isPresented: $showSinglePdfImporter,
+                        allowedContentTypes: [.pdf],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let url = urls.first {
+                            handleSinglePdfSelection(url)
+                        }
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fileImporter(
+                        isPresented: $showMultiPdfImporter,
+                        allowedContentTypes: [.pdf],
+                        allowsMultipleSelection: true
+                    ) { result in
+                        if case .success(let urls) = result, !urls.isEmpty {
+                            handleMultiPdfMerge(urls)
+                        }
+                    }
+            }
+        )
+        .photosPicker(
+            isPresented: $showMultiImagePicker,
+            selection: $multiImageItems,
+            maxSelectionCount: 25,
+            matching: .images
+        )
+        .onChange(of: multiImageItems) { items in
+            guard !items.isEmpty else { return }
+            let snapshot = items
+            multiImageItems = []
+            handleMultiImageConversion(snapshot)
+        }
+        .sheet(isPresented: $showTextToDocSheet) {
+            TextToDocSheet(
+                onExportPdf: { title, text in
+                    showTextToDocSheet = false
+                    convertPlainTextToPdf(title: title, text: text)
+                },
+                onExportDocx: { title, text in
+                    showTextToDocSheet = false
+                    convertPlainTextToDocx(title: title, text: text)
+                },
+                onCancel: { showTextToDocSheet = false }
+            )
+        }
+    }
+
+    private var pdfFormatConvertCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("PDF 格式互转（本地离线处理）")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.brandText)
+
+            Toggle("PDF 转 Word 时同时嵌入高清原页图片", isOn: $embedOriginalImagesInDocx)
+                .font(.caption)
+                .foregroundStyle(StudioTheme.textMuted)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                converterTile("PDF 转高清图片", "逐页渲染并存相册", "photo.on.rectangle") {
+                    pendingSingleAction = .toImages
+                    showSinglePdfImporter = true
+                }
+                converterTile("PDF 转 Word (.docx)", "提字还原段落表格", "doc.text") {
+                    pendingSingleAction = .toDocx
+                    showSinglePdfImporter = true
+                }
+                converterTile("PDF 转 Excel (.xlsx)", "精准提取二维表格", "tablecells") {
+                    pendingSingleAction = .toXlsx
+                    showSinglePdfImporter = true
+                }
+                converterTile("PDF 转纯文本 / MD", "批量抽字导出文档", "doc.plaintext") {
+                    pendingSingleAction = .toTextMd
+                    showSinglePdfImporter = true
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var pdfEditToolsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("PDF 合并 · 拆分 · 瘦身与水印")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            Button {
+                showMultiPdfImporter = true
+            } label: {
+                Label("选择多个 PDF 一键合并", systemImage: "doc.on.doc")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+
+            Divider().overlay(StudioTheme.border)
+
+            HStack(spacing: 8) {
+                TextField("页码范围，如 1-3,5", text: $splitRangeSpec)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button("选择 PDF 拆分") {
+                    pendingSingleAction = .split
+                    showSinglePdfImporter = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if !splitRangeSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let parsedPreview = DocScannerAlgorithms.parsePdfPageRange(splitRangeSpec, totalPages: 999)
+                Text(parsedPreview.isEmpty ? "页码格式示例：1-3,5（留空提取全部页）" : "将提取 \(parsedPreview.count) 页（第 \(parsedPreview.prefix(8).map { String($0 + 1) }.joined(separator: ",")) 页\(parsedPreview.count > 8 ? "…" : "")）")
+                    .font(.caption2)
+                    .foregroundStyle(parsedPreview.isEmpty ? StudioTheme.danger : StudioTheme.textMuted)
+            }
+
+            Divider().overlay(StudioTheme.border)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("压缩画质：\(Int(compressQuality))%")
+                        .font(.caption)
+                        .foregroundStyle(StudioTheme.textMuted)
+                    Spacer()
+                    Text(compressQuality < 55 ? "极致瘦身" : (compressQuality < 78 ? "均衡清晰" : "高清保真"))
+                        .font(.caption2.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                }
+                Slider(value: $compressQuality, in: 30...95, step: 1)
+
+                HStack(spacing: 8) {
+                    TextField("可选 PDF 水印文字（留空仅压缩）", text: $pdfWatermarkText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Button("压缩/加水印") {
+                        pendingSingleAction = .compressWatermark
+                        showSinglePdfImporter = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var textAndImageConvertCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("多图与纯文本格式转换")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                converterTile("多图转 PDF", "最多 25 张合成 A4", "doc.richtext") {
+                    pendingMultiImageFormat = .pdf
+                    showMultiImagePicker = true
+                }
+                converterTile("多图转 Word (.docx)", "图文识别一键成稿", "doc.badge.plus") {
+                    pendingMultiImageFormat = .docx
+                    showMultiImagePicker = true
+                }
+            }
+
+            Button {
+                showTextToDocSheet = true
+            } label: {
+                Label("纯文本 / Markdown 转 Word (.docx) 或 PDF", systemImage: "square.and.pencil")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var renderedPagesPreviewCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("已渲染 PDF 页面预览（\(renderedPdfThumbs.count) 页）")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.success)
+                Spacer()
+                Button("清除预览") { renderedPdfThumbs = [] }
+                    .font(.caption2)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(renderedPdfThumbs.enumerated()), id: \.offset) { idx, img in
+                        VStack(spacing: 3) {
+                            Image(uiImage: img)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 72, height: 96)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            Text("第 \(idx + 1) 页")
+                                .font(.caption2)
+                                .foregroundStyle(StudioTheme.textMuted)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var recentConvertedFilesCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("最近转换成品（\(convertedFiles.count)）")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.textPrimary)
+                Spacer()
+                if !convertedFiles.isEmpty {
+                    Text("支持系统分享与网盘上传")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+            }
+
+            if convertedFiles.isEmpty {
+                Text("转换完成的 PDF、Word、Excel 与 Markdown 文件将自动记录在此处。")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(convertedFiles.prefix(12)) { rec in
+                    ConvertedFileRowView(
+                        record: rec,
+                        onShare: {
+                            let url = URL(fileURLWithPath: rec.filePath)
+                            if FileManager.default.fileExists(atPath: url.path) {
+                                onShareURL(url)
+                            } else {
+                                onNotify("本地文件已不存在")
+                            }
+                        },
+                        onUpload: {
+                            let url = URL(fileURLWithPath: rec.filePath)
+                            if let data = try? Data(contentsOf: url) {
+                                onRequestCloudUpload(
+                                    CloudUploadDraft(
+                                        data: data,
+                                        fileName: url.lastPathComponent,
+                                        mimeType: docHubMimeType(forExt: rec.format)
+                                    )
+                                )
+                            } else {
+                                onNotify("读取本地文件失败")
+                            }
+                        },
+                        onDelete: {
+                            deleteConvertedRecord(rec)
+                        }
+                    )
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func converterTile(_ title: String, _ sub: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                    Text(title)
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .lineLimit(1)
+                }
+                Text(sub)
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .lineLimit(1)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(StudioTheme.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    // MARK: - Converter Execution
+
+    private func handleSinglePdfSelection(_ url: URL) {
+        guard let localURL = copySecurityScopedFileToTemp(url) else {
+            onNotify("无法读取所选 PDF 文件")
+            return
+        }
+        let stem = docHubSafeFileStem(url.deletingPathExtension().lastPathComponent, fallback: "PinShot_PDF_\(docHubTimestampTag())")
+        let action = pendingSingleAction
+
+        switch action {
+        case .toImages:
+            busyMessage = "正在将 PDF 渲染为高清图片并保存相册…"
+            Task {
+                let imgs = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.renderPdfPages(url: localURL, maxPages: 30, maxEdge: 1600)
+                }.value
+                var saved = 0
+                for img in imgs {
+                    if case .success = await StudioImageEngine.saveImageToPhotos(img) {
+                        saved += 1
+                    }
+                }
+                renderedPdfThumbs = imgs
+                busyMessage = ""
+                onNotify(imgs.isEmpty ? "未能从 PDF 提取有效页面" : "已渲染 \(imgs.count) 页高清图，保存 \(saved) 张到系统相册")
+            }
+
+        case .toDocx:
+            let embed = embedOriginalImagesInDocx
+            busyMessage = "正在离线解析 PDF 并转换为 Word (.docx)…"
+            Task {
+                let res = await DocScannerNativeEngine.convertPdfToDocx(url: localURL, title: stem, embedOriginalImages: embed)
+                busyMessage = ""
+                switch res {
+                case .success(let pair):
+                    let fname = "\(stem).docx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "docx", sourceTag: "PDF 转 Word")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("PDF 转 Word 成功（识别 \(pair.1.charCount) 字）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("PDF 转 Word 失败：\(err.localizedDescription)")
+                }
+            }
+
+        case .toXlsx:
+            busyMessage = "正在从 PDF 提取表格并生成 Excel (.xlsx)…"
+            Task {
+                let res = await DocScannerNativeEngine.convertPdfToXlsx(url: localURL, sheetName: "识别表格")
+                busyMessage = ""
+                switch res {
+                case .success(let pair):
+                    let fname = "\(stem).xlsx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "xlsx", sourceTag: "PDF 转 Excel")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("PDF 转 Excel 成功（\(pair.1.rows.count) 行 × \(pair.1.columnCount) 列）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("PDF 转 Excel 失败：\(err.localizedDescription)")
+                }
+            }
+
+        case .toTextMd:
+            busyMessage = "正在提取 PDF 全文并导出 Markdown…"
+            Task {
+                let imgs = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.renderPdfPages(url: localURL, maxPages: 30, maxEdge: 1600)
+                }.value
+                guard !imgs.isEmpty else {
+                    busyMessage = ""
+                    onNotify("未能读取 PDF 页面")
+                    return
+                }
+                let ocr = await DocScannerNativeEngine.batchRecognizeOcr(images: imgs, pageBreak: true)
+                busyMessage = ""
+                switch ocr {
+                case .success(let parsed):
+                    var md = "# \(stem)\n\n\(parsed.formattedText)"
+                    if let tbl = parsed.table {
+                        md += "\n\n" + DocScannerAlgorithms.tableToMarkdown(tbl)
+                    }
+                    let fname = "\(stem).md"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: Data(md.utf8), fileName: fname, format: "md", sourceTag: "PDF 转 MD")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    UIPasteboard.general.string = parsed.formattedText
+                    onNotify("已提取 \(parsed.charCount) 字并保存为 \(fname)（纯文本已复制）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("提取失败：\(err.localizedDescription)")
+                }
+            }
+
+        case .split:
+            let spec = splitRangeSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+            busyMessage = "正在按页码范围「\(spec.isEmpty ? "全部" : spec)」拆分 PDF…"
+            Task {
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.splitPdf(url: localURL, rangeSpec: spec)
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let data):
+                    let fname = "\(stem)_split_\(docHubTimestampTag()).pdf"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "PDF 拆分")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("PDF 拆分完成：\(fname)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("PDF 拆分失败：\(err.localizedDescription)")
+                }
+            }
+
+        case .compressWatermark:
+            let q = Int(compressQuality)
+            let wm = pdfWatermarkText
+            busyMessage = "正在压缩 PDF 并写入水印…"
+            Task {
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.compressOrWatermarkPdf(url: localURL, quality: q, maxEdge: 1280, watermarkText: wm)
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let data):
+                    let fname = "\(stem)_opt_\(docHubTimestampTag()).pdf"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "PDF 压缩水印")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("PDF 处理完成（\(docHubFormatBytes(rec.sizeBytes))）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("PDF 处理失败：\(err.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func handleMultiPdfMerge(_ urls: [URL]) {
+        let localURLs: [URL] = urls.compactMap { u -> URL? in
+            copySecurityScopedFileToTemp(u)
+        }
+        guard localURLs.count >= 2 else {
+            onNotify("请至少选择 2 个 PDF 文件进行合并")
+            return
+        }
+        busyMessage = "正在合并 \(localURLs.count) 个 PDF 文档…"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.mergePdfs(urls: localURLs)
+            }.value
+            busyMessage = ""
+            switch res {
+            case .success(let data):
+                let fname = "PinShot_Merged_\(docHubTimestampTag()).pdf"
+                let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "PDF 合并")
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                onNotify("已合并 \(localURLs.count) 份 PDF（\(docHubFormatBytes(rec.sizeBytes))）")
+                onShareURL(URL(fileURLWithPath: rec.filePath))
+            case .failure(let err):
+                onNotify("PDF 合并失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private func handleMultiImageConversion(_ items: [PhotosPickerItem]) {
+        let target = pendingMultiImageFormat
+        busyMessage = "正在加载并转换 \(items.count) 张图片…"
+        Task {
+            var loaded: [UIImage] = []
+            for it in items {
+                if let d = try? await it.loadTransferable(type: Data.self), let img = UIImage(data: d) {
+                    loaded.append(StudioImageEngine.normalizeOrientation(img, maxDimension: 1800))
+                }
+            }
+            guard !loaded.isEmpty else {
+                busyMessage = ""
+                onNotify("未能读取所选图片")
+                return
+            }
+            if target == .pdf {
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.exportPagesToPdf(pages: loaded, mode: .a4Portrait, quality: 86, watermarkText: "")
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let data):
+                    let fname = "PinShot_Images_\(docHubTimestampTag()).pdf"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "多图转 PDF")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("多图转 PDF 成功（共 \(loaded.count) 页）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("多图转 PDF 失败：\(err.localizedDescription)")
+                }
+            } else {
+                let ocr = await DocScannerNativeEngine.batchRecognizeOcr(images: loaded, pageBreak: true)
+                let parsedOcr = try? ocr.get()
+                let text = parsedOcr?.formattedText ?? ""
+                let tbl: RecognizedTable? = parsedOcr?.table
+                let docxData = await Task.detached(priority: .userInitiated) {
+                    let paras = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    let jpegs: [(data: Data, widthPx: Int, heightPx: Int)] = loaded.compactMap { img -> (data: Data, widthPx: Int, heightPx: Int)? in
+                        guard let d = img.jpegData(compressionQuality: 0.82) else { return nil }
+                        return (data: d, widthPx: max(1, Int(img.size.width)), heightPx: max(1, Int(img.size.height)))
+                    }
+                    return OfficeOpenXmlExporter.buildDocx(
+                        title: "多图汇总文档",
+                        paragraphs: paras,
+                        tables: tbl.map { [$0] } ?? [],
+                        embeddedPageJpegs: jpegs
+                    )
+                }.value
+                busyMessage = ""
+                let fname = "PinShot_Images_\(docHubTimestampTag()).docx"
+                let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: docxData, fileName: fname, format: "docx", sourceTag: "多图转 Word")
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                onNotify("多图转 Word 成功（共 \(loaded.count) 页）")
+                onShareURL(URL(fileURLWithPath: rec.filePath))
+            }
+        }
+    }
+
+    private func convertPlainTextToPdf(title: String, text: String) {
+        let stem = docHubSafeFileStem(title, fallback: "PinShot_Text_\(docHubTimestampTag())")
+        busyMessage = "正在排版生成 PDF…"
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.convertTextToPdf(title: stem, text: text)
+            }.value
+            busyMessage = ""
+            let fname = "\(stem).pdf"
+            let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "文本转 PDF")
+            convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+            onNotify("文本已导出为 PDF：\(fname)")
+            onShareURL(URL(fileURLWithPath: rec.filePath))
+        }
+    }
+
+    private func convertPlainTextToDocx(title: String, text: String) {
+        let stem = docHubSafeFileStem(title, fallback: "PinShot_Text_\(docHubTimestampTag())")
+        busyMessage = "正在封装 Word (.docx)…"
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                let paras = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                return OfficeOpenXmlExporter.buildDocx(title: stem, paragraphs: paras, tables: [], embeddedPageJpegs: [])
+            }.value
+            busyMessage = ""
+            let fname = "\(stem).docx"
+            let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "docx", sourceTag: "文本转 Word")
+            convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+            onNotify("文本已导出为 Word：\(fname)")
+            onShareURL(URL(fileURLWithPath: rec.filePath))
+        }
+    }
+
+    private func deleteConvertedRecord(_ rec: ConvertedFileRecord) {
+        try? FileManager.default.removeItem(atPath: rec.filePath)
+        convertedFiles.removeAll { $0.id == rec.id }
+        DocScannerNativeEngine.saveConvertedFiles(convertedFiles)
+        onNotify("已移除成品记录")
+    }
+}
+
+// MARK: - Tab 3: Cloud Drive Documents & Local Document Vault
+
+private struct CloudDocsTabView: View {
+    @EnvironmentObject private var studio: StudioStore
+
+    let sources: [MediaSourceConfig]
+    @Binding var scannedDocs: [ScannedDocumentRecord]
+    @Binding var convertedFiles: [ConvertedFileRecord]
+    let onNotify: (String) -> Void
+    let onShareURL: (URL) -> Void
+    let onRequestCloudUpload: (CloudUploadDraft) -> Void
+    let onOpenCloudConfig: () -> Void
+    let onSendImageToOcr: (UIImage) -> Void
+
+    @State private var selectedSourceId: String = ""
+    @State private var currentRemoteDir: String = "/"
+    @State private var remoteItems: [CloudDriveDocItem] = []
+    @State private var selectedFilter: CloudDocFilter = .all
+    @State private var searchQuery: String = ""
+    @State private var busyMessage: String = ""
+    @State private var showUploadLocalPickerSheet: Bool = false
+
+    private var selectedSource: MediaSourceConfig? {
+        if let found = sources.first(where: { $0.id == selectedSourceId }) {
+            return found
+        }
+        return sources.first(where: { $0.kind == .webDav || $0.kind == .cloudAlist }) ?? sources.first
+    }
+
+    private var filteredRemoteItems: [CloudDriveDocItem] {
+        DocScannerAlgorithms.filterCloudDocs(remoteItems, filter: selectedFilter, query: searchQuery)
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 12) {
+                cloudSourceHeaderCard
+
+                if !busyMessage.isEmpty {
+                    busyStatusBar(busyMessage)
+                }
+
+                if selectedSource != nil {
+                    cloudBrowserCard
+                }
+
+                localScannedVaultCard
+                localConvertedVaultCard
+            }
+            .padding(12)
+        }
+        .onAppear {
+            if selectedSourceId.isEmpty, let def = selectedSource {
+                selectedSourceId = def.id
+                currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(def.rootPath)
+                refreshCloudDirectory()
+            }
+        }
+        .sheet(isPresented: $showUploadLocalPickerSheet) {
+            LocalFilePickForCloudSheet(
+                convertedFiles: convertedFiles,
+                targetDir: currentRemoteDir,
+                onPickData: { data, fileName, mime in
+                    showUploadLocalPickerSheet = false
+                    uploadToCurrentDir(data: data, fileName: fileName, mimeType: mime)
+                },
+                onCancel: { showUploadLocalPickerSheet = false }
+            )
+        }
+    }
+
+    private var cloudSourceHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("网盘 / NAS 文档库")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(StudioTheme.textPrimary)
+                    Text("直连已配置的 WebDAV / NAS 目录，在线浏览、互转并同步扫描件")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                Spacer()
+                Button("去配置网盘/NAS") {
+                    onOpenCloudConfig()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            if sources.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("尚未添加 WebDAV 或 NAS 网盘源。点击「去配置网盘/NAS」添加您的群晖、飞牛、坚果云或私有网盘，即可直接互转云端文档。")
+                        .font(.caption)
+                        .foregroundStyle(StudioTheme.textMuted)
+                    Button("立即配置网盘 / NAS") {
+                        onOpenCloudConfig()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(StudioTheme.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(sources) { src in
+                            let isSel = selectedSource?.id == src.id
+                            Button {
+                                selectedSourceId = src.id
+                                currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(src.rootPath)
+                                refreshCloudDirectory()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(src.name)
+                                        .font(.caption.bold())
+                                        .foregroundStyle(isSel ? .white : StudioTheme.textPrimary)
+                                    Text(src.kind.label)
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(isSel ? Color.white.opacity(0.85) : StudioTheme.textMuted)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(isSel ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var cloudBrowserCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    navigateParentDir()
+                } label: {
+                    Label("上级", systemImage: "chevron.left")
+                }
+                .disabled(DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir) == "/")
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Text(DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(StudioTheme.brandText)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+
+                Spacer()
+
+                Button {
+                    refreshCloudDirectory()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .accessibilityLabel("刷新目录")
+            }
+
+            HStack(spacing: 8) {
+                TextField("搜索当前目录文档名…", text: $searchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+
+                Button {
+                    showUploadLocalPickerSheet = true
+                } label: {
+                    Label("上传成品", systemImage: "arrow.up.doc")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(CloudDocFilter.allCases, id: \.rawValue) { flt in
+                        let active = selectedFilter == flt
+                        Button(flt.label) {
+                            selectedFilter = flt
+                        }
+                        .font(.caption2.weight(active ? .bold : .medium))
+                        .foregroundStyle(active ? .white : StudioTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(active ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                        .clipShape(Capsule())
+                    }
+                }
+            }
+
+            if filteredRemoteItems.isEmpty {
+                Text(remoteItems.isEmpty ? "当前目录暂无文件，或点击右上角刷新连接网盘。" : "当前筛选条件下暂无匹配文档。")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(filteredRemoteItems) { item in
+                        cloudItemRow(item)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func cloudItemRow(_ item: CloudDriveDocItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: iconForCloudItem(item))
+                    .font(.subheadline)
+                    .foregroundStyle(item.isDirectory ? StudioTheme.proText : StudioTheme.brandText)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name)
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(item.isDirectory ? "文件夹" : "\(item.ext.uppercased()) · \(docHubFormatBytes(item.sizeBytes))")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+
+                Spacer()
+
+                if item.isDirectory {
+                    Button("进入") {
+                        currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(item.remotePath)
+                        refreshCloudDirectory()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                } else {
+                    Button("分享") {
+                        downloadAndProcessCloudItem(item, action: .share)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            if !item.isDirectory {
+                let ext = item.ext.lowercased()
+                if ext == "pdf" {
+                    HStack(spacing: 6) {
+                        Button("下载转 Word") {
+                            downloadAndProcessCloudItem(item, action: .pdfToDocx)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button("下载转 Excel") {
+                            downloadAndProcessCloudItem(item, action: .pdfToXlsx)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button("下载转图片") {
+                            downloadAndProcessCloudItem(item, action: .pdfToImages)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                } else if ["jpg", "jpeg", "png", "heic", "webp", "bmp", "tif", "tiff"].contains(ext) {
+                    HStack(spacing: 6) {
+                        Button("下载并识字提表") {
+                            downloadAndProcessCloudItem(item, action: .imageToOcr)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .background(StudioTheme.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var localScannedVaultCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("本地扫描文档库（\(scannedDocs.count)）")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            if scannedDocs.isEmpty {
+                Text("在「文档扫描」中点击「保存到本地扫描库」后，可随时再次导出 PDF 或上传网盘。")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+            } else {
+                ForEach(scannedDocs) { doc in
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.on.doc.fill")
+                            .foregroundStyle(StudioTheme.brandText)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(doc.title)
+                                .font(.caption.bold())
+                                .foregroundStyle(StudioTheme.textPrimary)
+                                .lineLimit(1)
+                            Text("\(doc.pages.count) 页 · \(doc.folderName)\(doc.watermarkText.isEmpty ? "" : " · 含水印")")
+                                .font(.caption2)
+                                .foregroundStyle(StudioTheme.textMuted)
+                        }
+                        Spacer()
+                        Button("导出PDF") {
+                            exportVaultDocAsPdf(doc, uploadAfter: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button("传网盘") {
+                            exportVaultDocAsPdf(doc, uploadAfter: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button(role: .destructive) {
+                            deleteScannedDoc(doc)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(9)
+                    .background(StudioTheme.elevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var localConvertedVaultCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("本机转换成品档案（\(convertedFiles.count)）")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.textPrimary)
+
+            if convertedFiles.isEmpty {
+                Text("暂无本地转换成品。")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+            } else {
+                ForEach(convertedFiles) { rec in
+                    ConvertedFileRowView(
+                        record: rec,
+                        onShare: {
+                            let u = URL(fileURLWithPath: rec.filePath)
+                            if FileManager.default.fileExists(atPath: u.path) {
+                                onShareURL(u)
+                            } else {
+                                onNotify("文件已不存在")
+                            }
+                        },
+                        onUpload: {
+                            let u = URL(fileURLWithPath: rec.filePath)
+                            if let data = try? Data(contentsOf: u) {
+                                onRequestCloudUpload(
+                                    CloudUploadDraft(
+                                        data: data,
+                                        fileName: u.lastPathComponent,
+                                        mimeType: docHubMimeType(forExt: rec.format)
+                                    )
+                                )
+                            } else {
+                                onNotify("无法读取本地文件")
+                            }
+                        },
+                        onDelete: {
+                            try? FileManager.default.removeItem(atPath: rec.filePath)
+                            convertedFiles.removeAll { $0.id == rec.id }
+                            DocScannerNativeEngine.saveConvertedFiles(convertedFiles)
+                            onNotify("已删除成品")
+                        }
+                    )
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private enum CloudItemDownloadAction {
+        case share, pdfToDocx, pdfToXlsx, pdfToImages, imageToOcr
+    }
+
+    private func iconForCloudItem(_ item: CloudDriveDocItem) -> String {
+        if item.isDirectory { return "folder.fill" }
+        switch item.ext.lowercased() {
+        case "pdf": return "doc.richtext.fill"
+        case "doc", "docx": return "doc.text.fill"
+        case "xls", "xlsx", "csv": return "tablecells.fill"
+        case "jpg", "jpeg", "png", "heic", "webp": return "photo.fill"
+        default: return "doc.fill"
+        }
+    }
+
+    private func navigateParentDir() {
+        let next = DocScannerAlgorithms.parentRemoteDir(currentRemoteDir)
+        guard next != DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir) else { return }
+        currentRemoteDir = next
+        refreshCloudDirectory()
+    }
+
+    private func refreshCloudDirectory() {
+        guard let src = selectedSource else { return }
+        let dir = DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir)
+        busyMessage = "正在读取网盘目录 \(dir)…"
+        Task {
+            let res = await DocScannerNativeEngine.listCloudDriveDirectory(source: src, remoteDir: dir)
+            busyMessage = ""
+            switch res {
+            case .success(let items):
+                remoteItems = items
+            case .failure(let err):
+                remoteItems = []
+                onNotify("读取网盘目录失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private func uploadToCurrentDir(data: Data, fileName: String, mimeType: String) {
+        guard let src = selectedSource else {
+            onNotify("请先配置并选择一个网盘源")
+            return
+        }
+        let dir = DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir)
+        busyMessage = "正在上传 \(fileName) 至 \(src.name)…"
+        Task {
+            let res = await DocScannerNativeEngine.uploadFileToCloudDrive(
+                source: src,
+                remoteDir: dir,
+                fileName: fileName,
+                data: data,
+                mimeType: mimeType
+            )
+            busyMessage = ""
+            switch res {
+            case .success(let path):
+                onNotify("已上传到网盘：\(path)")
+                refreshCloudDirectory()
+            case .failure(let err):
+                onNotify("上传失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private func downloadAndProcessCloudItem(_ item: CloudDriveDocItem, action: CloudItemDownloadAction) {
+        guard let src = selectedSource else { return }
+        busyMessage = "正在从网盘下载 \(item.name)…"
+        Task {
+            let dlRes = await DocScannerNativeEngine.downloadCloudDriveFile(studio: studio, source: src, item: item)
+            guard case .success(let localURL) = dlRes else {
+                busyMessage = ""
+                if case .failure(let err) = dlRes {
+                    onNotify("下载失败：\(err.localizedDescription)")
+                }
+                return
+            }
+
+            let stem = docHubSafeFileStem(localURL.deletingPathExtension().lastPathComponent, fallback: "CloudDoc")
+            switch action {
+            case .share:
+                busyMessage = ""
+                onShareURL(localURL)
+
+            case .pdfToDocx:
+                busyMessage = "已下载，正在转换为 Word (.docx)…"
+                let res = await DocScannerNativeEngine.convertPdfToDocx(url: localURL, title: stem, embedOriginalImages: false)
+                busyMessage = ""
+                switch res {
+                case .success(let pair):
+                    let fname = "\(stem).docx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "docx", sourceTag: "网盘 PDF 转 Word")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("网盘文档已转为 Word：\(fname)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("转 Word 失败：\(err.localizedDescription)")
+                }
+
+            case .pdfToXlsx:
+                busyMessage = "已下载，正在提取表格为 Excel (.xlsx)…"
+                let res = await DocScannerNativeEngine.convertPdfToXlsx(url: localURL, sheetName: "网盘表格")
+                busyMessage = ""
+                switch res {
+                case .success(let pair):
+                    let fname = "\(stem).xlsx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "xlsx", sourceTag: "网盘 PDF 转 Excel")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("网盘文档已转为 Excel：\(fname)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("转 Excel 失败：\(err.localizedDescription)")
+                }
+
+            case .pdfToImages:
+                busyMessage = "已下载，正在渲染高清图片并保存相册…"
+                let imgs = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.renderPdfPages(url: localURL, maxPages: 30, maxEdge: 1600)
+                }.value
+                var ok = 0
+                for img in imgs {
+                    if case .success = await StudioImageEngine.saveImageToPhotos(img) {
+                        ok += 1
+                    }
+                }
+                busyMessage = ""
+                onNotify("已将网盘 PDF 导出 \(ok)/\(imgs.count) 张图片至系统相册")
+
+            case .imageToOcr:
+                busyMessage = ""
+                if let img = UIImage(contentsOfFile: localURL.path) {
+                    onSendImageToOcr(img)
+                } else {
+                    onNotify("无法解析下载的图片文件")
+                }
+            }
+        }
+    }
+
+    private func exportVaultDocAsPdf(_ doc: ScannedDocumentRecord, uploadAfter: Bool) {
+        let imgs: [UIImage] = doc.pages.compactMap { page -> UIImage? in
+            let path = page.processedPath.isEmpty ? page.originalPath : page.processedPath
+            return UIImage(contentsOfFile: path)
+        }
+        guard !imgs.isEmpty else {
+            onNotify("扫描库图片文件已丢失")
+            return
+        }
+        let wm = doc.watermarkText
+        let fname = "\(docHubSafeFileStem(doc.title, fallback: "ScanDoc")).pdf"
+        busyMessage = "正在合成 PDF…"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.exportPagesToPdf(pages: imgs, mode: .a4Portrait, quality: 86, watermarkText: wm)
+            }.value
+            busyMessage = ""
+            switch res {
+            case .success(let data):
+                let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "扫描库导出")
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                if uploadAfter {
+                    onRequestCloudUpload(CloudUploadDraft(data: data, fileName: fname, mimeType: "application/pdf"))
+                } else {
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                }
+            case .failure(let err):
+                onNotify("导出失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private func deleteScannedDoc(_ doc: ScannedDocumentRecord) {
+        scannedDocs.removeAll { $0.id == doc.id }
+        DocScannerNativeEngine.saveScannedDocs(scannedDocs)
+        onNotify("已删除扫描库记录")
+    }
+}
+
+// MARK: - Shared Reusable Subviews
+
+private func busyStatusBar(_ message: String) -> some View {
+    HStack(spacing: 8) {
+        ProgressView()
+            .tint(StudioTheme.brandText)
+        Text(message)
+            .font(.caption)
+            .foregroundStyle(StudioTheme.brandText)
+        Spacer()
+    }
+    .padding(10)
+    .background(StudioTheme.brandPrimary.opacity(0.14))
+    .clipShape(RoundedRectangle(cornerRadius: 10))
+}
+
+private struct ConvertedFileRowView: View {
+    let record: ConvertedFileRecord
+    let onShare: () -> Void
+    let onUpload: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(record.format.uppercased())
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(badgeColor(for: record.format))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(record.title)
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .lineLimit(1)
+                Text("\(record.sourceTag) · \(docHubFormatBytes(record.sizeBytes))")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+
+            Spacer()
+
+            Button("分享", action: onShare)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+            Button("传网盘", action: onUpload)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+            Button(role: .destructive, action: onDelete) {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(8)
+        .background(StudioTheme.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func badgeColor(for format: String) -> Color {
+        switch format.lowercased() {
+        case "pdf": return Color(red: 220/255, green: 38/255, blue: 38/255)
+        case "docx", "doc": return StudioTheme.brandPrimary
+        case "xlsx", "xls", "csv": return Color(red: 16/255, green: 155/255, blue: 105/255)
+        default: return Color(red: 100/255, green: 116/255, blue: 139/255)
+        }
+    }
+}
+
+// MARK: - Interactive 4-Corner Perspective Quad Overlay
+
+private struct QuadCornerOverlayView: View {
+    let image: UIImage
+    @Binding var quad: ScanQuad
+
+    var body: some View {
+        GeometryReader { geo in
+            let rect = fittedImageRect(imageSize: image.size, containerSize: geo.size)
+            let pTL = toViewPoint(quad.tl, in: rect)
+            let pTR = toViewPoint(quad.tr, in: rect)
+            let pBR = toViewPoint(quad.br, in: rect)
+            let pBL = toViewPoint(quad.bl, in: rect)
+
+            ZStack {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: geo.size.width, height: geo.size.height)
+
+                Path { path in
+                    path.move(to: pTL)
+                    path.addLine(to: pTR)
+                    path.addLine(to: pBR)
+                    path.addLine(to: pBL)
+                    path.closeSubpath()
+                }
+                .fill(StudioTheme.brandPrimary.opacity(0.16))
+
+                Path { path in
+                    path.move(to: pTL)
+                    path.addLine(to: pTR)
+                    path.addLine(to: pBR)
+                    path.addLine(to: pBL)
+                    path.closeSubpath()
+                }
+                .stroke(StudioTheme.brandText, style: StrokeStyle(lineWidth: 2.2, lineJoin: .round))
+
+                cornerHandle(point: pTL, label: "左上") { loc in
+                    quad.tl = toNormPoint(loc, in: rect)
+                }
+                cornerHandle(point: pTR, label: "右上") { loc in
+                    quad.tr = toNormPoint(loc, in: rect)
+                }
+                cornerHandle(point: pBR, label: "右下") { loc in
+                    quad.br = toNormPoint(loc, in: rect)
+                }
+                cornerHandle(point: pBL, label: "左下") { loc in
+                    quad.bl = toNormPoint(loc, in: rect)
+                }
+            }
+        }
+    }
+
+    private func cornerHandle(point: CGPoint, label: String, onMove: @escaping (CGPoint) -> Void) -> some View {
+        ZStack {
+            Circle()
+                .fill(StudioTheme.brandPrimary.opacity(0.32))
+                .frame(width: 36, height: 36)
+            Circle()
+                .fill(Color.white)
+                .frame(width: 16, height: 16)
+                .overlay(Circle().stroke(StudioTheme.brandPrimary, lineWidth: 3))
+        }
+        .position(point)
+        .accessibilityLabel("\(label)角点")
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    onMove(value.location)
+                }
+        )
+    }
+
+    private func fittedImageRect(imageSize: CGSize, containerSize: CGSize) -> CGRect {
+        let iw = max(1, imageSize.width)
+        let ih = max(1, imageSize.height)
+        let scale = min(containerSize.width / iw, containerSize.height / ih)
+        let dw = iw * scale
+        let dh = ih * scale
+        let ox = (containerSize.width - dw) * 0.5
+        let oy = (containerSize.height - dh) * 0.5
+        return CGRect(x: ox, y: oy, width: dw, height: dh)
+    }
+
+    private func toViewPoint(_ pt: NormPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(
+            x: rect.minX + CGFloat(pt.x) * rect.width,
+            y: rect.minY + CGFloat(pt.y) * rect.height
+        )
+    }
+
+    private func toNormPoint(_ pt: CGPoint, in rect: CGRect) -> NormPoint {
+        let nx = Double((pt.x - rect.minX) / max(1, rect.width))
+        let ny = Double((pt.y - rect.minY) / max(1, rect.height))
+        return NormPoint(
+            x: max(0.01, min(0.99, nx)),
+            y: max(0.01, min(0.99, ny))
+        )
+    }
+}
+
+// MARK: - ID Card Dual-Side A4 Sheet
+
+private struct IdCardComposerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var studio: StudioStore
+
+    let onAddPage: (UIImage) -> Void
+    let onShareURL: (URL) -> Void
+    let onNotify: (String) -> Void
+    let onRecordCreated: (ConvertedFileRecord) -> Void
+
+    @State private var template: IdCardTemplate = .idCardA4
+    @State private var frontImage: UIImage?
+    @State private var backImage: UIImage?
+    @State private var watermarkText: String = "仅限办理相关业务使用，他用无效"
+    @State private var previewA4: UIImage?
+
+    @State private var showFrontPicker: Bool = false
+    @State private var frontItem: PhotosPickerItem?
+    @State private var showBackPicker: Bool = false
+    @State private var backItem: PhotosPickerItem?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("选择证件排版模板（1:1 标准 A4 比例）")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.brandText)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(IdCardTemplate.allCases, id: \.rawValue) { tpl in
+                                    let active = template == tpl
+                                    Button(tpl.label) {
+                                        template = tpl
+                                        refreshPreview()
+                                    }
+                                    .font(.caption.weight(active ? .bold : .medium))
+                                    .foregroundStyle(active ? .white : StudioTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(active ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                                    .clipShape(Capsule())
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(StudioTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    HStack(spacing: 10) {
+                        idSideCard(title: "正面 / 首页", image: frontImage) {
+                            showFrontPicker = true
+                        }
+                        idSideCard(title: "反面 / 副页（可选）", image: backImage) {
+                            showBackPicker = true
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("防盗水印文字")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        HStack(spacing: 8) {
+                            TextField("输入防盗水印文字", text: $watermarkText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            Button("刷新预览") {
+                                refreshPreview()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                    .background(StudioTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    if let composed = previewA4 {
+                        VStack(spacing: 10) {
+                            Image(uiImage: composed)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxHeight: 340)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                            HStack(spacing: 8) {
+                                Button("加入扫描文档") {
+                                    onAddPage(composed)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .frame(maxWidth: .infinity)
+
+                                Button("存系统相册") {
+                                    Task {
+                                        let r = await StudioImageEngine.saveImageToPhotos(composed)
+                                        if case .success = r {
+                                            onNotify("证件 A4 排版图已保存至系统相册")
+                                        } else {
+                                            onNotify("保存相册失败")
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .frame(maxWidth: .infinity)
+
+                                Button("导出 A4 PDF") {
+                                    exportIdCardPdf(composed)
+                                }
+                                .buttonStyle(.bordered)
+                                .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .padding(12)
+                        .background(StudioTheme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                }
+                .padding(12)
+            }
+            .background(StudioTheme.canvas)
+            .navigationTitle("证件双面 A4 排版")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .photosPicker(isPresented: $showFrontPicker, selection: $frontItem, matching: .images)
+        .photosPicker(isPresented: $showBackPicker, selection: $backItem, matching: .images)
+        .onChange(of: frontItem) { item in
+            guard let item else { return }
+            frontItem = nil
+            Task {
+                if let d = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: d) {
+                    frontImage = StudioImageEngine.normalizeOrientation(img, maxDimension: 1800)
+                    refreshPreview()
+                }
+            }
+        }
+        .onChange(of: backItem) { item in
+            guard let item else { return }
+            backItem = nil
+            Task {
+                if let d = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: d) {
+                    backImage = StudioImageEngine.normalizeOrientation(img, maxDimension: 1800)
+                    refreshPreview()
+                }
+            }
+        }
+    }
+
+    private func idSideCard(title: String, image: UIImage?, onTap: @escaping () -> Void) -> some View {
+        Button(action: onTap) {
+            VStack(spacing: 6) {
+                if let img = image {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(height: 92)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(StudioTheme.stage)
+                        .frame(height: 92)
+                        .overlay(
+                            Image(systemName: "plus.viewfinder")
+                                .font(.title2)
+                                .foregroundStyle(StudioTheme.brandText)
+                        )
+                }
+                Text(title)
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.textPrimary)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity)
+            .background(StudioTheme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func refreshPreview() {
+        guard let front = frontImage else { return }
+        let back = backImage
+        let tpl = template
+        let wm = watermarkText
+        Task {
+            let out = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.composeIdCardA4(front: front, back: back, template: tpl, watermarkText: wm)
+            }.value
+            previewA4 = out
+        }
+    }
+
+    private func exportIdCardPdf(_ composed: UIImage) {
+        let fname = "PinShot_IDCard_\(docHubTimestampTag()).pdf"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.exportPagesToPdf(pages: [composed], mode: .a4Portrait, quality: 90, watermarkText: "")
+            }.value
+            if case .success(let data) = res {
+                let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "证件 A4")
+                onRecordCreated(rec)
+                onNotify("已生成证件 A4 PDF：\(fname)")
+                onShareURL(URL(fileURLWithPath: rec.filePath))
+            } else {
+                onNotify("导出证件 PDF 失败")
+            }
+        }
+    }
+}
+
+// MARK: - Electronic Signature Drawing Sheet
+
+private struct SignaturePadSheet: View {
+    private enum SignaturePlacement: String, CaseIterable {
+        case bottomRight = "右下角签字区"
+        case bottomLeft = "左下角签字区"
+        case center = "居中签批"
+    }
+
+    let initialStrokes: [[NormPoint]]
+    let onApply: ([[NormPoint]]) -> Void
+    let onCancel: () -> Void
+
+    @State private var strokes: [[NormPoint]] = []
+    @State private var activeStroke: [NormPoint] = []
+    @State private var placement: SignaturePlacement = .bottomRight
+
+    init(initialStrokes: [[NormPoint]], onApply: @escaping ([[NormPoint]]) -> Void, onCancel: @escaping () -> Void) {
+        self.initialStrokes = initialStrokes
+        self.onApply = onApply
+        self.onCancel = onCancel
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Text("在下方白色签字区域手写签名，应用后将按所选签批位置叠加至当前扫描页。")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .padding(.horizontal)
+
+                Picker("签名位置", selection: $placement) {
+                    ForEach(SignaturePlacement.allCases, id: \.rawValue) { pos in
+                        Text(pos.rawValue).tag(pos)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+
+                GeometryReader { geo in
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(Color.white)
+                        Canvas { ctx, size in
+                            let all = strokes + (activeStroke.isEmpty ? [] : [activeStroke])
+                            for stroke in all where stroke.count >= 2 {
+                                var p = Path()
+                                for (idx, pt) in stroke.enumerated() {
+                                    let cg = CGPoint(x: pt.x * size.width, y: pt.y * size.height)
+                                    if idx == 0 { p.move(to: cg) }
+                                    else { p.addLine(to: cg) }
+                                }
+                                ctx.stroke(p, with: .color(.black), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let nx = max(0, min(1, Double(value.location.x / max(1, geo.size.width))))
+                                let ny = max(0, min(1, Double(value.location.y / max(1, geo.size.height))))
+                                activeStroke.append(NormPoint(x: nx, y: ny))
+                            }
+                            .onEnded { _ in
+                                if activeStroke.count >= 2 {
+                                    strokes.append(activeStroke)
+                                }
+                                activeStroke = []
+                            }
+                    )
+                }
+                .frame(height: 250)
+                .padding(.horizontal, 14)
+
+                HStack(spacing: 10) {
+                    Button("撤销一笔") {
+                        if !strokes.isEmpty { strokes.removeLast() }
+                    }
+                    .disabled(strokes.isEmpty)
+                    .buttonStyle(.bordered)
+
+                    Button("清空", role: .destructive) {
+                        strokes = []
+                        activeStroke = []
+                    }
+                    .buttonStyle(.bordered)
+
+                    if !initialStrokes.isEmpty {
+                        Button("移除原签名", role: .destructive) {
+                            onApply([])
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    Spacer()
+
+                    Button("应用签名") {
+                        onApply(mappedStrokes())
+                    }
+                    .disabled(strokes.isEmpty)
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 14)
+
+                Spacer()
+            }
+            .padding(.top, 12)
+            .background(StudioTheme.canvas)
+            .navigationTitle("电子手写签名")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") { onApply(mappedStrokes()) }
+                        .disabled(strokes.isEmpty)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func mappedStrokes() -> [[NormPoint]] {
+        let box: (x: Double, y: Double, w: Double, h: Double)
+        switch placement {
+        case .bottomRight:
+            box = (0.54, 0.74, 0.40, 0.20)
+        case .bottomLeft:
+            box = (0.06, 0.74, 0.40, 0.20)
+        case .center:
+            box = (0.20, 0.36, 0.60, 0.28)
+        }
+        return strokes.map { stroke -> [NormPoint] in
+            stroke.map { pt -> NormPoint in
+                NormPoint(
+                    x: box.x + pt.x * box.w,
+                    y: box.y + pt.y * box.h
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Plain Text / Markdown to PDF or DOCX Sheet
+
+private struct TextToDocSheet: View {
+    let onExportPdf: (String, String) -> Void
+    let onExportDocx: (String, String) -> Void
+    let onCancel: () -> Void
+
+    @State private var title: String = "瞬贴文档_\(docHubTimestampTag())"
+    @State private var bodyText: String = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                TextField("文档标题", text: $title)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.callout)
+
+                TextEditor(text: $bodyText)
+                    .font(.callout)
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .background(StudioTheme.stage)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(StudioTheme.border, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                HStack(spacing: 10) {
+                    Button("导出 Word (.docx)") {
+                        onExportDocx(title, bodyText)
+                    }
+                    .disabled(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+
+                    Button("导出 PDF") {
+                        onExportPdf(title, bodyText)
+                    }
+                    .disabled(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(14)
+            .background(StudioTheme.canvas)
+            .navigationTitle("文本 / Markdown 转文档")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Cloud Upload Target Sheet
+
+private struct CloudUploadTargetSheet: View {
+    let sources: [MediaSourceConfig]
+    let draft: CloudUploadDraft
+    let onOpenCloudConfig: () -> Void
+    let onClose: () -> Void
+    let onNotify: (String) -> Void
+
+    @State private var selectedSourceId: String = ""
+    @State private var remoteDir: String = "/PinShotDocs"
+    @State private var uploading: Bool = false
+
+    private var selectedSource: MediaSourceConfig? {
+        sources.first(where: { $0.id == selectedSourceId })
+            ?? sources.first(where: { $0.kind == .webDav || $0.kind == .cloudAlist })
+            ?? sources.first
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("待上传成品")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.brandText)
+                        Text("\(draft.fileName)（\(docHubFormatBytes(Int64(draft.data.count)))）")
+                            .font(.callout.bold())
+                            .foregroundStyle(StudioTheme.textPrimary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(StudioTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    if sources.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("暂未配置网盘或 NAS 数据源，请前往「全能影音 → 云盘/NAS」添加 WebDAV 地址后再上传。")
+                                .font(.caption)
+                                .foregroundStyle(StudioTheme.textMuted)
+                            Button("前往配置网盘 / NAS", action: onOpenCloudConfig)
+                                .buttonStyle(.borderedProminent)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(StudioTheme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("选择目标网盘 / NAS")
+                                .font(.caption.bold())
+                                .foregroundStyle(StudioTheme.textPrimary)
+
+                            ForEach(sources) { src in
+                                let isSel = selectedSource?.id == src.id
+                                Button {
+                                    selectedSourceId = src.id
+                                    remoteDir = DocScannerAlgorithms.normalizeRemoteDir(src.rootPath)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(src.name)
+                                                .font(.caption.bold())
+                                                .foregroundStyle(StudioTheme.textPrimary)
+                                            Text("\(src.kind.label) · \(src.endpoint)")
+                                                .font(.caption2)
+                                                .foregroundStyle(StudioTheme.textMuted)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: isSel ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(isSel ? StudioTheme.brandText : StudioTheme.textMuted)
+                                    }
+                                    .padding(10)
+                                    .background(isSel ? StudioTheme.brandPrimary.opacity(0.18) : StudioTheme.elevated)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                            }
+
+                            Text("目标远程目录")
+                                .font(.caption.bold())
+                                .foregroundStyle(StudioTheme.textPrimary)
+                            TextField("/PinShotDocs", text: $remoteDir)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+
+                            Button {
+                                performUpload()
+                            } label: {
+                                if uploading {
+                                    ProgressView().frame(maxWidth: .infinity)
+                                } else {
+                                    Label("立即上传至网盘", systemImage: "icloud.and.arrow.up")
+                                        .font(.callout.bold())
+                                        .frame(maxWidth: .infinity)
+                                }
+                            }
+                            .disabled(uploading || selectedSource == nil)
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(12)
+                        .background(StudioTheme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+                .padding(14)
+            }
+            .background(StudioTheme.canvas)
+            .navigationTitle("上传成品至网盘")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭", action: onClose)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if selectedSourceId.isEmpty, let def = selectedSource {
+                selectedSourceId = def.id
+                remoteDir = DocScannerAlgorithms.normalizeRemoteDir(def.rootPath)
+            }
+        }
+    }
+
+    private func performUpload() {
+        guard let src = selectedSource else { return }
+        uploading = true
+        let targetDir = DocScannerAlgorithms.normalizeRemoteDir(remoteDir)
+        Task {
+            let res = await DocScannerNativeEngine.uploadFileToCloudDrive(
+                source: src,
+                remoteDir: targetDir,
+                fileName: draft.fileName,
+                data: draft.data,
+                mimeType: draft.mimeType
+            )
+            uploading = false
+            switch res {
+            case .success(let path):
+                onNotify("上传网盘成功：\(path)")
+                onClose()
+            case .failure(let err):
+                onNotify("上传失败：\(err.localizedDescription)")
+            }
+        }
+    }
+}
+
+// MARK: - Pick Local Converted File or Any Local Document to Upload to Cloud
+
+private struct LocalFilePickForCloudSheet: View {
+    let convertedFiles: [ConvertedFileRecord]
+    let targetDir: String
+    let onPickData: (Data, String, String) -> Void
+    let onCancel: () -> Void
+
+    @State private var showAnyFileImporter: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("将上传至当前目录：\(targetDir)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(StudioTheme.brandText)
+
+                    Button {
+                        showAnyFileImporter = true
+                    } label: {
+                        Label("从本机「文件」挑选任意文档上传", systemImage: "folder")
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if !convertedFiles.isEmpty {
+                        Text("或选择本机已生成的成品文件")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.textPrimary)
+
+                        ForEach(convertedFiles) { rec in
+                            Button {
+                                let u = URL(fileURLWithPath: rec.filePath)
+                                if let d = try? Data(contentsOf: u) {
+                                    onPickData(d, u.lastPathComponent, docHubMimeType(forExt: rec.format))
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rec.title)
+                                            .font(.caption.bold())
+                                            .foregroundStyle(StudioTheme.textPrimary)
+                                            .lineLimit(1)
+                                        Text("\(rec.format.uppercased()) · \(docHubFormatBytes(rec.sizeBytes))")
+                                            .font(.caption2)
+                                            .foregroundStyle(StudioTheme.textMuted)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "arrow.up.circle.fill")
+                                        .foregroundStyle(StudioTheme.brandText)
+                                }
+                                .padding(10)
+                                .background(StudioTheme.elevated)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+            }
+            .background(StudioTheme.canvas)
+            .navigationTitle("上传成品到网盘")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .fileImporter(
+            isPresented: $showAnyFileImporter,
+            allowedContentTypes: [.pdf, .plainText, .image, .data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                if let data = try? Data(contentsOf: url) {
+                    onPickData(data, url.lastPathComponent, docHubMimeType(forExt: url.pathExtension))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Native Document Camera Scanner Wrapper (Graceful Simulator Fallback)
+
+private struct DocumentCameraScannerSheet: UIViewControllerRepresentable {
+    let onScanPages: ([UIImage]) -> Void
+    let onCancel: () -> Void
+    let onError: (String) -> Void
+
+    static var isSupported: Bool {
+        #if canImport(VisionKit)
+        return VNDocumentCameraViewController.isSupported
+        #else
+        return false
+        #endif
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onScanPages: onScanPages, onCancel: onCancel, onError: onError)
+    }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        #if canImport(VisionKit)
+        if VNDocumentCameraViewController.isSupported {
+            let vc = VNDocumentCameraViewController()
+            vc.delegate = context.coordinator
+            return vc
+        }
+        #endif
+        let fallback = UIViewController()
+        fallback.view.backgroundColor = .systemBackground
+        DispatchQueue.main.async {
+            onError("当前设备不支持文档连拍相机")
+        }
+        return fallback
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
+
+    final class Coordinator: NSObject {
+        let onScanPages: ([UIImage]) -> Void
+        let onCancel: () -> Void
+        let onError: (String) -> Void
+
+        init(
+            onScanPages: @escaping ([UIImage]) -> Void,
+            onCancel: @escaping () -> Void,
+            onError: @escaping (String) -> Void
+        ) {
+            self.onScanPages = onScanPages
+            self.onCancel = onCancel
+            self.onError = onError
+        }
+    }
+}
+
+#if canImport(VisionKit)
+extension DocumentCameraScannerSheet.Coordinator: VNDocumentCameraViewControllerDelegate {
+    func documentCameraViewController(
+        _ controller: VNDocumentCameraViewController,
+        didFinishWith scan: VNDocumentCameraScan
+    ) {
+        var imgs: [UIImage] = []
+        for idx in 0..<scan.pageCount {
+            imgs.append(scan.imageOfPage(at: idx))
+        }
+        onScanPages(imgs)
+    }
+
+    func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
+        onCancel()
+    }
+
+    func documentCameraViewController(
+        _ controller: VNDocumentCameraViewController,
+        didFailWithError error: Error
+    ) {
+        onError(error.localizedDescription)
+    }
+}
+#endif
+
+// MARK: - Private Share Sheet Wrapper
+
+private struct DocHubShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

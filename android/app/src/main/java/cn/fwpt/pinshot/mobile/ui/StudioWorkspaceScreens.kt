@@ -156,7 +156,8 @@ fun StudioLaunchpadTabScreen(
     onOpenHistoryItemInEditor: (HistoryRecordItem, Boolean) -> Unit,
     onCopyText: (String, String) -> Unit,
     onClearSwatches: () -> Unit,
-    onJumpTab: (Int) -> Unit
+    onJumpTab: (Int) -> Unit,
+    onOpenDocScanner: (Int) -> Unit = {}
 ) {
     var recordMic by remember { mutableStateOf(true) }
 
@@ -275,6 +276,96 @@ fun StudioLaunchpadTabScreen(
             }
         }
 
+        // Featured Document Scanner & Cloud Format Converter Card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, StudioPalette.BrandRing),
+            color = StudioPalette.Elevated
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "文档扫描与格式转换",
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = StudioPalette.TextPrimary
+                        )
+                        Text(
+                            "拍照切边增强 · 证件双面 A4 · 表格识字转 Excel · PDF/Word 互转 · 网盘文档直连",
+                            fontSize = 11.sp,
+                            color = StudioPalette.TextMuted
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = StudioPalette.BrandSoft,
+                        border = BorderStroke(1.dp, StudioPalette.BrandRing)
+                    ) {
+                        Text(
+                            "一键直达",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = StudioPalette.BrandText,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                Button(
+                    onClick = { onOpenDocScanner(0) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = StudioPalette.BrandPrimary)
+                ) {
+                    Text("拍照扫描文档 / 证件双面 / 格式转换", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = { onOpenDocScanner(0) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = STUDIO_BTN_PAD
+                    ) {
+                        Text("文档扫描", fontSize = 11.5.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onOpenDocScanner(1) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = STUDIO_BTN_PAD
+                    ) {
+                        Text("识字表格", fontSize = 11.5.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onOpenDocScanner(2) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = STUDIO_BTN_PAD
+                    ) {
+                        Text("PDF 转换", fontSize = 11.5.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onOpenDocScanner(3) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = STUDIO_BTN_PAD
+                    ) {
+                        Text("网盘文档", fontSize = 11.5.sp, maxLines = 1)
+                    }
+                }
+            }
+        }
+
         // Core Visual Productivity Suite
         StudioSectionCard {
             Text("桌面级全能创作工具箱", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = StudioPalette.BrandText)
@@ -287,6 +378,7 @@ fun StudioLaunchpadTabScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                StudioChipButton("文档扫描 · Word/Excel") { onOpenDocScanner(0) }
                 StudioChipButton("15 项标注·打码·美化") { onPickImageForTool(StudioToolSheet.ANNOTATE) }
                 StudioChipButton("12 滤镜照片精修") { onPickImageForTool(StudioToolSheet.PHOTO_EDITOR) }
                 StudioChipButton("离线识字·智能脱敏", proBadge = !entitlement.isPro) {

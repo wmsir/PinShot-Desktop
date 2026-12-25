@@ -11,4 +11,15 @@
             android:targetPackage="cn.fwpt.pinshot.mobile"
             android:targetClass="cn.fwpt.pinshot.mobile.MainActivity" />
     </shortcut>
+    <shortcut
+        android:shortcutId="standalone_doc_scanner"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_doc_scanner_short"
+        android:shortcutLongLabel="@string/shortcut_doc_scanner_long">
+        <intent
+            android:action="cn.fwpt.pinshot.ACTION_DOC_SCANNER"
+            android:targetPackage="cn.fwpt.pinshot.mobile"
+            android:targetClass="cn.fwpt.pinshot.mobile.MainActivity" />
+    </shortcut>
 </shortcuts>

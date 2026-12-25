@@ -22,10 +22,17 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_STANDALONE_VIEWER = "cn.fwpt.pinshot.ACTION_STANDALONE_VIEWER"
+        const val ACTION_DOC_SCANNER = "cn.fwpt.pinshot.ACTION_DOC_SCANNER"
+    }
+
     private var incomingMediaUri by mutableStateOf<Uri?>(null)
     private var incomingImageUri by mutableStateOf<Uri?>(null)
     private var incomingPdfUri by mutableStateOf<Uri?>(null)
     private var launchStandaloneViewer by mutableStateOf(false)
+    private var launchDocScanner by mutableStateOf(false)
+    private var docScannerLaunchTick by mutableStateOf(0)
     private var shortcutEventCounter by mutableStateOf(0)
     private var latestShortcutAction by mutableStateOf<HardwareShortcutAction?>(null)
     private var latestPercentJump by mutableStateOf<Int?>(null)
@@ -42,6 +49,8 @@ class MainActivity : ComponentActivity() {
                 initialImageUri = incomingImageUri,
                 initialPdfUri = incomingPdfUri,
                 startStandaloneViewer = launchStandaloneViewer,
+                startDocScanner = launchDocScanner,
+                docScannerLaunchTick = docScannerLaunchTick,
                 shortcutTick = shortcutEventCounter,
                 shortcutAction = latestShortcutAction,
                 percentJump = latestPercentJump,
@@ -74,7 +83,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dispatchIncomingIntent(intent: Intent?) {
-        if (intent?.action == "cn.fwpt.pinshot.ACTION_STANDALONE_VIEWER") {
+        if (intent?.action == ACTION_DOC_SCANNER) {
+            launchDocScanner = true
+            docScannerLaunchTick++
+            return
+        }
+        if (intent?.action == ACTION_STANDALONE_VIEWER) {
             launchStandaloneViewer = true
             return
         }

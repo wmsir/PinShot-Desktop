@@ -3773,7 +3773,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinshot-core"
-version = "1.12.16"
+version = "1.12.17"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3787,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "pinshot-desktop"
-version = "1.12.16"
+version = "1.12.17"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3817,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "pinshot-media"
-version = "1.12.16"
+version = "1.12.17"
 dependencies = [
  "cc",
  "pinshot-core",
@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "pinshot-platform"
-version = "1.12.16"
+version = "1.12.17"
 dependencies = [
  "arboard",
  "cc",

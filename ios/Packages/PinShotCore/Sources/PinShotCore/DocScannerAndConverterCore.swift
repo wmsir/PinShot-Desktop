@@ -1,0 +1,2566 @@
+import Foundation
+
+// MARK: - Core Data Models
+
+public struct NormPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct ScanQuad: Codable, Equatable, Sendable {
+    public var tl: NormPoint
+    public var tr: NormPoint
+    public var br: NormPoint
+    public var bl: NormPoint
+
+    public init(tl: NormPoint, tr: NormPoint, br: NormPoint, bl: NormPoint) {
+        self.tl = tl
+        self.tr = tr
+        self.br = br
+        self.bl = bl
+    }
+
+    public static let full = ScanQuad(
+        tl: NormPoint(x: 0.0, y: 0.0),
+        tr: NormPoint(x: 1.0, y: 0.0),
+        br: NormPoint(x: 1.0, y: 1.0),
+        bl: NormPoint(x: 0.0, y: 1.0)
+    )
+}
+
+public enum ScanEnhanceFilter: String, CaseIterable, Codable, Sendable {
+    case original
+    case autoMagic
+    case documentWhiten
+    case bwCrisp
+    case grayscalePrint
+    case removeHandwriting
+    case bookCurveClean
+    case invoiceRedKeep
+
+    public var label: String {
+        switch self {
+        case .original: return "原图"
+        case .autoMagic: return "增亮锐化"
+        case .documentWhiten: return "去阴影增白"
+        case .bwCrisp: return "高清黑白"
+        case .grayscalePrint: return "省墨灰度"
+        case .removeHandwriting: return "试卷去手写"
+        case .bookCurveClean: return "去底纹防眩"
+        case .invoiceRedKeep: return "红章发票"
+        }
+    }
+}
+
+public enum IdCardTemplate: String, CaseIterable, Codable, Sendable {
+    case idCardA4
+    case passportA4
+    case driverLicenseA4
+    case bankCardA4
+    case businessLicenseA4
+
+    public var label: String {
+        switch self {
+        case .idCardA4: return "身份证双面 A4"
+        case .passportA4: return "护照内页 A4"
+        case .driverLicenseA4: return "驾驶证正副页 A4"
+        case .bankCardA4: return "银行卡双面 A4"
+        case .businessLicenseA4: return "营业执照 A4"
+        }
+    }
+
+    public var ratioW: Double {
+        switch self {
+        case .idCardA4: return 85.6
+        case .passportA4: return 125.0
+        case .driverLicenseA4: return 88.0
+        case .bankCardA4: return 85.6
+        case .businessLicenseA4: return 297.0
+        }
+    }
+
+    public var ratioH: Double {
+        switch self {
+        case .idCardA4: return 54.0
+        case .passportA4: return 88.0
+        case .driverLicenseA4: return 60.0
+        case .bankCardA4: return 54.0
+        case .businessLicenseA4: return 210.0
+        }
+    }
+}
+
+public struct OcrLineBox: Codable, Equatable, Sendable {
+    public var text: String
+    public var left: Double
+    public var top: Double
+    public var right: Double
+    public var bottom: Double
+
+    public init(text: String, left: Double, top: Double, right: Double, bottom: Double) {
+        self.text = text
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+    }
+}
+
+public struct RecognizedTable: Codable, Equatable, Sendable {
+    public var rows: [[String]]
+    public var columnCount: Int
+
+    public init(rows: [[String]], columnCount: Int) {
+        self.rows = rows
+        self.columnCount = columnCount
+    }
+}
+
+public struct StructuredDocField: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var label: String
+    public var value: String
+    public var category: String
+
+    public init(id: String = UUID().uuidString, label: String, value: String, category: String) {
+        self.id = id
+        self.label = label
+        self.value = value
+        self.category = category
+    }
+}
+
+public struct OcrStructuredResult: Codable, Equatable, Sendable {
+    public var rawText: String
+    public var formattedText: String
+    public var lines: [OcrLineBox]
+    public var table: RecognizedTable?
+    public var extractedFields: [StructuredDocField]
+    public var charCount: Int
+
+    public init(
+        rawText: String,
+        formattedText: String,
+        lines: [OcrLineBox],
+        table: RecognizedTable?,
+        extractedFields: [StructuredDocField],
+        charCount: Int
+    ) {
+        self.rawText = rawText
+        self.formattedText = formattedText
+        self.lines = lines
+        self.table = table
+        self.extractedFields = extractedFields
+        self.charCount = charCount
+    }
+}
+
+public struct ScannedPageItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var originalPath: String
+    public var processedPath: String
+    public var quad: ScanQuad
+    public var filter: ScanEnhanceFilter
+    public var rotationDeg: Int
+    public var ocrText: String
+
+    public init(
+        id: String,
+        originalPath: String,
+        processedPath: String,
+        quad: ScanQuad = .full,
+        filter: ScanEnhanceFilter = .documentWhiten,
+        rotationDeg: Int = 0,
+        ocrText: String = ""
+    ) {
+        self.id = id
+        self.originalPath = originalPath
+        self.processedPath = processedPath
+        self.quad = quad
+        self.filter = filter
+        self.rotationDeg = rotationDeg
+        self.ocrText = ocrText
+    }
+}
+
+public struct ScannedDocumentRecord: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var folderName: String
+    public var pages: [ScannedPageItem]
+    public var createdAtMs: Int64
+    public var updatedAtMs: Int64
+    public var watermarkText: String
+
+    public init(
+        id: String,
+        title: String,
+        folderName: String = "默认文档",
+        pages: [ScannedPageItem],
+        createdAtMs: Int64,
+        updatedAtMs: Int64,
+        watermarkText: String = ""
+    ) {
+        self.id = id
+        self.title = title
+        self.folderName = folderName
+        self.pages = pages
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+        self.watermarkText = watermarkText
+    }
+}
+
+public struct ConvertedFileRecord: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var format: String
+    public var filePath: String
+    public var sizeBytes: Int64
+    public var createdAtMs: Int64
+    public var sourceTag: String
+
+    public init(
+        id: String,
+        title: String,
+        format: String,
+        filePath: String,
+        sizeBytes: Int64,
+        createdAtMs: Int64,
+        sourceTag: String = "扫描转换"
+    ) {
+        self.id = id
+        self.title = title
+        self.format = format
+        self.filePath = filePath
+        self.sizeBytes = sizeBytes
+        self.createdAtMs = createdAtMs
+        self.sourceTag = sourceTag
+    }
+}
+
+public struct CloudDriveDocItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var sourceId: String
+    public var name: String
+    public var remotePath: String
+    public var isDirectory: Bool
+    public var sizeBytes: Int64
+    public var modifiedMs: Int64
+    public var mimeType: String
+    public var ext: String
+
+    public init(
+        id: String,
+        sourceId: String,
+        name: String,
+        remotePath: String,
+        isDirectory: Bool,
+        sizeBytes: Int64,
+        modifiedMs: Int64,
+        mimeType: String,
+        ext: String
+    ) {
+        self.id = id
+        self.sourceId = sourceId
+        self.name = name
+        self.remotePath = remotePath
+        self.isDirectory = isDirectory
+        self.sizeBytes = sizeBytes
+        self.modifiedMs = modifiedMs
+        self.mimeType = mimeType
+        self.ext = ext
+    }
+}
+
+public enum CloudDocFilter: String, CaseIterable, Codable, Sendable {
+    case all
+    case pdf
+    case word
+    case excel
+    case image
+    case other
+
+    public var label: String {
+        switch self {
+        case .all: return "全部"
+        case .pdf: return "PDF"
+        case .word: return "Word"
+        case .excel: return "Excel"
+        case .image: return "图片"
+        case .other: return "其他"
+        }
+    }
+}
+
+// MARK: - Document Scanner & Converter Pure Algorithms
+
+public enum DocScannerAlgorithms {
+
+    // MARK: 1. Document Boundary Auto-Detection
+
+    public static func detectDocumentQuadRgba(rgba: Data, width: Int, height: Int) -> ScanQuad {
+        guard width >= 16, height >= 16, rgba.count >= width * height * 4 else {
+            return .full
+        }
+
+        // Downsample into a fast working grid (max edge 160 px)
+        let maxWork = 160
+        let scale = min(1.0, Double(maxWork) / Double(max(width, height)))
+        let dw = max(16, Int((Double(width) * scale).rounded()))
+        let dh = max(16, Int((Double(height) * scale).rounded()))
+        let total = dw * dh
+
+        var smallR = [Double](repeating: 0, count: total)
+        var smallG = [Double](repeating: 0, count: total)
+        var smallB = [Double](repeating: 0, count: total)
+
+        rgba.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<dh {
+                let sy = min(height - 1, (y * height) / dh)
+                let rowOff = sy * width
+                for x in 0..<dw {
+                    let sx = min(width - 1, (x * width) / dw)
+                    let off = (rowOff + sx) * 4
+                    let idx = y * dw + x
+                    smallR[idx] = Double(base[off])
+                    smallG[idx] = Double(base[off + 1])
+                    smallB[idx] = Double(base[off + 2])
+                }
+            }
+        }
+
+        // Sample outer 2-pixel border ring to estimate desk/background median color
+        var bR: [Double] = []
+        var bG: [Double] = []
+        var bB: [Double] = []
+        bR.reserveCapacity((dw + dh) * 4)
+        bG.reserveCapacity((dw + dh) * 4)
+        bB.reserveCapacity((dw + dh) * 4)
+
+        for y in 0..<dh {
+            for x in 0..<dw {
+                if x < 2 || x >= dw - 2 || y < 2 || y >= dh - 2 {
+                    let idx = y * dw + x
+                    bR.append(smallR[idx])
+                    bG.append(smallG[idx])
+                    bB.append(smallB[idx])
+                }
+            }
+        }
+        guard !bR.isEmpty else { return .full }
+        bR.sort(); bG.sort(); bB.sort()
+        let mid = bR.count / 2
+        let bgR = bR[mid]
+        let bgG = bG[mid]
+        let bgB = bB[mid]
+
+        var dist = [Double](repeating: 0, count: total)
+        for i in 0..<total {
+            dist[i] = abs(smallR[i] - bgR) + abs(smallG[i] - bgG) + abs(smallB[i] - bgB)
+        }
+
+        let sortedDist = dist.sorted()
+        let p95 = sortedDist[min(total - 1, Int(Double(total) * 0.95))]
+        // Uniform or already tightly cropped image
+        if p95 < 42.0 {
+            return .full
+        }
+
+        let thresh = max(36.0, min(140.0, p95 * 0.34))
+
+        // Border-seeded BFS flood fill to separate background connected to frame edge
+        var isBg = [Bool](repeating: false, count: total)
+        var queue = [Int](repeating: 0, count: total)
+        var qHead = 0
+        var qTail = 0
+
+        @inline(__always)
+        func tryMarkBg(_ idx: Int) {
+            if !isBg[idx] && dist[idx] <= thresh {
+                isBg[idx] = true
+                queue[qTail] = idx
+                qTail += 1
+            }
+        }
+
+        for x in 0..<dw {
+            tryMarkBg(x)
+            tryMarkBg((dh - 1) * dw + x)
+        }
+        for y in 1..<(dh - 1) {
+            tryMarkBg(y * dw)
+            tryMarkBg(y * dw + dw - 1)
+        }
+
+        while qHead < qTail {
+            let cur = queue[qHead]
+            qHead += 1
+            let cx = cur % dw
+            let cy = cur / dw
+            if cx > 0 { tryMarkBg(cur - 1) }
+            if cx + 1 < dw { tryMarkBg(cur + 1) }
+            if cy > 0 { tryMarkBg(cur - dw) }
+            if cy + 1 < dh { tryMarkBg(cur + dw) }
+        }
+
+        // Find the largest foreground connected component
+        var visited = [Bool](repeating: false, count: total)
+        var bestComp: [Int] = []
+        var compQueue = [Int](repeating: 0, count: total)
+
+        for i in 0..<total where !isBg[i] && !visited[i] {
+            var ch = 0
+            var ct = 0
+            visited[i] = true
+            compQueue[ct] = i
+            ct += 1
+            while ch < ct {
+                let cur = compQueue[ch]
+                ch += 1
+                let cx = cur % dw
+                let cy = cur / dw
+                if cx > 0 && !isBg[cur - 1] && !visited[cur - 1] {
+                    visited[cur - 1] = true; compQueue[ct] = cur - 1; ct += 1
+                }
+                if cx + 1 < dw && !isBg[cur + 1] && !visited[cur + 1] {
+                    visited[cur + 1] = true; compQueue[ct] = cur + 1; ct += 1
+                }
+                if cy > 0 && !isBg[cur - dw] && !visited[cur - dw] {
+                    visited[cur - dw] = true; compQueue[ct] = cur - dw; ct += 1
+                }
+                if cy + 1 < dh && !isBg[cur + dw] && !visited[cur + dw] {
+                    visited[cur + dw] = true; compQueue[ct] = cur + dw; ct += 1
+                }
+            }
+            if ct > bestComp.count {
+                bestComp = Array(compQueue[0..<ct])
+            }
+        }
+
+        let areaRatio = Double(bestComp.count) / Double(total)
+        guard areaRatio >= 0.08 && areaRatio <= 0.99 else {
+            return .full
+        }
+
+        // Collect boundary points of largest component & compute convex hull
+        var inBest = [Bool](repeating: false, count: total)
+        for idx in bestComp { inBest[idx] = true }
+
+        var boundary: [(Double, Double)] = []
+        boundary.reserveCapacity(min(bestComp.count, (dw + dh) * 4))
+        for idx in bestComp {
+            let x = idx % dw
+            let y = idx / dw
+            let isEdge = x == 0 || y == 0 || x == dw - 1 || y == dh - 1
+                || !inBest[idx - 1] || !inBest[idx + 1] || !inBest[idx - dw] || !inBest[idx + dw]
+            if isEdge {
+                boundary.append((Double(x), Double(y)))
+            }
+        }
+        guard boundary.count >= 4 else { return .full }
+
+        let hull = convexHull(points: boundary)
+        guard hull.count >= 4 else { return .full }
+
+        // Extract 4 extremal corners from convex hull
+        var tlPt = hull[0]
+        var trPt = hull[0]
+        var brPt = hull[0]
+        var blPt = hull[0]
+        var minSum = Double.greatestFiniteMagnitude
+        var maxSum = -Double.greatestFiniteMagnitude
+        var maxDiff = -Double.greatestFiniteMagnitude
+        var minDiff = Double.greatestFiniteMagnitude
+
+        for p in hull {
+            let s = p.0 + p.1
+            let d = p.0 - p.1
+            if s < minSum { minSum = s; tlPt = p }
+            if s > maxSum { maxSum = s; brPt = p }
+            if d > maxDiff { maxDiff = d; trPt = p }
+            if d < minDiff { minDiff = d; blPt = p }
+        }
+
+        let invW = 1.0 / Double(max(1, dw - 1))
+        let invH = 1.0 / Double(max(1, dh - 1))
+        let quad = ScanQuad(
+            tl: NormPoint(x: clamp01(tlPt.0 * invW), y: clamp01(tlPt.1 * invH)),
+            tr: NormPoint(x: clamp01(trPt.0 * invW), y: clamp01(trPt.1 * invH)),
+            br: NormPoint(x: clamp01(brPt.0 * invW), y: clamp01(brPt.1 * invH)),
+            bl: NormPoint(x: clamp01(blPt.0 * invW), y: clamp01(blPt.1 * invH))
+        )
+
+        let quadArea = quadSignedArea(quad)
+        guard quadArea >= 0.08, isConvexQuad(quad) else {
+            return .full
+        }
+        return quad
+    }
+
+    // MARK: 2. 3x3 Homography Solver & Perspective Warp
+
+    public static func solveHomography3x3(src: [(Double, Double)], dst: [(Double, Double)]) -> [Double]? {
+        guard src.count == 4, dst.count == 4 else { return nil }
+        var a = Array(repeating: Array(repeating: 0.0, count: 9), count: 8)
+        for i in 0..<4 {
+            let x = src[i].0
+            let y = src[i].1
+            let u = dst[i].0
+            let v = dst[i].1
+            let r0 = i * 2
+            let r1 = r0 + 1
+            a[r0] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u]
+            a[r1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v]
+        }
+
+        // Gaussian elimination with partial pivoting
+        for col in 0..<8 {
+            var pivotRow = col
+            var maxVal = abs(a[col][col])
+            for row in (col + 1)..<8 {
+                let v = abs(a[row][col])
+                if v > maxVal {
+                    maxVal = v
+                    pivotRow = row
+                }
+            }
+            if !maxVal.isFinite || maxVal < 1e-12 {
+                return nil
+            }
+            if pivotRow != col {
+                a.swapAt(col, pivotRow)
+            }
+            let pivot = a[col][col]
+            for j in col..<9 {
+                a[col][j] /= pivot
+            }
+            for row in 0..<8 where row != col {
+                let factor = a[row][col]
+                if abs(factor) > 1e-15 {
+                    for j in col..<9 {
+                        a[row][j] -= factor * a[col][j]
+                    }
+                }
+            }
+        }
+
+        var h = [Double](repeating: 0.0, count: 9)
+        for i in 0..<8 {
+            guard a[i][8].isFinite else { return nil }
+            h[i] = a[i][8]
+        }
+        h[8] = 1.0
+        return h
+    }
+
+    public static func computeTargetDimensions(
+        srcWidth: Int,
+        srcHeight: Int,
+        quad: ScanQuad,
+        maxEdge: Int = 1800
+    ) -> (width: Int, height: Int) {
+        let safeW = max(16, srcWidth)
+        let safeH = max(16, srcHeight)
+        let safeMax = max(64, maxEdge)
+
+        let tlX = quad.tl.x * Double(safeW); let tlY = quad.tl.y * Double(safeH)
+        let trX = quad.tr.x * Double(safeW); let trY = quad.tr.y * Double(safeH)
+        let brX = quad.br.x * Double(safeW); let brY = quad.br.y * Double(safeH)
+        let blX = quad.bl.x * Double(safeW); let blY = quad.bl.y * Double(safeH)
+
+        let topW = hypot(trX - tlX, trY - tlY)
+        let botW = hypot(brX - blX, brY - blY)
+        let leftH = hypot(blX - tlX, blY - tlY)
+        let rightH = hypot(brX - trX, brY - trY)
+
+        var estW = max(topW, botW)
+        var estH = max(leftH, rightH)
+        if !estW.isFinite || !estH.isFinite || estW < 16.0 || estH < 16.0 {
+            estW = Double(safeW)
+            estH = Double(safeH)
+        }
+
+        let longest = max(estW, estH)
+        if longest > Double(safeMax) {
+            let ratio = Double(safeMax) / longest
+            estW *= ratio
+            estH *= ratio
+        }
+        return (max(16, Int(estW.rounded())), max(16, Int(estH.rounded())))
+    }
+
+    public static func perspectiveWarpRgba(
+        rgba: Data,
+        width: Int,
+        height: Int,
+        quad: ScanQuad,
+        outWidth: Int,
+        outHeight: Int
+    ) -> Data {
+        guard width >= 2, height >= 2, outWidth >= 2, outHeight >= 2, rgba.count >= width * height * 4 else {
+            return rgba
+        }
+
+        let srcPts: [(Double, Double)] = [
+            (quad.tl.x * Double(width - 1), quad.tl.y * Double(height - 1)),
+            (quad.tr.x * Double(width - 1), quad.tr.y * Double(height - 1)),
+            (quad.br.x * Double(width - 1), quad.br.y * Double(height - 1)),
+            (quad.bl.x * Double(width - 1), quad.bl.y * Double(height - 1))
+        ]
+        let dstPts: [(Double, Double)] = [
+            (0.0, 0.0),
+            (Double(outWidth - 1), 0.0),
+            (Double(outWidth - 1), Double(outHeight - 1)),
+            (0.0, Double(outHeight - 1))
+        ]
+
+        // Inverse homography: maps destination pixel (dx, dy) -> source pixel (sx, sy)
+        guard let h = solveHomography3x3(src: dstPts, dst: srcPts) else {
+            return bilinearResizeRgba(rgba: rgba, width: width, height: height, outWidth: outWidth, outHeight: outHeight)
+        }
+
+        let h0 = h[0], h1 = h[1], h2 = h[2]
+        let h3 = h[3], h4 = h[4], h5 = h[5]
+        let h6 = h[6], h7 = h[7], h8 = h[8]
+
+        var out = [UInt8](repeating: 255, count: outWidth * outHeight * 4)
+        let maxX = Double(width - 1)
+        let maxY = Double(height - 1)
+
+        rgba.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for oy in 0..<outHeight {
+                let dy = Double(oy)
+                let yTerm0 = h1 * dy + h2
+                let yTerm1 = h4 * dy + h5
+                let yTerm2 = h7 * dy + h8
+                let outRowOff = oy * outWidth * 4
+
+                for ox in 0..<outWidth {
+                    let dx = Double(ox)
+                    let denom = h6 * dx + yTerm2
+                    guard abs(denom) > 1e-10 else { continue }
+                    let sxRaw = (h0 * dx + yTerm0) / denom
+                    let syRaw = (h3 * dx + yTerm1) / denom
+                    guard sxRaw.isFinite && syRaw.isFinite else { continue }
+                    if sxRaw < -1.0 || sxRaw > maxX + 1.0 || syRaw < -1.0 || syRaw > maxY + 1.0 {
+                        continue
+                    }
+
+                    let sx = max(0.0, min(maxX, sxRaw))
+                    let sy = max(0.0, min(maxY, syRaw))
+                    let x0 = Int(sx)
+                    let y0 = Int(sy)
+                    let x1 = min(width - 1, x0 + 1)
+                    let y1 = min(height - 1, y0 + 1)
+                    let fx = sx - Double(x0)
+                    let fy = sy - Double(y0)
+                    let w00 = (1.0 - fx) * (1.0 - fy)
+                    let w10 = fx * (1.0 - fy)
+                    let w01 = (1.0 - fx) * fy
+                    let w11 = fx * fy
+
+                    let o00 = (y0 * width + x0) * 4
+                    let o10 = (y0 * width + x1) * 4
+                    let o01 = (y1 * width + x0) * 4
+                    let o11 = (y1 * width + x1) * 4
+                    let dstOff = outRowOff + ox * 4
+
+                    out[dstOff] = clampByte(Double(src[o00]) * w00 + Double(src[o10]) * w10 + Double(src[o01]) * w01 + Double(src[o11]) * w11)
+                    out[dstOff + 1] = clampByte(Double(src[o00 + 1]) * w00 + Double(src[o10 + 1]) * w10 + Double(src[o01 + 1]) * w01 + Double(src[o11 + 1]) * w11)
+                    out[dstOff + 2] = clampByte(Double(src[o00 + 2]) * w00 + Double(src[o10 + 2]) * w10 + Double(src[o01 + 2]) * w01 + Double(src[o11 + 2]) * w11)
+                    out[dstOff + 3] = clampByte(Double(src[o00 + 3]) * w00 + Double(src[o10 + 3]) * w10 + Double(src[o01 + 3]) * w01 + Double(src[o11 + 3]) * w11)
+                }
+            }
+        }
+        return Data(out)
+    }
+
+    // MARK: 3. Eight Real Document Scan Enhance Filters
+
+    public static func applyScanEnhanceFilterRgba(
+        rgba: Data,
+        width: Int,
+        height: Int,
+        filter: ScanEnhanceFilter
+    ) -> Data {
+        let total = width * height
+        guard width >= 2, height >= 2, rgba.count >= total * 4 else { return rgba }
+        if filter == .original { return rgba }
+
+        let src = [UInt8](rgba)
+        var out = [UInt8](repeating: 255, count: total * 4)
+
+        switch filter {
+        case .original:
+            return rgba
+
+        case .autoMagic:
+            // Auto percentile levels stretch + slight saturation lift + 3x3 unsharp mask
+            var hist = [Int](repeating: 0, count: 256)
+            for i in 0..<total {
+                let o = i * 4
+                let l = min(255, (Int(src[o]) * 77 + Int(src[o + 1]) * 150 + Int(src[o + 2]) * 29) >> 8)
+                hist[l] += 1
+            }
+            let lowTarget = max(1, total / 50)
+            let highTarget = max(1, (total * 97) / 100)
+            var acc = 0
+            var lo = 0
+            var hi = 255
+            for v in 0..<256 {
+                acc += hist[v]
+                if acc >= lowTarget { lo = v; break }
+            }
+            acc = 0
+            for v in 0..<256 {
+                acc += hist[v]
+                if acc >= highTarget { hi = v; break }
+            }
+            let span = Double(max(24, hi - lo))
+            let loD = Double(lo)
+
+            var balanced = [UInt8](repeating: 255, count: total * 4)
+            for i in 0..<total {
+                let o = i * 4
+                let r = max(0.0, min(255.0, (Double(src[o]) - loD) * 255.0 / span))
+                let g = max(0.0, min(255.0, (Double(src[o + 1]) - loD) * 255.0 / span))
+                let b = max(0.0, min(255.0, (Double(src[o + 2]) - loD) * 255.0 / span))
+                let avg = (r + g + b) / 3.0
+                let sat = 1.14
+                balanced[o] = clampByte(avg + (r - avg) * sat + 6.0)
+                balanced[o + 1] = clampByte(avg + (g - avg) * sat + 6.0)
+                balanced[o + 2] = clampByte(avg + (b - avg) * sat + 6.0)
+                balanced[o + 3] = src[o + 3]
+            }
+            // 3x3 unsharp mask
+            let amount = 0.55
+            for y in 0..<height {
+                let ym = max(0, y - 1)
+                let yp = min(height - 1, y + 1)
+                for x in 0..<width {
+                    let xm = max(0, x - 1)
+                    let xp = min(width - 1, x + 1)
+                    let o = (y * width + x) * 4
+                    let oU = (ym * width + x) * 4
+                    let oD = (yp * width + x) * 4
+                    let oL = (y * width + xm) * 4
+                    let oR = (y * width + xp) * 4
+                    for c in 0..<3 {
+                        let center = Double(balanced[o + c])
+                        let blur = (Double(balanced[oU + c]) + Double(balanced[oD + c]) + Double(balanced[oL + c]) + Double(balanced[oR + c])) * 0.25
+                        out[o + c] = clampByte(center + (center - blur) * amount)
+                    }
+                    out[o + 3] = balanced[o + 3]
+                }
+            }
+
+        case .documentWhiten:
+            // Local paper illumination map division -> shadow removal + clean white paper
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 14)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let o = (y * width + x) * 4
+                    let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                    var nr = Double(src[o]) / max(28.0, bgR)
+                    var ng = Double(src[o + 1]) / max(28.0, bgG)
+                    var nb = Double(src[o + 2]) / max(28.0, bgB)
+                    // Stretch light paper cleanly to pure white while deepening ink strokes
+                    nr = contrastPaperCurve(nr, whitePoint: 0.88, gamma: 1.25)
+                    ng = contrastPaperCurve(ng, whitePoint: 0.88, gamma: 1.25)
+                    nb = contrastPaperCurve(nb, whitePoint: 0.88, gamma: 1.25)
+                    out[o] = clampByte(nr * 255.0)
+                    out[o + 1] = clampByte(ng * 255.0)
+                    out[o + 2] = clampByte(nb * 255.0)
+                    out[o + 3] = src[o + 3]
+                }
+            }
+
+        case .bwCrisp:
+            // Adaptive local background binarization for ultra-sharp black & white text
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 16)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let o = (y * width + x) * 4
+                    let luma = Double(src[o]) * 0.299 + Double(src[o + 1]) * 0.587 + Double(src[o + 2]) * 0.114
+                    let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                    let bgL = max(30.0, bgR * 0.299 + bgG * 0.587 + bgB * 0.114)
+                    let ratio = luma / bgL
+                    let v: UInt8
+                    if ratio <= 0.74 {
+                        v = 0
+                    } else if ratio >= 0.84 {
+                        v = 255
+                    } else {
+                        v = clampByte(((ratio - 0.74) / 0.10) * 255.0)
+                    }
+                    out[o] = v
+                    out[o + 1] = v
+                    out[o + 2] = v
+                    out[o + 3] = src[o + 3]
+                }
+            }
+
+        case .grayscalePrint:
+            // Toner-saving grayscale: pure white background + high-contrast charcoal text
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 14)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let o = (y * width + x) * 4
+                    let luma = Double(src[o]) * 0.299 + Double(src[o + 1]) * 0.587 + Double(src[o + 2]) * 0.114
+                    let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                    let bgL = max(30.0, bgR * 0.299 + bgG * 0.587 + bgB * 0.114)
+                    let ratio = luma / bgL
+                    let mapped: Double
+                    if ratio >= 0.84 {
+                        mapped = 255.0
+                    } else {
+                        mapped = pow(max(0.0, ratio / 0.84), 1.35) * 245.0
+                    }
+                    let v = clampByte(mapped)
+                    out[o] = v
+                    out[o + 1] = v
+                    out[o + 2] = v
+                    out[o + 3] = src[o + 3]
+                }
+            }
+
+        case .removeHandwriting:
+            // Remove blue/red/green/colored pen handwriting while preserving crisp black printed text
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 14)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let o = (y * width + x) * 4
+                    let r = Double(src[o])
+                    let g = Double(src[o + 1])
+                    let b = Double(src[o + 2])
+                    let maxC = max(r, g, b)
+                    let minC = min(r, g, b)
+                    let chroma = maxC - minC
+                    let sat = maxC > 1.0 ? (chroma / maxC) : 0.0
+
+                    let isBlueInk = (b - r) > 18.0 && (b >= g - 8.0) && chroma > 20.0
+                    let isRedInk = (r - g) > 22.0 && (r - b) > 22.0 && chroma > 24.0
+                    let isColoredInk = chroma > 26.0 && sat > 0.17
+
+                    if isBlueInk || isRedInk || isColoredInk {
+                        out[o] = 255
+                        out[o + 1] = 255
+                        out[o + 2] = 255
+                        out[o + 3] = src[o + 3]
+                    } else {
+                        let luma = r * 0.299 + g * 0.587 + b * 0.114
+                        let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                        let bgL = max(32.0, bgR * 0.299 + bgG * 0.587 + bgB * 0.114)
+                        let ratio = luma / bgL
+                        let clean: Double
+                        if ratio >= 0.82 {
+                            clean = 255.0
+                        } else if ratio <= 0.45 {
+                            clean = ratio * 120.0
+                        } else {
+                            clean = pow((ratio - 0.45) / 0.37, 1.4) * 255.0
+                        }
+                        let v = clampByte(clean)
+                        out[o] = v
+                        out[o + 1] = v
+                        out[o + 2] = v
+                        out[o + 3] = src[o + 3]
+                    }
+                }
+            }
+
+        case .bookCurveClean:
+            // Fine-grid spine-shadow equalization + faint pattern/glare suppression
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 22)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let o = (y * width + x) * 4
+                    let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                    let nr = Double(src[o]) / max(24.0, bgR)
+                    let ng = Double(src[o + 1]) / max(24.0, bgG)
+                    let nb = Double(src[o + 2]) / max(24.0, bgB)
+                    let avg = (nr + ng + nb) / 3.0
+                    if avg >= 0.79 {
+                        out[o] = 255
+                        out[o + 1] = 255
+                        out[o + 2] = 255
+                    } else {
+                        // Desaturate paper glare tint slightly while keeping text razor sharp
+                        let cr = contrastPaperCurve(nr, whitePoint: 0.79, gamma: 1.45)
+                        let cg = contrastPaperCurve(ng, whitePoint: 0.79, gamma: 1.45)
+                        let cb = contrastPaperCurve(nb, whitePoint: 0.79, gamma: 1.45)
+                        let cl = cr * 0.299 + cg * 0.587 + cb * 0.114
+                        out[o] = clampByte((cr * 0.6 + cl * 0.4) * 255.0)
+                        out[o + 1] = clampByte((cg * 0.6 + cl * 0.4) * 255.0)
+                        out[o + 2] = clampByte((cb * 0.6 + cl * 0.4) * 255.0)
+                    }
+                    out[o + 3] = src[o + 3]
+                }
+            }
+
+        case .invoiceRedKeep:
+            // Preserve & enhance crimson official stamps/seals while whitening paper & sharpening dark text
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 14)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let o = (y * width + x) * 4
+                    let r = Double(src[o])
+                    let g = Double(src[o + 1])
+                    let b = Double(src[o + 2])
+                    let maxGB = max(g, b)
+                    let redLead = r - maxGB
+                    let sat = r > 1.0 ? ((r - min(g, b)) / r) : 0.0
+
+                    if r >= 95.0 && redLead >= 28.0 && sat >= 0.22 {
+                        // Vivid red official stamp preservation
+                        out[o] = clampByte(min(255.0, r * 1.12 + 12.0))
+                        out[o + 1] = clampByte(g * 0.78)
+                        out[o + 2] = clampByte(b * 0.78)
+                        out[o + 3] = src[o + 3]
+                    } else {
+                        let luma = r * 0.299 + g * 0.587 + b * 0.114
+                        let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                        let bgL = max(30.0, bgR * 0.299 + bgG * 0.587 + bgB * 0.114)
+                        let ratio = luma / bgL
+                        let clean: Double
+                        if ratio >= 0.83 {
+                            clean = 255.0
+                        } else {
+                            clean = pow(max(0.0, ratio / 0.83), 1.45) * 245.0
+                        }
+                        let v = clampByte(clean)
+                        out[o] = v
+                        out[o + 1] = v
+                        out[o + 2] = v
+                        out[o + 3] = src[o + 3]
+                    }
+                }
+            }
+        }
+
+        return Data(out)
+    }
+
+    // MARK: 4. OCR Paragraph Reconstruction & Cleaning
+
+    public static func reconstructParagraphs(lines: [OcrLineBox]) -> String {
+        let valid = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !valid.isEmpty else { return "" }
+
+        // Group horizontally aligned boxes into visual rows
+        let rows = groupIntoVisualRows(valid)
+        struct MergedLine {
+            let text: String
+            let left: Double
+            let top: Double
+            let right: Double
+            let bottom: Double
+            var height: Double { max(0.001, bottom - top) }
+        }
+
+        let merged: [MergedLine] = rows.map { row -> MergedLine in
+            let sorted = row.sorted { $0.left < $1.left }
+            var lineText = ""
+            var prevBox: OcrLineBox? = nil
+            for box in sorted {
+                let piece = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if piece.isEmpty { continue }
+                if let prev = prevBox, let lastCh = lineText.last, let firstCh = piece.first {
+                    let h = max(0.001, ((prev.bottom - prev.top) + (box.bottom - box.top)) * 0.5)
+                    let gap = box.left - prev.right
+                    if !(isCjkChar(lastCh) && isCjkChar(firstCh) && gap < h * 0.65) {
+                        lineText.append(" ")
+                    }
+                }
+                lineText.append(piece)
+                prevBox = box
+            }
+            let minL = sorted.map(\.left).min() ?? 0.0
+            let minT = sorted.map(\.top).min() ?? 0.0
+            let maxR = sorted.map(\.right).max() ?? 1.0
+            let maxB = sorted.map(\.bottom).max() ?? 0.02
+            return MergedLine(text: lineText, left: minL, top: minT, right: maxR, bottom: maxB)
+        }
+        guard !merged.isEmpty else { return "" }
+        if merged.count == 1 { return merged[0].text }
+
+        let heights = merged.map(\.height).sorted()
+        let medianH = heights[heights.count / 2]
+        var gaps: [Double] = []
+        for i in 1..<merged.count {
+            let g = merged[i].top - merged[i - 1].bottom
+            if g >= 0 { gaps.append(g) }
+        }
+        gaps.sort()
+        let medianGap = gaps.isEmpty ? (medianH * 0.35) : gaps[gaps.count / 2]
+        let minLeft = merged.map(\.left).min() ?? 0.0
+        let maxRight = merged.map(\.right).max() ?? 1.0
+        let pageW = max(0.05, maxRight - minLeft)
+
+        var paragraphs: [String] = [merged[0].text]
+        for i in 1..<merged.count {
+            let prev = merged[i - 1]
+            let curr = merged[i]
+            let vGap = curr.top - prev.bottom
+            let largeGap = vGap > max(medianH * 0.65, medianGap * 1.55)
+            let prevLast = prev.text.last
+            let endsSentence = prevLast.map { "。！？.!?：:；;".contains($0) } ?? false
+            let shortPrevLine = prev.right < (maxRight - pageW * 0.14)
+            let currIndented = (curr.left - minLeft) > max(medianH * 1.15, pageW * 0.04)
+            let prevIndented = (prev.left - minLeft) > max(medianH * 1.15, pageW * 0.04)
+            let startsList = looksLikeListOrHeading(curr.text)
+
+            let startNewParagraph = largeGap
+                || (endsSentence && shortPrevLine)
+                || (currIndented && !prevIndented)
+                || startsList
+
+            if startNewParagraph {
+                paragraphs.append(curr.text)
+            } else {
+                var lastPara = paragraphs[paragraphs.count - 1]
+                if let lCh = lastPara.last, let fCh = curr.text.first {
+                    if lCh == "-" && lastPara.count >= 2 && fCh.isASCII && fCh.isLowercase {
+                        lastPara.removeLast()
+                    } else if !(isCjkChar(lCh) && isCjkChar(fCh)) {
+                        lastPara.append(" ")
+                    }
+                }
+                lastPara.append(curr.text)
+                paragraphs[paragraphs.count - 1] = lastPara
+            }
+        }
+        return paragraphs.joined(separator: "\n")
+    }
+
+    public static func cleanAndFormatOcrText(
+        _ raw: String,
+        addCjkSpacing: Bool = true,
+        normalizePunctuation: Bool = true,
+        removeBlankLines: Bool = true
+    ) -> String {
+        let unified = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var rawLines = unified.components(separatedBy: "\n").map { line -> String in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return collapseHorizontalSpaces(trimmed)
+        }
+        if removeBlankLines {
+            rawLines = rawLines.filter { !$0.isEmpty }
+        }
+
+        let processedLines = rawLines.map { line -> String in
+            var s = line
+            if normalizePunctuation {
+                s = normalizeCjkPunctuation(s)
+            }
+            if addCjkSpacing {
+                s = insertCjkAsciiSpacing(s)
+            }
+            return s.trimmingCharacters(in: .whitespaces)
+        }
+
+        return processedLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: 5. 2D Table Reconstruction & Structured Field Extraction
+
+    public static func reconstructTableFromBoxes(lines: [OcrLineBox]) -> RecognizedTable? {
+        let valid = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard valid.count >= 4 else { return nil }
+
+        let groupedRows = groupIntoVisualRows(valid)
+        guard groupedRows.count >= 2 else { return nil }
+        let multiCellRowCount = groupedRows.filter { $0.count >= 2 }.count
+        guard multiCellRowCount >= 2 else { return nil }
+
+        let allLeft = valid.map(\.left).min() ?? 0.0
+        let allRight = valid.map(\.right).max() ?? 1.0
+        let totalSpan = max(0.05, allRight - allLeft)
+
+        struct ColAnchor {
+            var minLeft: Double
+            var maxRight: Double
+            var avgCx: Double
+            var count: Int
+        }
+
+        // Seed column anchors starting from rows with the highest cell counts
+        let seedOrder = groupedRows.sorted { $0.count > $1.count }
+        var anchors: [ColAnchor] = []
+
+        for row in seedOrder {
+            let sortedRow = row.sorted { $0.left < $1.left }
+            var used = Set<Int>()
+            for box in sortedRow {
+                let cx = (box.left + box.right) * 0.5
+                var bestIdx: Int? = nil
+                var bestScore = Double.greatestFiniteMagnitude
+                for (idx, col) in anchors.enumerated() where !used.contains(idx) {
+                    let overlap = min(box.right, col.maxRight) - max(box.left, col.minLeft)
+                    let centerDist = abs(cx - col.avgCx)
+                    let colSpan = max(0.04 * totalSpan, col.maxRight - col.minLeft)
+                    if overlap > 0.0 || centerDist <= max(colSpan * 0.65, totalSpan * 0.055) {
+                        let score = overlap > 0.0 ? (centerDist * 0.5) : centerDist
+                        if score < bestScore {
+                            bestScore = score
+                            bestIdx = idx
+                        }
+                    }
+                }
+                if let idx = bestIdx {
+                    used.insert(idx)
+                    let n = Double(anchors[idx].count)
+                    anchors[idx].minLeft = min(anchors[idx].minLeft, box.left)
+                    anchors[idx].maxRight = max(anchors[idx].maxRight, box.right)
+                    anchors[idx].avgCx = (anchors[idx].avgCx * n + cx) / (n + 1.0)
+                    anchors[idx].count += 1
+                } else {
+                    anchors.append(ColAnchor(minLeft: box.left, maxRight: box.right, avgCx: cx, count: 1))
+                    used.insert(anchors.count - 1)
+                }
+            }
+        }
+
+        anchors.sort { a, b in
+            if abs(a.minLeft - b.minLeft) > 0.005 * totalSpan {
+                return a.minLeft < b.minLeft
+            }
+            return a.avgCx < b.avgCx
+        }
+
+        let colCount = anchors.count
+        guard colCount >= 2 else { return nil }
+
+        var matrix: [[String]] = []
+        for row in groupedRows {
+            let sortedRow = row.sorted { $0.left < $1.left }
+            var cells = Array(repeating: "", count: colCount)
+            var minColAllowed = 0
+            for box in sortedRow {
+                let text = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty { continue }
+                let cx = (box.left + box.right) * 0.5
+                var bestCol = min(minColAllowed, colCount - 1)
+                var bestScore = Double.greatestFiniteMagnitude
+                for c in minColAllowed..<colCount {
+                    let col = anchors[c]
+                    let overlap = min(box.right, col.maxRight) - max(box.left, col.minLeft)
+                    let dist = abs(cx - col.avgCx)
+                    let score = overlap > 0.0 ? (dist * 0.35) : dist
+                    if score < bestScore {
+                        bestScore = score
+                        bestCol = c
+                    }
+                }
+                if cells[bestCol].isEmpty {
+                    cells[bestCol] = text
+                } else if bestCol + 1 < colCount && cells[bestCol + 1].isEmpty {
+                    cells[bestCol + 1] = text
+                    bestCol += 1
+                } else {
+                    cells[bestCol] += " " + text
+                }
+                minColAllowed = min(colCount - 1, bestCol + 1)
+            }
+            matrix.append(cells)
+        }
+
+        // Remove completely empty columns if any
+        var keepCols: [Int] = []
+        for c in 0..<colCount {
+            if matrix.contains(where: { !$0[c].isEmpty }) {
+                keepCols.append(c)
+            }
+        }
+        guard keepCols.count >= 2 else { return nil }
+        let cleaned = matrix.map { row -> [String] in
+            keepCols.map { row[$0] }
+        }
+        return RecognizedTable(rows: cleaned, columnCount: keepCols.count)
+    }
+
+    public static func extractStructuredFields(text: String) -> [StructuredDocField] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var results: [StructuredDocField] = []
+        var seen = Set<String>()
+
+        func appendField(label: String, value: String, category: String) {
+            let cleanVal = value.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,;；")))
+            guard !cleanVal.isEmpty else { return }
+            let key = "\(label)|\(cleanVal)"
+            guard !seen.contains(key) else { return }
+            seen.insert(key)
+            results.append(StructuredDocField(
+                id: "field_\(results.count + 1)_\(label)",
+                label: label,
+                value: cleanVal,
+                category: category
+            ))
+        }
+
+        func captureFirst(_ pattern: String, label: String, category: String, group: Int = 1, prefix: String = "") {
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return }
+            let ns = trimmed as NSString
+            let range = NSRange(location: 0, length: ns.length)
+            for match in re.matches(in: trimmed, range: range) {
+                guard match.numberOfRanges > group else { continue }
+                let r = match.range(at: group)
+                guard r.location != NSNotFound else { continue }
+                let val = ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty {
+                    appendField(label: label, value: prefix + val, category: category)
+                }
+            }
+        }
+
+        // Invoice & fiscal fields
+        captureFirst(#"发票代码[：:\s]*([0-9]{10,12})"#, label: "发票代码", category: "发票")
+        captureFirst(#"发票号码[：:\s]*([0-9]{8,20})"#, label: "发票号码", category: "发票")
+        captureFirst(#"(?:开票日期|日期)[：:\s]*(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?)"#, label: "开票日期", category: "发票")
+        captureFirst(#"(?:纳税人识别号|统一社会信用代码|税号)[：:\s]*([0-9A-HJ-NPQRTUWXY]{15,20})"#, label: "纳税人识别号", category: "发票")
+        captureFirst(#"购买方名称[：:\s]*([^\n\r]{2,45})"#, label: "购买方", category: "发票")
+        captureFirst(#"销售方名称[：:\s]*([^\n\r]{2,45})"#, label: "销售方", category: "发票")
+        captureFirst(#"(?:公司名称|单位名称)[：:\s]*([^\n\r]{2,45})"#, label: "单位名称", category: "发票")
+        captureFirst(#"(?:价税合计(?:[（(]小写[）)])?|合计金额|总金额|实付金额)[：:\s]*([¥￥$]?\s*\d[\d,]*(?:\.\d{1,2})?)"#, label: "合计金额", category: "财务")
+
+        // Fallback standalone currency amount if no labeled total was found
+        if !results.contains(where: { $0.label == "合计金额" }) {
+            captureFirst(#"([¥￥$]\s*\d[\d,]*(?:\.\d{1,2})?)"#, label: "金额", category: "财务")
+        }
+
+        // Identity & license fields
+        captureFirst(#"(?:姓\s*名|持卡人|法定代表人)[：:\s]*([\u4e00-\u9fff·]{2,8}|[A-Za-z][A-Za-z .'-]{1,28})"#, label: "姓名", category: "证件")
+        captureFirst(#"(?:住\s*址|地\s*址)[：:\s]*([^\n\r]{4,60})"#, label: "地址", category: "证件")
+
+        // Validated 18-digit CN ID Card (GB 11643-1999)
+        if let idRe = try? NSRegularExpression(pattern: #"(?<![0-9A-Za-z])([1-9]\d{16}[0-9Xx])(?![0-9A-Za-z])"#) {
+            let ns = trimmed as NSString
+            for m in idRe.matches(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
+                let candidate = ns.substring(with: m.range(at: 1)).uppercased()
+                if PiiRedactionEngine.isValidCnIdCard(candidate) {
+                    appendField(label: "身份证号", value: candidate, category: "证件")
+                }
+            }
+        }
+
+        // Validated Luhn bank card numbers (16-19 digits)
+        if let cardRe = try? NSRegularExpression(pattern: #"(?<!\d)((?:\d[ -]?){15,18}\d)(?!\d)"#) {
+            let ns = trimmed as NSString
+            for m in cardRe.matches(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
+                let raw = ns.substring(with: m.range(at: 1))
+                let digits = raw.filter { $0.isASCII && $0.isNumber }
+                if PiiRedactionEngine.isValidLuhnCard(digits) {
+                    appendField(label: "银行卡号", value: digits, category: "财务")
+                }
+            }
+        }
+
+        // Contact fields: phone, email, URL
+        captureFirst(#"(?<!\d)(1[3-9]\d{9})(?!\d)"#, label: "手机号", category: "联系方式")
+        captureFirst(#"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"#, label: "电子邮箱", category: "联系方式")
+        captureFirst(#"(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)"#, label: "网址", category: "联系方式")
+
+        return results
+    }
+
+    // MARK: 6. Table Serializers (CSV BOM & Markdown)
+
+    public static func tableToCsvData(_ table: RecognizedTable) -> Data {
+        var data = Data([0xEF, 0xBB, 0xBF]) // UTF-8 BOM for Excel compatibility
+        guard !table.rows.isEmpty else { return data }
+        let cols = max(table.columnCount, table.rows.map(\.count).max() ?? 0)
+        let lines: [String] = table.rows.map { row -> String in
+            let padded = row + Array(repeating: "", count: max(0, cols - row.count))
+            return padded.map { cell -> String in
+                let needsQuote = cell.contains(",") || cell.contains("\"") || cell.contains("\n") || cell.contains("\r")
+                if needsQuote {
+                    return "\"\(cell.replacingOccurrences(of: "\"", with: "\"\""))\""
+                }
+                return cell
+            }.joined(separator: ",")
+        }
+        data.append(contentsOf: lines.joined(separator: "\r\n").utf8)
+        return data
+    }
+
+    public static func tableToMarkdown(_ table: RecognizedTable) -> String {
+        guard !table.rows.isEmpty else { return "" }
+        let cols = max(1, max(table.columnCount, table.rows.map(\.count).max() ?? 1))
+        func escapeCell(_ s: String) -> String {
+            s.replacingOccurrences(of: "|", with: "\\|")
+                .replacingOccurrences(of: "\r\n", with: "<br>")
+                .replacingOccurrences(of: "\n", with: "<br>")
+                .trimmingCharacters(in: .whitespaces)
+        }
+        func formatRow(_ row: [String]) -> String {
+            let padded = row + Array(repeating: "", count: max(0, cols - row.count))
+            return "| " + padded.map(escapeCell).joined(separator: " | ") + " |"
+        }
+
+        var lines: [String] = []
+        lines.append(formatRow(table.rows[0]))
+        lines.append("| " + Array(repeating: "---", count: cols).joined(separator: " | ") + " |")
+        for row in table.rows.dropFirst() {
+            lines.append(formatRow(row))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: 7. PDF Page Range Parser & Cloud Document Utilities
+
+    public static func parsePdfPageRange(_ spec: String, totalPages: Int) -> [Int] {
+        guard totalPages > 0 else { return [] }
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Array(0..<totalPages)
+        }
+
+        let normalized = trimmed
+            .replacingOccurrences(of: "，", with: ",")
+            .replacingOccurrences(of: "；", with: ",")
+            .replacingOccurrences(of: ";", with: ",")
+            .replacingOccurrences(of: "、", with: ",")
+            .replacingOccurrences(of: "～", with: "-")
+            .replacingOccurrences(of: "~", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+
+        var result: [Int] = []
+        var seen = Set<Int>()
+        let tokens = normalized.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+
+        for token in tokens {
+            if token.contains("-") {
+                let parts = token.split(separator: "-", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespaces) }
+                guard parts.count == 2 else { continue }
+                let startPage: Int
+                let endPage: Int
+                if parts[0].isEmpty, let e = Int(parts[1]) {
+                    startPage = 1
+                    endPage = e
+                } else if parts[1].isEmpty, let s = Int(parts[0]) {
+                    startPage = s
+                    endPage = totalPages
+                } else if let s = Int(parts[0]), let e = Int(parts[1]) {
+                    startPage = s
+                    endPage = e
+                } else {
+                    continue
+                }
+                let lo = max(1, min(startPage, endPage))
+                let hi = min(totalPages, max(startPage, endPage))
+                if lo <= hi {
+                    for p in lo...hi {
+                        let idx = p - 1
+                        if seen.insert(idx).inserted {
+                            result.append(idx)
+                        }
+                    }
+                }
+            } else if let p = Int(token), (1...totalPages).contains(p) {
+                let idx = p - 1
+                if seen.insert(idx).inserted {
+                    result.append(idx)
+                }
+            }
+        }
+        return result
+    }
+
+    public static func filterCloudDocs(
+        _ items: [CloudDriveDocItem],
+        filter: CloudDocFilter,
+        query: String
+    ) -> [CloudDriveDocItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wordExts: Set<String> = ["doc", "docx", "rtf", "txt", "md", "pages"]
+        let excelExts: Set<String> = ["xls", "xlsx", "csv", "tsv", "numbers"]
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "bmp", "gif", "tif", "tiff"]
+
+        let filtered = items.filter { item -> Bool in
+            let qOk = q.isEmpty
+                || item.name.lowercased().contains(q)
+                || item.ext.lowercased().contains(q)
+                || item.remotePath.lowercased().contains(q)
+            guard qOk else { return false }
+
+            let ext = item.ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            switch filter {
+            case .all:
+                return true
+            case .pdf:
+                return !item.isDirectory && ext == "pdf"
+            case .word:
+                return !item.isDirectory && wordExts.contains(ext)
+            case .excel:
+                return !item.isDirectory && excelExts.contains(ext)
+            case .image:
+                return !item.isDirectory && imageExts.contains(ext)
+            case .other:
+                return !item.isDirectory
+                    && ext != "pdf"
+                    && !wordExts.contains(ext)
+                    && !excelExts.contains(ext)
+                    && !imageExts.contains(ext)
+            }
+        }
+
+        return filtered.sorted { a, b in
+            if a.isDirectory != b.isDirectory {
+                return a.isDirectory && !b.isDirectory
+            }
+            return PhotoViewerAlgorithms.compareNaturalNames(a.name, b.name) == .orderedAscending
+        }
+    }
+
+    public static func normalizeRemoteDir(_ path: String) -> String {
+        let replaced = path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        var stack: [String] = []
+        for rawSeg in replaced.split(separator: "/") {
+            let seg = String(rawSeg).trimmingCharacters(in: .whitespaces)
+            if seg.isEmpty || seg == "." { continue }
+            if seg == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(seg)
+        }
+        return stack.isEmpty ? "/" : "/" + stack.joined(separator: "/")
+    }
+
+    public static func parentRemoteDir(_ path: String) -> String {
+        let norm = normalizeRemoteDir(path)
+        if norm == "/" { return "/" }
+        var parts = norm.split(separator: "/").map(String.init)
+        if !parts.isEmpty { parts.removeLast() }
+        return parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
+    }
+
+    /// Parses a WebDAV PROPFIND XML response safely (blocks XXE & traversal) into CloudDriveDocItem list.
+    public static func parseWebDavDocListXML(
+        _ xml: String,
+        sourceId: String,
+        currentRemoteDir: String,
+        basePathPrefix: String = ""
+    ) -> [CloudDriveDocItem] {
+        guard !xml.isEmpty, xml.utf8.count <= 8 * 1024 * 1024 else { return [] }
+        let probe = xml.prefix(4096).uppercased()
+        if probe.contains("<!DOCTYPE") || probe.contains("<!ENTITY") {
+            return []
+        }
+        guard let data = xml.data(using: .utf8) else { return [] }
+
+        let delegate = DocWebDavXmlDelegate()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = delegate
+        guard parser.parse() else { return [] }
+
+        var cleanCurrent = normalizeRemoteDir(currentRemoteDir)
+        let cleanBase = basePathPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let basePrefix = cleanBase.isEmpty ? "" : "/\(cleanBase)"
+        if !basePrefix.isEmpty {
+            if cleanCurrent.lowercased() == basePrefix.lowercased() {
+                cleanCurrent = "/"
+            } else if cleanCurrent.lowercased().hasPrefix(basePrefix.lowercased() + "/") {
+                cleanCurrent = normalizeRemoteDir(String(cleanCurrent.dropFirst(basePrefix.count)))
+            }
+        }
+        let originRegex = try? NSRegularExpression(pattern: #"^https?://[^/]+"#, options: [.caseInsensitive])
+
+        var out: [CloudDriveDocItem] = []
+        for (idx, raw) in delegate.responses.enumerated() {
+            let hrefTrimmed = raw.href.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !hrefTrimmed.isEmpty else { continue }
+            let decoded = hrefTrimmed.removingPercentEncoding ?? hrefTrimmed
+            if MediaSourceScraper.containsPathTraversal(decoded) { continue }
+
+            let pathOnly: String
+            if let re = originRegex {
+                let r = NSRange(decoded.startIndex..<decoded.endIndex, in: decoded)
+                pathOnly = re.stringByReplacingMatches(in: decoded, range: r, withTemplate: "")
+            } else {
+                pathOnly = decoded
+            }
+            var relPath = normalizeRemoteDir(pathOnly)
+            if !basePrefix.isEmpty {
+                if relPath.lowercased() == basePrefix.lowercased() {
+                    relPath = "/"
+                } else if relPath.lowercased().hasPrefix(basePrefix.lowercased() + "/") {
+                    relPath = normalizeRemoteDir(String(relPath.dropFirst(basePrefix.count)))
+                }
+            }
+            // Skip self-directory entry
+            if relPath.lowercased() == cleanCurrent.lowercased() || relPath == "/" {
+                continue
+            }
+            let name = (relPath as NSString).lastPathComponent
+            guard !name.isEmpty, name != "/" else { continue }
+            let isDir = raw.isCollection || hrefTrimmed.hasSuffix("/")
+            let ext = isDir ? "" : (name as NSString).pathExtension.lowercased()
+            let mime = raw.contentType.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedMime = isDir ? "inode/directory" : (mime.isEmpty ? inferMimeType(forExt: ext) : mime)
+            let modMs = parseWebDavDateMs(raw.lastModified)
+
+            out.append(CloudDriveDocItem(
+                id: "\(sourceId)_\(idx)_\(relPath.hashValue)",
+                sourceId: sourceId,
+                name: name,
+                remotePath: relPath,
+                isDirectory: isDir,
+                sizeBytes: max(0, raw.contentLength),
+                modifiedMs: modMs,
+                mimeType: resolvedMime,
+                ext: ext
+            ))
+        }
+        return filterCloudDocs(out, filter: .all, query: "")
+    }
+
+    // MARK: Private Helpers
+
+    @inline(__always)
+    private static func clamp01(_ v: Double) -> Double {
+        guard v.isFinite else { return 0.0 }
+        return max(0.0, min(1.0, v))
+    }
+
+    @inline(__always)
+    private static func clampByte(_ v: Double) -> UInt8 {
+        guard v.isFinite else { return 0 }
+        if v <= 0.0 { return 0 }
+        if v >= 255.0 { return 255 }
+        return UInt8(v.rounded())
+    }
+
+    @inline(__always)
+    private static func contrastPaperCurve(_ ratio: Double, whitePoint: Double, gamma: Double) -> Double {
+        if ratio >= whitePoint { return 1.0 }
+        let norm = max(0.0, ratio / max(0.1, whitePoint))
+        return pow(norm, gamma)
+    }
+
+    private struct LocalIlluminationGrid {
+        let cols: Int
+        let rows: Int
+        let width: Int
+        let height: Int
+        let r: [Double]
+        let g: [Double]
+        let b: [Double]
+
+        func sample(x: Int, y: Int) -> (Double, Double, Double) {
+            let fx = Double(x) * Double(cols - 1) / Double(max(1, width - 1))
+            let fy = Double(y) * Double(rows - 1) / Double(max(1, height - 1))
+            let c0 = max(0, min(cols - 1, Int(fx)))
+            let r0 = max(0, min(rows - 1, Int(fy)))
+            let c1 = min(cols - 1, c0 + 1)
+            let r1 = min(rows - 1, r0 + 1)
+            let tx = fx - Double(c0)
+            let ty = fy - Double(r0)
+            let w00 = (1.0 - tx) * (1.0 - ty)
+            let w10 = tx * (1.0 - ty)
+            let w01 = (1.0 - tx) * ty
+            let w11 = tx * ty
+
+            let i00 = r0 * cols + c0
+            let i10 = r0 * cols + c1
+            let i01 = r1 * cols + c0
+            let i11 = r1 * cols + c1
+
+            let rv = r[i00] * w00 + r[i10] * w10 + r[i01] * w01 + r[i11] * w11
+            let gv = g[i00] * w00 + g[i10] * w10 + g[i01] * w01 + g[i11] * w11
+            let bv = b[i00] * w00 + b[i10] * w10 + b[i01] * w01 + b[i11] * w11
+            return (rv, gv, bv)
+        }
+    }
+
+    /// Estimates local paper background RGB on a coarse tile grid using the 85th brightness percentile,
+    /// anchored against global paper luminance so solid dark graphics or bold titles never turn hollow.
+    private static func buildLocalPaperIllumination(
+        src: [UInt8],
+        width: Int,
+        height: Int,
+        gridDivisor: Int
+    ) -> LocalIlluminationGrid {
+        // Estimate global paper brightness (90th percentile across sampled pixels)
+        let totalPx = width * height
+        let globalStep = max(1, totalPx / 4096)
+        var globalSamples: [(luma: Int, r: Double, g: Double, b: Double)] = []
+        globalSamples.reserveCapacity(min(totalPx, 4200))
+        var pIdx = 0
+        while pIdx < totalPx {
+            let o = pIdx * 4
+            let r = Int(src[o]); let g = Int(src[o + 1]); let b = Int(src[o + 2])
+            let l = (r * 77 + g * 150 + b * 29) >> 8
+            globalSamples.append((l, Double(r), Double(g), Double(b)))
+            pIdx += globalStep
+        }
+        var globalPaperR = 240.0
+        var globalPaperG = 240.0
+        var globalPaperB = 240.0
+        var globalPaperL = 240.0
+        if !globalSamples.isEmpty {
+            globalSamples.sort { $0.luma < $1.luma }
+            let gStart = min(globalSamples.count - 1, Int(Double(globalSamples.count) * 0.88))
+            let gSlice = globalSamples[gStart..<globalSamples.count]
+            let gCnt = Double(max(1, gSlice.count))
+            var sr = 0.0; var sg = 0.0; var sb = 0.0
+            for s in gSlice { sr += s.r; sg += s.g; sb += s.b }
+            globalPaperR = max(64.0, sr / gCnt)
+            globalPaperG = max(64.0, sg / gCnt)
+            globalPaperB = max(64.0, sb / gCnt)
+            globalPaperL = globalPaperR * 0.299 + globalPaperG * 0.587 + globalPaperB * 0.114
+        }
+
+        let cols = max(3, min(12, min(gridDivisor, max(3, width / 8))))
+        let rows = max(3, min(12, Int((Double(cols) * Double(height) / Double(max(1, width))).rounded())))
+        var gridR = [Double](repeating: globalPaperR, count: cols * rows)
+        var gridG = [Double](repeating: globalPaperG, count: cols * rows)
+        var gridB = [Double](repeating: globalPaperB, count: cols * rows)
+        let minPaperLuma = globalPaperL * 0.52
+
+        for gy in 0..<rows {
+            let y0 = (gy * height) / rows
+            let y1 = min(height, ((gy + 1) * height) / rows)
+            let stepY = max(1, (y1 - y0) / 10)
+            for gx in 0..<cols {
+                let x0 = (gx * width) / cols
+                let x1 = min(width, ((gx + 1) * width) / cols)
+                let stepX = max(1, (x1 - x0) / 10)
+                var samples: [(luma: Int, r: Double, g: Double, b: Double)] = []
+                samples.reserveCapacity(120)
+                var y = y0
+                while y < y1 {
+                    var x = x0
+                    while x < x1 {
+                        let o = (y * width + x) * 4
+                        let r = Int(src[o]); let g = Int(src[o + 1]); let b = Int(src[o + 2])
+                        let l = (r * 77 + g * 150 + b * 29) >> 8
+                        samples.append((l, Double(r), Double(g), Double(b)))
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                if !samples.isEmpty {
+                    samples.sort { $0.luma < $1.luma }
+                    let pStart = min(samples.count - 1, Int(Double(samples.count) * 0.88))
+                    let topSlice = samples[pStart..<samples.count]
+                    let cnt = Double(max(1, topSlice.count))
+                    var sr = 0.0; var sg = 0.0; var sb = 0.0
+                    for s in topSlice { sr += s.r; sg += s.g; sb += s.b }
+                    let tr = sr / cnt
+                    let tg = sg / cnt
+                    let tb = sb / cnt
+                    let tl = tr * 0.299 + tg * 0.587 + tb * 0.114
+                    let idx = gy * cols + gx
+                    if tl >= minPaperLuma {
+                        gridR[idx] = max(32.0, tr)
+                        gridG[idx] = max(32.0, tg)
+                        gridB[idx] = max(32.0, tb)
+                    } else {
+                        gridR[idx] = globalPaperR
+                        gridG[idx] = globalPaperG
+                        gridB[idx] = globalPaperB
+                    }
+                }
+            }
+        }
+
+        // 1-pass 3x3 smooth across tiles to eliminate tile seams
+        var smR = gridR; var smG = gridG; var smB = gridB
+        for gy in 0..<rows {
+            for gx in 0..<cols {
+                var sr = 0.0; var sg = 0.0; var sb = 0.0; var cnt = 0.0
+                for dy in -1...1 {
+                    let ny = gy + dy
+                    guard ny >= 0 && ny < rows else { continue }
+                    for dx in -1...1 {
+                        let nx = gx + dx
+                        guard nx >= 0 && nx < cols else { continue }
+                        let w = (dx == 0 && dy == 0) ? 4.0 : 1.0
+                        let i = ny * cols + nx
+                        sr += gridR[i] * w; sg += gridG[i] * w; sb += gridB[i] * w; cnt += w
+                    }
+                }
+                let idx = gy * cols + gx
+                smR[idx] = sr / cnt
+                smG[idx] = sg / cnt
+                smB[idx] = sb / cnt
+            }
+        }
+        return LocalIlluminationGrid(cols: cols, rows: rows, width: width, height: height, r: smR, g: smG, b: smB)
+    }
+
+    private static func bilinearResizeRgba(
+        rgba: Data,
+        width: Int,
+        height: Int,
+        outWidth: Int,
+        outHeight: Int
+    ) -> Data {
+        var out = [UInt8](repeating: 255, count: outWidth * outHeight * 4)
+        rgba.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for oy in 0..<outHeight {
+                let sy = Double(oy) * Double(height - 1) / Double(max(1, outHeight - 1))
+                let y0 = Int(sy); let y1 = min(height - 1, y0 + 1); let fy = sy - Double(y0)
+                for ox in 0..<outWidth {
+                    let sx = Double(ox) * Double(width - 1) / Double(max(1, outWidth - 1))
+                    let x0 = Int(sx); let x1 = min(width - 1, x0 + 1); let fx = sx - Double(x0)
+                    let o00 = (y0 * width + x0) * 4
+                    let o10 = (y0 * width + x1) * 4
+                    let o01 = (y1 * width + x0) * 4
+                    let o11 = (y1 * width + x1) * 4
+                    let dst = (oy * outWidth + ox) * 4
+                    let w00 = (1.0 - fx) * (1.0 - fy)
+                    let w10 = fx * (1.0 - fy)
+                    let w01 = (1.0 - fx) * fy
+                    let w11 = fx * fy
+                    for c in 0..<4 {
+                        out[dst + c] = clampByte(
+                            Double(src[o00 + c]) * w00 + Double(src[o10 + c]) * w10 +
+                            Double(src[o01 + c]) * w01 + Double(src[o11 + c]) * w11
+                        )
+                    }
+                }
+            }
+        }
+        return Data(out)
+    }
+
+    private static func convexHull(points: [(Double, Double)]) -> [(Double, Double)] {
+        let sorted = points.sorted { a, b in
+            a.0 == b.0 ? a.1 < b.1 : a.0 < b.0
+        }
+        guard sorted.count >= 3 else { return sorted }
+        func cross(_ o: (Double, Double), _ a: (Double, Double), _ b: (Double, Double)) -> Double {
+            (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+        }
+        var lower: [(Double, Double)] = []
+        for p in sorted {
+            while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 {
+                lower.removeLast()
+            }
+            lower.append(p)
+        }
+        var upper: [(Double, Double)] = []
+        for p in sorted.reversed() {
+            while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 {
+                upper.removeLast()
+            }
+            upper.append(p)
+        }
+        lower.removeLast()
+        upper.removeLast()
+        return lower + upper
+    }
+
+    private static func quadSignedArea(_ q: ScanQuad) -> Double {
+        let pts = [q.tl, q.tr, q.br, q.bl]
+        var sum = 0.0
+        for i in 0..<4 {
+            let a = pts[i]
+            let b = pts[(i + 1) % 4]
+            sum += a.x * b.y - b.x * a.y
+        }
+        return abs(sum) * 0.5
+    }
+
+    private static func isConvexQuad(_ q: ScanQuad) -> Bool {
+        let pts = [q.tl, q.tr, q.br, q.bl]
+        var sign = 0.0
+        for i in 0..<4 {
+            let a = pts[i]
+            let b = pts[(i + 1) % 4]
+            let c = pts[(i + 2) % 4]
+            let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            if abs(cross) < 1e-6 { return false }
+            if sign == 0.0 {
+                sign = cross > 0 ? 1.0 : -1.0
+            } else if (cross > 0 ? 1.0 : -1.0) != sign {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func groupIntoVisualRows(_ boxes: [OcrLineBox]) -> [[OcrLineBox]] {
+        let sorted = boxes.sorted { a, b in
+            let ay = (a.top + a.bottom) * 0.5
+            let by = (b.top + b.bottom) * 0.5
+            return abs(ay - by) < 1e-6 ? a.left < b.left : ay < by
+        }
+        var clusters: [(avgY: Double, avgH: Double, items: [OcrLineBox])] = []
+        for box in sorted {
+            let h = max(0.002, box.bottom - box.top)
+            let cy = (box.top + box.bottom) * 0.5
+            if let bestIdx = clusters.indices.min(by: { abs(cy - clusters[$0].avgY) < abs(cy - clusters[$1].avgY) }),
+               abs(cy - clusters[bestIdx].avgY) <= max(0.006, min(clusters[bestIdx].avgH, h) * 0.58) {
+                let n = Double(clusters[bestIdx].items.count)
+                clusters[bestIdx].avgY = (clusters[bestIdx].avgY * n + cy) / (n + 1.0)
+                clusters[bestIdx].avgH = (clusters[bestIdx].avgH * n + h) / (n + 1.0)
+                clusters[bestIdx].items.append(box)
+            } else {
+                clusters.append((cy, h, [box]))
+            }
+        }
+        return clusters
+            .sorted { $0.avgY < $1.avgY }
+            .map { $0.items.sorted { $0.left < $1.left } }
+    }
+
+    private static func isCjkChar(_ c: Character) -> Bool {
+        guard let v = c.unicodeScalars.first?.value else { return false }
+        return (0x4E00...0x9FFF).contains(v)
+            || (0x3400...0x4DBF).contains(v)
+            || (0x3000...0x303F).contains(v)
+            || (0xFF00...0xFFEF).contains(v)
+    }
+
+    private static func isAsciiAlnum(_ c: Character) -> Bool {
+        c.isASCII && (c.isLetter || c.isNumber)
+    }
+
+    private static func looksLikeListOrHeading(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return false }
+        if t.hasPrefix("- ") || t.hasPrefix("•") || t.hasPrefix("·") || t.hasPrefix("#") { return true }
+        if t.hasPrefix("（") || t.hasPrefix("(") || t.hasPrefix("第") {
+            if let re = try? NSRegularExpression(pattern: #"^(?:[（(]\d{1,2}[）)]|第[一二三四五六七八九十百\d]+[章节条款项])"#) {
+                if re.firstMatch(in: t, range: NSRange(t.startIndex..<t.endIndex, in: t)) != nil {
+                    return true
+                }
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"^(?:\d{1,2}[.、)）]|[一二三四五六七八九十]+[、.])"#) {
+            if re.firstMatch(in: t, range: NSRange(t.startIndex..<t.endIndex, in: t)) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func collapseHorizontalSpaces(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        var prevSpace = false
+        for ch in s {
+            if ch == " " {
+                if !prevSpace { out.append(ch) }
+                prevSpace = true
+            } else {
+                out.append(ch)
+                prevSpace = false
+            }
+        }
+        return out
+    }
+
+    private static func normalizeCjkPunctuation(_ s: String) -> String {
+        let chars = Array(s)
+        let n = chars.count
+        guard n > 0 else { return s }
+        var out = ""
+        out.reserveCapacity(n)
+        for i in 0..<n {
+            let ch = chars[i]
+            let prev: Character? = i > 0 ? chars[i - 1] : nil
+            let next: Character? = i + 1 < n ? chars[i + 1] : nil
+            let prevCjk = prev.map(isCjkChar) ?? false
+            let nextCjk = next.map(isCjkChar) ?? false
+
+            switch ch {
+            case ",":
+                let betweenDigits = (prev?.isNumber ?? false) && (next?.isNumber ?? false)
+                out.append((!betweenDigits && (prevCjk || nextCjk)) ? "，" : ",")
+            case "?":
+                out.append(prevCjk ? "？" : "?")
+            case "!":
+                out.append(prevCjk ? "！" : "!")
+            case ";":
+                out.append(prevCjk ? "；" : ";")
+            case ":":
+                let isUrlOrTime = (next == "/") || ((prev?.isNumber ?? false) && (next?.isNumber ?? false))
+                out.append((!isUrlOrTime && prevCjk) ? "：" : ":")
+            case "(":
+                out.append((prevCjk || nextCjk) ? "（" : "(")
+            case ")":
+                out.append((prevCjk || nextCjk) ? "）" : ")")
+            default:
+                out.append(ch)
+            }
+        }
+        // Strip unwanted spaces right before CJK punctuation
+        var cleaned = out
+        for p in ["，", "。", "！", "？", "；", "：", "）"] {
+            cleaned = cleaned.replacingOccurrences(of: " \(p)", with: p)
+        }
+        cleaned = cleaned.replacingOccurrences(of: "（ ", with: "（")
+        return cleaned
+    }
+
+    private static func insertCjkAsciiSpacing(_ s: String) -> String {
+        let chars = Array(s)
+        guard chars.count >= 2 else { return s }
+        var out = ""
+        out.reserveCapacity(chars.count + 8)
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            if i > 0 {
+                let prev = chars[i - 1]
+                let prevHan = isHanChar(prev)
+                let currHan = isHanChar(ch)
+                if (prevHan && isAsciiAlnum(ch)) || (isAsciiAlnum(prev) && currHan) {
+                    out.append(" ")
+                }
+            }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private static func isHanChar(_ c: Character) -> Bool {
+        guard let v = c.unicodeScalars.first?.value else { return false }
+        return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+    }
+
+    private static func inferMimeType(forExt ext: String) -> String {
+        switch ext.lowercased() {
+        case "pdf": return "application/pdf"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "xls": return "application/vnd.ms-excel"
+        case "csv": return "text/csv"
+        case "txt": return "text/plain"
+        case "md": return "text/markdown"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "heic": return "image/heic"
+        case "webp": return "image/webp"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private static func parseWebDavDateMs(_ raw: String) -> Int64 {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return 0 }
+        let rfc = DateFormatter()
+        rfc.locale = Locale(identifier: "en_US_POSIX")
+        rfc.timeZone = TimeZone(secondsFromGMT: 0)
+        for fmt in [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+            "yyyy-MM-dd'T'HH:mm:ssZ",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
+        ] {
+            rfc.dateFormat = fmt
+            if let d = rfc.date(from: t) {
+                return Int64(d.timeIntervalSince1970 * 1000.0)
+            }
+        }
+        return 0
+    }
+
+    private final class DocWebDavXmlDelegate: NSObject, XMLParserDelegate {
+        struct RawEntry {
+            var href: String = ""
+            var isCollection: Bool = false
+            var contentLength: Int64 = 0
+            var lastModified: String = ""
+            var contentType: String = ""
+        }
+
+        var responses: [RawEntry] = []
+        private var current: RawEntry?
+        private var captureTag: String?
+        private var buffer: String = ""
+
+        private func localName(_ name: String) -> String {
+            if let idx = name.lastIndex(of: ":") {
+                return String(name[name.index(after: idx)...]).lowercased()
+            }
+            return name.lowercased()
+        }
+
+        func parser(
+            _ parser: XMLParser,
+            didStartElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?,
+            attributes attributeDict: [String: String] = [:]
+        ) {
+            let tag = localName(elementName)
+            if tag == "response" {
+                current = RawEntry()
+                captureTag = nil
+                buffer = ""
+            } else if current != nil {
+                if tag == "collection" {
+                    current?.isCollection = true
+                } else if tag == "href" || tag == "getcontentlength" || tag == "getlastmodified" || tag == "getcontenttype" {
+                    captureTag = tag
+                    buffer = ""
+                }
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if captureTag != nil {
+                buffer.append(string)
+            }
+        }
+
+        func parser(
+            _ parser: XMLParser,
+            didEndElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?
+        ) {
+            let tag = localName(elementName)
+            if tag == captureTag {
+                let val = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                switch tag {
+                case "href":
+                    if current?.href.isEmpty == true { current?.href = val }
+                case "getcontentlength":
+                    if let sz = Int64(val) { current?.contentLength = sz }
+                case "getlastmodified":
+                    if current?.lastModified.isEmpty == true { current?.lastModified = val }
+                case "getcontenttype":
+                    if current?.contentType.isEmpty == true { current?.contentType = val }
+                default:
+                    break
+                }
+                captureTag = nil
+                buffer = ""
+            } else if tag == "response", let finished = current {
+                responses.append(finished)
+                current = nil
+                captureTag = nil
+                buffer = ""
+            }
+        }
+    }
+}
+
+// MARK: - Pure-Swift Stored ZIP Writer (CRC32 IEEE 802.3, Zero External Dependencies)
+
+public enum MinimalZipWriter {
+    private static let crcTable: [UInt32] = {
+        var table = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                if (c & 1) != 0 {
+                    c = 0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >>= 1
+                }
+            }
+            table[i] = c
+        }
+        return table
+    }()
+
+    public static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<data.count {
+                let idx = Int((crc ^ UInt32(ptr[i])) & 0xFF)
+                crc = crcTable[idx] ^ (crc >> 8)
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    public static func buildArchive(entries: [(path: String, data: Data)]) -> Data {
+        var body = Data()
+        var centralDir = Data()
+        let dosTime: UInt16 = 0x0000
+        let dosDate: UInt16 = 0x5C21 // 2026-01-01
+        let utf8Flag: UInt16 = 0x0800
+        var writtenCount: UInt16 = 0
+
+        for entry in entries {
+            let cleanPath = entry.path
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleanPath.isEmpty else { continue }
+            let nameData = Data(cleanPath.utf8)
+            guard nameData.count <= Int(UInt16.max) else { continue }
+
+            let localOffset = UInt32(clamping: body.count)
+            let crc = crc32(entry.data)
+            let size = UInt32(clamping: entry.data.count)
+            let nameLen = UInt16(clamping: nameData.count)
+
+            // Local File Header (0x04034b50)
+            appendUInt32LE(0x0403_4B50, to: &body)
+            appendUInt16LE(20, to: &body)          // version needed
+            appendUInt16LE(utf8Flag, to: &body)    // UTF-8 filename flag
+            appendUInt16LE(0, to: &body)           // stored (method 0)
+            appendUInt16LE(dosTime, to: &body)
+            appendUInt16LE(dosDate, to: &body)
+            appendUInt32LE(crc, to: &body)
+            appendUInt32LE(size, to: &body)        // compressed size
+            appendUInt32LE(size, to: &body)        // uncompressed size
+            appendUInt16LE(nameLen, to: &body)
+            appendUInt16LE(0, to: &body)           // extra length
+            body.append(nameData)
+            body.append(entry.data)
+
+            // Central Directory Header (0x02014b50)
+            appendUInt32LE(0x0201_4B50, to: &centralDir)
+            appendUInt16LE(20, to: &centralDir)    // version made by
+            appendUInt16LE(20, to: &centralDir)    // version needed
+            appendUInt16LE(utf8Flag, to: &centralDir)
+            appendUInt16LE(0, to: &centralDir)     // stored (method 0)
+            appendUInt16LE(dosTime, to: &centralDir)
+            appendUInt16LE(dosDate, to: &centralDir)
+            appendUInt32LE(crc, to: &centralDir)
+            appendUInt32LE(size, to: &centralDir)
+            appendUInt32LE(size, to: &centralDir)
+            appendUInt16LE(nameLen, to: &centralDir)
+            appendUInt16LE(0, to: &centralDir)     // extra length
+            appendUInt16LE(0, to: &centralDir)     // comment length
+            appendUInt16LE(0, to: &centralDir)     // disk number start
+            appendUInt16LE(0, to: &centralDir)     // internal attributes
+            appendUInt32LE(0, to: &centralDir)     // external attributes
+            appendUInt32LE(localOffset, to: &centralDir)
+            centralDir.append(nameData)
+
+            writtenCount = writtenCount &+ 1
+        }
+
+        let cdOffset = UInt32(clamping: body.count)
+        let cdSize = UInt32(clamping: centralDir.count)
+        body.append(centralDir)
+
+        // End of Central Directory Record (0x06054b50)
+        appendUInt32LE(0x0605_4B50, to: &body)
+        appendUInt16LE(0, to: &body)               // disk number
+        appendUInt16LE(0, to: &body)               // start disk
+        appendUInt16LE(writtenCount, to: &body)    // entries on disk
+        appendUInt16LE(writtenCount, to: &body)    // total entries
+        appendUInt32LE(cdSize, to: &body)
+        appendUInt32LE(cdOffset, to: &body)
+        appendUInt16LE(0, to: &body)               // comment length
+
+        return body
+    }
+
+    private static func appendUInt16LE(_ v: UInt16, to data: inout Data) {
+        data.append(UInt8(v & 0xFF))
+        data.append(UInt8((v >> 8) & 0xFF))
+    }
+
+    private static func appendUInt32LE(_ v: UInt32, to data: inout Data) {
+        data.append(UInt8(v & 0xFF))
+        data.append(UInt8((v >> 8) & 0xFF))
+        data.append(UInt8((v >> 16) & 0xFF))
+        data.append(UInt8((v >> 24) & 0xFF))
+    }
+}
+
+// MARK: - Office Open XML (.docx & .xlsx) Exporter
+
+public enum OfficeOpenXmlExporter {
+
+    public static func buildDocx(
+        title: String,
+        paragraphs: [String],
+        tables: [RecognizedTable] = [],
+        embeddedPageJpegs: [(data: Data, widthPx: Int, heightPx: Int)] = []
+    ) -> Data {
+        var entries: [(path: String, data: Data)] = []
+
+        let hasImages = !embeddedPageJpegs.isEmpty
+        var contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+        """
+        if hasImages {
+            contentTypes += "\n  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>"
+            contentTypes += "\n  <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>"
+        }
+        contentTypes += """
+
+          <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+        </Types>
+        """
+
+        let rootRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+        </Relationships>
+        """
+
+        var docRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        """
+        for idx in 0..<embeddedPageJpegs.count {
+            let n = idx + 1
+            docRels += "\n  <Relationship Id=\"rIdImg\(n)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image\(n).jpg\"/>"
+        }
+        docRels += "\n</Relationships>"
+
+        var bodyXml = ""
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty {
+            bodyXml += """
+            <w:p>
+              <w:pPr><w:spacing w:after="200"/></w:pPr>
+              <w:r>
+                <w:rPr><w:b/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr>
+                <w:t xml:space="preserve">\(escapeXml(cleanTitle))</w:t>
+              </w:r>
+            </w:p>
+            """
+        }
+
+        for para in paragraphs {
+            let subLines = para.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+            for line in subLines {
+                bodyXml += """
+                <w:p>
+                  <w:pPr><w:spacing w:after="120" w:line="300" w:lineRule="auto"/></w:pPr>
+                  <w:r>
+                    <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+                    <w:t xml:space="preserve">\(escapeXml(line))</w:t>
+                  </w:r>
+                </w:p>
+                """
+            }
+        }
+
+        for table in tables where !table.rows.isEmpty {
+            let cols = max(1, max(table.columnCount, table.rows.map(\.count).max() ?? 1))
+            let colW = max(900, 9000 / cols)
+            bodyXml += """
+            <w:tbl>
+              <w:tblPr>
+                <w:tblW w:w="9000" w:type="dxa"/>
+                <w:tblBorders>
+                  <w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                  <w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                  <w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                  <w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                  <w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                </w:tblBorders>
+              </w:tblPr>
+              <w:tblGrid>
+            """
+            for _ in 0..<cols {
+                bodyXml += "<w:gridCol w:w=\"\(colW)\"/>"
+            }
+            bodyXml += "</w:tblGrid>"
+            for (rowIdx, row) in table.rows.enumerated() {
+                let padded = row + Array(repeating: "", count: max(0, cols - row.count))
+                bodyXml += "<w:tr>"
+                for cell in padded {
+                    let shd = rowIdx == 0 ? "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>" : ""
+                    let bold = rowIdx == 0 ? "<w:b/>" : ""
+                    bodyXml += """
+                    <w:tc>
+                      <w:tcPr><w:tcW w:w="\(colW)" w:type="dxa"/>\(shd)</w:tcPr>
+                      <w:p><w:r><w:rPr>\(bold)<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">\(escapeXml(cell))</w:t></w:r></w:p>
+                    </w:tc>
+                    """
+                }
+                bodyXml += "</w:tr>"
+            }
+            bodyXml += "</w:tbl><w:p/>"
+        }
+
+        for (idx, img) in embeddedPageJpegs.enumerated() {
+            let n = idx + 1
+            let maxCx: Double = 5_760_000.0
+            let maxCy: Double = 8_200_000.0
+            let pw = Double(max(1, img.widthPx))
+            let ph = Double(max(1, img.heightPx))
+            let scale = min(maxCx / pw, maxCy / ph)
+            let cx = max(914_400, Int64((pw * scale).rounded()))
+            let cy = max(914_400, Int64((ph * scale).rounded()))
+            bodyXml += """
+            <w:p>
+              <w:r>
+                <w:drawing>
+                  <wp:inline distT="0" distB="0" distL="0" distR="0">
+                    <wp:extent cx="\(cx)" cy="\(cy)"/>
+                    <wp:docPr id="\(n)" name="Page \(n)"/>
+                    <a:graphic>
+                      <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                        <pic:pic>
+                          <pic:nvPicPr>
+                            <pic:cNvPr id="\(n)" name="image\(n).jpg"/>
+                            <pic:cNvPicPr/>
+                          </pic:nvPicPr>
+                          <pic:blipFill>
+                            <a:blip r:embed="rIdImg\(n)"/>
+                            <a:stretch><a:fillRect/></a:stretch>
+                          </pic:blipFill>
+                          <pic:spPr>
+                            <a:xfrm><a:off x="0" y="0"/><a:ext cx="\(cx)" cy="\(cy)"/></a:xfrm>
+                            <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                          </pic:spPr>
+                        </pic:pic>
+                      </a:graphicData>
+                    </a:graphic>
+                  </wp:inline>
+                </w:drawing>
+              </w:r>
+            </w:p>
+            """
+        }
+
+        if bodyXml.isEmpty {
+            bodyXml = "<w:p><w:r><w:t></w:t></w:r></w:p>"
+        }
+
+        let documentXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+          <w:body>
+            \(bodyXml)
+            <w:sectPr>
+              <w:pgSz w:w="11906" w:h="16838"/>
+              <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/>
+            </w:sectPr>
+          </w:body>
+        </w:document>
+        """
+
+        entries.append(("[Content_Types].xml", Data(contentTypes.utf8)))
+        entries.append(("_rels/.rels", Data(rootRels.utf8)))
+        entries.append(("word/_rels/document.xml.rels", Data(docRels.utf8)))
+        entries.append(("word/document.xml", Data(documentXml.utf8)))
+        for (idx, img) in embeddedPageJpegs.enumerated() {
+            entries.append(("word/media/image\(idx + 1).jpg", img.data))
+        }
+        return MinimalZipWriter.buildArchive(entries: entries)
+    }
+
+    public static func buildXlsx(sheetName: String, table: RecognizedTable) -> Data {
+        let safeSheet = sanitizeSheetName(sheetName)
+        let rows = table.rows.isEmpty ? [[""]] : table.rows
+        let colCount = max(1, max(table.columnCount, rows.map(\.count).max() ?? 1))
+
+        var sharedStrings: [String] = []
+        var stringIndexMap: [String: Int] = [:]
+        var totalStringRefs = 0
+        var colMaxWidths = Array(repeating: 10, count: colCount)
+
+        func sharedIndex(for text: String) -> Int {
+            totalStringRefs += 1
+            if let existing = stringIndexMap[text] { return existing }
+            let idx = sharedStrings.count
+            sharedStrings.append(text)
+            stringIndexMap[text] = idx
+            return idx
+        }
+
+        var sheetRowsXml = ""
+        for (rIdx, row) in rows.enumerated() {
+            let rowNum = rIdx + 1
+            let styleId = rIdx == 0 ? 2 : 1
+            let padded = row + Array(repeating: "", count: max(0, colCount - row.count))
+            sheetRowsXml += "<row r=\"\(rowNum)\">"
+            for (cIdx, rawCell) in padded.enumerated() {
+                let cell = rawCell.trimmingCharacters(in: .whitespacesAndNewlines)
+                colMaxWidths[cIdx] = min(48, max(colMaxWidths[cIdx], cell.count * 2 + 4))
+                let ref = "\(excelColumnName(cIdx))\(rowNum)"
+                if rIdx > 0, let numStr = parseExcelNumericCell(cell) {
+                    sheetRowsXml += "<c r=\"\(ref)\" s=\"\(styleId)\"><v>\(numStr)</v></c>"
+                } else {
+                    let sIdx = sharedIndex(for: cell)
+                    sheetRowsXml += "<c r=\"\(ref)\" t=\"s\" s=\"\(styleId)\"><v>\(sIdx)</v></c>"
+                }
+            }
+            sheetRowsXml += "</row>\n"
+        }
+
+        var colsXml = "<cols>"
+        for (idx, w) in colMaxWidths.enumerated() {
+            colsXml += "<col min=\"\(idx + 1)\" max=\"\(idx + 1)\" width=\"\(w)\" customWidth=\"1\"/>"
+        }
+        colsXml += "</cols>"
+
+        let contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+          <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+          <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+          <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+        </Types>
+        """
+
+        let rootRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+        </Relationships>
+        """
+
+        let workbookXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets>
+            <sheet name="\(escapeXml(safeSheet))" sheetId="1" r:id="rId1"/>
+          </sheets>
+        </workbook>
+        """
+
+        let workbookRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+          <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+        </Relationships>
+        """
+
+        let stylesXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <fonts count="2">
+            <font><sz val="11"/><name val="Calibri"/></font>
+            <font><b/><sz val="11"/><name val="Calibri"/></font>
+          </fonts>
+          <fills count="3">
+            <fill><patternFill patternType="none"/></fill>
+            <fill><patternFill patternType="gray125"/></fill>
+            <fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/><bgColor indexed="64"/></patternFill></fill>
+          </fills>
+          <borders count="2">
+            <border><left/><right/><top/><bottom/><diagonal/></border>
+            <border>
+              <left style="thin"><color rgb="FFCBD5E1"/></left>
+              <right style="thin"><color rgb="FFCBD5E1"/></right>
+              <top style="thin"><color rgb="FFCBD5E1"/></top>
+              <bottom style="thin"><color rgb="FFCBD5E1"/></bottom>
+              <diagonal/>
+            </border>
+          </borders>
+          <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+          <cellXfs count="3">
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
+            <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+          </cellXfs>
+        </styleSheet>
+        """
+
+        var sstXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="\(totalStringRefs)" uniqueCount="\(sharedStrings.count)">
+        """
+        for s in sharedStrings {
+            sstXml += "<si><t xml:space=\"preserve\">\(escapeXml(s))</t></si>"
+        }
+        sstXml += "</sst>"
+
+        let sheetXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          \(colsXml)
+          <sheetData>
+            \(sheetRowsXml)
+          </sheetData>
+        </worksheet>
+        """
+
+        return MinimalZipWriter.buildArchive(entries: [
+            ("[Content_Types].xml", Data(contentTypes.utf8)),
+            ("_rels/.rels", Data(rootRels.utf8)),
+            ("xl/workbook.xml", Data(workbookXml.utf8)),
+            ("xl/_rels/workbook.xml.rels", Data(workbookRels.utf8)),
+            ("xl/styles.xml", Data(stylesXml.utf8)),
+            ("xl/sharedStrings.xml", Data(sstXml.utf8)),
+            ("xl/worksheets/sheet1.xml", Data(sheetXml.utf8))
+        ])
+    }
+
+    public static func excelColumnName(_ zeroBasedIndex: Int) -> String {
+        var n = max(0, zeroBasedIndex) + 1
+        var out = ""
+        while n > 0 {
+            let rem = (n - 1) % 26
+            if let scalar = UnicodeScalar(65 + rem) {
+                out.insert(Character(scalar), at: out.startIndex)
+            }
+            n = (n - 1) / 26
+        }
+        return out
+    }
+
+    private static func sanitizeSheetName(_ raw: String) -> String {
+        let invalid = CharacterSet(charactersIn: "\\/?*[]:")
+        let cleaned = raw
+            .components(separatedBy: invalid)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { return "识别表格" }
+        return String(cleaned.prefix(31))
+    }
+
+    private static func parseExcelNumericCell(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw.count <= 15 else { return nil }
+        let cleaned = raw.replacingOccurrences(of: ",", with: "")
+        // Preserve leading-zero codes and long phone/ID strings as text
+        if cleaned.count > 1 && cleaned.hasPrefix("0") && !cleaned.hasPrefix("0.") {
+            return nil
+        }
+        if cleaned.count >= 11 && !cleaned.contains(".") {
+            return nil
+        }
+        guard let v = Double(cleaned), v.isFinite else { return nil }
+        return cleaned
+    }
+
+    private static func escapeXml(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count + 16)
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            // Filter illegal XML 1.0 control characters
+            if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D {
+                continue
+            }
+            switch scalar {
+            case "&": out.append("&amp;")
+            case "<": out.append("&lt;")
+            case ">": out.append("&gt;")
+            case "\"": out.append("&quot;")
+            case "'": out.append("&apos;")
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+}

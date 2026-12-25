@@ -393,7 +393,7 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             #if canImport(MobileVLCKit)
             activeEngine = .vlcKit
             let media = VLCMedia(url: mediaURL)
-            media.addOption(":http-user-agent=PinShot-iOS/1.12.16")
+            media.addOption(":http-user-agent=PinShot-iOS/1.12.17")
             let scheme = mediaURL.scheme?.lowercased() ?? ""
             if scheme == "smb" || item.sourceKind == .smb {
                 if !cleanSmbUser.isEmpty {

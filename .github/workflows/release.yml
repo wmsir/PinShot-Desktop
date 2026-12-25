@@ -408,7 +408,7 @@ jobs:
 
       - name: Run Android Play & Direct unit tests, bundle Play AAB & assemble Direct APK
         working-directory: android
-        run: gradle testPlayDebugUnitTest testDirectDebugUnitTest bundlePlayRelease assembleDirectRelease --no-daemon
+        run: gradle testPlayDebugUnitTest testDirectDebugUnitTest bundlePlayRelease assembleDirectRelease --no-daemon --max-workers=2
 
       - name: Cleanup Android signing files
         if: always()

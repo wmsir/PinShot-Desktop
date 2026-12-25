@@ -20,6 +20,7 @@ import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -233,6 +234,8 @@ fun PinShotMobileApp(
     initialImageUri: Uri? = null,
     initialPdfUri: Uri? = null,
     startStandaloneViewer: Boolean = false,
+    startDocScanner: Boolean = false,
+    docScannerLaunchTick: Int = 0,
     shortcutTick: Int = 0,
     shortcutAction: HardwareShortcutAction? = null,
     percentJump: Int? = null,
@@ -253,6 +256,9 @@ fun PinShotMobileApp(
 
     var selectedTab by remember { mutableIntStateOf(if (startStandaloneViewer) 1 else 0) } // 0=Studio, 1=PhotoViewer, 2=Pins/History, 3=MediaHub, 4=Settings/Pro
     var standalonePhotoViewerMode by remember { mutableStateOf(startStandaloneViewer) }
+    var showDocScannerHub by remember { mutableStateOf(startDocScanner) }
+    var docScannerInitialTab by remember { mutableIntStateOf(0) }
+    var docScannerStandaloneMode by remember { mutableStateOf(startDocScanner) }
     var pinsHistorySubTab by remember { mutableIntStateOf(0) } // 0=Pins/Clipboard, 1=History/Shelf
     var mediaSubTab by remember { mutableIntStateOf(0) } // 0=Player, 1=Posters, 2=Sources
 
@@ -944,6 +950,8 @@ fun PinShotMobileApp(
 
     LaunchedEffect(initialImageUri, initialPdfUri, startStandaloneViewer) {
         if (startStandaloneViewer || initialImageUri != null || initialPdfUri != null) {
+            showDocScannerHub = false
+            docScannerStandaloneMode = false
             selectedTab = 1
             standalonePhotoViewerMode = true
             statusBanner = if (initialPdfUri != null) {
@@ -953,6 +961,14 @@ fun PinShotMobileApp(
             } else {
                 ""
             }
+        }
+    }
+
+    LaunchedEffect(startDocScanner, docScannerLaunchTick) {
+        if (startDocScanner || docScannerLaunchTick > 0) {
+            docScannerInitialTab = 0
+            docScannerStandaloneMode = true
+            showDocScannerHub = true
         }
     }
 
@@ -1045,6 +1061,7 @@ fun PinShotMobileApp(
     }
 
     MaterialTheme(colorScheme = PinShotDarkPalette) {
+        Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             bottomBar = {
                 if (!isInPipMode && !(standalonePhotoViewerMode && selectedTab == 1)) {
@@ -1227,7 +1244,12 @@ fun PinShotMobileApp(
                             studioRepo.saveSwatches(emptyList())
                             statusBanner = "已清空取色板"
                         },
-                        onJumpTab = { selectedTab = it }
+                        onJumpTab = { selectedTab = it },
+                        onOpenDocScanner = { subTab ->
+                            docScannerInitialTab = subTab
+                            docScannerStandaloneMode = false
+                            showDocScannerHub = true
+                        }
                     )
 
                     1 -> PhotoViewerScreen(
@@ -2039,6 +2061,61 @@ fun PinShotMobileApp(
                 onDismiss = { activeStudioSheet = StudioToolSheet.NONE }
             )
             StudioToolSheet.NONE -> {}
+        }
+
+        if (showDocScannerHub) {
+            BackHandler {
+                showDocScannerHub = false
+                docScannerStandaloneMode = false
+            }
+            Scaffold(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) { detectTapGestures {} },
+                containerColor = PinShotColors.Canvas
+            ) { docPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(docPadding)
+                ) {
+                    DocScannerHubScreen(
+                        initialSubTab = docScannerInitialTab,
+                        standaloneMode = docScannerStandaloneMode,
+                        mediaSources = sources,
+                        onTranslateText = { text, targetLang ->
+                            CloudUploadAndTranslateClient.translateOcrText(
+                                endpointUrl = translateEndpoint,
+                                apiKey = translateApiKey,
+                                modelName = translateModel,
+                                text = text,
+                                targetLanguage = targetLang
+                            )
+                        },
+                        onClose = {
+                            showDocScannerHub = false
+                            docScannerStandaloneMode = false
+                        },
+                        onShareFile = { file, mime ->
+                            shareFileSafely(context, file, mime) { err ->
+                                statusBanner = err
+                            }
+                        },
+                        onCopyText = { lbl, txt ->
+                            copyTextToClipboard(context, lbl, txt)
+                            statusBanner = "已复制 $lbl"
+                        },
+                        onNotify = { statusBanner = it },
+                        onOpenCloudConfigTab = {
+                            showDocScannerHub = false
+                            docScannerStandaloneMode = false
+                            selectedTab = 3
+                            mediaSubTab = 2
+                        }
+                    )
+                }
+            }
+        }
         }
     }
 }
@@ -3845,6 +3922,25 @@ private fun SettingSwitchRow(label: String, checked: Boolean, onCheckedChange: (
 private fun copyTextToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private fun shareFileSafely(
+    context: Context,
+    file: File,
+    mimeType: String,
+    onError: (String) -> Unit
+) {
+    val first = StudioBitmapEngine.shareFile(context, file, mimeType, "分享文档")
+    if (first.isSuccess) return
+    val fallback = runCatching {
+        val safeName = file.name.ifBlank { "pinshot_doc" }
+        val tmp = File(context.cacheDir, "share_${System.currentTimeMillis()}_$safeName")
+        file.copyTo(tmp, overwrite = true)
+        StudioBitmapEngine.shareFile(context, tmp, mimeType, "分享文档").getOrThrow()
+    }
+    fallback.onFailure { err ->
+        onError("系统分享失败：${err.message ?: "无法读取文件"}")
+    }
 }
 
 private fun queryUriDisplayName(context: Context, uri: Uri): String? {

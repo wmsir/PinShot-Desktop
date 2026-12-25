@@ -47,6 +47,8 @@ const required = [
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioBitmapEngine.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/PhotoViewerCore.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/AndroidPhotoViewerBridge.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/DocScannerAndConverterCore.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/AndroidDocHubBridge.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/CloudUploadAndTranslateClient.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioRepository.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/capture/ScreenCaptureService.kt',
@@ -56,6 +58,7 @@ const required = [
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioTheme.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioWorkspaceScreens.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PhotoViewerScreen.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/DocScannerHubScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinsAndClipboardScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/HistoryAndShelfScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioSettingsExtensions.kt',
@@ -63,6 +66,7 @@ const required = [
   'app/src/test/java/cn/fwpt/pinshot/mobile/MediaSuiteUnitTest.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/AndroidStudioCoreUnitTest.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/PhotoViewerUnitTest.kt',
+  'app/src/test/java/cn/fwpt/pinshot/mobile/DocScannerConverterUnitTest.kt',
 ];
 for (const rel of required) {
   assert(fs.existsSync(path.join(ANDROID, rel)), `Missing required Android file: android/${rel}`);
