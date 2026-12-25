@@ -233,6 +233,7 @@
   import Icon, { type IconName } from '../components/Icon.svelte';
   import type HistoryTabComponent from '../components/HistoryTab.svelte';
   import type MediaHubTabComponent from '../components/MediaHubTab.svelte';
+  import type DocStudioTabComponent from '../components/DocStudioTab.svelte';
   import type ClipboardTabComponent from '../components/ClipboardTab.svelte';
   import type PinManagerTabComponent from '../components/PinManagerTab.svelte';
   import type SettingsTabComponent from '../components/SettingsTab.svelte';
@@ -253,6 +254,7 @@
 
   let LoadedHistoryTab = $state<typeof HistoryTabComponent | null>(null);
   let LoadedMediaHubTab = $state<typeof MediaHubTabComponent | null>(null);
+  let LoadedDocStudioTab = $state<typeof DocStudioTabComponent | null>(null);
   let LoadedClipboardTab = $state<typeof ClipboardTabComponent | null>(null);
   let LoadedPinManagerTab = $state<typeof PinManagerTabComponent | null>(null);
   let LoadedSettingsTab = $state<typeof SettingsTabComponent | null>(null);
@@ -264,7 +266,7 @@
   let LoadedFeedbackModal = $state<typeof FeedbackModalComponent | null>(null);
   let LoadedStudioRecorderModal = $state<typeof StudioRecorderModalComponent | null>(null);
 
-  type NavTab = 'launchpad' | 'media' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
+  type NavTab = 'launchpad' | 'docs' | 'media' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
 
   let activeTab = $state<NavTab>('launchpad');
   let contentEl = $state<HTMLElement | null>(null);
@@ -575,7 +577,9 @@
   // Lazy-load tab chunks and their Tier-2 IPC payloads strictly on demand.
   $effect(() => {
     const tab = activeTab;
-    if (tab === 'media' && !LoadedMediaHubTab) {
+    if (tab === 'docs' && !LoadedDocStudioTab) {
+      void import('../components/DocStudioTab.svelte').then((m) => (LoadedDocStudioTab = m.default));
+    } else if (tab === 'media' && !LoadedMediaHubTab) {
       void import('../components/MediaHubTab.svelte').then((m) => (LoadedMediaHubTab = m.default));
     } else if (tab === 'pins' && !LoadedPinManagerTab) {
       void import('../components/PinManagerTab.svelte').then((m) => (LoadedPinManagerTab = m.default));
@@ -1000,6 +1004,12 @@
       const disp = selectedDisplayArg();
       if (actionId === 'capture') {
         await startCapture('standard', disp);
+      } else if (actionId === 'capture_window') {
+        await startCapture('window_pick', disp);
+      } else if (actionId === 'ocr_silent') {
+        await startCapture('ocr_silent', disp);
+      } else if (actionId === 'doc_studio') {
+        switchTab('docs');
       } else if (actionId === 'delay_capture') {
         await startDelayedCapture(settings.defaultDelaySeconds, 'standard', disp);
       } else if (actionId === 'toggle_desktop_icons') {
@@ -2270,6 +2280,15 @@
       group: 'primary',
     },
     {
+      id: 'capture_window',
+      icon: 'maximize',
+      title: '单窗口透明阴影截图',
+      desc: '悬停高亮任意窗口一键截取，自带柔和透明外阴影边距',
+      kbd: getShortcutBadge('capture_window', 'Alt+F1'),
+      pro: false,
+      group: 'primary',
+    },
+    {
       id: 'studio_recorder',
       icon: 'video',
       title: '演播室录屏 / 极速分享',
@@ -2348,6 +2367,24 @@
       desc: '双引擎离线识字 · 表格直转 Excel · 原位翻译',
       kbd: getShortcutBadge('ocr_capture', 'Ctrl+Shift+O'),
       pro: true,
+      group: 'studio',
+    },
+    {
+      id: 'ocr_silent',
+      icon: 'zap',
+      title: '极速静默识字',
+      desc: '框选文字松手即直接写入剪贴板并合并断行，零弹窗打扰',
+      kbd: getShortcutBadge('capture_text_silent', 'Alt+Shift+O'),
+      pro: true,
+      group: 'studio',
+    },
+    {
+      id: 'doc_studio',
+      icon: 'file-text',
+      title: '文档扫描 · 试卷去手写 · PPT/PDF',
+      desc: '自动寻边切边 · 试卷去手写/蓝红笔迹 · 证件1:1 A4拼版 · 转 Word/PPT/加密PDF',
+      kbd: '扫描转换',
+      pro: false,
       group: 'studio',
     },
     {
@@ -2457,6 +2494,7 @@
 
   const NAV_ITEMS: Array<{ id: NavTab; icon: IconName; label: string }> = [
     { id: 'launchpad', icon: 'zap', label: '快速开始' },
+    { id: 'docs', icon: 'file-text', label: '文档扫描' },
     { id: 'media', icon: 'film', label: '全能影音' },
     { id: 'pins', icon: 'pin', label: '贴图管理' },
     { id: 'clipboard', icon: 'clipboard', label: '剪贴板管理' },
@@ -3279,6 +3317,10 @@
           </div>
         </section>
       </div>
+    {:else if activeTab === 'docs'}
+      {#if LoadedDocStudioTab}
+        <LoadedDocStudioTab active={activeTab === 'docs'} onNotify={notify} />
+      {/if}
     {:else if activeTab === 'pins'}
       {#if LoadedPinManagerTab}
         <LoadedPinManagerTab

@@ -35,6 +35,8 @@ pub const WINDOW_CAMERA_BUBBLE: &str = "camera-bubble";
 pub const WINDOW_PHOTO_EDITOR: &str = "photo-editor";
 pub const WINDOW_MEDIA_PLAYER: &str = "media-player";
 pub const WINDOW_QUICK_ACCESS: &str = "quick-access";
+pub const WINDOW_LIVE_ASSIST: &str = "live-assist";
+pub const WINDOW_ANNOTATOR: &str = "annotator";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -2661,6 +2663,71 @@ pub fn hide_quick_access_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_QUICK_ACCESS) {
         let _ = win.hide();
     }
+}
+
+/// Opens or reveals the fullscreen transparent click-through Live Recording Assist overlay
+/// (`live-assist`) used to show keystrokes, mouse click ripples, and live screen drawings.
+/// Deliberately NOT capture-excluded so presenter annotations appear inside recorded videos.
+pub fn open_live_assist_window(app: &AppHandle) -> Result<(), String> {
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_LIVE_ASSIST) {
+        existing
+    } else {
+        let created = WebviewWindowBuilder::new(
+            app,
+            WINDOW_LIVE_ASSIST,
+            WebviewUrl::App("index.html?view=live-assist".into()),
+        )
+        .title("瞬贴 PinShot 录屏实时辅助层")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to create live-assist window: {e}"))?;
+        disable_dwm_transitions(&created);
+        let _ = created.set_ignore_cursor_events(true);
+        created
+    };
+
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(PhysicalSize::new(size.width, size.height));
+    }
+    let _ = win.set_always_on_top(true);
+    show_window_without_focus(&win);
+    Ok(())
+}
+
+/// Opens or focuses the standalone resizable desktop Annotation & Beautify Studio window.
+pub fn open_annotator_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(WINDOW_ANNOTATOR) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    let created = WebviewWindowBuilder::new(
+        app,
+        WINDOW_ANNOTATOR,
+        WebviewUrl::App("index.html?view=annotator".into()),
+    )
+    .title("瞬贴 PinShot 独立标注与美化工作台")
+    .inner_size(1180.0, 780.0)
+    .min_inner_size(760.0, 520.0)
+    .resizable(true)
+    .decorations(true)
+    .center()
+    .build()
+    .map_err(|e| format!("failed to create annotator window: {e}"))?;
+    let _ = created.show();
+    let _ = created.set_focus();
+    Ok(())
 }
 
 /// Maps `(mode, paused)` to a crisp exterior border RGB hex color for the native Win32 hollow border.

@@ -21,18 +21,61 @@ use pinshot_media::{
     current_official_ffmpeg_download_plan, parse_sha256_text, studio_project_path,
     telemetry_sidecar_path,
 };
+use pinshot_platform::desktop_env::{RecordingDndGuard, TempCleanWallpaperGuard};
 use pinshot_platform::{
-    copy_file_to_dir, copy_rgba_to_clipboard, copy_text_to_clipboard, encode_rgba_png_fast,
-    get_cursor_position_physical, list_displays, list_recordable_windows as platform_list_windows,
-    now_epoch_ms, select_display_for_cursor,
+    copy_file_to_dir, copy_rgba_to_clipboard, copy_text_to_clipboard, decode_image_file,
+    encode_rgba_png_fast, get_cursor_position_physical, list_displays,
+    list_recordable_windows as platform_list_windows, now_epoch_ms, select_display_for_cursor,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+
+struct ActiveRecordingEnvGuards {
+    _dnd: RecordingDndGuard,
+    _wallpaper: TempCleanWallpaperGuard,
+}
+
+static RECORDING_ENV_GUARDS: OnceLock<Mutex<Option<ActiveRecordingEnvGuards>>> = OnceLock::new();
+
+fn recording_env_slot() -> &'static Mutex<Option<ActiveRecordingEnvGuards>> {
+    RECORDING_ENV_GUARDS.get_or_init(|| Mutex::new(None))
+}
+
+fn engage_recording_env_guards(state: &AppState) {
+    let (dnd_enabled, wp_enabled, wp_color) = state
+        .settings
+        .lock()
+        .map(|s| {
+            (
+                s.auto_enable_dnd_on_record,
+                s.auto_clean_wallpaper_on_capture,
+                s.clean_wallpaper_color.clone(),
+            )
+        })
+        .unwrap_or((false, false, "#0F172A".to_string()));
+    if !dnd_enabled && !wp_enabled {
+        return;
+    }
+    let cache_dir = state.app_data_dir.join("cache");
+    let guards = ActiveRecordingEnvGuards {
+        _dnd: RecordingDndGuard::engage(dnd_enabled),
+        _wallpaper: TempCleanWallpaperGuard::engage(wp_enabled, &wp_color, &cache_dir),
+    };
+    if let Ok(mut slot) = recording_env_slot().lock() {
+        *slot = Some(guards);
+    }
+}
+
+fn release_recording_env_guards() {
+    if let Ok(mut slot) = recording_env_slot().lock() {
+        let _ = slot.take();
+    }
+}
 
 pub(crate) async fn ensure_pro_or_paywall_async(
     app: &AppHandle,
@@ -801,7 +844,32 @@ pub async fn stop_gif_recording(
 
     let _ = app.emit("history-updated", true);
     let _ = app.emit(&format!("{}-updated", windows::WINDOW_GIF_BAR), true);
-    windows::maybe_show_tray_toast(&app, &state, "GIF 动图已导出", &exported, "success");
+    let show_qa = state
+        .settings
+        .lock()
+        .map(|s| s.show_quick_access_overlay)
+        .unwrap_or(true);
+    if show_qa {
+        let gif_p = PathBuf::from(&exported);
+        if let Ok(Ok(thumb_frame)) =
+            tauri::async_runtime::spawn_blocking(move || decode_image_file(&gif_p)).await
+        {
+            crate::commands::capture::push_media_to_quick_access(
+                &app,
+                &state,
+                Arc::new(thumb_frame),
+                "区域 GIF 动图",
+                "GIF 动图已导出",
+                &exported,
+                "gif",
+                None,
+            );
+        } else {
+            windows::maybe_show_tray_toast(&app, &state, "GIF 动图已导出", &exported, "success");
+        }
+    } else {
+        windows::maybe_show_tray_toast(&app, &state, "GIF 动图已导出", &exported, "success");
+    }
     Ok(exported)
 }
 
@@ -1055,6 +1123,17 @@ pub async fn start_screen_recording(
         *rs = st.clone();
     }
     windows::update_tray_recording_tooltip(&app, true);
+    engage_recording_env_guards(&state);
+    let (show_keys, highlight_clicks) = state
+        .settings
+        .lock()
+        .map(|s| (s.recording_show_keystrokes, s.recording_highlight_clicks))
+        .unwrap_or((false, true));
+    crate::commands::live_assist::start_live_assist_overlay_session(
+        &app,
+        show_keys,
+        highlight_clicks,
+    );
     spawn_recording_vu_emitter(&app, &state);
     let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
     Ok(st)
@@ -1181,6 +1260,8 @@ pub async fn stop_screen_recording(
         ));
 
     state.stop_recording_vu_emitter();
+    crate::commands::live_assist::stop_live_assist_overlay_session(&app);
+    release_recording_env_guards();
     windows::hide_recorder_bar_window(&app);
     windows::hide_recording_border(&app);
     windows::update_tray_recording_tooltip(&app, false);
@@ -1353,6 +1434,21 @@ pub async fn stop_screen_recording(
         }
     };
 
+    if !session.cover_frame_id.is_empty() {
+        if let Some(cover_arc) = state.load_frame_or_history(&session.cover_frame_id) {
+            crate::commands::capture::push_media_to_quick_access(
+                &app,
+                &state,
+                cover_arc,
+                "高清录屏 MP4",
+                "录屏已保存 · 可拖出或剪辑",
+                &session.video_path,
+                "video",
+                Some((session.duration_ms as f64) / 1000.0),
+            );
+        }
+    }
+
     if workflow_mode == RecordingWorkflowMode::Instant {
         let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
         let _ = app.emit("history-updated", true);
@@ -1439,6 +1535,8 @@ pub async fn cancel_screen_recording(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.stop_recording_vu_emitter();
+    crate::commands::live_assist::stop_live_assist_overlay_session(&app);
+    release_recording_env_guards();
     let taken = state
         .video_recorder
         .lock()

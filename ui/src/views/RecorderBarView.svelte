@@ -4,6 +4,7 @@
   import {
     addRecordingMarker,
     cancelScreenRecording,
+    clearLiveAssistDrawings,
     closeCameraBubble,
     closeTeleprompterWindow,
     getCameraBubbleConfig,
@@ -14,6 +15,7 @@
     openTeleprompterWithText,
     pauseOrResumeRecording,
     restartScreenRecording,
+    setLiveAssistDrawMode,
     setRecordingMicMuted,
     startWindowDragFromEvent,
     stopScreenRecording,
@@ -60,6 +62,7 @@
   let errorTip = $state('');
   let displays = $state<DisplayTargetInfo[]>([]);
   let cameraVisible = $state(false);
+  let liveDrawing = $state(false);
   let markerFlash = $state(false);
   let audioLevel = $state<AudioLevelPayload>({
     micLevel: 0,
@@ -171,6 +174,11 @@
             teleprompterVisible = Boolean(visible);
           }
         }),
+        subscribeEvent<boolean>('live-assist-draw-mode', (drawing) => {
+          if (!disposed) {
+            liveDrawing = Boolean(drawing);
+          }
+        }),
         subscribeEvent<RecordingMarker>('recording-marker-added', () => {
           if (disposed) return;
           markerFlash = true;
@@ -272,12 +280,30 @@
     if (busy) return;
     busy = true;
     showErrorTip('');
+    liveDrawing = false;
     try {
       await stopScreenRecording();
     } catch (err) {
       showErrorTip(String(err));
     } finally {
       busy = false;
+    }
+  }
+
+  async function toggleLiveDrawing(): Promise<void> {
+    if (busy) return;
+    try {
+      liveDrawing = await setLiveAssistDrawMode(!liveDrawing);
+    } catch (err) {
+      showErrorTip(String(err));
+    }
+  }
+
+  async function handleClearLiveDrawings(): Promise<void> {
+    try {
+      await clearLiveAssistDrawings();
+    } catch (err) {
+      showErrorTip(String(err));
     }
   }
 
@@ -356,6 +382,7 @@
     if (busy) return;
     busy = true;
     showErrorTip('');
+    liveDrawing = false;
     try {
       await cancelScreenRecording();
     } catch (err) {
@@ -430,6 +457,32 @@
     >
       <Icon name="star" size={12} />
       打点{#if (stateData.markerCount ?? 0) > 0}<span class="mk-count">{stateData.markerCount}</span>{/if}
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
+      class:active-pill={liveDrawing}
+      disabled={busy || (stateData.status !== 'recording' && stateData.status !== 'paused')}
+      title={liveDrawing ? '关闭实时屏幕画笔并恢复穿透 (Esc)' : '开启录屏实时屏幕画笔标注'}
+      aria-label={liveDrawing ? '关闭录屏实时屏幕画笔' : '开启录屏实时屏幕画笔'}
+      aria-pressed={liveDrawing}
+      onclick={() => void toggleLiveDrawing()}
+    >
+      <Icon name="edit" size={12} />
+      画笔
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
+      disabled={busy || (stateData.status !== 'recording' && stateData.status !== 'paused')}
+      title="清空屏幕上的实时画笔标注"
+      aria-label="清空录屏实时画笔标注"
+      onclick={() => void handleClearLiveDrawings()}
+    >
+      <Icon name="trash" size={12} />
+      清空
     </button>
 
     <button

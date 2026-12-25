@@ -28,6 +28,8 @@
     'photo-editor': () => import('./views/PhotoEditorView.svelte'),
     'media-player': () => import('./views/MediaPlayerView.svelte'),
     'quick-access': () => import('./views/QuickAccessView.svelte'),
+    'live-assist': () => import('./views/LiveAssistView.svelte'),
+    annotator: () => import('./views/AnnotatorWindowView.svelte'),
   };
 
   const DARK_ONLY_VIEWS = new Set([
@@ -41,6 +43,7 @@
     'toast',
     'photo-editor',
     'quick-access',
+    'live-assist',
   ]);
 
   const params =

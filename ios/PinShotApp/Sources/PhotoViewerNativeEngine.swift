@@ -190,6 +190,167 @@ enum PhotoViewerNativeEngine {
         )
     }
 
+    static func inspectImageFrameCount(from data: Data) -> Int {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return 0 }
+        return CGImageSourceGetCount(src)
+    }
+
+    static func extractFramePNGData(from data: Data, frameIndex: Int) -> Data? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(src)
+        guard count > 0 else { return nil }
+        let safeIdx = max(0, min(count - 1, frameIndex))
+        guard let cg = CGImageSourceCreateImageAtIndex(src, safeIdx, nil) else { return nil }
+        return UIImage(cgImage: cg).pngData()
+    }
+
+    static func extractAllAnimationFramesToPhotos(sequence: IosAnimatedSequence) async -> Int {
+        var saved = 0
+        for frame in sequence.frames {
+            if (try? await StudioImageEngine.saveImageToPhotos(frame).get()) != nil {
+                saved += 1
+            }
+        }
+        return saved
+    }
+
+    /// Encodes a multi-frame animated GIF via ImageIO `CGImageDestination` with `UTType.gif`
+    /// and per-frame `kCGImagePropertyGIFDictionary` timing properties.
+    static func encodeAnimatedGIFWithImageIO(
+        images: [UIImage],
+        frameDelaySec: Double = 0.33,
+        loopCount: Int = 0,
+        maxEdge: CGFloat = 640
+    ) -> Data? {
+        guard images.count >= 2 else { return nil }
+        let safeDelay = max(0.04, min(5.0, frameDelaySec))
+        let firstNorm = StudioImageEngine.normalizeOrientation(images[0], maxDimension: maxEdge)
+        let targetW = max(64, min(maxEdge, firstNorm.size.width))
+        let targetH = max(64, min(maxEdge, firstNorm.size.height))
+        let canvasSize = CGSize(width: targetW, height: targetH)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+
+        var cgFrames: [CGImage] = []
+        cgFrames.reserveCapacity(images.count)
+        for img in images {
+            let norm = StudioImageEngine.normalizeOrientation(img, maxDimension: maxEdge)
+            let rendered = UIGraphicsImageRenderer(size: canvasSize, format: fmt).image { _ in
+                norm.draw(in: CGRect(origin: .zero, size: canvasSize))
+            }
+            if let cg = rendered.cgImage {
+                cgFrames.append(cg)
+            }
+        }
+        guard cgFrames.count >= 2 else { return nil }
+
+        guard let mutableData = CFDataCreateMutable(nil, 0),
+              let dest = CGImageDestinationCreateWithData(
+                mutableData,
+                UTType.gif.identifier as CFString,
+                cgFrames.count,
+                nil
+              ) else {
+            return nil
+        }
+
+        let fileProps: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFLoopCount: max(0, loopCount)
+            ]
+        ]
+        CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
+
+        let frameProps: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFDelayTime: safeDelay,
+                kCGImagePropertyGIFUnclampedDelayTime: safeDelay
+            ]
+        ]
+        for cg in cgFrames {
+            CGImageDestinationAddImage(dest, cg, frameProps as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return mutableData as Data
+    }
+
+    /// Exports a privacy-clean photo stripped of EXIF/GPS/XMP/IPTC/Comment tags into Photos.
+    /// Uses lossless JPEG marker filtering (`stripJpegExifLossless`) when the source is JPEG.
+    static func exportLosslessExifStrippedToPhotos(
+        item: PhotoViewerAlbumItem?,
+        fallbackImage: UIImage?
+    ) async -> (saved: Bool, lossless: Bool) {
+        if let item, let raw = await loadRawData(for: item), raw.count >= 4 {
+            let isJpeg = raw[raw.startIndex] == 0xFF && raw[raw.index(after: raw.startIndex)] == 0xD8
+            if isJpeg {
+                let cleanJpeg = PhotoViewerAlgorithms.stripJpegExifLossless(raw)
+                let savedOk = await saveRawPhotoDataToPhotos(cleanJpeg)
+                if savedOk {
+                    return (true, true)
+                }
+            }
+        }
+        guard let img = fallbackImage,
+              let cleanData = img.jpegData(compressionQuality: 0.94),
+              let cleanImg = UIImage(data: cleanData) else {
+            return (false, false)
+        }
+        let savedOk = (try? await StudioImageEngine.saveImageToPhotos(cleanImg).get()) != nil
+        return (savedOk, false)
+    }
+
+    private static func saveRawPhotoDataToPhotos(_ data: Data) async -> Bool {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else { return false }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, data: data, options: nil)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Deletes selected duplicate photos from Photos library or local viewer sandbox.
+    static func deleteDuplicateProbes(
+        _ probes: [DuplicateProbe],
+        itemsByKey: [String: PhotoViewerAlbumItem]
+    ) async -> Int {
+        var photoIds: [String] = []
+        var localPaths: [String] = []
+        for probe in probes {
+            if itemsByKey[probe.sourceKey]?.isPhotosAsset == true {
+                photoIds.append(probe.sourceKey)
+            } else {
+                localPaths.append(probe.sourceKey)
+            }
+        }
+        var deletedCount = 0
+        if !photoIds.isEmpty {
+            let idsToDelete = photoIds
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: idsToDelete, options: nil)
+            if assets.count > 0 {
+                do {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        let fetchToDelete = PHAsset.fetchAssets(withLocalIdentifiers: idsToDelete, options: nil)
+                        PHAssetChangeRequest.deleteAssets(fetchToDelete)
+                    }
+                    deletedCount += assets.count
+                } catch {
+                    // User cancelled system deletion sheet
+                }
+            }
+        }
+        for path in localPaths {
+            if (try? FileManager.default.removeItem(atPath: path)) != nil {
+                deletedCount += 1
+            }
+        }
+        return deletedCount
+    }
+
     static func decodeAnimatedOrMultiPageFrames(from data: Data, maxFrames: Int = 60) -> IosAnimatedSequence? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let count = CGImageSourceGetCount(src)

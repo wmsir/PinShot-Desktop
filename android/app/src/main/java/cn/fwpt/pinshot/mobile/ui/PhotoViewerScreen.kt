@@ -205,6 +205,8 @@ fun PhotoViewerScreen(
     var activeSheet by remember { mutableStateOf(MobileViewerSheet.NONE) }
     var dupClusters by remember { mutableStateOf<List<DuplicateCluster>>(emptyList()) }
     var dupScanning by remember { mutableStateOf(false) }
+    var dupMaxHamming by remember { mutableIntStateOf(6) }
+    var dupSelectedForDelete by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     // Thumbnail micro-cache for filmstrip & gallery
     val thumbCache = remember { object : LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
@@ -272,8 +274,10 @@ fun PhotoViewerScreen(
                 val loaded = withContext(Dispatchers.IO) {
                     val bmp = StudioBitmapEngine.loadBitmapFromUri(appContext, uri, 2400)
                     val exif = AndroidPhotoViewerBridge.readExifFromUri(appContext, uri)
-                    val gif = if (item.formatLabel.equals("GIF", ignoreCase = true)) {
-                        AndroidPhotoViewerBridge.decodeAnimatedGifFrames(appContext, uri)
+                    val anim = if (item.formatLabel.equals("GIF", ignoreCase = true) ||
+                        item.formatLabel.equals("WEBP", ignoreCase = true)
+                    ) {
+                        AndroidPhotoViewerBridge.decodeAnimatedImageFrames(appContext, uri)
                     } else null
                     val hist = bmp?.let {
                         val rgba = StudioBitmapEngine.bitmapToRgbaBytes(
@@ -281,7 +285,7 @@ fun PhotoViewerScreen(
                         )
                         PhotoViewerAlgorithms.computeHistogramFromRgba(rgba, if (max(it.width, it.height) > 480) 320 else it.width, if (max(it.width, it.height) > 480) max(1, (it.height * 320f / max(1, it.width)).toInt()) else it.height)
                     }
-                    Triple(bmp, exif, Pair(gif, hist))
+                    Triple(bmp, exif, Pair(anim, hist))
                 }
                 activeBitmap = loaded.first
                 activeExif = loaded.second
@@ -610,9 +614,10 @@ fun PhotoViewerScreen(
                         onClick = {
                             activeSheet = MobileViewerSheet.DUPLICATES
                             dupScanning = true
+                            dupSelectedForDelete = emptySet()
                             scope.launch {
                                 dupClusters = withContext(Dispatchers.IO) {
-                                    AndroidPhotoViewerBridge.scanAlbumDuplicates(appContext, filteredAlbum)
+                                    AndroidPhotoViewerBridge.scanAlbumDuplicates(appContext, filteredAlbum, dupMaxHamming)
                                 }
                                 dupScanning = false
                             }
@@ -988,11 +993,19 @@ fun PhotoViewerScreen(
                                     val frame = activeGif.frames[gifFrameIdx]
                                     val bytes = withContext(Dispatchers.IO) { StudioBitmapEngine.encodeBitmapBytes(frame, ExportImageFormat.PNG) }
                                     val res = withContext(Dispatchers.IO) {
-                                        StudioBitmapEngine.saveImageToGallery(appContext, bytes, "PinShot_GIF_F${gifFrameIdx + 1}_${System.currentTimeMillis() / 1000}.png", "image/png")
+                                        StudioBitmapEngine.saveImageToGallery(appContext, bytes, "PinShot_Anim_F${gifFrameIdx + 1}_${System.currentTimeMillis() / 1000}.png", "image/png")
                                     }
                                     onNotify(if (res.isSuccess) "已保存当前帧至相册" else "保存帧失败")
                                 }
                             }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("存帧", fontSize = 11.sp) }
+                            TextButton(onClick = {
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        AndroidPhotoViewerBridge.extractAllAnimationFramesToGallery(appContext, activeGif)
+                                    }
+                                    onNotify(res.summaryMessage)
+                                }
+                            }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("拆全帧", fontSize = 11.sp) }
                         }
                     }
                 }
@@ -1090,7 +1103,7 @@ fun PhotoViewerScreen(
                 }
             }
 
-            // Bottom Floating Action Dock (2345-complete capabilities)
+            // Bottom Floating Action Dock
             if (!fullscreenChromeHidden && displayedBitmap != null) {
                 Surface(color = Color(0xFF141A26)) {
                     Row(
@@ -1133,6 +1146,17 @@ fun PhotoViewerScreen(
                                 selectedUris = (activeItem?.let { setOf(it.uriString) } ?: emptySet()) + filteredAlbum.take(6).map { it.uriString }
                             }
                             activeSheet = MobileViewerSheet.BATCH_TOOLKIT
+                        }
+                        ViewerDockChip("相似去重") {
+                            activeSheet = MobileViewerSheet.DUPLICATES
+                            dupScanning = true
+                            dupSelectedForDelete = emptySet()
+                            scope.launch {
+                                dupClusters = withContext(Dispatchers.IO) {
+                                    AndroidPhotoViewerBridge.scanAlbumDuplicates(appContext, filteredAlbum, dupMaxHamming)
+                                }
+                                dupScanning = false
+                            }
                         }
                         ViewerDockChip("属性/EXIF") { activeSheet = MobileViewerSheet.INFO_EXIF }
                         ViewerDockChip("取色", active = eyedropperMode) { eyedropperMode = !eyedropperMode }
@@ -1205,16 +1229,23 @@ fun PhotoViewerScreen(
                 },
                 confirmButton = {
                     TextButton(onClick = {
-                        val bmp = displayedBitmap ?: return@TextButton
+                        val bmp = displayedBitmap
+                        val srcUri = activeItem?.uriString?.let { Uri.parse(it) }
                         scope.launch {
-                            val bytes = withContext(Dispatchers.IO) { StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, 94) }
                             val res = withContext(Dispatchers.IO) {
-                                StudioBitmapEngine.saveImageToGallery(appContext, bytes, "PinShot_Clean_${System.currentTimeMillis() / 1000}.jpg", "image/jpeg")
+                                AndroidPhotoViewerBridge.exportLosslessExifStrippedPhoto(appContext, srcUri, bmp)
                             }
-                            onNotify(if (res.isSuccess) "已导出清除 EXIF 隐私的纯净照片" else "导出失败")
+                            res.onSuccess { (_, lossless) ->
+                                onNotify(
+                                    if (lossless) "已无损剥离 EXIF/GPS 隐私并保存纯净原图"
+                                    else "已导出清除 EXIF 隐私的纯净照片"
+                                )
+                            }.onFailure {
+                                onNotify("隐私去 EXIF 导出失败：${it.message}")
+                            }
                             activeSheet = MobileViewerSheet.NONE
                         }
-                    }) { Text("无EXIF隐私另存") }
+                    }) { Text("一键无损去EXIF另存") }
                 },
                 dismissButton = {
                     TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("关闭") }
@@ -1280,20 +1311,65 @@ fun PhotoViewerScreen(
         }
 
         MobileViewerSheet.DUPLICATES -> {
+            val reclaimableBytes = remember(dupClusters) {
+                PhotoViewerAlgorithms.computeDuplicateReclaimableBytes(dupClusters)
+            }
             AlertDialog(
                 onDismissRequest = { activeSheet = MobileViewerSheet.NONE },
-                title = { Text("相似与重复照片扫描", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                title = { Text("相似与重复照片清理", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
                 text = {
                     Column(
                         modifier = Modifier
-                            .heightIn(max = 360.dp)
+                            .heightIn(max = 400.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(3 to "严格相似", 6 to "标准检测", 10 to "宽松相似").forEach { (thr, lbl) ->
+                                FilterChip(
+                                    selected = dupMaxHamming == thr,
+                                    onClick = {
+                                        dupMaxHamming = thr
+                                        dupScanning = true
+                                        dupSelectedForDelete = emptySet()
+                                        scope.launch {
+                                            dupClusters = withContext(Dispatchers.IO) {
+                                                AndroidPhotoViewerBridge.scanAlbumDuplicates(appContext, filteredAlbum, thr)
+                                            }
+                                            dupScanning = false
+                                        }
+                                    },
+                                    label = { Text(lbl, fontSize = 11.sp) }
+                                )
+                            }
+                        }
                         when {
-                            dupScanning -> Text("正在离线比对相册 SHA-256 与视觉感知指纹…", fontSize = 12.sp)
+                            dupScanning -> Text("正在离线比对相册视觉指纹…", fontSize = 12.sp)
                             dupClusters.isEmpty() -> Text("当前相册非常整洁，未发现重复或高度相似照片。", fontSize = 12.sp)
                             else -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "发现 ${dupClusters.size} 组 · 预计可释放 ${PhotoViewerAlgorithms.formatFileSize(reclaimableBytes)}",
+                                        color = Color(0xFF34D399),
+                                        fontSize = 11.5.sp
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            val redundant = mutableSetOf<String>()
+                                            for (cl in dupClusters) {
+                                                for (pos in 1 until cl.items.size) {
+                                                    redundant.add(cl.items[pos].uriString)
+                                                }
+                                            }
+                                            dupSelectedForDelete = redundant
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp)
+                                    ) { Text("全选冗余", fontSize = 11.sp) }
+                                }
                                 dupClusters.forEachIndexed { idx, cl ->
                                     Surface(
                                         color = Color(0xFF141A26),
@@ -1308,21 +1384,35 @@ fun PhotoViewerScreen(
                                                 fontWeight = FontWeight.SemiBold
                                             )
                                             cl.items.forEachIndexed { pos, it ->
+                                                val checked = it.uriString in dupSelectedForDelete
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .clickable {
-                                                            filteredAlbum.find { a -> a.uriString == it.uriString }?.let { found ->
-                                                                openAlbumItem(found)
-                                                                activeSheet = MobileViewerSheet.NONE
+                                                            if (pos == 0) {
+                                                                filteredAlbum.find { a -> a.uriString == it.uriString }?.let { found ->
+                                                                    openAlbumItem(found)
+                                                                    activeSheet = MobileViewerSheet.NONE
+                                                                }
+                                                            } else {
+                                                                dupSelectedForDelete = if (checked) {
+                                                                    dupSelectedForDelete - it.uriString
+                                                                } else {
+                                                                    dupSelectedForDelete + it.uriString
+                                                                }
                                                             }
                                                         },
-                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
                                                 ) {
                                                     Text(
-                                                        "${if (pos == 0) "[推荐保留] " else ""}${it.displayName}",
+                                                        "${if (pos == 0) "[推荐保留] " else if (checked) "[已选清理] " else "[可清理] "}${it.displayName}",
                                                         fontSize = 11.sp,
-                                                        color = if (pos == 0) Color(0xFF34D399) else Color(0xFFCBD5E1),
+                                                        color = when {
+                                                            pos == 0 -> Color(0xFF34D399)
+                                                            checked -> Color(0xFFF87171)
+                                                            else -> Color(0xFFCBD5E1)
+                                                        },
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                         modifier = Modifier.weight(1f)
@@ -1342,7 +1432,32 @@ fun PhotoViewerScreen(
                         }
                     }
                 },
-                confirmButton = { TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("完成") } }
+                confirmButton = {
+                    if (dupSelectedForDelete.isNotEmpty()) {
+                        Button(onClick = {
+                            val targets = dupSelectedForDelete.toList()
+                            scope.launch {
+                                val removed = withContext(Dispatchers.IO) {
+                                    AndroidPhotoViewerBridge.deleteDuplicateUris(appContext, targets)
+                                }
+                                dupSelectedForDelete = emptySet()
+                                onNotify(
+                                    if (removed > 0) "已清理 $removed 张重复照片"
+                                    else "受系统相册权限限制，部分照片请在系统相册中确认删除"
+                                )
+                                scanDeviceAlbumNow()
+                                activeSheet = MobileViewerSheet.NONE
+                            }
+                        }) { Text("清理已选(${dupSelectedForDelete.size})") }
+                    } else {
+                        TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("完成") }
+                    }
+                },
+                dismissButton = {
+                    if (dupSelectedForDelete.isNotEmpty()) {
+                        TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("取消") }
+                    }
+                }
             )
         }
 
@@ -1569,6 +1684,7 @@ private fun MobileBatchToolkitDialog(
     var mode by remember { mutableStateOf(AndroidBatchMode.CONVERT_COMPRESS) }
     var format by remember { mutableStateOf(ExportImageFormat.JPEG) }
     var targetMaxKb by remember { mutableIntStateOf(0) }
+    var resizeMaxEdge by remember { mutableIntStateOf(0) }
     var quality by remember { mutableFloatStateOf(90f) }
     var renameEnabled by remember { mutableStateOf(false) }
     var renamePrefix by remember { mutableStateOf("PinShot") }
@@ -1622,6 +1738,14 @@ private fun MobileBatchToolkitDialog(
                                 FilterChip(selected = targetMaxKb == kb, onClick = { targetMaxKb = kb }, label = { Text(lbl, fontSize = 11.sp) })
                             }
                         }
+                        if (mode == AndroidBatchMode.CONVERT_COMPRESS) {
+                            Text("批量缩放尺寸（按长边限制）", color = Color(0xFF94A3B8), fontSize = 11.5.sp)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(0 to "原图尺寸", 2560 to "≤2560px", 1920 to "≤1920px", 1280 to "≤1280px", 800 to "≤800px").forEach { (px, lbl) ->
+                                    FilterChip(selected = resizeMaxEdge == px, onClick = { resizeMaxEdge = px }, label = { Text(lbl, fontSize = 11.sp) })
+                                }
+                            }
+                        }
                         Text("导出画质：${quality.toInt()}%", color = Color(0xFFCBD5E1), fontSize = 11.5.sp)
                         Slider(value = quality, onValueChange = { quality = it }, valueRange = 50f..100f)
                     }
@@ -1654,6 +1778,29 @@ private fun MobileBatchToolkitDialog(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        val samplePreviews = remember(items, renamePrefix, format, mode) {
+                            val ext = when (mode) {
+                                AndroidBatchMode.MERGE_PDF -> "pdf"
+                                AndroidBatchMode.MAKE_GIF -> "gif"
+                                else -> format.ext
+                            }
+                            PhotoViewerAlgorithms.previewBatchRename(
+                                items.take(2).map { it.displayName },
+                                true,
+                                renamePrefix,
+                                1,
+                                3,
+                                ext
+                            )
+                        }
+                        if (samplePreviews.isNotEmpty()) {
+                            Text(
+                                text = "预览：" + samplePreviews.joinToString(" · ") { it.after },
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
                     }
                 }
 
@@ -1671,6 +1818,7 @@ private fun MobileBatchToolkitDialog(
                                     format = format,
                                     quality = quality.toInt(),
                                     targetMaxKb = targetMaxKb,
+                                    resizeMaxEdge = resizeMaxEdge,
                                     renameEnabled = renameEnabled,
                                     renamePrefix = renamePrefix,
                                     watermarkText = watermarkText,

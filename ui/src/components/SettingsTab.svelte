@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
+  import PhotoFileAssocModal from './PhotoFileAssocModal.svelte';
   import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
   import { suspendGlobalHotkeys } from '../lib/api';
   import { SUPPORTED_LOCALES, localeStore, setLocale, type LocaleCode } from '../lib/i18n';
@@ -202,6 +203,8 @@
   let ffmpegSourceInput = $state('');
   let ffmpegSha256Input = $state('');
   let showWithdrawConfirm = $state(false);
+  let showFileAssocModal = $state(false);
+  let fileAssocBanner = $state('');
 
   // Local text drafts so typing filenameTemplate / licenseServerUrl does not spam saveAppSettings IPC per keystroke
   let filenameTemplateDraft = $state('');
@@ -1059,6 +1062,92 @@
         />
         <span>单窗口截图自动保留柔和透明外阴影边距（贴入文档与幻灯片更有层次）</span>
       </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.ocrSilentMergeLines !== false}
+          aria-label="极速静默识字自动合并段内换行"
+          onchange={(e) => patch('ocrSilentMergeLines', e.currentTarget.checked)}
+        />
+        <span>极速静默识字自动智能合并断行（复制网页/PDF 段落一步到位，不弹结果窗）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.autoCleanWallpaperOnCapture)}
+          aria-label="截图或录屏期间临时切换纯净背景壁纸"
+          onchange={(e) => patch('autoCleanWallpaperOnCapture', e.currentTarget.checked)}
+        />
+        <span>截图 / 录屏时自动铺设纯净单色桌面壁纸，完成后立即恢复原壁纸</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.autoEnableDndOnRecord)}
+          aria-label="录屏期间自动开启免打扰模式"
+          onchange={(e) => patch('autoEnableDndOnRecord', e.currentTarget.checked)}
+        />
+        <span>录屏期间自动开启系统免打扰（屏蔽聊天与通知弹窗，停止录制后自动恢复）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.recordingHighlightClicks !== false}
+          aria-label="录屏时实时高亮鼠标点击波纹"
+          onchange={(e) => patch('recordingHighlightClicks', e.currentTarget.checked)}
+        />
+        <span>录屏时实时显示鼠标点击波纹高亮（左键天蓝 / 右键琥珀，配合录屏画笔讲解更直观）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.recordingShowKeystrokes)}
+          aria-label="录屏时实时显示快捷键按键浮层"
+          onchange={(e) => patch('recordingShowKeystrokes', e.currentTarget.checked)}
+        />
+        <span>录屏时实时显示快捷键按键浮层（仅展示组合键与功能键，自动过滤普通打字保护密码隐私）</span>
+      </label>
+    </div>
+
+    {#if settings.autoCleanWallpaperOnCapture}
+      <div class="setting-row">
+        <div>
+          <strong>纯净临时壁纸底色</strong>
+          <p>截图或录屏前自动铺设该纯色背景，避免暴露个人桌面壁纸</p>
+        </div>
+        <div class="inline-controls">
+          <input
+            type="color"
+            value={settings.cleanWallpaperColor || '#0F172A'}
+            aria-label="选择截图临时纯净壁纸颜色"
+            onchange={(e) => patch('cleanWallpaperColor', e.currentTarget.value)}
+          />
+          <span class="mono">{settings.cleanWallpaperColor || '#0F172A'}</span>
+        </div>
+      </div>
+    {/if}
+
+    <div class="setting-row">
+      <div>
+        <strong>默认看图软件与系统右键菜单</strong>
+        <p>一键将常用照片与设计图格式（JPG / PNG / WebP / GIF / HEIC / RAW / PSD / DXF）关联至瞬贴极速看图</p>
+        {#if fileAssocBanner}
+          <p class="mono" style="margin-top: 4px; color: var(--brand-text);">{fileAssocBanner}</p>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm"
+        aria-label="配置默认看图软件与右键菜单关联"
+        onclick={() => (showFileAssocModal = true)}
+      >
+        配置默认看图关联…
+      </button>
     </div>
 
     {#if settings.showQuickAccessOverlay !== false}
@@ -3199,6 +3288,15 @@
       </div>
     {/if}
   </section>
+
+  {#if showFileAssocModal}
+    <PhotoFileAssocModal
+      onClose={() => (showFileAssocModal = false)}
+      onNotify={(msg) => {
+        fileAssocBanner = msg;
+      }}
+    />
+  {/if}
 </div>
 
 <style>

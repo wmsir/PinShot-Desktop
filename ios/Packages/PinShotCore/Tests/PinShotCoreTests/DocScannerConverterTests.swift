@@ -166,7 +166,7 @@ final class DocScannerConverterTests: XCTestCase {
         let redIdx = (26 * w + 24) * 4
         let paperIdx = (40 * w + 40) * 4
 
-        XCTAssertEqual(ScanEnhanceFilter.allCases.count, 8)
+        XCTAssertEqual(ScanEnhanceFilter.allCases.count, 10)
         for f in ScanEnhanceFilter.allCases {
             XCTAssertFalse(f.label.isEmpty)
             let out = DocScannerAlgorithms.applyScanEnhanceFilterRgba(rgba: input, width: w, height: h, filter: f)
@@ -403,5 +403,138 @@ final class DocScannerConverterTests: XCTestCase {
         XCTAssertEqual(parsed[1].name, "Invoice 01.pdf")
         XCTAssertEqual(parsed[1].sizeBytes, 4096)
         XCTAssertEqual(parsed[1].ext, "pdf")
+    }
+
+    // MARK: - 8. Exam Handwriting Eraser, Live Edge Stability Tracker & PPTX Export
+
+    func testEraseBlueRedInkAndEraseHandwriting() {
+        let w = 64, h = 64
+        var base = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let o = (y * w + x) * 4
+                base[o] = 238; base[o + 1] = 236; base[o + 2] = 230; base[o + 3] = 255
+            }
+        }
+        // Printed black text block
+        for y in 8..<18 {
+            for x in 6..<16 {
+                let o = (y * w + x) * 4
+                base[o] = 22; base[o + 1] = 22; base[o + 2] = 22
+            }
+        }
+        // Blue pen stroke
+        for y in 8..<18 {
+            for x in 22..<32 {
+                let o = (y * w + x) * 4
+                base[o] = 24; base[o + 1] = 68; base[o + 2] = 218
+            }
+        }
+        // Red grading stroke
+        for y in 8..<18 {
+            for x in 38..<48 {
+                let o = (y * w + x) * 4
+                base[o] = 220; base[o + 1] = 36; base[o + 2] = 42
+            }
+        }
+        // Gray pencil stroke
+        for y in 28..<38 {
+            for x in 22..<32 {
+                let o = (y * w + x) * 4
+                base[o] = 166; base[o + 1] = 166; base[o + 2] = 166
+            }
+        }
+
+        let input = Data(base)
+        let blackIdx = (12 * w + 10) * 4
+        let blueIdx = (12 * w + 26) * 4
+        let redIdx = (12 * w + 42) * 4
+        let pencilIdx = (32 * w + 26) * 4
+
+        let blueRedOut = DocScannerAlgorithms.applyScanEnhanceFilterRgba(rgba: input, width: w, height: h, filter: .eraseBlueRedInk)
+        XCTAssertGreaterThanOrEqual(blueRedOut[blueIdx], 245)
+        XCTAssertGreaterThanOrEqual(blueRedOut[blueIdx + 1], 245)
+        XCTAssertGreaterThanOrEqual(blueRedOut[blueIdx + 2], 245)
+        XCTAssertGreaterThanOrEqual(blueRedOut[redIdx], 245)
+        XCTAssertLessThan(blueRedOut[blackIdx], 55)
+
+        let fullEraseOut = DocScannerAlgorithms.applyScanEnhanceFilterRgba(rgba: input, width: w, height: h, filter: .eraseHandwriting)
+        XCTAssertGreaterThanOrEqual(fullEraseOut[blueIdx], 245)
+        XCTAssertGreaterThanOrEqual(fullEraseOut[redIdx], 245)
+        XCTAssertGreaterThanOrEqual(fullEraseOut[pencilIdx], 245)
+        XCTAssertLessThan(fullEraseOut[blackIdx], 55)
+    }
+
+    func testLiveEdgeStabilityTrackerAutoShutterLock() {
+        var tracker = LiveEdgeStabilityTracker(requiredSteadyFrames: 3)
+        let q1 = ScanQuad(
+            tl: NormPoint(x: 0.15, y: 0.12),
+            tr: NormPoint(x: 0.85, y: 0.13),
+            br: NormPoint(x: 0.86, y: 0.88),
+            bl: NormPoint(x: 0.14, y: 0.87)
+        )
+        let q2 = ScanQuad(
+            tl: NormPoint(x: 0.153, y: 0.122),
+            tr: NormPoint(x: 0.848, y: 0.131),
+            br: NormPoint(x: 0.858, y: 0.879),
+            bl: NormPoint(x: 0.142, y: 0.868)
+        )
+        let q3 = ScanQuad(
+            tl: NormPoint(x: 0.152, y: 0.121),
+            tr: NormPoint(x: 0.849, y: 0.130),
+            br: NormPoint(x: 0.859, y: 0.880),
+            bl: NormPoint(x: 0.141, y: 0.869)
+        )
+
+        XCTAssertGreaterThan(LiveEdgeStabilityTracker.quadIoU(q1, q2), 0.95)
+
+        let s1 = tracker.update(quad: q1, isValidDocument: true)
+        XCTAssertTrue(s1.isDocumentDetected)
+        XCTAssertEqual(s1.steadyFrameCount, 1)
+        XCTAssertFalse(s1.shouldAutoCapture)
+
+        let s2 = tracker.update(quad: q2, isValidDocument: true)
+        XCTAssertEqual(s2.steadyFrameCount, 2)
+        XCTAssertFalse(s2.shouldAutoCapture)
+
+        let s3 = tracker.update(quad: q3, isValidDocument: true)
+        XCTAssertEqual(s3.steadyFrameCount, 3)
+        XCTAssertTrue(s3.shouldAutoCapture)
+        XCTAssertGreaterThan(s3.stabilityScore, 0.90)
+
+        let shifted = ScanQuad(
+            tl: NormPoint(x: 0.35, y: 0.35),
+            tr: NormPoint(x: 0.95, y: 0.35),
+            br: NormPoint(x: 0.95, y: 0.95),
+            bl: NormPoint(x: 0.35, y: 0.95)
+        )
+        let sReset = tracker.update(quad: shifted, isValidDocument: true)
+        XCTAssertEqual(sReset.steadyFrameCount, 1)
+        XCTAssertFalse(sReset.shouldAutoCapture)
+    }
+
+    func testPptxGenerationStructureAndXml() {
+        let fakeJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        let pptx = OfficeOpenXmlExporter.buildPptx(
+            title: "项目汇报 <2026> & 扫描件",
+            slideJpegs: [
+                (data: fakeJpeg, widthPx: 1600, heightPx: 900),
+                (data: fakeJpeg, widthPx: 1200, heightPx: 1600)
+            ]
+        )
+        XCTAssertEqual(Array(pptx.prefix(4)), [0x50, 0x4B, 0x03, 0x04], "PPTX must start with PK\\x03\\x04")
+        let entries = unpackStoredZip(pptx)
+        XCTAssertNotNil(entries["[Content_Types].xml"])
+        XCTAssertNotNil(entries["_rels/.rels"])
+        XCTAssertNotNil(entries["ppt/presentation.xml"])
+        XCTAssertNotNil(entries["ppt/_rels/presentation.xml.rels"])
+        XCTAssertNotNil(entries["ppt/slides/slide1.xml"])
+        XCTAssertNotNil(entries["ppt/slides/slide2.xml"])
+        XCTAssertNotNil(entries["ppt/slides/_rels/slide1.xml.rels"])
+        XCTAssertEqual(entries["ppt/media/image1.jpg"], fakeJpeg)
+        XCTAssertEqual(entries["ppt/media/image2.jpg"], fakeJpeg)
+
+        let coreXml = String(data: entries["docProps/core.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(coreXml.contains("项目汇报 &lt;2026&gt; &amp; 扫描件"))
     }
 }

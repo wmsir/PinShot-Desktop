@@ -1239,7 +1239,7 @@ pub const SUPPORTED_PHOTO_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "bmp", "dib", "gif", "tif", "tiff", "ico", "cur",
     "heic", "heif", "hif", "avif", "svg", "svgz", "tga", "pnm", "ppm", "pgm", "pbm", "pam", "qoi",
     "dds", "hdr", "ff", "psd", "dng", "cr2", "cr3", "nef", "nrw", "arw", "raf", "orf", "rw2",
-    "pef", "srw", "jxr", "wdp", "hdp", "jp2", "j2k", "exr", "icns",
+    "pef", "srw", "jxr", "wdp", "hdp", "jp2", "j2k", "exr", "icns", "dxf", "eps", "ai",
 ];
 
 /// Formats best decoded first via OS-native imaging codecs (Windows WIC / macOS ImageIO).

@@ -1,7 +1,13 @@
+pub mod ai_vision;
 pub mod common;
+pub mod desktop_env;
 pub mod doc_reader;
+pub mod file_assoc;
+pub mod file_drag;
+pub mod input_hud;
 pub mod ocr_preprocess;
 pub mod photo_exif;
+pub mod photo_pro;
 pub mod ppocr_engine;
 
 #[cfg(target_os = "windows")]
@@ -811,7 +817,35 @@ pub fn decode_photo_file_universal(
         PlatformError::Image(format!("读取图片文件 '{}' 失败: {e}", path.display()))
     })?;
     let ext = path.extension().and_then(|e| e.to_str());
+    let ext_lower = ext.unwrap_or("").trim().to_ascii_lowercase();
+    if ext_lower == "dxf" {
+        let frame = photo_pro::render_dxf_preview_rgba(path, max_dim)?;
+        let (ow, oh) = (frame.width, frame.height);
+        return Ok(DecodedPhotoFrame {
+            frame,
+            original_width: ow,
+            original_height: oh,
+            format_label: "DXF".to_string(),
+            downscaled: false,
+        });
+    }
+    if ext_lower == "eps" || ext_lower == "ai" {
+        if let Ok(frame) = photo_pro::extract_eps_or_ai_preview_rgba(path) {
+            let (ow, oh) = (frame.width, frame.height);
+            return Ok(DecodedPhotoFrame {
+                frame,
+                original_width: ow,
+                original_height: oh,
+                format_label: ext_lower.to_ascii_uppercase(),
+                downscaled: false,
+            });
+        }
+    }
     let mut decoded = decode_photo_bytes_universal(&bytes, ext, max_dim)?;
+    let icc = photo_pro::inspect_icc_color_profile(&bytes);
+    if icc.is_wide_gamut {
+        photo_pro::convert_wide_gamut_to_srgb_rgba(&mut decoded.frame.rgba, &icc.profile_name);
+    }
     decoded.format_label = detect_photo_format_label(&bytes, Some(path));
     Ok(decoded)
 }

@@ -2,8 +2,11 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon, { type IconName } from '../components/Icon.svelte';
+  import PhotoAiPanel, { type PhotoAiAppliedPayload } from '../components/PhotoAiPanel.svelte';
   import PhotoBatchModal from '../components/PhotoBatchModal.svelte';
+  import PhotoCollageModal from '../components/PhotoCollageModal.svelte';
   import PhotoDuplicateModal from '../components/PhotoDuplicateModal.svelte';
+  import PhotoFileAssocModal from '../components/PhotoFileAssocModal.svelte';
   import PhotoGalleryGrid from '../components/PhotoGalleryGrid.svelte';
   import PhotoInfoDrawer from '../components/PhotoInfoDrawer.svelte';
   import PhotoOfdCanvas from '../components/PhotoOfdCanvas.svelte';
@@ -25,13 +28,18 @@
     photoExtractAnimationFrame,
     photoExtractIcoEntry,
     photoExtractPdfImages,
+    photoExtractTiffPage,
+    photoLosslessRotateJpeg,
     photoPrefetchSibling,
     photoRawUrl,
     photoRenameFile,
     photoRevealInFolder,
     photoSetWallpaper,
+    photoStripExifPrivacy,
+    photoStripExifPrivacyBatch,
     photoThumbUrl,
     photoTrashFile,
+    photoUpdateExifDatetime,
     pickDirectoryPath,
     pickLocalImagePath,
     pickSaveFilePath,
@@ -106,6 +114,16 @@
     type ViewerBackdropId,
     type ViewerSortField,
   } from '../lib/photoViewer';
+  import {
+    ID_PHOTO_OUTFIT_OPTIONS,
+    applyPortraitBeautyToRgba,
+    applySpotHealToRgba,
+    createDefaultPortraitBeautyConfig,
+    drawIdPhotoOutfitOverlay,
+    type IdPhotoOutfitPreset,
+    type PortraitBeautyConfig,
+    type SpotHealStroke,
+  } from '../lib/photoBeauty';
   import { modalFocus, preferredScrollBehavior } from '../lib/uiUtils';
   import {
     formatFileSize,
@@ -114,15 +132,16 @@
   } from '../lib/types';
 
   type WorkspaceMode = 'viewer' | 'editor' | 'gallery';
-  type InspectorTab = 'adjust' | 'crop' | 'cutout' | 'annotate' | 'frame' | 'export';
+  type InspectorTab = 'adjust' | 'crop' | 'cutout' | 'ai' | 'annotate' | 'frame' | 'export';
   type CropDragKind = 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
   const MODE_TABS: Array<{ id: InspectorTab; icon: IconName; label: string }> = [
     { id: 'adjust', icon: 'sliders', label: '调色滤镜' },
     { id: 'crop', icon: 'scissors', label: '裁剪变换' },
-    { id: 'cutout', icon: 'user', label: '抠图证件' },
+    { id: 'cutout', icon: 'user', label: '抠图美颜' },
+    { id: 'ai', icon: 'sparkles', label: '画质增强' },
     { id: 'annotate', icon: 'edit', label: '标注消除' },
-    { id: 'frame', icon: 'sparkles', label: '画框水印' },
+    { id: 'frame', icon: 'image', label: '画框水印' },
     { id: 'export', icon: 'save', label: '保存导出' },
   ];
 
@@ -152,13 +171,17 @@
     { id: 'rect', label: '矩形框选', short: '矩形' },
     { id: 'ellipse', label: '圆形椭圆', short: '椭圆' },
     { id: 'arrow', label: '指示箭头', short: '箭头' },
+    { id: 'curvedArrow', label: '弯曲弧线箭头', short: '弧箭' },
     { id: 'line', label: '直线段', short: '直线' },
     { id: 'pen', label: '自由画笔', short: '画笔' },
     { id: 'highlight', label: '荧光笔高亮', short: '荧光' },
     { id: 'stepNumber', label: '自增步骤序号', short: '序号' },
     { id: 'text', label: '文字标注', short: '文字' },
+    { id: 'callout', label: '指向气泡注释', short: '气泡' },
+    { id: 'sticker', label: '印章贴纸', short: '贴纸' },
     { id: 'mosaic', label: '像素马赛克（免费）', short: '马赛克' },
     { id: 'blur', label: '高斯模糊打码（免费）', short: '模糊' },
+    { id: 'redact', label: '纯色隐私遮挡条（免费）', short: '遮挡' },
     { id: 'spotlight', label: '聚光灯聚焦', short: '聚光' },
     { id: 'ruler', label: '像素测距标尺', short: '标尺' },
     { id: 'loupe', label: '局部放大镜', short: '放大镜' },
@@ -202,6 +225,7 @@
     { keys: 'F5 / Space', label: '启动幻灯片放映 / 暂停动图播放' },
     { keys: ', / .', label: '动图上一帧 / 下一帧逐帧查看' },
     { keys: 'K', label: '开启 / 关闭像素取色放大镜' },
+    { keys: 'M', label: '切换极简纯图无框悬浮模式' },
     { keys: 'F2 / Delete', label: '重命名文件 / 安全移入系统回收站' },
     { keys: 'F11 / Esc', label: '切换全屏沉浸看图 / 退出弹层' },
     { keys: 'Ctrl+C / Ctrl+S / Ctrl+P', label: '复制图片 / 另存为 / 打印图片' },
@@ -257,7 +281,13 @@
   let favoritePaths = $state<string[]>(loadPhotoFavorites());
   let showInfoDrawer = $state(false);
   let showBatchModal = $state(false);
+  let showCollageModal = $state(false);
+  let showFileAssocModal = $state(false);
   let showDuplicateModal = $state(false);
+  let minimalMode = $state(false);
+  let activeTiffPage = $state(0);
+  let portraitBeauty = $state<PortraitBeautyConfig>(createDefaultPortraitBeautyConfig());
+  let spotHealStrokes = $state<SpotHealStroke[]>([]);
   let batchInitialPaths = $state<string[]>([]);
   let showShortcutModal = $state(false);
   let showBackdropPopover = $state(false);
@@ -700,6 +730,55 @@
     });
   }
 
+  function hasActivePortraitBeauty(): boolean {
+    return (
+      portraitBeauty.smooth > 0 ||
+      portraitBeauty.whiten > 0 ||
+      portraitBeauty.rosy > 0 ||
+      portraitBeauty.eyeBrighten > 0 ||
+      portraitBeauty.outfitPreset !== 'none' ||
+      spotHealStrokes.length > 0
+    );
+  }
+
+  function applyBeautyAndOutfitToCanvas(canvas: HTMLCanvasElement): void {
+    if (!hasActivePortraitBeauty()) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    if (w <= 0 || h <= 0) return;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    if (
+      portraitBeauty.smooth > 0 ||
+      portraitBeauty.whiten > 0 ||
+      portraitBeauty.rosy > 0 ||
+      portraitBeauty.eyeBrighten > 0 ||
+      spotHealStrokes.length > 0
+    ) {
+      const imgData = ctx.getImageData(0, 0, w, h);
+      if (
+        portraitBeauty.smooth > 0 ||
+        portraitBeauty.whiten > 0 ||
+        portraitBeauty.rosy > 0 ||
+        portraitBeauty.eyeBrighten > 0
+      ) {
+        applyPortraitBeautyToRgba(imgData.data, w, h, portraitBeauty);
+      }
+      for (const stroke of spotHealStrokes) {
+        applySpotHealToRgba(imgData.data, w, h, {
+          x: stroke.x * w,
+          y: stroke.y * h,
+          radius: Math.max(2, Math.round(stroke.radius * Math.min(w, h))),
+        });
+      }
+      ctx.putImageData(imgData, 0, 0);
+    }
+    if (portraitBeauty.outfitPreset !== 'none') {
+      drawIdPhotoOutfitOverlay(ctx, w, h, portraitBeauty.outfitPreset);
+    }
+  }
+
   function renderPreviewNow(previewMaxEdge = 2560): void {
     if (!previewCanvasEl || !sourceImage || srcWidth <= 0 || srcHeight <= 0) return;
     const renderState: PhotoEditState = drawingAnnot
@@ -721,6 +800,9 @@
           workspaceMode === 'editor' && activeTab === 'annotate' && !showOriginal,
       }
     );
+    if (!showOriginal) {
+      applyBeautyAndOutfitToCanvas(previewCanvasEl);
+    }
   }
 
   $effect(() => {
@@ -733,6 +815,12 @@
     void selectedAnnotId;
     void drawingAnnot;
     void showAnimatedLiveLayer;
+    void portraitBeauty.smooth;
+    void portraitBeauty.whiten;
+    void portraitBeauty.rosy;
+    void portraitBeauty.eyeBrighten;
+    void portraitBeauty.outfitPreset;
+    void spotHealStrokes;
     void editState.filterId;
     void editState.filterStrength;
     void editState.adjustments.exposure;
@@ -1787,6 +1875,7 @@
         isolatedExport: true,
       }
     );
+    applyBeautyAndOutfitToCanvas(offscreen);
     const ctx = offscreen.getContext('2d', { willReadFrequently: true });
     if (!ctx) {
       offscreen.width = 0;
@@ -2087,11 +2176,91 @@
 
   // ---------- Keyboard Shortcuts ----------
 
+  function handleApplyAiImageResult(res: PhotoAiAppliedPayload): void {
+    const img = new Image();
+    img.onload = () => {
+      sourceImage = img;
+      srcWidth = res.width || img.naturalWidth;
+      srcHeight = res.height || img.naturalHeight;
+      editState = createDefaultPhotoEditState(srcWidth, srcHeight);
+      portraitBeauty = createDefaultPortraitBeautyConfig();
+      spotHealStrokes = [];
+      dirty = true;
+      flashToast(`已应用「${res.actionLabel}」（${srcWidth}×${srcHeight}）`);
+    };
+    img.onerror = () => {
+      flashToast('载入增强后的图片失败，请重试');
+    };
+    img.src = res.pngDataUrl;
+  }
+
+  async function handleSelectTiffPage(pageIndex: number): Promise<void> {
+    if (!session?.sourcePath) return;
+    try {
+      const dataUrl = await photoExtractTiffPage(session.sourcePath, pageIndex);
+      const img = new Image();
+      img.onload = () => {
+        sourceImage = img;
+        srcWidth = img.naturalWidth;
+        srcHeight = img.naturalHeight;
+        activeTiffPage = pageIndex;
+        flashToast(`已切换到第 ${pageIndex + 1} 页 TIFF 画面`);
+      };
+      img.src = dataUrl;
+    } catch (err) {
+      flashToast(`切换 TIFF 分页失败：${String(err)}`);
+    }
+  }
+
+  async function handleLosslessRotateJpeg(clockwiseDegrees: number): Promise<void> {
+    if (!session?.sourcePath) return;
+    try {
+      await photoLosslessRotateJpeg(session.sourcePath, clockwiseDegrees);
+      flashToast(`已完成 JPEG 无损旋转 ${clockwiseDegrees > 0 ? '+90°' : '-90°'}`);
+      await handleOpenPath(session.sourcePath);
+    } catch (err) {
+      flashToast(`无损旋转失败：${String(err)}`);
+    }
+  }
+
+  async function handleLosslessStripPrivacy(overwrite: boolean): Promise<void> {
+    if (!session?.sourcePath) return;
+    try {
+      const res = await photoStripExifPrivacy(session.sourcePath, overwrite);
+      flashToast(
+        overwrite
+          ? `已原文件无损清除 GPS 与隐私信息（减少 ${formatFileSize(res.bytesStripped)}）`
+          : `已另存纯净隐私副本：${res.savedPath}`
+      );
+      if (overwrite) {
+        await handleOpenPath(session.sourcePath);
+      }
+    } catch (err) {
+      flashToast(`清除隐私信息失败：${String(err)}`);
+    }
+  }
+
+  async function handleUpdateExifDatetime(datetimeText: string): Promise<void> {
+    if (!session?.sourcePath) return;
+    try {
+      const saved = await photoUpdateExifDatetime(session.sourcePath, datetimeText);
+      flashToast(`已无损修改拍摄时间为 ${saved}`);
+      await handleOpenPath(session.sourcePath);
+    } catch (err) {
+      flashToast(`修改拍摄时间失败：${String(err)}`);
+    }
+  }
+
   function onWindowKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
-    if (showBatchModal || renameModalOpen || showShortcutModal) return;
+    if (showBatchModal || showCollageModal || showFileAssocModal || renameModalOpen || showShortcutModal) return;
 
     if (e.key === 'Escape') {
+      if (minimalMode) {
+        e.preventDefault();
+        minimalMode = false;
+        return;
+      }
       if (contextMenu) {
         e.preventDefault();
         contextMenu = null;
@@ -2292,6 +2461,12 @@
         eyedropperActive = !eyedropperActive;
         if (!eyedropperActive) eyedropperSample = null;
         flashToast(eyedropperActive ? '已开启像素取色放大镜（悬停查看，点击复制 HEX）' : '已关闭像素取色放大镜');
+        return;
+      }
+      if (!mod && keyLower === 'm' && sourceImage && workspaceMode === 'viewer') {
+        e.preventDefault();
+        minimalMode = !minimalMode;
+        flashToast(minimalMode ? '已进入极简无框纯图模式（按 M 或 Esc 恢复工具栏）' : '已退出极简纯图模式');
         return;
       }
       if (!mod && keyLower === 'e' && sourceImage) {
@@ -2542,8 +2717,35 @@
 
 <svelte:window onkeydown={onWindowKeyDown} />
 
-<div class="pe-shell" class:is-fullscreen={isFullscreen} class:is-slideshow={slideshowActive}>
+<div
+  class="pe-shell"
+  class:is-fullscreen={isFullscreen}
+  class:is-slideshow={slideshowActive}
+  class:is-minimal={minimalMode && workspaceMode === 'viewer'}
+>
+  {#if minimalMode && workspaceMode === 'viewer'}
+    <div class="pe-minimal-pill no-print">
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        aria-label="退出极简无框纯图模式"
+        onclick={() => (minimalMode = false)}
+      >
+        <Icon name="minimize" size={13} />
+        退出极简模式 (M)
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        aria-label="关闭极速看图窗口"
+        onclick={() => void closePhotoEditor()}
+      >
+        <Icon name="x" size={14} />
+      </button>
+    </div>
+  {/if}
   <!-- Top Unified Viewer & Studio Bar -->
+  {#if !(minimalMode && workspaceMode === 'viewer')}
   <header class="pe-topbar no-print">
     <div class="pe-top-left">
       {#if standaloneMode}
@@ -2817,6 +3019,21 @@
         type="button"
         class="btn btn-sm btn-secondary"
         disabled={!session}
+        title="海报拼图与多模板画廊（8 套经典版式）"
+        aria-label="打开海报拼图模板工作室"
+        onclick={() => {
+          batchInitialPaths = session?.sourcePath ? [session.sourcePath] : [];
+          showCollageModal = true;
+        }}
+      >
+        <Icon name="grid" size={13} />
+        海报拼图
+      </button>
+
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        disabled={!session}
         title="批量转格式、批量改尺寸、批量重命名、拼图与合 PDF"
         aria-label="打开批量图片处理工具箱"
         onclick={() => openBatchToolkit()}
@@ -2824,6 +3041,31 @@
         <Icon name="layers" size={13} />
         批量处理
       </button>
+
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        title="设为默认看图软件与系统右键菜单关联"
+        aria-label="打开默认看图软件关联设置"
+        onclick={() => (showFileAssocModal = true)}
+      >
+        <Icon name="shield-check" size={13} />
+        默认看图
+      </button>
+
+      {#if workspaceMode === 'viewer' && sourceImage}
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-soft={minimalMode}
+          class:btn-secondary={!minimalMode}
+          title="切换极简无框纯图模式 (M)"
+          aria-label="切换极简无框纯图模式"
+          onclick={() => (minimalMode = !minimalMode)}
+        >
+          <Icon name="eye" size={13} />
+        </button>
+      {/if}
 
       <button
         type="button"
@@ -2881,9 +3123,10 @@
       </button>
     </div>
   </header>
+  {/if}
 
   <!-- Browser-Style Multi-Tab Strip (Independent Multi-Photo / PDF / OFD Viewing) -->
-  {#if openTabs.length > 0 && !slideshowActive && !isFullscreen}
+  {#if openTabs.length > 0 && !slideshowActive && !isFullscreen && !(minimalMode && workspaceMode === 'viewer')}
     <div class="pe-tabbar no-print">
       <div class="pe-tablist" role="tablist" aria-label="已打开的图片与文档标签页">
         {#each openTabs as tab (tab.id)}
@@ -4431,7 +4674,130 @@
                   {/each}
                 </div>
               </section>
+
+              <section class="pe-section">
+                <div class="pe-panel-head" style="margin-bottom: 6px;">
+                  <div class="pe-sec-label" style="margin: 0;">人像自然美颜与证件照换正装</div>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-ghost"
+                    disabled={!hasActivePortraitBeauty()}
+                    aria-label="重置人像美颜与换装参数"
+                    onclick={() => {
+                      portraitBeauty = createDefaultPortraitBeautyConfig();
+                      spotHealStrokes = [];
+                    }}
+                  >
+                    重置美颜
+                  </button>
+                </div>
+
+                <label class="pe-slider-row">
+                  <div class="pe-slider-meta">
+                    <span>智能磨皮（保留发丝与五官）</span>
+                    <span class="mono">{portraitBeauty.smooth}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="2"
+                    disabled={!sourceImage}
+                    bind:value={portraitBeauty.smooth}
+                    aria-label="调整人像智能磨皮强度"
+                  />
+                </label>
+
+                <label class="pe-slider-row">
+                  <div class="pe-slider-meta">
+                    <span>自然美白提亮</span>
+                    <span class="mono">{portraitBeauty.whiten}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="2"
+                    disabled={!sourceImage}
+                    bind:value={portraitBeauty.whiten}
+                    aria-label="调整人像自然美白强度"
+                  />
+                </label>
+
+                <label class="pe-slider-row">
+                  <div class="pe-slider-meta">
+                    <span>红润气色</span>
+                    <span class="mono">{portraitBeauty.rosy}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="2"
+                    disabled={!sourceImage}
+                    bind:value={portraitBeauty.rosy}
+                    aria-label="调整人像红润气色强度"
+                  />
+                </label>
+
+                <label class="pe-slider-row">
+                  <div class="pe-slider-meta">
+                    <span>眼部提神</span>
+                    <span class="mono">{portraitBeauty.eyeBrighten}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="2"
+                    disabled={!sourceImage}
+                    bind:value={portraitBeauty.eyeBrighten}
+                    aria-label="调整眼部提神强度"
+                  />
+                </label>
+
+                <div class="pe-sec-label" style="margin-top: 8px;">证件照一键换正装</div>
+                <div class="pe-filter-grid">
+                  {#each ID_PHOTO_OUTFIT_OPTIONS as outfit (outfit.id)}
+                    <button
+                      type="button"
+                      class="pe-filter-chip"
+                      class:active={portraitBeauty.outfitPreset === outfit.id}
+                      disabled={!sourceImage}
+                      aria-label={`证件照服装：${outfit.label}`}
+                      onclick={() => {
+                        portraitBeauty = {
+                          ...portraitBeauty,
+                          outfitPreset: outfit.id as IdPhotoOutfitPreset,
+                        };
+                        dirty = true;
+                      }}
+                    >
+                      <span
+                        class="pe-filter-swatch"
+                        style:background={outfit.swatch === 'transparent'
+                          ? 'repeating-conic-gradient(#cbd5e1 0% 25%, #fff 0% 50%) 50% / 10px 10px'
+                          : outfit.swatch}
+                      ></span>
+                      <span>{outfit.label}</span>
+                    </button>
+                  {/each}
+                </div>
+              </section>
             </div>
+          {:else if activeTab === 'ai'}
+            <PhotoAiPanel
+              getCurrentRgba={async () => (sourceImage ? renderFullResRgba(false) : null)}
+              currentWidth={srcWidth}
+              currentHeight={srcHeight}
+              onApplyResult={handleApplyAiImageResult}
+              onActivateInpaintTool={() => {
+                activeTab = 'annotate';
+                activeAnnotTool = 'eraser';
+                flashToast('已切换至魔法消除笔，涂抹杂物即可智能填补背景');
+              }}
+              onNotify={flashToast}
+            />
           {:else if activeTab === 'frame'}
             <div class="pe-panel">
               <div class="pe-panel-head">
@@ -4785,10 +5151,15 @@
             {sourceImage}
             currentWidth={outputDims.width}
             currentHeight={outputDims.height}
+            {activeTiffPage}
             onClose={() => (showInfoDrawer = false)}
             onRevealInFolder={handleRevealInFolder}
             onExportCleanNoExif={() => void handleSaveAs('_clean')}
             onNotify={flashToast}
+            onSelectTiffPage={handleSelectTiffPage}
+            onLosslessRotateJpeg={handleLosslessRotateJpeg}
+            onLosslessStripPrivacy={handleLosslessStripPrivacy}
+            onUpdateExifDatetime={handleUpdateExifDatetime}
           />
         </div>
       {/if}
@@ -4796,7 +5167,7 @@
   </div>
 
   <!-- Bottom High-Speed Thumbnail Filmstrip (Toggleable via `B`) -->
-  {#if workspaceMode !== 'gallery' && session && siblingCount > 1 && prefs.showFilmstrip && !slideshowActive}
+  {#if workspaceMode !== 'gallery' && session && siblingCount > 1 && prefs.showFilmstrip && !slideshowActive && !(minimalMode && workspaceMode === 'viewer')}
     <footer class="pe-filmstrip no-print" aria-label="同目录照片高清缩略图胶片栏">
       <div class="pe-film-meta">
         <span class="mono">{activeSortedIndex + 1}/{siblingCount}</span>
@@ -5028,6 +5399,30 @@
         defaultTargetDir={session.folderPath ?? ''}
         onClose={() => (showBatchModal = false)}
         onNotify={flashToast}
+        onStripPrivacyBatch={(paths, dir) => photoStripExifPrivacyBatch(paths, dir)}
+      />
+    </div>
+  {/if}
+
+  <!-- Poster & Collage Template Studio Modal -->
+  {#if showCollageModal && session}
+    <div class="no-print">
+      <PhotoCollageModal
+        initialPaths={batchInitialPaths}
+        siblings={sortedSiblings}
+        defaultTargetDir={session.folderPath ?? ''}
+        onClose={() => (showCollageModal = false)}
+        onNotify={flashToast}
+      />
+    </div>
+  {/if}
+
+  <!-- Default Photo Viewer & Context Menu Association Modal -->
+  {#if showFileAssocModal}
+    <div class="no-print">
+      <PhotoFileAssocModal
+        onClose={() => (showFileAssocModal = false)}
+        onNotify={flashToast}
       />
     </div>
   {/if}
@@ -5139,6 +5534,7 @@
 
 <style>
   .pe-shell {
+    position: relative;
     display: flex;
     flex-direction: column;
     width: 100vw;
@@ -5146,6 +5542,28 @@
     background: var(--bg-canvas);
     color: var(--text-primary);
     overflow: hidden;
+  }
+
+  .pe-minimal-pill {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: 60;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-card) 82%, transparent);
+    border: 1px solid var(--border-subtle);
+    backdrop-filter: blur(10px);
+    opacity: 0.25;
+    transition: opacity 160ms ease;
+  }
+
+  .pe-minimal-pill:hover,
+  .pe-minimal-pill:focus-within {
+    opacity: 1;
   }
 
   .pe-topbar {

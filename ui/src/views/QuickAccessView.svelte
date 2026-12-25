@@ -11,16 +11,26 @@
     quickAccessCopyItem,
     quickAccessDeleteItem,
     quickAccessOcrItem,
+    quickAccessOpenVideoEditor,
     quickAccessPinItem,
     quickAccessRevealItem,
     quickAccessSaveItem,
     quickAccessUploadItem,
+    startQuickAccessFileDrag,
     subscribeEvent,
   } from '../lib/api';
   import type { AppSettings, QuickAccessItem } from '../lib/types';
 
-  let items = $state<QuickAccessItem[]>([]);
+  type QuickAccessItemExt = QuickAccessItem & {
+    mediaKind?: 'image' | 'video' | 'gif';
+    durationSec?: number;
+  };
+
+  const DRAG_THRESHOLD_PX = 6;
+
+  let items = $state<QuickAccessItemExt[]>([]);
   let activeIndex = $state(0);
+  let stackExpanded = $state(false);
   let lockedOpen = $state(false);
   let hovered = $state(false);
   let autoDismissSec = $state(8);
@@ -30,15 +40,38 @@
   let feedbackKind = $state<'ok' | 'err'>('ok');
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let suppressNextClick = false;
+  let dragCleanup: (() => void) | null = null;
 
-  const activeItem = $derived<QuickAccessItem | null>(
+  const activeItem = $derived<QuickAccessItemExt | null>(
     items.length > 0 ? items[Math.min(activeIndex, items.length - 1)] : null
   );
+  const activeIsMedia = $derived(activeItem ? isVideoOrGif(activeItem) : false);
   const progressPct = $derived(
     autoDismissSec > 0 && !lockedOpen
       ? Math.max(0, Math.min(100, (remainingMs / (autoDismissSec * 1000)) * 100))
       : 100
   );
+
+  function isVideoOrGif(item: QuickAccessItemExt): boolean {
+    if (item.mediaKind === 'video' || item.mediaKind === 'gif') return true;
+    const fmt = (item.formatLabel || '').trim().toUpperCase();
+    return fmt === 'MP4' || fmt === 'WEBM' || fmt === 'MOV' || fmt === 'GIF';
+  }
+
+  function mediaBadgeLabel(item: QuickAccessItemExt): string {
+    const isGif =
+      item.mediaKind === 'gif' || (item.formatLabel || '').trim().toUpperCase() === 'GIF';
+    return isGif ? 'GIF' : '视频';
+  }
+
+  function formatDurationLabel(sec?: number): string {
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) return '';
+    const total = Math.max(1, Math.round(sec));
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return `${mins}:${secs.toString().padStart(2, '0')}`;
+  }
 
   function showFeedback(text: string, kind: 'ok' | 'err' = 'ok'): void {
     feedbackText = text;
@@ -53,9 +86,12 @@
     remainingMs = autoDismissSec > 0 ? autoDismissSec * 1000 : 0;
   }
 
-  function applyItems(next: QuickAccessItem[]): void {
+  function applyItems(next: QuickAccessItemExt[]): void {
     const prevTopId = items[0]?.id ?? '';
     items = next;
+    if (next.length <= 1) {
+      stackExpanded = false;
+    }
     if (next.length === 0) {
       activeIndex = 0;
       return;
@@ -81,9 +117,56 @@
     }
   }
 
-  async function handleCopy(): Promise<void> {
-    if (!activeItem) return;
-    const id = activeItem.id;
+  async function triggerFileDrag(itemId: string): Promise<void> {
+    resetCountdown();
+    try {
+      await startQuickAccessFileDrag(itemId);
+    } catch (err) {
+      showFeedback(err instanceof Error ? err.message : String(err), 'err');
+    }
+  }
+
+  function handleThumbMouseDown(e: MouseEvent, itemId: string): void {
+    if (e.button !== 0 || busyAction) return;
+    if (dragCleanup) {
+      dragCleanup();
+      dragCleanup = null;
+    }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let moved = false;
+
+    const cleanup = (): void => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (dragCleanup === cleanup) {
+        dragCleanup = null;
+      }
+    };
+
+    const onMove = (me: MouseEvent): void => {
+      if (moved) return;
+      const dist = Math.hypot(me.clientX - startX, me.clientY - startY);
+      if (dist >= DRAG_THRESHOLD_PX) {
+        moved = true;
+        suppressNextClick = true;
+        cleanup();
+        void triggerFileDrag(itemId);
+      }
+    };
+
+    const onUp = (): void => {
+      cleanup();
+    };
+
+    dragCleanup = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }
+
+  async function handleCopy(itemId?: string): Promise<void> {
+    const id = itemId ?? activeItem?.id;
+    if (!id) return;
     await runAction('copy', async () => {
       await quickAccessCopyItem(id);
       showFeedback('已复制到剪贴板');
@@ -99,12 +182,23 @@
     });
   }
 
-  async function handleAnnotate(): Promise<void> {
-    if (!activeItem) return;
-    const id = activeItem.id;
-    await runAction('annotate', async () => {
-      await quickAccessAnnotateItem(id);
-    });
+  async function handlePrimaryEdit(item?: QuickAccessItemExt): Promise<void> {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
+    const target = item ?? activeItem;
+    if (!target) return;
+    const id = target.id;
+    if (isVideoOrGif(target)) {
+      await runAction('video-edit', async () => {
+        await quickAccessOpenVideoEditor(id);
+      });
+    } else {
+      await runAction('annotate', async () => {
+        await quickAccessAnnotateItem(id);
+      });
+    }
   }
 
   async function handlePin(): Promise<void> {
@@ -116,7 +210,7 @@
   }
 
   async function handleOcr(): Promise<void> {
-    if (!activeItem) return;
+    if (!activeItem || activeIsMedia) return;
     const id = activeItem.id;
     await runAction('ocr', async () => {
       await quickAccessOcrItem(id);
@@ -146,17 +240,18 @@
     const id = activeItem.id;
     await runAction('delete', async () => {
       const rest = await quickAccessDeleteItem(id);
-      applyItems(rest);
+      applyItems(rest as QuickAccessItemExt[]);
     });
   }
 
-  async function handleDismissCurrent(): Promise<void> {
-    if (!activeItem) {
+  async function handleDismissItem(itemId?: string): Promise<void> {
+    const id = itemId ?? activeItem?.id;
+    if (!id) {
       await closeQuickAccessOverlay();
       return;
     }
-    const rest = await dismissQuickAccessItem(activeItem.id);
-    applyItems(rest);
+    const rest = await dismissQuickAccessItem(id);
+    applyItems(rest as QuickAccessItemExt[]);
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
@@ -166,10 +261,10 @@
       void closeQuickAccessOverlay();
     } else if (e.key === 'Enter' && activeItem) {
       e.preventDefault();
-      void handleAnnotate();
+      void handlePrimaryEdit(activeItem);
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && activeItem) {
       e.preventDefault();
-      void handleCopy();
+      void handleCopy(activeItem.id);
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && activeItem) {
       e.preventDefault();
       void handleSave();
@@ -191,13 +286,13 @@
         if (settings && typeof settings.quickAccessAutoDismissSec === 'number') {
           autoDismissSec = settings.quickAccessAutoDismissSec;
         }
-        applyItems(initialItems);
+        applyItems(initialItems as QuickAccessItemExt[]);
         resetCountdown();
       } catch {
         // ignore cold-boot errors
       }
 
-      const un1 = await subscribeEvent<QuickAccessItem[]>('quick-access-updated', (next) => {
+      const un1 = await subscribeEvent<QuickAccessItemExt[]>('quick-access-updated', (next) => {
         if (!disposed && Array.isArray(next)) {
           applyItems(next);
         }
@@ -218,7 +313,14 @@
     })();
 
     tickTimer = setInterval(() => {
-      if (disposed || hovered || lockedOpen || busyAction || autoDismissSec <= 0 || items.length === 0) {
+      if (
+        disposed ||
+        hovered ||
+        lockedOpen ||
+        busyAction ||
+        autoDismissSec <= 0 ||
+        items.length === 0
+      ) {
         return;
       }
       remainingMs = Math.max(0, remainingMs - 100);
@@ -229,6 +331,10 @@
 
     return () => {
       disposed = true;
+      if (dragCleanup) {
+        dragCleanup();
+        dragCleanup = null;
+      }
       if (unlistenItems) unlistenItems();
       if (unlistenSettings) unlistenSettings();
       if (feedbackTimer) clearTimeout(feedbackTimer);
@@ -253,37 +359,56 @@
     <header class="qa-head">
       <div class="qa-meta">
         <span class="qa-status">{feedbackText || activeItem.actionLabel}</span>
-        <span class="qa-dim mono">{activeItem.width}×{activeItem.height} · {activeItem.formatLabel}</span>
+        <span class="qa-dim mono">
+          {activeItem.width}×{activeItem.height} · {activeItem.formatLabel}{#if activeIsMedia && formatDurationLabel(activeItem.durationSec)} · {formatDurationLabel(activeItem.durationSec)}{/if}
+        </span>
       </div>
       <div class="qa-head-btns">
         {#if items.length > 1}
-          <div class="qa-pager" role="group" aria-label="切换多张截图预览">
-            <button
-              type="button"
-              class="icon-btn"
-              disabled={activeIndex <= 0}
-              aria-label="上一张截图"
-              onclick={() => {
-                activeIndex = Math.max(0, activeIndex - 1);
-                resetCountdown();
-              }}
-            >
-              ‹
-            </button>
-            <span class="qa-page-num mono">{activeIndex + 1}/{items.length}</span>
-            <button
-              type="button"
-              class="icon-btn"
-              disabled={activeIndex >= items.length - 1}
-              aria-label="下一张截图"
-              onclick={() => {
-                activeIndex = Math.min(items.length - 1, activeIndex + 1);
-                resetCountdown();
-              }}
-            >
-              ›
-            </button>
-          </div>
+          {#if !stackExpanded}
+            <div class="qa-pager" role="group" aria-label="切换多张截图预览">
+              <button
+                type="button"
+                class="icon-btn"
+                disabled={activeIndex <= 0}
+                aria-label="上一张预览"
+                onclick={() => {
+                  activeIndex = Math.max(0, activeIndex - 1);
+                  resetCountdown();
+                }}
+              >
+                ‹
+              </button>
+              <span class="qa-page-num mono">{activeIndex + 1}/{items.length}</span>
+              <button
+                type="button"
+                class="icon-btn"
+                disabled={activeIndex >= items.length - 1}
+                aria-label="下一张预览"
+                onclick={() => {
+                  activeIndex = Math.min(items.length - 1, activeIndex + 1);
+                  resetCountdown();
+                }}
+              >
+                ›
+              </button>
+            </div>
+          {/if}
+          <button
+            type="button"
+            class="stack-toggle-btn"
+            class:active={stackExpanded}
+            title={stackExpanded ? '切换回单卡精览模式' : '展开全部最近捕获叠排列表'}
+            aria-label={stackExpanded ? '切换为单卡模式' : '展开叠排列表'}
+            aria-pressed={stackExpanded}
+            onclick={() => {
+              stackExpanded = !stackExpanded;
+              resetCountdown();
+            }}
+          >
+            <Icon name={stackExpanded ? 'square' : 'layers'} size={12} />
+            <span>{stackExpanded ? '单卡模式' : '叠排列表'}</span>
+          </button>
         {/if}
         <button
           type="button"
@@ -304,120 +429,237 @@
           class="icon-btn"
           title="关闭当前预览 (Esc)"
           aria-label="关闭快速访问预览窗"
-          onclick={handleDismissCurrent}
+          onclick={() => void handleDismissItem()}
         >
           <Icon name="x" size={14} />
         </button>
       </div>
     </header>
 
-    <button
-      type="button"
-      class="qa-preview"
-      aria-label="点击进入标注与美化编辑"
-      onclick={handleAnnotate}
-    >
-      <img
-        src={frameUrl(activeItem.frameId)}
-        alt={activeItem.title}
-        class="qa-thumb"
-        draggable="false"
-      />
-      <span class="qa-preview-hint">
-        <Icon name="edit" size={13} />
-        <span>点击进入标注与美化</span>
-      </span>
-      {#if autoDismissSec > 0 && !lockedOpen}
-        <span class="qa-progress" style:width={`${progressPct}%`} aria-hidden="true"></span>
-      {/if}
-    </button>
+    {#if stackExpanded && items.length > 1}
+      <div class="qa-stack-list" role="list" aria-label="最近捕获叠排列表">
+        {#each items as item, idx (item.id)}
+          {@const itemIsMedia = isVideoOrGif(item)}
+          {@const durText = formatDurationLabel(item.durationSec)}
+          <div class="qa-stack-row" class:current={idx === activeIndex} role="listitem">
+            <button
+              type="button"
+              class="qa-stack-thumb-btn"
+              title="按住拖拽直接发给聊天/应用 · 单击切换预览"
+              aria-label={`预览或拖拽 ${item.title}`}
+              onmousedown={(e) => handleThumbMouseDown(e, item.id)}
+              onclick={() => {
+                if (suppressNextClick) {
+                  suppressNextClick = false;
+                  return;
+                }
+                activeIndex = idx;
+                stackExpanded = false;
+                resetCountdown();
+              }}
+            >
+              <img
+                src={frameUrl(item.frameId)}
+                alt={item.title}
+                class="qa-stack-thumb"
+                draggable="false"
+              />
+              {#if itemIsMedia}
+                <span class="qa-mini-play" aria-hidden="true">
+                  <Icon name="play" size={10} />
+                </span>
+              {/if}
+            </button>
 
-    <div class="qa-actions-primary" role="toolbar" aria-label="快捷操作">
-      <button
-        type="button"
-        class="act-btn primary"
-        disabled={Boolean(busyAction)}
-        aria-label="复制截图到剪贴板"
-        onclick={handleCopy}
-      >
-        <Icon name="copy" size={13} />
-        <span>复制</span>
-      </button>
-      <button
-        type="button"
-        class="act-btn"
-        disabled={Boolean(busyAction)}
-        aria-label="保存截图到本地目录"
-        onclick={handleSave}
-      >
-        <Icon name="save" size={13} />
-        <span>保存</span>
-      </button>
-      <button
-        type="button"
-        class="act-btn"
-        disabled={Boolean(busyAction)}
-        aria-label="标注与美化当前截图"
-        onclick={handleAnnotate}
-      >
-        <Icon name="edit" size={13} />
-        <span>标注</span>
-      </button>
-      <button
-        type="button"
-        class="act-btn"
-        disabled={Boolean(busyAction)}
-        aria-label="将当前截图置顶贴图到桌面"
-        onclick={handlePin}
-      >
-        <Icon name="pin" size={13} />
-        <span>贴图</span>
-      </button>
-    </div>
+            <button
+              type="button"
+              class="qa-stack-info"
+              aria-label={`切换到 ${item.title}`}
+              onclick={() => {
+                activeIndex = idx;
+                stackExpanded = false;
+                resetCountdown();
+              }}
+            >
+              <span class="qa-stack-title">{item.title || item.actionLabel}</span>
+              <span class="qa-stack-sub mono">
+                {item.width}×{item.height} · {item.formatLabel}{#if itemIsMedia && durText} · {durText}{/if}
+              </span>
+            </button>
 
-    <div class="qa-actions-secondary" role="toolbar" aria-label="更多操作">
+            <div class="qa-stack-row-btns">
+              <button
+                type="button"
+                class="icon-btn"
+                title="拖拽导出到聊天窗口或桌面"
+                aria-label={`拖拽导出 ${item.title}`}
+                onclick={() => void triggerFileDrag(item.id)}
+              >
+                <Icon name="external-link" size={12} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                title="复制到剪贴板"
+                aria-label={`复制 ${item.title}`}
+                onclick={() => void handleCopy(item.id)}
+              >
+                <Icon name="copy" size={12} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                title="从快速访问移除"
+                aria-label={`关闭 ${item.title}`}
+                onclick={() => void handleDismissItem(item.id)}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else}
       <button
         type="button"
-        class="sub-btn"
-        disabled={Boolean(busyAction)}
-        aria-label="离线识字提取文字"
-        onclick={handleOcr}
+        class="qa-preview"
+        aria-label={activeIsMedia ? '拖拽导出或点击进入视频剪辑' : '拖拽导出或点击进入标注与美化'}
+        onmousedown={(e) => handleThumbMouseDown(e, activeItem.id)}
+        onclick={() => void handlePrimaryEdit(activeItem)}
       >
-        <Icon name="scan-text" size={12} />
-        <span>识字</span>
+        <img
+          src={frameUrl(activeItem.frameId)}
+          alt={activeItem.title}
+          class="qa-thumb"
+          draggable="false"
+        />
+
+        {#if activeIsMedia}
+          <span class="qa-media-badge">
+            <Icon name="play" size={11} />
+            <span>{mediaBadgeLabel(activeItem)}</span>
+            {#if formatDurationLabel(activeItem.durationSec)}
+              <span class="mono">{formatDurationLabel(activeItem.durationSec)}</span>
+            {/if}
+          </span>
+        {/if}
+
+        <span class="qa-preview-hint">
+          <Icon name={activeIsMedia ? 'scissors' : 'edit'} size={13} />
+          <span>
+            {activeIsMedia
+              ? '拖拽缩略图直接发给聊天/应用 · 点击剪辑'
+              : '拖拽缩略图直接发给聊天/应用 · 点击标注'}
+          </span>
+        </span>
+        {#if autoDismissSec > 0 && !lockedOpen}
+          <span class="qa-progress" style:width={`${progressPct}%`} aria-hidden="true"></span>
+        {/if}
       </button>
-      <button
-        type="button"
-        class="sub-btn"
-        disabled={Boolean(busyAction)}
-        aria-label="上传图床并复制链接"
-        onclick={handleUpload}
-      >
-        <Icon name="upload" size={12} />
-        <span>上传</span>
-      </button>
-      <button
-        type="button"
-        class="sub-btn"
-        disabled={Boolean(busyAction) || !activeItem.savedPath}
-        title={activeItem.savedPath ? activeItem.savedPath : '保存后可在文件夹中定位'}
-        aria-label="在系统文件夹中定位"
-        onclick={handleReveal}
-      >
-        <Icon name="folder" size={12} />
-        <span>位置</span>
-      </button>
-      <button
-        type="button"
-        class="sub-btn danger"
-        disabled={Boolean(busyAction)}
-        aria-label="删除当前预览并移入回收站"
-        onclick={handleDelete}
-      >
-        <Icon name="trash" size={12} />
-        <span>删除</span>
-      </button>
-    </div>
+
+      <div class="qa-actions-primary" role="toolbar" aria-label="快捷操作">
+        <button
+          type="button"
+          class="act-btn primary"
+          disabled={Boolean(busyAction)}
+          aria-label="复制到剪贴板"
+          onclick={() => void handleCopy()}
+        >
+          <Icon name="copy" size={13} />
+          <span>复制</span>
+        </button>
+        <button
+          type="button"
+          class="act-btn"
+          disabled={Boolean(busyAction)}
+          aria-label="保存到本地目录"
+          onclick={handleSave}
+        >
+          <Icon name="save" size={13} />
+          <span>保存</span>
+        </button>
+        {#if activeIsMedia}
+          <button
+            type="button"
+            class="act-btn"
+            disabled={Boolean(busyAction)}
+            aria-label="打开视频剪辑演播室"
+            onclick={() => void handlePrimaryEdit(activeItem)}
+          >
+            <Icon name="scissors" size={13} />
+            <span>剪辑</span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="act-btn"
+            disabled={Boolean(busyAction)}
+            aria-label="标注与美化当前截图"
+            onclick={() => void handlePrimaryEdit(activeItem)}
+          >
+            <Icon name="edit" size={13} />
+            <span>标注</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="act-btn"
+          disabled={Boolean(busyAction) || activeIsMedia}
+          title={activeIsMedia ? '视频与动图请点击剪辑或位置查看' : '置顶贴图到桌面'}
+          aria-label="将当前截图置顶贴图到桌面"
+          onclick={handlePin}
+        >
+          <Icon name="pin" size={13} />
+          <span>贴图</span>
+        </button>
+      </div>
+
+      <div class="qa-actions-secondary" role="toolbar" aria-label="更多操作">
+        <button
+          type="button"
+          class="sub-btn"
+          disabled={Boolean(busyAction) || activeIsMedia}
+          title={activeIsMedia ? '仅支持图片离线识字' : '离线识字提取文字'}
+          aria-label="离线识字提取文字"
+          onclick={handleOcr}
+        >
+          <Icon name="scan-text" size={12} />
+          <span>识字</span>
+        </button>
+        <button
+          type="button"
+          class="sub-btn"
+          disabled={Boolean(busyAction) || activeIsMedia}
+          title={activeIsMedia ? '仅支持图片快捷上传图床' : '上传图床并复制链接'}
+          aria-label="上传图床并复制链接"
+          onclick={handleUpload}
+        >
+          <Icon name="upload" size={12} />
+          <span>上传</span>
+        </button>
+        <button
+          type="button"
+          class="sub-btn"
+          disabled={Boolean(busyAction) || !activeItem.savedPath}
+          title={activeItem.savedPath ? activeItem.savedPath : '保存后可在文件夹中定位'}
+          aria-label="在系统文件夹中定位"
+          onclick={handleReveal}
+        >
+          <Icon name="folder" size={12} />
+          <span>位置</span>
+        </button>
+        <button
+          type="button"
+          class="sub-btn danger"
+          disabled={Boolean(busyAction)}
+          aria-label="删除当前预览并移入回收站"
+          onclick={handleDelete}
+        >
+          <Icon name="trash" size={12} />
+          <span>删除</span>
+        </button>
+      </div>
+    {/if}
 
     {#if feedbackText && feedbackKind === 'err'}
       <div class="qa-err" role="alert">{feedbackText}</div>
@@ -456,7 +698,7 @@
     padding: 10px 11px;
     background: linear-gradient(180deg, var(--hud-surface-elevated) 0%, var(--hud-surface) 100%);
     border: 1px solid var(--hud-border);
-    color: #f8fafc;
+    color: var(--text-on-hud);
     user-select: none;
   }
 
@@ -478,7 +720,7 @@
   .qa-status {
     font-size: 12px;
     font-weight: 700;
-    color: #f8fafc;
+    color: var(--text-on-hud);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -486,7 +728,7 @@
 
   .qa-dim {
     font-size: 10.5px;
-    color: #94a3b8;
+    color: var(--text-hud-muted);
     font-variant-numeric: tabular-nums;
   }
 
@@ -502,23 +744,50 @@
     align-items: center;
     gap: 2px;
     padding: 0 3px;
-    border-radius: 6px;
+    border-radius: var(--radius-xs);
     background: rgba(255, 255, 255, 0.06);
   }
 
   .qa-page-num {
     font-size: 10.5px;
-    color: #cbd5e1;
+    color: var(--text-hud-muted);
     padding: 0 2px;
+  }
+
+  .stack-toggle-btn {
+    height: 24px;
+    padding: 0 7px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-hud-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .stack-toggle-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+  }
+
+  .stack-toggle-btn.active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #38bdf8;
   }
 
   .icon-btn {
     width: 24px;
     height: 24px;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: var(--radius-xs);
     background: rgba(255, 255, 255, 0.06);
-    color: #cbd5e1;
+    color: var(--text-hud-muted);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -550,13 +819,17 @@
     width: 100%;
     padding: 4px;
     border-radius: 9px;
-    border: 1px solid rgba(148, 163, 184, 0.22);
+    border: 1px solid var(--hud-border);
     background: radial-gradient(circle at 50% 50%, rgba(30, 41, 59, 0.9), rgba(15, 23, 42, 0.98));
     display: flex;
     align-items: center;
     justify-content: center;
     overflow: hidden;
-    cursor: pointer;
+    cursor: grab;
+  }
+
+  .qa-preview:active {
+    cursor: grabbing;
   }
 
   .qa-thumb {
@@ -567,24 +840,47 @@
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
   }
 
+  .qa-media-badge {
+    position: absolute;
+    top: 7px;
+    left: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: rgba(15, 23, 42, 0.84);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #e0f2fe;
+    font-size: 10.5px;
+    font-weight: 700;
+    pointer-events: none;
+  }
+
   .qa-preview-hint {
     position: absolute;
-    inset: 0;
+    left: 6px;
+    right: 6px;
+    bottom: 6px;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    background: rgba(15, 23, 42, 0.64);
-    color: #f8fafc;
-    font-size: 12px;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: var(--radius-xs);
+    background: rgba(15, 23, 42, 0.78);
+    color: var(--text-on-hud);
+    font-size: 11px;
     font-weight: 600;
-    opacity: 0;
-    transition: opacity 150ms ease;
+    opacity: 0.92;
+    transition: opacity 150ms ease, background 150ms ease;
+    pointer-events: none;
   }
 
   .qa-preview:hover .qa-preview-hint,
   .qa-preview:focus-visible .qa-preview-hint {
     opacity: 1;
+    background: rgba(15, 23, 42, 0.92);
   }
 
   .qa-progress {
@@ -596,6 +892,97 @@
     transition: width 100ms linear;
   }
 
+  .qa-stack-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 2px;
+  }
+
+  .qa-stack-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 6px;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .qa-stack-row.current {
+    border-color: rgba(56, 189, 248, 0.52);
+    background: rgba(56, 189, 248, 0.1);
+  }
+
+  .qa-stack-thumb-btn {
+    position: relative;
+    width: 48px;
+    height: 36px;
+    flex-shrink: 0;
+    padding: 0;
+    border-radius: 5px;
+    overflow: hidden;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: grab;
+  }
+
+  .qa-stack-thumb {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .qa-mini-play {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(15, 23, 42, 0.45);
+    color: #ffffff;
+  }
+
+  .qa-stack-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 0;
+    text-align: left;
+    color: inherit;
+  }
+
+  .qa-stack-title {
+    width: 100%;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-on-hud);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .qa-stack-sub {
+    font-size: 10px;
+    color: var(--text-hud-muted);
+  }
+
+  .qa-stack-row-btns {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
   .qa-actions-primary {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -605,9 +992,9 @@
   .act-btn {
     height: 30px;
     border-radius: 7px;
-    border: 1px solid rgba(148, 163, 184, 0.24);
+    border: 1px solid var(--hud-border);
     background: rgba(255, 255, 255, 0.08);
-    color: #f1f5f9;
+    color: var(--text-on-hud);
     font-size: 11.5px;
     font-weight: 600;
     display: inline-flex;
@@ -646,10 +1033,10 @@
 
   .sub-btn {
     height: 25px;
-    border-radius: 6px;
+    border-radius: var(--radius-xs);
     border: 1px solid transparent;
     background: rgba(255, 255, 255, 0.04);
-    color: #cbd5e1;
+    color: var(--text-hud-muted);
     font-size: 11px;
     font-weight: 500;
     display: inline-flex;
@@ -681,7 +1068,7 @@
     color: #fca5a5;
     background: rgba(239, 68, 68, 0.16);
     border: 1px solid rgba(239, 68, 68, 0.35);
-    border-radius: 6px;
+    border-radius: var(--radius-xs);
     padding: 4px 8px;
     white-space: nowrap;
     overflow: hidden;
@@ -695,7 +1082,7 @@
     align-items: center;
     justify-content: center;
     gap: 10px;
-    color: #94a3b8;
+    color: var(--text-hud-muted);
     font-size: 12px;
   }
 </style>

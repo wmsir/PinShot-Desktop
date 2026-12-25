@@ -18,9 +18,11 @@ use pinshot_core::{
     PhotoBatchMode, PhotoBatchRequest, PhotoBatchResizeMode, PhotoBatchResult, PhotoDocumentKind,
     PhotoDuplicateGroup, PhotoDuplicateItem, PhotoDuplicateScanResult, PhotoEditorSession,
     PhotoExifMetadata, PhotoExportFormat, PhotoSiblingEntry, PinWindowMeta, ProFeatureKey,
+    RectArea,
 };
 use pinshot_platform::{
-    copy_rgba_to_clipboard, create_standalone_photo_viewer_shortcut, decode_gif_frame_rgba,
+    copy_rgba_to_clipboard, create_standalone_photo_viewer_shortcut, crop_rgba,
+    decode_gif_frame_rgba,
     decode_ico_entry_rgba, decode_photo_file_universal, encode_photo_bytes,
     encode_photo_to_target_kb, encode_rgba_png_fast, extract_gif_frames_to_dir,
     extract_pdf_embedded_jpegs, inspect_multipage_image, inspect_pdf_document,
@@ -1242,6 +1244,16 @@ pub async fn photo_batch_process(
                 } else {
                     raw_prefix
                 };
+                let logo_frame: Option<RgbaFrame> = {
+                    let lp = request.logo_watermark_path.trim();
+                    if !lp.is_empty() && Path::new(lp).is_file() {
+                        decode_photo_file_universal(Path::new(lp), 1024)
+                            .ok()
+                            .map(|d| d.frame)
+                    } else {
+                        None
+                    }
+                };
 
                 for (idx, src) in paths.iter().enumerate() {
                     let src_str = src.to_string_lossy().into_owned();
@@ -1260,7 +1272,9 @@ pub async fn photo_batch_process(
                             continue;
                         }
                     };
-                    let mut resized = apply_batch_resize(decoded.frame, &request);
+                    let cropped_frame =
+                        apply_batch_center_aspect_crop(decoded.frame, &request.crop_aspect_ratio);
+                    let mut resized = apply_batch_resize(cropped_frame, &request);
                     if !request.watermark_text.trim().is_empty() {
                         stamp_rgba_text_watermark(
                             &mut resized.rgba,
@@ -1273,6 +1287,15 @@ pub async fn photo_batch_process(
                             } else {
                                 request.watermark_opacity
                             },
+                        );
+                    }
+                    if let Some(ref logo) = logo_frame {
+                        stamp_rgba_logo_watermark(
+                            &mut resized,
+                            logo,
+                            &request.logo_watermark_position,
+                            request.logo_watermark_scale_pct,
+                            request.logo_watermark_opacity,
                         );
                     }
                     let encoded = match encode_photo_to_target_kb(
@@ -2007,6 +2030,104 @@ pub async fn upload_edited_photo_binary(
         }
     });
     Ok(result)
+}
+
+fn apply_batch_center_aspect_crop(frame: RgbaFrame, aspect: &str) -> RgbaFrame {
+    let ratio: Option<(u32, u32)> = match aspect.trim() {
+        "1:1" => Some((1, 1)),
+        "4:3" => Some((4, 3)),
+        "16:9" => Some((16, 9)),
+        "3:4" => Some((3, 4)),
+        _ => None,
+    };
+    let Some((rw, rh)) = ratio else {
+        return frame;
+    };
+    let w = frame.width;
+    let h = frame.height;
+    if w < 4 || h < 4 {
+        return frame;
+    }
+    let (crop_w, crop_h) = if u64::from(w) * u64::from(rh) > u64::from(h) * u64::from(rw) {
+        let cw = ((u64::from(h) * u64::from(rw)) / u64::from(rh)) as u32;
+        (cw.clamp(1, w), h)
+    } else {
+        let ch = ((u64::from(w) * u64::from(rh)) / u64::from(rw)) as u32;
+        (w, ch.clamp(1, h))
+    };
+    let x = (w.saturating_sub(crop_w)) / 2;
+    let y = (h.saturating_sub(crop_h)) / 2;
+    let rect = RectArea {
+        x: x as i32,
+        y: y as i32,
+        width: crop_w,
+        height: crop_h,
+    };
+    crop_rgba(&frame, rect).unwrap_or(frame)
+}
+
+fn stamp_rgba_logo_watermark(
+    dst: &mut RgbaFrame,
+    logo: &RgbaFrame,
+    position: &str,
+    scale_pct: u32,
+    opacity: u8,
+) {
+    if dst.width < 16 || dst.height < 16 || logo.width == 0 || logo.height == 0 {
+        return;
+    }
+    let pct = if scale_pct == 0 { 16 } else { scale_pct.clamp(5, 60) };
+    let target_w = ((u64::from(dst.width) * u64::from(pct)) / 100)
+        .max(12)
+        .min(u64::from(dst.width)) as u32;
+    let target_h = ((u64::from(logo.height) * u64::from(target_w)) / u64::from(logo.width.max(1)))
+        .max(12)
+        .min(u64::from(dst.height)) as u32;
+    let scaled_logo = resize_rgba_bilinear_platform(logo, target_w, target_h);
+    let pad = ((dst.width.min(dst.height) as f32) * 0.03).round().max(10.0) as u32;
+    let (ox, oy) = match position.trim() {
+        "top_left" => (pad, pad),
+        "top_right" => (dst.width.saturating_sub(target_w + pad), pad),
+        "bottom_left" => (pad, dst.height.saturating_sub(target_h + pad)),
+        "center" => (
+            dst.width.saturating_sub(target_w) / 2,
+            dst.height.saturating_sub(target_h) / 2,
+        ),
+        _ => (
+            dst.width.saturating_sub(target_w + pad),
+            dst.height.saturating_sub(target_h + pad),
+        ),
+    };
+    let op = (if opacity == 0 { 70 } else { opacity.clamp(5, 100) }) as f32 / 100.0;
+    let dw = dst.width as usize;
+    let lw = scaled_logo.width as usize;
+    for ly in 0..scaled_logo.height as usize {
+        let dy = oy as usize + ly;
+        if dy >= dst.height as usize {
+            break;
+        }
+        for lx in 0..lw {
+            let dx = ox as usize + lx;
+            if dx >= dw {
+                break;
+            }
+            let lo = (ly * lw + lx) * 4;
+            let la = (scaled_logo.rgba[lo + 3] as f32 / 255.0) * op;
+            if la <= 0.001 {
+                continue;
+            }
+            let doff = (dy * dw + dx) * 4;
+            let inv = 1.0 - la;
+            dst.rgba[doff] =
+                (scaled_logo.rgba[lo] as f32 * la + dst.rgba[doff] as f32 * inv).round() as u8;
+            dst.rgba[doff + 1] = (scaled_logo.rgba[lo + 1] as f32 * la
+                + dst.rgba[doff + 1] as f32 * inv)
+                .round() as u8;
+            dst.rgba[doff + 2] = (scaled_logo.rgba[lo + 2] as f32 * la
+                + dst.rgba[doff + 2] as f32 * inv)
+                .round() as u8;
+        }
+    }
 }
 
 #[cfg(test)]

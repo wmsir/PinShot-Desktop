@@ -73,6 +73,7 @@ struct PhotoViewerWorkspaceView: View {
     @State private var compareImages: [UIImage] = []
     @State private var dupClusters: [DuplicateCluster] = []
     @State private var dupScanning: Bool = false
+    @State private var dupMaxHamming: Int = 6
     @State private var shareFileURL: URL? = nil
 
     private var filteredAlbum: [PhotoViewerAlbumItem] {
@@ -419,6 +420,12 @@ struct PhotoViewerWorkspaceView: View {
                                     bannerMessage = (try? res.get()) != nil ? "已保存当前帧到相册" : "保存失败"
                                 }
                             }
+                            Button("拆全帧") {
+                                Task {
+                                    let saved = await PhotoViewerNativeEngine.extractAllAnimationFramesToPhotos(sequence: seq)
+                                    bannerMessage = saved > 0 ? "已导出全部 \(saved) 帧高清 PNG 到相册" : "拆帧保存失败"
+                                }
+                            }
                         }
                         .font(.caption2)
                         .foregroundStyle(.white)
@@ -548,6 +555,14 @@ struct PhotoViewerWorkspaceView: View {
                     }
                     activeModal = .batchToolkit
                 }
+                dockChip("相似去重") {
+                    activeModal = .duplicates
+                    dupScanning = true
+                    Task {
+                        dupClusters = await PhotoViewerNativeEngine.scanDuplicates(items: filteredAlbum, maxHamming: dupMaxHamming)
+                        dupScanning = false
+                    }
+                }
                 dockChip("属性/EXIF") { activeModal = .exifInfo }
                 dockChip("取色", active: eyedropperActive) { eyedropperActive.toggle() }
                 dockChip("幻灯片", active: slideshowActive) { slideshowActive.toggle() }
@@ -608,7 +623,7 @@ struct PhotoViewerWorkspaceView: View {
                         activeModal = .duplicates
                         dupScanning = true
                         Task {
-                            dupClusters = await PhotoViewerNativeEngine.scanDuplicates(items: filteredAlbum)
+                            dupClusters = await PhotoViewerNativeEngine.scanDuplicates(items: filteredAlbum, maxHamming: dupMaxHamming)
                             dupScanning = false
                         }
                     }
@@ -744,6 +759,7 @@ struct PhotoViewerWorkspaceView: View {
         switch modal {
         case .exifInfo:
             IosExifInfoSheet(
+                activeItem: activeItem,
                 histogram: activeHistogram,
                 summaryText: activeItem.map { PhotoViewerAlgorithms.formatExifSummary(item: $0, exif: activeExif) } ?? "",
                 displayedImage: displayedImage,
@@ -793,6 +809,23 @@ struct PhotoViewerWorkspaceView: View {
             IosDuplicatesModalSheet(
                 scanning: dupScanning,
                 clusters: dupClusters,
+                maxHamming: $dupMaxHamming,
+                onRescan: { threshold in
+                    dupScanning = true
+                    Task {
+                        dupClusters = await PhotoViewerNativeEngine.scanDuplicates(items: filteredAlbum, maxHamming: threshold)
+                        dupScanning = false
+                    }
+                },
+                onDeleteSelected: { probes in
+                    let lookup = Dictionary(albumItems.map { ($0.sourceKey, $0) }, uniquingKeysWith: { first, _ in first })
+                    Task {
+                        let removed = await PhotoViewerNativeEngine.deleteDuplicateProbes(probes, itemsByKey: lookup)
+                        bannerMessage = removed > 0 ? "已清理 \(removed) 张重复照片" : "未删除照片或已取消操作"
+                        albumItems = await PhotoViewerNativeEngine.fetchPhotosLibraryItems(limit: 240)
+                        activeModal = nil
+                    }
+                },
                 onPickSourceKey: { key in
                     if let found = filteredAlbum.first(where: { $0.sourceKey == key }) {
                         openItem(found)
@@ -969,6 +1002,7 @@ struct PhotoViewerWorkspaceView: View {
 // MARK: - Sub-Sheets: EXIF Info, Smart Cutout / ID Photo, Magic Eraser, Batch Toolkit, Multi-Up AirPrint
 
 private struct IosExifInfoSheet: View {
+    let activeItem: PhotoViewerAlbumItem?
     let histogram: PhotoHistogram?
     let summaryText: String
     let displayedImage: UIImage?
@@ -1004,13 +1038,16 @@ private struct IosExifInfoSheet: View {
                             .font(.caption.monospaced())
                             .foregroundStyle(StudioTheme.textPrimary)
                     }
-                    Button("无 EXIF 隐私另存到系统相册") {
-                        guard let img = displayedImage else { return }
+                    Button("一键无损清除 EXIF / GPS 隐私另存") {
                         Task {
-                            if let cleanData = img.jpegData(compressionQuality: 0.94),
-                               let cleanImg = UIImage(data: cleanData) {
-                                let res = await StudioImageEngine.saveImageToPhotos(cleanImg)
-                                onNotify((try? res.get()) != nil ? "已导出清除 EXIF 的纯净图片" : "导出失败")
+                            let res = await PhotoViewerNativeEngine.exportLosslessExifStrippedToPhotos(
+                                item: activeItem,
+                                fallbackImage: displayedImage
+                            )
+                            if res.saved {
+                                onNotify(res.lossless ? "已无损剥离 EXIF/GPS 隐私并保存原画质照片" : "已导出清除 EXIF 隐私的纯净图片")
+                            } else {
+                                onNotify("隐私去 EXIF 导出失败")
                             }
                             onClose()
                         }
@@ -1033,26 +1070,76 @@ private struct IosExifInfoSheet: View {
 private struct IosDuplicatesModalSheet: View {
     let scanning: Bool
     let clusters: [DuplicateCluster]
+    @Binding var maxHamming: Int
+    let onRescan: (Int) -> Void
+    let onDeleteSelected: ([DuplicateProbe]) -> Void
     let onPickSourceKey: (String) -> Void
     let onClose: () -> Void
+
+    @State private var selectedKeys: Set<String> = []
+
+    private var reclaimableBytes: Int64 {
+        PhotoViewerAlgorithms.computeDuplicateReclaimableBytes(clusters: clusters)
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                Section("相似度灵敏度") {
+                    Picker("灵敏度", selection: $maxHamming) {
+                        Text("严格相似").tag(3)
+                        Text("标准检测").tag(6)
+                        Text("宽松相似").tag(10)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: maxHamming) { nextVal in
+                        selectedKeys.removeAll()
+                        onRescan(nextVal)
+                    }
+                }
                 if scanning {
-                    HStack { ProgressView(); Text("正在比对相册 SHA-256 与视觉指纹…") }
+                    HStack { ProgressView(); Text("正在离线比对相册视觉指纹…") }
                 } else if clusters.isEmpty {
                     Text("未发现重复或高度相似照片。")
                 } else {
+                    Section {
+                        HStack {
+                            Text("发现 \(clusters.count) 组 · 预计可释放 \(PhotoViewerAlgorithms.formatFileSize(reclaimableBytes))")
+                                .font(.caption)
+                                .foregroundStyle(StudioTheme.success)
+                            Spacer()
+                            Button("全选冗余") {
+                                var next: Set<String> = []
+                                for cl in clusters {
+                                    for pos in 1..<cl.items.count {
+                                        next.insert(cl.items[pos].sourceKey)
+                                    }
+                                }
+                                selectedKeys = next
+                            }
+                            .font(.caption)
+                        }
+                    }
                     ForEach(Array(clusters.enumerated()), id: \.element.id) { idx, cl in
                         Section("第 \(idx + 1) 组 · \(cl.exactMatch ? "完全相同" : "相似度 \(cl.similarityPct)%")") {
                             ForEach(Array(cl.items.enumerated()), id: \.element.id) { pos, item in
+                                let isSelected = selectedKeys.contains(item.sourceKey)
                                 Button {
-                                    onPickSourceKey(item.sourceKey)
+                                    if pos == 0 {
+                                        onPickSourceKey(item.sourceKey)
+                                    } else if isSelected {
+                                        selectedKeys.remove(item.sourceKey)
+                                    } else {
+                                        selectedKeys.insert(item.sourceKey)
+                                    }
                                 } label: {
                                     HStack {
-                                        Text("\(pos == 0 ? "[推荐保留] " : "")\(item.displayName)")
-                                            .foregroundStyle(pos == 0 ? StudioTheme.success : StudioTheme.textPrimary)
+                                        Text("\(pos == 0 ? "[推荐保留] " : (isSelected ? "[已选清理] " : "[可清理] "))\(item.displayName)")
+                                            .foregroundStyle(
+                                                pos == 0
+                                                    ? StudioTheme.success
+                                                    : (isSelected ? StudioTheme.danger : StudioTheme.textPrimary)
+                                            )
                                         Spacer()
                                         Text("\(item.width)×\(item.height)")
                                             .font(.caption2.monospacedDigit())
@@ -1068,6 +1155,15 @@ private struct IosDuplicatesModalSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成", action: onClose)
+                }
+                if !selectedKeys.isEmpty {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("清理(\(selectedKeys.count))") {
+                            let allProbes = clusters.flatMap(\.items).filter { selectedKeys.contains($0.sourceKey) }
+                            onDeleteSelected(allProbes)
+                        }
+                        .tint(.red)
+                    }
                 }
             }
         }
@@ -1238,7 +1334,10 @@ private struct IosBatchToolkitSheet: View {
     @State private var mode: IosBatchMode = .convertCompress
     @State private var format: ExportImageFormat = .jpeg
     @State private var targetMaxKB: Int = 0
+    @State private var resizeMaxEdge: Int = 0
     @State private var quality: Double = 90
+    @State private var renameEnabled: Bool = false
+    @State private var renamePrefix: String = "PinShot"
     @State private var watermarkText: String = ""
     @State private var watermarkTiled: Bool = false
     @State private var collageTemplate: CollageTemplateId = .grid2x2
@@ -1266,9 +1365,18 @@ private struct IosBatchToolkitSheet: View {
                     }
                 }
                 if mode != .mergePdf && mode != .makeGif {
-                    Section("格式与目标体积压缩") {
+                    Section("格式、缩放与目标体积压缩") {
                         Picker("格式", selection: $format) {
                             ForEach(ExportImageFormat.allCases, id: \.self) { f in Text(f.label).tag(f) }
+                        }
+                        if mode == .convertCompress {
+                            Picker("尺寸缩放", selection: $resizeMaxEdge) {
+                                Text("原图尺寸").tag(0)
+                                Text("长边 ≤2560px").tag(2560)
+                                Text("长边 ≤1920px").tag(1920)
+                                Text("长边 ≤1280px").tag(1280)
+                                Text("长边 ≤800px").tag(800)
+                            }
                         }
                         Picker("体积上限", selection: $targetMaxKB) {
                             Text("不限").tag(0)
@@ -1277,6 +1385,7 @@ private struct IosBatchToolkitSheet: View {
                             Text("≤500 KB").tag(500)
                             Text("≤1 MB").tag(1024)
                         }
+                        Text("导出画质：\(Int(quality))%").font(.caption)
                         Slider(value: $quality, in: 50...100, step: 1)
                     }
                 }
@@ -1285,6 +1394,26 @@ private struct IosBatchToolkitSheet: View {
                         TextField("水印文字（留空不加）", text: $watermarkText)
                         if !watermarkText.isEmpty {
                             Toggle("全图斜向防伪平铺水印", isOn: $watermarkTiled)
+                        }
+                    }
+                }
+                Section("文件命名") {
+                    Toggle("统一命名前缀", isOn: $renameEnabled)
+                    if renameEnabled {
+                        TextField("前缀名称", text: $renamePrefix)
+                        let sampleExt = mode == .mergePdf ? "pdf" : (mode == .makeGif ? "gif" : format.ext)
+                        let preview = PhotoViewerAlgorithms.previewBatchRename(
+                            fileNames: Array(items.prefix(2).map(\.displayName)),
+                            enabled: true,
+                            prefix: renamePrefix,
+                            startIndex: 1,
+                            padDigits: 3,
+                            ext: sampleExt
+                        )
+                        if !preview.isEmpty {
+                            Text("预览：\(preview.map(\.after).joined(separator: " · "))")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(StudioTheme.textMuted)
                         }
                     }
                 }
@@ -1301,10 +1430,18 @@ private struct IosBatchToolkitSheet: View {
     private func runBatch() {
         running = true
         Task {
+            let decodeLimit: Int
+            if mode == .makeGif {
+                decodeLimit = 640
+            } else if mode == .convertCompress && resizeMaxEdge > 0 {
+                decodeLimit = resizeMaxEdge
+            } else {
+                decodeLimit = 2400
+            }
             var loaded: [UIImage] = []
             for it in items.prefix(36) {
                 if let raw = await PhotoViewerNativeEngine.loadRawData(for: it),
-                   let img = PhotoViewerNativeEngine.decodeDownsampledImage(data: raw, maxPixel: mode == .makeGif ? 480 : 1800) {
+                   let img = PhotoViewerNativeEngine.decodeDownsampledImage(data: raw, maxPixel: decodeLimit) {
                     loaded.append(img)
                 }
             }
@@ -1313,6 +1450,9 @@ private struct IosBatchToolkitSheet: View {
                 onFinished("未能载入待处理图片")
                 return
             }
+            let safePrefix = renameEnabled && !renamePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? renamePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "PinShot"
             switch mode {
             case .convertCompress:
                 var ok = 0
@@ -1352,7 +1492,7 @@ private struct IosBatchToolkitSheet: View {
                     return PdfPageInput(widthPx: Int(img.size.width), heightPx: Int(img.size.height), jpegData: jpg)
                 }
                 if case .success(let pdfData) = Pdf14Exporter.buildPdfFromJpegs(pages, mode: .fitImage) {
-                    let url = studio.writeExportFile(pdfData, fileName: "PinShot_Album_\(Int(Date().timeIntervalSince1970)).pdf")
+                    let url = studio.writeExportFile(pdfData, fileName: "\(safePrefix)_Album_\(Int(Date().timeIntervalSince1970)).pdf")
                     running = false
                     onFinished("多页 PDF 已导出到文件目录：\(url.lastPathComponent)")
                 } else {
@@ -1361,17 +1501,14 @@ private struct IosBatchToolkitSheet: View {
 
             case .makeGif:
                 guard loaded.count >= 2 else { running = false; onFinished("合成 GIF 至少需要 2 张图片"); return }
-                let tw = Int(min(480, max(64, loaded[0].size.width)))
-                let th = Int(min(480, max(64, loaded[0].size.height)))
-                let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1.0
-                let frames: [Data] = loaded.compactMap { img -> Data? in
-                    let norm = UIGraphicsImageRenderer(size: CGSize(width: tw, height: th), format: fmt).image { _ in
-                        img.draw(in: CGRect(x: 0, y: 0, width: tw, height: th))
-                    }
-                    return StudioImageEngine.rgbaData(from: norm)?.data
-                }
-                if case .success(let gifData) = Gif89aEncoder.encodeGif89a(framesRgba: frames, width: tw, height: th, fps: Int(gifFps)) {
-                    let url = studio.writeExportFile(gifData, fileName: "PinShot_Anim_\(Int(Date().timeIntervalSince1970)).gif")
+                let delaySec = 1.0 / max(1.0, gifFps)
+                if let gifData = PhotoViewerNativeEngine.encodeAnimatedGIFWithImageIO(
+                    images: loaded,
+                    frameDelaySec: delaySec,
+                    loopCount: 0,
+                    maxEdge: 640
+                ) {
+                    let url = studio.writeExportFile(gifData, fileName: "\(safePrefix)_Anim_\(Int(Date().timeIntervalSince1970)).gif")
                     running = false
                     onFinished("循环 GIF 已保存：\(url.lastPathComponent)")
                 } else {

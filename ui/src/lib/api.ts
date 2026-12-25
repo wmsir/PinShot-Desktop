@@ -128,6 +128,18 @@ import {
   type VocabCardItem,
   type WhisperEngineStatus,
   type WordLookupResult,
+  type DocFrameResult,
+  type DocQuad,
+  type DocScanFilter,
+  type FileAssociationStatus,
+  type IdCardLayoutKind,
+  type LiveAssistState,
+  type PhotoAiProcessResult,
+  type PhotoPrivacyStripResult,
+  type PhotoProMetadata,
+  type SharePageOptions,
+  type VisionPackId,
+  type VisionPackStatus,
 } from './types';
 
 export interface CaptureActionResponse {
@@ -545,7 +557,7 @@ export async function completeColorPick(
 export async function completeCaptureRegionAction(params: {
   frameId: string;
   cropRect: RectArea;
-  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr';
+  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'ocr_silent' | 'qr';
   rect?: RectArea;
   beautify?: BeautifyConfig;
   targetPath?: string;
@@ -561,7 +573,7 @@ export async function completeCaptureRegionAction(params: {
 }
 
 export async function completeCaptureActionBinary(params: {
-  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr';
+  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'ocr_silent' | 'qr';
   bytes: Uint8Array;
   pixelFormat: BinaryPixelFormat;
   width?: number;
@@ -586,7 +598,7 @@ export async function completeCaptureActionBinary(params: {
 }
 
 export async function completeCaptureAction(params: {
-  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr';
+  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'ocr_silent' | 'qr';
   pngBytes: Uint8Array;
   rect?: RectArea;
   beautify?: BeautifyConfig;
@@ -3136,4 +3148,285 @@ export async function quickAccessRevealItem(itemId: string): Promise<void> {
 export async function quickAccessDeleteItem(itemId: string): Promise<QuickAccessItem[]> {
   if (!isTauriRuntime()) return [];
   return invoke<QuickAccessItem[]>('quick_access_delete_item', { itemId });
+}
+
+export async function startQuickAccessFileDrag(itemId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('start_quick_access_file_drag', { itemId });
+}
+
+export async function quickAccessOpenVideoEditor(itemId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('quick_access_open_video_editor', { itemId });
+}
+
+export async function openStandaloneAnnotator(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_standalone_annotator');
+}
+
+// ---------- Live Recording Assist HUD Commands ----------
+
+export async function setLiveAssistDrawMode(drawing: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return drawing;
+  return invoke<boolean>('set_live_assist_draw_mode', { drawing });
+}
+
+export async function clearLiveAssistDrawings(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('clear_live_assist_drawings');
+}
+
+export async function getLiveAssistState(): Promise<LiveAssistState> {
+  if (!isTauriRuntime()) {
+    return {
+      showKeystrokes: false,
+      highlightClicks: false,
+      drawingMode: false,
+      recordingActive: false,
+    };
+  }
+  return invoke<LiveAssistState>('get_live_assist_state');
+}
+
+// ---------- Branded Share Page Upload ----------
+
+export async function uploadSharePageBinary(
+  options: SharePageOptions
+): Promise<ImageUploadResult> {
+  return invoke<ImageUploadResult>('upload_share_page_binary', { options });
+}
+
+// ---------- Pro Photo File Association, Metadata & Lossless Ops ----------
+
+export async function getPhotoFileAssociationStatus(): Promise<FileAssociationStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      registeredExtensions: [],
+      contextMenuInstalled: false,
+      supportedExtensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tiff', 'heic', 'avif'],
+      platformHint: '选择要关联的图片格式，一键设为默认看图软件。',
+    };
+  }
+  return invoke<FileAssociationStatus>('get_photo_file_association_status');
+}
+
+export async function registerPhotoFileAssociations(
+  extensions: string[],
+  registerContextMenu: boolean
+): Promise<FileAssociationStatus> {
+  return invoke<FileAssociationStatus>('register_photo_file_associations', {
+    extensions,
+    registerContextMenu,
+  });
+}
+
+export async function unregisterPhotoFileAssociations(): Promise<FileAssociationStatus> {
+  return invoke<FileAssociationStatus>('unregister_photo_file_associations');
+}
+
+export async function openOsDefaultAppsSettings(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_os_default_apps_settings');
+}
+
+export async function photoInspectProMetadata(filePath: string): Promise<PhotoProMetadata> {
+  return invoke<PhotoProMetadata>('photo_inspect_pro_metadata', { filePath });
+}
+
+export async function photoExtractTiffPage(
+  filePath: string,
+  pageIndex: number
+): Promise<string> {
+  return invoke<string>('photo_extract_tiff_page', { filePath, pageIndex });
+}
+
+export async function photoLosslessRotateJpeg(
+  filePath: string,
+  clockwiseDegrees: number
+): Promise<number> {
+  return invoke<number>('photo_lossless_rotate_jpeg', { filePath, clockwiseDegrees });
+}
+
+export async function photoStripExifPrivacy(
+  filePath: string,
+  overwrite: boolean
+): Promise<PhotoPrivacyStripResult> {
+  return invoke<PhotoPrivacyStripResult>('photo_strip_exif_privacy', { filePath, overwrite });
+}
+
+export async function photoStripExifPrivacyBatch(
+  sourcePaths: string[],
+  targetDir: string
+): Promise<PhotoBatchResult> {
+  return invoke<PhotoBatchResult>('photo_strip_exif_privacy_batch', {
+    sourcePaths,
+    targetDir,
+  });
+}
+
+export async function photoUpdateExifDatetime(
+  filePath: string,
+  datetimeText: string
+): Promise<string> {
+  return invoke<string>('photo_update_exif_datetime', { filePath, datetimeText });
+}
+
+// ---------- Local Offline Vision AI Packs & Processing ----------
+
+export async function getVisionAiPacks(): Promise<VisionPackStatus[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<VisionPackStatus[]>('get_vision_ai_packs');
+}
+
+export async function downloadVisionAiPack(
+  packId: VisionPackId,
+  mirrorBaseUrl?: string
+): Promise<VisionPackStatus> {
+  return invoke<VisionPackStatus>('download_vision_ai_pack', {
+    packId,
+    mirrorBaseUrl: mirrorBaseUrl ?? null,
+  });
+}
+
+export async function importVisionAiPackFile(
+  packId: VisionPackId,
+  localPath: string
+): Promise<VisionPackStatus> {
+  return invoke<VisionPackStatus>('import_vision_ai_pack_file', { packId, localPath });
+}
+
+export async function uninstallVisionAiPack(packId: VisionPackId): Promise<VisionPackStatus> {
+  return invoke<VisionPackStatus>('uninstall_vision_ai_pack', { packId });
+}
+
+export async function photoAiSuperRes(params: {
+  bytes: Uint8Array;
+  pixelFormat: BinaryPixelFormat;
+  width?: number;
+  height?: number;
+  frameId?: string;
+  scale?: number;
+  sharpenAmount?: number;
+}): Promise<PhotoAiProcessResult> {
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat: params.pixelFormat,
+      width: params.width ?? null,
+      height: params.height ?? null,
+      frameId: params.frameId ?? null,
+      scale: params.scale ?? 2,
+      sharpenAmount: params.sharpenAmount ?? 0.35,
+    },
+    params.bytes
+  );
+  return invoke<PhotoAiProcessResult>('photo_ai_super_res', packed);
+}
+
+export async function photoAiSmartCutout(params: {
+  bytes: Uint8Array;
+  pixelFormat: BinaryPixelFormat;
+  width?: number;
+  height?: number;
+  frameId?: string;
+  featherPx?: number;
+}): Promise<PhotoAiProcessResult> {
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat: params.pixelFormat,
+      width: params.width ?? null,
+      height: params.height ?? null,
+      frameId: params.frameId ?? null,
+      featherPx: params.featherPx ?? 2.0,
+    },
+    params.bytes
+  );
+  return invoke<PhotoAiProcessResult>('photo_ai_smart_cutout', packed);
+}
+
+export async function photoAiSmartInpaint(params: {
+  bytes: Uint8Array;
+  pixelFormat: BinaryPixelFormat;
+  width?: number;
+  height?: number;
+  frameId?: string;
+  rect: RectArea;
+}): Promise<PhotoAiProcessResult> {
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat: params.pixelFormat,
+      width: params.width ?? null,
+      height: params.height ?? null,
+      frameId: params.frameId ?? null,
+      rect: params.rect,
+    },
+    params.bytes
+  );
+  return invoke<PhotoAiProcessResult>('photo_ai_smart_inpaint', packed);
+}
+
+// ---------- Desktop Document Scanner & Format Converter Studio ----------
+
+export async function docAutoDetectQuad(filePath: string): Promise<DocQuad> {
+  return invoke<DocQuad>('doc_auto_detect_quad', { filePath });
+}
+
+export async function docScanEnhanceFile(
+  filePath: string,
+  quad: DocQuad,
+  filter: DocScanFilter
+): Promise<DocFrameResult> {
+  return invoke<DocFrameResult>('doc_scan_enhance_file', { filePath, quad, filter });
+}
+
+export async function docComposeIdCardA4(
+  frontPath: string,
+  backPath: string | null,
+  layoutKind: IdCardLayoutKind,
+  watermarkText: string
+): Promise<DocFrameResult> {
+  return invoke<DocFrameResult>('doc_compose_id_card_a4', {
+    frontPath,
+    backPath,
+    layoutKind,
+    watermarkText,
+  });
+}
+
+export async function docExportPptx(
+  imagePaths: string[],
+  title: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_export_pptx', { imagePaths, title, targetPath });
+}
+
+export async function docExportDocx(
+  imagePaths: string[],
+  title: string,
+  runOcr: boolean,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_export_docx', { imagePaths, title, runOcr, targetPath });
+}
+
+export async function docExportEncryptedPdf(
+  imagePaths: string[],
+  password: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_export_encrypted_pdf', { imagePaths, password, targetPath });
+}
+
+export async function docSaveFrameToFile(
+  frameId: string,
+  format: string,
+  password: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_save_frame_to_file', { frameId, format, password, targetPath });
+}
+
+export async function docCopyFrameToClipboard(frameId: string): Promise<void> {
+  await invoke<void>('doc_copy_frame_to_clipboard', { frameId });
 }

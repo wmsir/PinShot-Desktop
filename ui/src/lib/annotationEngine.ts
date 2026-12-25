@@ -23,6 +23,9 @@ export type AnnotationToolId =
   | 'highlight'
   | 'stepNumber'
   | 'text'
+  | 'callout'
+  | 'sticker'
+  | 'imageOverlay'
   | 'mosaic'
   | 'blur'
   | 'redact'
@@ -56,6 +59,7 @@ export interface AnnotationItem {
   controlX?: number;
   controlY?: number;
   text?: string;
+  imageDataUrl?: string;
   stepNumber?: number;
   fontSize?: number;
   backgroundColor?: string;
@@ -194,6 +198,47 @@ export function getCurvedArrowControlPoint(item: AnnotationItem): Vec2 {
   };
 }
 
+/**
+ * Resolves the pointer tail tip for a `'callout'` speech-bubble annotation.
+ * Uses the user-dragged `(controlX, controlY)` when present, otherwise anchors a clean
+ * downward-left tail just outside the bubble box.
+ */
+export function getCalloutTailPoint(item: AnnotationItem): Vec2 {
+  if (
+    typeof item.controlX === 'number' &&
+    typeof item.controlY === 'number' &&
+    Number.isFinite(item.controlX) &&
+    Number.isFinite(item.controlY)
+  ) {
+    return { x: item.controlX, y: item.controlY };
+  }
+  const minX = Math.min(item.startX, item.endX);
+  const maxX = Math.max(item.startX, item.endX);
+  const minY = Math.min(item.startY, item.endY);
+  const maxY = Math.max(item.startY, item.endY);
+  const width = Math.max(2, maxX - minX);
+  const height = Math.max(2, maxY - minY);
+  return {
+    x: minX + Math.min(28, width * 0.28),
+    y: minY + height + 24,
+  };
+}
+
+export const STICKER_PRESETS: readonly string[] = [
+  '✅',
+  '❌',
+  '⚠️',
+  '💡',
+  '🔥',
+  '⭐',
+  '👍',
+  '👉',
+  '🎯',
+  '📌',
+  '🔒',
+  '💬',
+];
+
 export interface AnnotationHandle {
   kind: HandleKind;
   x: number;
@@ -298,6 +343,8 @@ export function constrainPointWithShift(
   if (
     tool === 'rect' ||
     tool === 'ellipse' ||
+    tool === 'sticker' ||
+    tool === 'imageOverlay' ||
     tool === 'mosaic' ||
     tool === 'blur' ||
     tool === 'redact' ||
@@ -344,6 +391,7 @@ export function cloneAnnotation(item: AnnotationItem): AnnotationItem {
     controlX: item.controlX,
     controlY: item.controlY,
     text: item.text,
+    imageDataUrl: item.imageDataUrl,
     stepNumber: item.stepNumber,
     fontSize: item.fontSize,
     backgroundColor: item.backgroundColor,
@@ -356,6 +404,129 @@ export function cloneAnnotation(item: AnnotationItem): AnnotationItem {
 
 export function cloneAnnotationList(list: readonly AnnotationItem[]): AnnotationItem[] {
   return list.map(cloneAnnotation);
+}
+
+let duplicateSeq = 0;
+
+/**
+ * Creates a deep duplicate of an annotation shifted by `(offsetPx, offsetPx)` with a fresh ID.
+ */
+export function duplicateAnnotation(item: AnnotationItem, offsetPx: number = 18): AnnotationItem {
+  duplicateSeq += 1;
+  const shifted = moveAnnotation(item, offsetPx, offsetPx);
+  shifted.id = `${item.id}_dup_${duplicateSeq}_${Date.now().toString(36)}`;
+  return shifted;
+}
+
+/**
+ * Moves the matching annotation to the topmost layer (end of array) without mutating the source list.
+ */
+export function bringAnnotationToFront(
+  items: readonly AnnotationItem[],
+  id: string
+): AnnotationItem[] {
+  const idx = items.findIndex((it) => it.id === id);
+  if (idx < 0 || idx === items.length - 1) {
+    return cloneAnnotationList(items);
+  }
+  const out = cloneAnnotationList(items);
+  const [target] = out.splice(idx, 1);
+  out.push(target);
+  return out;
+}
+
+/**
+ * Moves the matching annotation to the bottommost layer (index 0) without mutating the source list.
+ */
+export function sendAnnotationToBack(
+  items: readonly AnnotationItem[],
+  id: string
+): AnnotationItem[] {
+  const idx = items.findIndex((it) => it.id === id);
+  if (idx <= 0) {
+    return cloneAnnotationList(items);
+  }
+  const out = cloneAnnotationList(items);
+  const [target] = out.splice(idx, 1);
+  out.unshift(target);
+  return out;
+}
+
+export type AnnotationAlignMode = 'left' | 'centerX' | 'right' | 'top' | 'centerY' | 'bottom';
+
+/**
+ * Aligns a multi-selected group of annotations relative to their combined bounding envelope.
+ */
+export function alignAnnotations(
+  items: readonly AnnotationItem[],
+  ids: readonly string[],
+  mode: AnnotationAlignMode
+): AnnotationItem[] {
+  const idSet = new Set(ids);
+  if (idSet.size < 2) {
+    return cloneAnnotationList(items);
+  }
+  const targets = items.filter((it) => idSet.has(it.id));
+  if (targets.length < 2) {
+    return cloneAnnotationList(items);
+  }
+
+  let groupLeft = Infinity;
+  let groupTop = Infinity;
+  let groupRight = -Infinity;
+  let groupBottom = -Infinity;
+
+  const boundsById = new Map<string, BoundsRect>();
+  for (const it of targets) {
+    const b = getAnnotationBounds(it);
+    boundsById.set(it.id, b);
+    if (b.x < groupLeft) groupLeft = b.x;
+    if (b.y < groupTop) groupTop = b.y;
+    if (b.x + b.width > groupRight) groupRight = b.x + b.width;
+    if (b.y + b.height > groupBottom) groupBottom = b.y + b.height;
+  }
+
+  const groupCenterX = (groupLeft + groupRight) / 2;
+  const groupCenterY = (groupTop + groupBottom) / 2;
+
+  return items.map((it) => {
+    const b = boundsById.get(it.id);
+    if (!b) {
+      return cloneAnnotation(it);
+    }
+    let dx = 0;
+    let dy = 0;
+    if (mode === 'left') {
+      dx = groupLeft - b.x;
+    } else if (mode === 'right') {
+      dx = groupRight - (b.x + b.width);
+    } else if (mode === 'centerX') {
+      dx = groupCenterX - (b.x + b.width / 2);
+    } else if (mode === 'top') {
+      dy = groupTop - b.y;
+    } else if (mode === 'bottom') {
+      dy = groupBottom - (b.y + b.height);
+    } else if (mode === 'centerY') {
+      dy = groupCenterY - (b.y + b.height / 2);
+    }
+    return moveAnnotation(it, dx, dy);
+  });
+}
+
+/**
+ * Translates every annotation whose `id` is in `ids` by `(dx, dy)` while leaving others intact.
+ */
+export function moveAnnotationsByIds(
+  items: readonly AnnotationItem[],
+  ids: readonly string[],
+  dx: number,
+  dy: number
+): AnnotationItem[] {
+  const idSet = new Set(ids);
+  if (idSet.size === 0 || (dx === 0 && dy === 0)) {
+    return cloneAnnotationList(items);
+  }
+  return items.map((it) => (idSet.has(it.id) ? moveAnnotation(it, dx, dy) : cloneAnnotation(it)));
 }
 
 /**
@@ -1006,6 +1177,18 @@ export function getAnnotationHandles(item: AnnotationItem): AnnotationHandle[] {
     ];
   }
 
+  if (item.tool === 'callout') {
+    const b = getAnnotationBounds(item);
+    const tail = getCalloutTailPoint(item);
+    return [
+      { kind: 'nw', x: b.x, y: b.y },
+      { kind: 'ne', x: b.x + b.width, y: b.y },
+      { kind: 'sw', x: b.x, y: b.y + b.height },
+      { kind: 'se', x: b.x + b.width, y: b.y + b.height },
+      { kind: 'control', x: tail.x, y: tail.y },
+    ];
+  }
+
   if (item.tool === 'arrow' || item.tool === 'line' || item.tool === 'ruler') {
     return [
       { kind: 'start', x: item.startX, y: item.startY },
@@ -1016,6 +1199,8 @@ export function getAnnotationHandles(item: AnnotationItem): AnnotationHandle[] {
   if (
     item.tool === 'rect' ||
     item.tool === 'ellipse' ||
+    item.tool === 'sticker' ||
+    item.tool === 'imageOverlay' ||
     item.tool === 'mosaic' ||
     item.tool === 'blur' ||
     item.tool === 'redact' ||
@@ -1153,7 +1338,20 @@ export function hitTestAnnotation(
       continue;
     }
 
-    // Filled areas: text, mosaic, blur, spotlight
+    if (item.tool === 'callout') {
+      if (px >= b.x - 4 && px <= b.x + b.width + 4 && py >= b.y - 4 && py <= b.y + b.height + 4) {
+        return { itemId: item.id, handle: null };
+      }
+      const tail = getCalloutTailPoint(item);
+      const cx = b.x + b.width / 2;
+      const cy = b.y + b.height / 2;
+      if (distToSegment(px, py, cx, cy, tail.x, tail.y) <= tol + 4) {
+        return { itemId: item.id, handle: null };
+      }
+      continue;
+    }
+
+    // Filled areas: text, sticker, imageOverlay, mosaic, blur, redact, loupe, eraser, spotlight
     if (px >= b.x - 4 && px <= b.x + b.width + 4 && py >= b.y - 4 && py <= b.y + b.height + 4) {
       return { itemId: item.id, handle: null };
     }
@@ -1272,8 +1470,146 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
+function drawCalloutBubblePath(
+  ctx: CanvasRenderingContext2D,
+  b: BoundsRect,
+  tail: Vec2
+): void {
+  const { x, y, width: w, height: h } = b;
+  const r = Math.max(2, Math.min(12, Math.min(w, h) / 4));
+  const tailInside =
+    tail.x >= x + 2 && tail.x <= x + w - 2 && tail.y >= y + 2 && tail.y <= y + h - 2;
+  if (tailInside) {
+    drawRoundedRectPath(ctx, x, y, w, h, r);
+    return;
+  }
+
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const dx = tail.x - cx;
+  const dy = tail.y - cy;
+  const normX = Math.abs(dx) / Math.max(1, w / 2);
+  const normY = Math.abs(dy) / Math.max(1, h / 2);
+  const side: 'top' | 'right' | 'bottom' | 'left' =
+    normY >= normX ? (dy >= 0 ? 'bottom' : 'top') : dx >= 0 ? 'right' : 'left';
+
+  const halfBase = Math.max(4, Math.min(11, Math.min(w, h) * 0.2));
+  const minSpanX = x + r + halfBase;
+  const maxSpanX = x + w - r - halfBase;
+  const minSpanY = y + r + halfBase;
+  const maxSpanY = y + h - r - halfBase;
+
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+
+  // Top edge (left -> right)
+  if (side === 'top' && maxSpanX >= minSpanX) {
+    const ax = Math.max(minSpanX, Math.min(maxSpanX, tail.x));
+    ctx.lineTo(ax - halfBase, y);
+    ctx.lineTo(tail.x, tail.y);
+    ctx.lineTo(ax + halfBase, y);
+  }
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+
+  // Right edge (top -> bottom)
+  if (side === 'right' && maxSpanY >= minSpanY) {
+    const ay = Math.max(minSpanY, Math.min(maxSpanY, tail.y));
+    ctx.lineTo(x + w, ay - halfBase);
+    ctx.lineTo(tail.x, tail.y);
+    ctx.lineTo(x + w, ay + halfBase);
+  }
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+
+  // Bottom edge (right -> left)
+  if (side === 'bottom' && maxSpanX >= minSpanX) {
+    const ax = Math.max(minSpanX, Math.min(maxSpanX, tail.x));
+    ctx.lineTo(ax + halfBase, y + h);
+    ctx.lineTo(tail.x, tail.y);
+    ctx.lineTo(ax - halfBase, y + h);
+  }
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+
+  // Left edge (bottom -> top)
+  if (side === 'left' && maxSpanY >= minSpanY) {
+    const ay = Math.max(minSpanY, Math.min(maxSpanY, tail.y));
+    ctx.lineTo(x, ay + halfBase);
+    ctx.lineTo(tail.x, tail.y);
+    ctx.lineTo(x, ay - halfBase);
+  }
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function wrapCalloutLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const rawLines = text.split('\n');
+  if (maxWidth <= 20 || typeof ctx.measureText !== 'function') {
+    return rawLines;
+  }
+  const wrapped: string[] = [];
+  for (const raw of rawLines) {
+    if (!raw) {
+      wrapped.push('');
+      continue;
+    }
+    let current = '';
+    for (const ch of raw) {
+      const candidate = current + ch;
+      if (current.length > 0 && ctx.measureText(candidate).width > maxWidth) {
+        wrapped.push(current);
+        current = ch;
+      } else {
+        current = candidate;
+      }
+    }
+    if (current.length > 0) {
+      wrapped.push(current);
+    }
+  }
+  return wrapped;
+}
+
+const overlayImageCache = new Map<string, HTMLImageElement>();
+
 /**
- * Renders all annotations onto a Canvas2D context (either live overlay canvas or
+ * Retrieves or starts loading a cached HTMLImageElement for an `'imageOverlay'` annotation.
+ * Returns `null` in headless test environments where `Image` is unavailable.
+ */
+export function getCachedOverlayImage(
+  dataUrl: string | undefined,
+  onReady?: () => void
+): HTMLImageElement | null {
+  if (!dataUrl || typeof Image === 'undefined') {
+    return null;
+  }
+  const existing = overlayImageCache.get(dataUrl);
+  if (existing) {
+    return existing;
+  }
+  if (overlayImageCache.size >= 32) {
+    const oldestKey = overlayImageCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      overlayImageCache.delete(oldestKey);
+    }
+  }
+  const img = new Image();
+  if (onReady) {
+    img.onload = () => onReady();
+  }
+  img.src = dataUrl;
+  overlayImageCache.set(dataUrl, img);
+  return img;
+}
+
+/**
+ * Renders all annotations onto a 2D canvas context (either live overlay canvas or
  * offscreen export canvas). Pixel-level mosaic & blur are computed directly on
  * the underlying bitmap pixels first so vector shapes remain razor sharp on top!
  */
@@ -1286,7 +1622,8 @@ export function renderAnnotationsToContext(
   selectedId: string | null = null,
   showSelectionChrome: boolean = false,
   dprY?: number,
-  pixelPatchCache?: Map<string, ImageData>
+  pixelPatchCache?: Map<string, ImageData>,
+  selectedIds?: readonly string[]
 ): void {
   const scaleX = dpr > 0 ? dpr : 1;
   const scaleY = dprY && dprY > 0 ? dprY : scaleX;
@@ -1639,6 +1976,115 @@ export function renderAnnotationsToContext(
           ctx.shadowOffsetY = 0;
         }
       }
+    } else if (item.tool === 'callout') {
+      const b = getAnnotationBounds(item);
+      const tail = getCalloutTailPoint(item);
+      const bg = normalizeTextBackgroundColor(item.backgroundColor);
+      const fillHex = bg !== 'transparent' ? bg : item.color || '#EF4444';
+      const strokeColor =
+        bg !== 'transparent'
+          ? item.color || '#0EA5E9'
+          : isLightHexColor(fillHex)
+            ? 'rgba(15, 23, 42, 0.28)'
+            : 'rgba(255, 255, 255, 0.88)';
+      const textColor = isLightHexColor(fillHex) ? '#0F172A' : '#FFFFFF';
+
+      if (item.shadow !== false) {
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.34)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 3;
+      }
+      drawCalloutBubblePath(ctx, b, tail);
+      ctx.fillStyle = fillHex;
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = Math.max(1.5, Math.min(3.5, item.strokeWidth * 0.55));
+      ctx.stroke();
+
+      const content = (item.text ?? '').trim();
+      if (content.length > 0 && b.width >= 20 && b.height >= 16) {
+        const fontSize = Math.max(12, item.fontSize ?? computeTextFontSize(item.strokeWidth) - 2);
+        const padX = 10;
+        const padY = 6;
+        ctx.save();
+        drawRoundedRectPath(ctx, b.x + 2, b.y + 2, Math.max(1, b.width - 4), Math.max(1, b.height - 4), 8);
+        ctx.clip();
+        ctx.font = `600 ${fontSize}px "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif`;
+        const lines = wrapCalloutLines(ctx, content, Math.max(24, b.width - padX * 2));
+        const lineHeight = fontSize * 1.32;
+        const totalTextH = lines.length * lineHeight;
+        const startTextY = b.y + Math.max(padY, (b.height - totalTextH) / 2);
+        ctx.fillStyle = textColor;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        const textCenterX = b.x + b.width / 2;
+        for (let idx = 0; idx < lines.length; idx++) {
+          ctx.fillText(lines[idx], textCenterX, startTextY + idx * lineHeight);
+        }
+        ctx.restore();
+      }
+    } else if (item.tool === 'sticker') {
+      const b = getAnnotationBounds(item);
+      const stamp = (item.text ?? '').trim() || STICKER_PRESETS[0];
+      const stampPx = Math.max(16, Math.round(Math.min(b.width, b.height) * 0.82));
+      if (item.shadow !== false) {
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.28)';
+        ctx.shadowBlur = 6;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 2;
+      }
+      ctx.font = `700 ${stampPx}px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = item.color || '#EF4444';
+      ctx.fillText(stamp, b.x + b.width / 2, b.y + b.height / 2 + stampPx * 0.04);
+    } else if (item.tool === 'imageOverlay') {
+      const b = getAnnotationBounds(item);
+      const radius = Math.min(8, Math.min(b.width, b.height) * 0.12);
+      if (item.shadow !== false) {
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.34)';
+        ctx.shadowBlur = 12;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 4;
+      }
+      drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, radius);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.14)';
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+
+      const cachedImg = getCachedOverlayImage(item.imageDataUrl);
+      if (cachedImg && cachedImg.complete && cachedImg.naturalWidth > 0) {
+        ctx.save();
+        drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, radius);
+        ctx.clip();
+        ctx.drawImage(cachedImg, b.x, b.y, b.width, b.height);
+        ctx.restore();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+        ctx.lineWidth = 1.25;
+        drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, radius);
+        ctx.stroke();
+      } else {
+        // Clean placeholder box in headless environments or while decoding
+        ctx.fillStyle = 'rgba(30, 41, 59, 0.78)';
+        drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, radius);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.78)';
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([5, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#E2E8F0';
+        ctx.font = '600 12px "Segoe UI Variable", "PingFang SC", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('叠加图片', b.x + b.width / 2, b.y + b.height / 2);
+      }
     } else if (item.tool === 'ruler') {
       const m = computeRulerMetrics(item.startX, item.startY, item.endX, item.endY, scale);
       const tickHalf = 7;
@@ -1681,40 +2127,89 @@ export function renderAnnotationsToContext(
   }
 
   // Pass 4: Selection bounding box & resize handles (only on live interactive canvas)
-  if (showSelectionChrome && selectedId) {
-    const selected = items.find((i) => i.id === selectedId);
-    if (selected) {
-      const b = getAnnotationBounds(selected);
-      ctx.save();
-      ctx.strokeStyle = '#38BDF8';
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([4, 3]);
-      ctx.strokeRect(b.x - 3, b.y - 3, b.width + 6, b.height + 6);
-      ctx.setLineDash([]);
-
-      if (selected.tool === 'curvedArrow') {
-        const cp = getCurvedArrowControlPoint(selected);
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(selected.startX, selected.startY);
-        ctx.lineTo(cp.x, cp.y);
-        ctx.lineTo(selected.endX, selected.endY);
-        ctx.stroke();
-        ctx.setLineDash([]);
+  if (showSelectionChrome) {
+    const activeIds = new Set<string>();
+    if (selectedIds) {
+      for (const sid of selectedIds) {
+        if (sid) activeIds.add(sid);
       }
+    }
+    if (selectedId) {
+      activeIds.add(selectedId);
+    }
 
-      for (const h of getAnnotationHandles(selected)) {
-        ctx.fillStyle = h.kind === 'control' ? '#F59E0B' : '#FFFFFF';
-        ctx.strokeStyle = h.kind === 'control' ? '#FFFFFF' : '#0850E0';
-        ctx.lineWidth = 1.75;
-        ctx.beginPath();
-        ctx.arc(h.x, h.y, h.kind === 'control' ? 5.2 : 4.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+    if (activeIds.size > 0) {
+      const selectedList = items.filter((i) => activeIds.has(i.id));
+      if (selectedList.length > 0) {
+        ctx.save();
+        let unionLeft = Infinity;
+        let unionTop = Infinity;
+        let unionRight = -Infinity;
+        let unionBottom = -Infinity;
+
+        for (const selected of selectedList) {
+          const b = getAnnotationBounds(selected);
+          if (b.x < unionLeft) unionLeft = b.x;
+          if (b.y < unionTop) unionTop = b.y;
+          if (b.x + b.width > unionRight) unionRight = b.x + b.width;
+          if (b.y + b.height > unionBottom) unionBottom = b.y + b.height;
+
+          ctx.strokeStyle = '#38BDF8';
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(b.x - 3, b.y - 3, b.width + 6, b.height + 6);
+          ctx.setLineDash([]);
+        }
+
+        if (selectedList.length > 1) {
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.52)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeRect(
+            unionLeft - 7,
+            unionTop - 7,
+            unionRight - unionLeft + 14,
+            unionBottom - unionTop + 14
+          );
+          ctx.setLineDash([]);
+        } else {
+          const primary = selectedList[0];
+          if (primary.tool === 'curvedArrow') {
+            const cp = getCurvedArrowControlPoint(primary);
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(primary.startX, primary.startY);
+            ctx.lineTo(cp.x, cp.y);
+            ctx.lineTo(primary.endX, primary.endY);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else if (primary.tool === 'callout') {
+            const b = getAnnotationBounds(primary);
+            const tail = getCalloutTailPoint(primary);
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(b.x + b.width / 2, b.y + b.height / 2);
+            ctx.lineTo(tail.x, tail.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          for (const h of getAnnotationHandles(primary)) {
+            ctx.fillStyle = h.kind === 'control' ? '#F59E0B' : '#FFFFFF';
+            ctx.strokeStyle = h.kind === 'control' ? '#FFFFFF' : '#0850E0';
+            ctx.lineWidth = 1.75;
+            ctx.beginPath();
+            ctx.arc(h.x, h.y, h.kind === 'control' ? 5.2 : 4.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
   }
 

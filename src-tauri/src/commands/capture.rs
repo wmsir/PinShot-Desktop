@@ -11,6 +11,8 @@ use pinshot_core::{
     LastCaptureRegion, OcrEngineMode, PinWindowMeta, PixelColorSample, ProFeatureKey,
     QuickAccessItem, RectArea,
 };
+use pinshot_platform::desktop_env::TempCleanWallpaperGuard;
+use pinshot_platform::file_drag::start_native_file_drag;
 use pinshot_platform::{
     are_desktop_icons_hidden, capture_display, capture_window_by_id, copy_rgba_to_clipboard,
     copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
@@ -277,6 +279,21 @@ pub async fn start_capture(
     let _desktop_icons_guard =
         AutoHideDesktopIconsGuard::engage_if_enabled(settings.auto_hide_desktop_icons_on_capture)
             .await;
+    let _clean_wallpaper_guard = if settings.auto_clean_wallpaper_on_capture {
+        let color = settings.clean_wallpaper_color.clone();
+        let cache_dir = state.app_data_dir.join("cache");
+        let guard = tauri::async_runtime::spawn_blocking(move || {
+            TempCleanWallpaperGuard::engage(true, &color, &cache_dir)
+        })
+        .await
+        .ok();
+        if guard.as_ref().is_some_and(|g| g.is_active()) {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        guard
+    } else {
+        None
+    };
 
     let enable_smart_snap = settings.enable_smart_snap
         && !matches!(
@@ -1617,6 +1634,93 @@ async fn execute_capture_action(
                 pin_meta: None,
             })
         }
+        "ocr_silent" => {
+            let app_check = app.clone();
+            let unlocked = tauri::async_runtime::spawn_blocking(move || {
+                app_check
+                    .state::<AppState>()
+                    .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
+            })
+            .await
+            .map_err(|e| format!("校验 OCR 授权失败: {e}"))?;
+
+            if !unlocked {
+                let app_pw = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    app_pw
+                        .state::<AppState>()
+                        .track_paywall_view(Some(ProFeatureKey::OfflineOcr));
+                })
+                .await;
+                if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+                    *trig = Some(ProFeatureKey::OfflineOcr);
+                }
+                if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+                    *preserved = true;
+                }
+                let _ = windows::open_paywall_window(&app);
+                return Err("离线极速识字为 Pro 专业版功能".to_string());
+            }
+
+            let frame_ocr = Arc::clone(&frame);
+            let app_ocr = app.clone();
+            let merge_lines = settings.ocr_silent_merge_lines;
+            let ocr = tauri::async_runtime::spawn_blocking(move || {
+                app_ocr
+                    .state::<AppState>()
+                    .recognize_frame_ocr(&frame_ocr, "ocr_silent", None)
+            })
+            .await
+            .map_err(|e| format!("极速静默识字线程异常: {e}"))??;
+
+            let raw_text = ocr.full_text.trim().to_string();
+            let final_text = if merge_lines {
+                pinshot_core::merge_pdf_broken_lines(&raw_text)
+            } else {
+                raw_text
+            };
+            let char_count = final_text.chars().count();
+            if !final_text.is_empty() {
+                let copy_str = final_text.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    copy_text_to_clipboard(&copy_str)
+                })
+                .await;
+            }
+            let done_cap_fid = state
+                .active_capture
+                .lock()
+                .ok()
+                .and_then(|mut active| active.take().map(|s| s.frame_id));
+            if let Some(old_fid) = done_cap_fid {
+                let _ = state.release_frame_if_unreferenced(&old_fid);
+            }
+            windows::hide_overlay_window(&app);
+            let preview_snippet: String = final_text.chars().take(42).collect();
+            let toast_body = if char_count == 0 {
+                "选区内未检测到可识别文字".to_string()
+            } else {
+                format!("已提取 {char_count} 字并直接复制：{preview_snippet}")
+            };
+            spawn_post_capture_housekeeping(
+                app,
+                frame,
+                "极速静默识字".to_string(),
+                CaptureHistoryKind::Ocr,
+                final_text,
+                updated_settings_for_emit,
+                Some(("极速识字已复制".to_string(), toast_body.clone(), "success".to_string())),
+                false,
+            );
+            Ok(CaptureActionResponse {
+                action: "ocr_silent".to_string(),
+                success: true,
+                saved_path: String::new(),
+                frame_id: String::new(),
+                message: toast_body,
+                pin_meta: None,
+            })
+        }
         "qr" => {
             let frame_qr = Arc::clone(&frame);
             let qr = tauri::async_runtime::spawn_blocking(move || {
@@ -2016,6 +2120,62 @@ fn push_and_open_quick_access(
         height: h,
         action_label: action_label.to_string(),
         format_label: fmt_label.to_string(),
+        media_kind: "image".to_string(),
+        duration_sec: None,
+        created_at: now,
+    };
+    let items = state.push_quick_access_item(item);
+    let _ = windows::open_quick_access_window(app, settings.quick_access_corner);
+    let _ = app.emit("quick-access-updated", &items);
+    frame_id
+}
+
+/// Pushes a newly exported MP4 recording or GIF clip into the floating Quick Access stack
+/// so users can drag-out, quick-trim, reveal in folder, or dismiss without opening the main window.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_media_to_quick_access(
+    app: &AppHandle,
+    state: &AppState,
+    frame: Arc<RgbaFrame>,
+    title: &str,
+    action_label: &str,
+    saved_path: &str,
+    media_kind: &str,
+    duration_sec: Option<f64>,
+) -> String {
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    if !settings.show_quick_access_overlay {
+        return String::new();
+    }
+    let w = frame.width;
+    let h = frame.height;
+    let (frame_id, entry) = match state.frames.lock() {
+        Ok(mut store) => store.insert_and_get_entry((*frame).clone(), "qa"),
+        Err(_) => return String::new(),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+    let fmt_label = if media_kind == "video" {
+        "MP4"
+    } else if media_kind == "gif" {
+        "GIF"
+    } else {
+        "PNG"
+    };
+    let now = now_epoch_ms();
+    let item = QuickAccessItem {
+        id: format!("qa_{}_{}", now, &frame_id[frame_id.len().saturating_sub(6)..]),
+        frame_id: frame_id.clone(),
+        history_id: String::new(),
+        saved_path: saved_path.to_string(),
+        title: title.to_string(),
+        width: w,
+        height: h,
+        action_label: action_label.to_string(),
+        format_label: fmt_label.to_string(),
+        media_kind: media_kind.to_string(),
+        duration_sec,
         created_at: now,
     };
     let items = state.push_quick_access_item(item);
@@ -2298,6 +2458,82 @@ pub async fn quick_access_delete_item(
         }
     }
     dismiss_quick_access_item(app, state, item_id)
+}
+
+/// Materializes a Quick Access screenshot/video/GIF to a real local file path and initiates
+/// native OS file drag-and-drop so the user can drop it directly into chat apps, browsers, or desktop.
+#[tauri::command]
+pub async fn start_quick_access_file_drag(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<(), String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let existing_path = item.saved_path.trim().to_string();
+    let target_file = if !existing_path.is_empty() && Path::new(&existing_path).is_file() {
+        PathBuf::from(existing_path)
+    } else {
+        let frame = state
+            .load_frame_or_history(&item.frame_id)
+            .ok_or_else(|| "图像帧已释放，无法拖出文件".to_string())?;
+        let drag_dir = state.app_data_dir.join("cache").join("drag_out");
+        let _ = fs::create_dir_all(&drag_dir);
+        let safe_id: String = item
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let file_path = drag_dir.join(format!("PinShot_{safe_id}.png"));
+        let out_copy = file_path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let png = encode_rgba_image(&frame, ImageExportFormat::Png, 95)
+                .map_err(|e| format!("生成待拖出图片失败: {e}"))?;
+            fs::write(&out_copy, png).map_err(|e| format!("写入待拖出文件失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("拖出准备线程异常: {e}"))??;
+        file_path
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        start_native_file_drag(&target_file).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("拖出文件线程异常: {e}"))?
+}
+
+/// Opens a Quick Access video/GIF item inside the video preview & trim studio.
+#[tauri::command]
+pub async fn quick_access_open_video_editor(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<(), String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let path_str = item.saved_path.trim().to_string();
+    if path_str.is_empty() || !Path::new(&path_str).is_file() {
+        return Err("视频文件未找到或已被移除".to_string());
+    }
+    windows::hide_quick_access_window(&app);
+    let _ = crate::commands::media::open_video_export_studio(app, state, path_str).await?;
+    Ok(())
+}
+
+/// Switches the active capture overlay session into a standalone resizable desktop Annotator window.
+#[tauri::command]
+pub async fn open_standalone_annotator(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let active = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "当前没有可标注的截图会话".to_string())?;
+    windows::hide_overlay_window(&app);
+    windows::open_annotator_window(&app)?;
+    let _ = app.emit_to(windows::WINDOW_ANNOTATOR, "capture-session-updated", &active);
+    Ok(())
 }
 
 #[cfg(test)]

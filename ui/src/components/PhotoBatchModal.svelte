@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
   import Icon from './Icon.svelte';
   import {
+    isTauriRuntime,
     photoBatchProcess,
     photoRevealInFolder,
     pickDirectoryPath,
+    pickLocalImagePath,
     pickMultipleImagePaths,
   } from '../lib/api';
   import {
@@ -15,11 +18,23 @@
     formatFileSize,
     type PdfPageSizeMode,
     type PhotoBatchMode,
+    type PhotoBatchRequest,
     type PhotoBatchResizeMode,
     type PhotoBatchResult,
     type PhotoExportFormat,
     type PhotoSiblingEntry,
   } from '../lib/types';
+
+  type ExtendedBatchMode = PhotoBatchMode | 'strip_privacy';
+  type BatchCropAspect = 'none' | '1:1' | '4:3' | '16:9' | '3:4';
+
+  interface ExtendedPhotoBatchRequest extends PhotoBatchRequest {
+    cropAspectRatio?: BatchCropAspect;
+    logoWatermarkPath?: string;
+    logoWatermarkPosition?: string;
+    logoWatermarkScalePct?: number;
+    logoWatermarkOpacity?: number;
+  }
 
   interface Props {
     initialPaths: string[];
@@ -27,9 +42,17 @@
     defaultTargetDir: string;
     onClose: () => void;
     onNotify: (msg: string) => void;
+    onStripPrivacyBatch?: (paths: string[], targetDir: string) => Promise<PhotoBatchResult>;
   }
 
-  let { initialPaths, siblings, defaultTargetDir, onClose, onNotify }: Props = $props();
+  let {
+    initialPaths,
+    siblings,
+    defaultTargetDir,
+    onClose,
+    onNotify,
+    onStripPrivacyBatch,
+  }: Props = $props();
 
   const FORMAT_OPTIONS: Array<{ id: PhotoExportFormat; label: string; ext: string; hasQuality: boolean }> = [
     { id: 'jpeg', label: 'JPEG', ext: 'jpg', hasQuality: true },
@@ -73,13 +96,14 @@
     })()
   );
 
-  let mode = $state<PhotoBatchMode>('convert_resize');
+  let mode = $state<ExtendedBatchMode>('convert_resize');
   let format = $state<PhotoExportFormat>('jpeg');
   let quality = $state(90);
   let resizeMode = $state<PhotoBatchResizeMode>('original');
   let resizePercent = $state(75);
   let resizeWidth = $state(1920);
   let resizeHeight = $state(0);
+  let cropAspectRatio = $state<BatchCropAspect>('none');
   let renameEnabled = $state(false);
   let renamePrefix = $state('Photo');
   let renameStartIndex = $state(1);
@@ -91,6 +115,11 @@
   let watermarkText = $state('瞬贴 PinShot');
   let watermarkPosition = $state('bottom_right');
   let watermarkOpacity = $state(42);
+  let logoWatermarkEnabled = $state(false);
+  let logoWatermarkPath = $state('');
+  let logoWatermarkPosition = $state('bottom_right');
+  let logoWatermarkScalePct = $state(15);
+  let logoWatermarkOpacity = $state(65);
   let collageTemplate = $state('grid_2x2');
   let collageBgColor = $state('#FFFFFF');
   let collageCornerRadius = $state(14);
@@ -101,6 +130,24 @@
   let running = $state(false);
   let result = $state<PhotoBatchResult | null>(null);
   let errorMsg = $state('');
+
+  const logoFileName = $derived(logoWatermarkPath ? fileNameFromPath(logoWatermarkPath) : '');
+
+  const CROP_ASPECT_OPTIONS: ReadonlyArray<{ id: BatchCropAspect; label: string }> = [
+    { id: 'none', label: '不裁剪' },
+    { id: '1:1', label: '1:1 方形' },
+    { id: '4:3', label: '4:3 标准' },
+    { id: '16:9', label: '16:9 宽屏' },
+    { id: '3:4', label: '3:4 竖版' },
+  ];
+
+  async function handlePickLogoWatermark(): Promise<void> {
+    const picked = await pickLocalImagePath('选择 PNG 标志水印图片');
+    if (picked) {
+      logoWatermarkPath = picked;
+      logoWatermarkEnabled = true;
+    }
+  }
 
   $effect(() => {
     if (!targetDirTouched && !targetDir && defaultTargetDir) {
@@ -163,32 +210,53 @@
     }
     running = true;
     try {
-      const res = await photoBatchProcess({
-        sourcePaths: checkedItems.map((i) => i.path),
-        targetDir: targetDir.trim(),
-        mode,
-        format,
-        quality,
-        resizeMode,
-        resizePercent,
-        resizeWidth,
-        resizeHeight,
-        renameEnabled,
-        renamePrefix,
-        renameStartIndex,
-        renamePadDigits,
-        stitchGapPx,
-        pdfPageSize,
-        targetMaxKb,
-        watermarkText: watermarkEnabled ? watermarkText.trim() : '',
-        watermarkPosition,
-        watermarkOpacity,
-        collageTemplate,
-        collageBgColor,
-        collageCornerRadius,
-        gifFps,
-        gifMaxWidth,
-      });
+      let res: PhotoBatchResult;
+      if (mode === 'strip_privacy') {
+        const sourcePaths = checkedItems.map((i) => i.path);
+        if (onStripPrivacyBatch) {
+          res = await onStripPrivacyBatch(sourcePaths, targetDir.trim());
+        } else if (isTauriRuntime()) {
+          res = await invoke<PhotoBatchResult>('photo_strip_exif_privacy_batch', {
+            sourcePaths,
+            targetDir: targetDir.trim(),
+          });
+        } else {
+          throw new Error('批量无损隐私清理仅在桌面端运行时可用');
+        }
+      } else {
+        const payload: ExtendedPhotoBatchRequest = {
+          sourcePaths: checkedItems.map((i) => i.path),
+          targetDir: targetDir.trim(),
+          mode,
+          format,
+          quality,
+          resizeMode,
+          resizePercent,
+          resizeWidth,
+          resizeHeight,
+          renameEnabled,
+          renamePrefix,
+          renameStartIndex,
+          renamePadDigits,
+          stitchGapPx,
+          pdfPageSize,
+          targetMaxKb,
+          watermarkText: watermarkEnabled ? watermarkText.trim() : '',
+          watermarkPosition,
+          watermarkOpacity,
+          collageTemplate,
+          collageBgColor,
+          collageCornerRadius,
+          gifFps,
+          gifMaxWidth,
+          cropAspectRatio,
+          logoWatermarkPath: logoWatermarkEnabled ? logoWatermarkPath.trim() : '',
+          logoWatermarkPosition,
+          logoWatermarkScalePct,
+          logoWatermarkOpacity,
+        };
+        res = await photoBatchProcess(payload);
+      }
       result = res;
       onNotify(`批量处理完成：成功 ${res.succeeded} 张${res.failed > 0 ? `，失败 ${res.failed} 张` : ''}`);
     } catch (err) {
@@ -369,9 +437,32 @@
           >
             多图合 GIF
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'strip_privacy'}
+            class="pb-tab"
+            class:active={mode === 'strip_privacy'}
+            aria-label="无损批量清除拍摄参数与定位隐私信息"
+            onclick={() => (mode = 'strip_privacy')}
+          >
+            批量清除隐私
+          </button>
         </div>
 
-        {#if mode === 'make_gif'}
+        {#if mode === 'strip_privacy'}
+          <div class="pb-group">
+            <div class="pb-privacy-card">
+              <div class="pb-privacy-head">
+                <Icon name="shield-check" size={16} />
+                <strong>原画质无损隐私清理（JPEG / PNG）</strong>
+              </div>
+              <p>
+                直接剔除照片内嵌的相机型号、拍摄参数、GPS 定位坐标与隐藏注释，图像像素数据保持原样零重压缩，并导出至下方安全目录。
+              </p>
+            </div>
+          </div>
+        {:else if mode === 'make_gif'}
           <div class="pb-group">
             <div class="pb-label">GIF 动图帧率与分辨率（已选 {Math.min(checkedItems.length, 48)} 帧）</div>
             <label class="pb-slider-row">
@@ -589,8 +680,110 @@
               </div>
             {/if}
           </div>
+
+          <div class="pb-group">
+            <label class="pb-check">
+              <input
+                type="checkbox"
+                bind:checked={logoWatermarkEnabled}
+                aria-label="为批量输出图片叠加 PNG 标志图片水印"
+              />
+              <span>批量叠加 PNG Logo 标志水印</span>
+            </label>
+            {#if logoWatermarkEnabled}
+              <div class="pb-dir-row">
+                <input
+                  type="text"
+                  readonly
+                  value={logoFileName}
+                  placeholder="请选择透明底 PNG Logo 图片…"
+                  aria-label="已选择的 Logo 水印图片文件"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label="选择本地 PNG Logo 水印文件"
+                  onclick={handlePickLogoWatermark}
+                >
+                  <Icon name="image" size={13} />
+                  选择 Logo
+                </button>
+                {#if logoWatermarkPath}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    aria-label="清除已选择的 Logo 图片"
+                    onclick={() => (logoWatermarkPath = '')}
+                  >
+                    <Icon name="x" size={13} />
+                  </button>
+                {/if}
+              </div>
+              <div class="pb-inline-fields">
+                <label class="pb-num">
+                  <span>缩放占比 %</span>
+                  <input
+                    type="number"
+                    min="5"
+                    max="45"
+                    bind:value={logoWatermarkScalePct}
+                    aria-label="设置 Logo 水印相对宽度占比"
+                  />
+                </label>
+                <label class="pb-num">
+                  <span>透明度 %</span>
+                  <input
+                    type="number"
+                    min="10"
+                    max="100"
+                    bind:value={logoWatermarkOpacity}
+                    aria-label="设置 Logo 水印不透明度"
+                  />
+                </label>
+              </div>
+              <div class="pb-chips">
+                {#each [
+                  { id: 'bottom_right', label: '右下角' },
+                  { id: 'bottom_left', label: '左下角' },
+                  { id: 'top_right', label: '右上角' },
+                  { id: 'top_left', label: '左上角' },
+                  { id: 'center', label: '居中' },
+                ] as pos (pos.id)}
+                  <button
+                    type="button"
+                    class="pb-chip"
+                    class:active={logoWatermarkPosition === pos.id}
+                    aria-label={`Logo 水印位置设为${pos.label}`}
+                    onclick={() => (logoWatermarkPosition = pos.id)}
+                  >
+                    {pos.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
         {/if}
 
+        {#if mode === 'convert_resize'}
+          <div class="pb-group">
+            <div class="pb-label">批量中心比例裁剪</div>
+            <div class="pb-chips">
+              {#each CROP_ASPECT_OPTIONS as cropOpt (cropOpt.id)}
+                <button
+                  type="button"
+                  class="pb-chip mono"
+                  class:active={cropAspectRatio === cropOpt.id}
+                  aria-label={`设置批量中心裁剪比例为 ${cropOpt.label}`}
+                  onclick={() => (cropAspectRatio = cropOpt.id)}
+                >
+                  {cropOpt.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if mode !== 'strip_privacy'}
         <div class="pb-group">
           <div class="pb-label">批量尺寸调整</div>
           <div class="pb-chips">
@@ -720,6 +913,9 @@
           </div>
         {/if}
 
+        {/if}
+
+        {#if mode !== 'strip_privacy'}
         <div class="pb-group">
           <label class="pb-check">
             <input
@@ -776,6 +972,7 @@
             {/if}
           {/if}
         </div>
+        {/if}
 
         <div class="pb-group">
           <div class="pb-label">导出输出目录（原文件安全保留不被破坏）</div>
@@ -1130,6 +1327,31 @@
 
   .pb-dir-row input {
     flex: 1;
+  }
+
+  .pb-privacy-card {
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .pb-privacy-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--status-success);
+  }
+
+  .pb-privacy-card p {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text-secondary);
   }
 
   .pb-alert {

@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.AlertDialog
@@ -114,6 +115,8 @@ import cn.fwpt.pinshot.mobile.core.ConvertedFileRecord
 import cn.fwpt.pinshot.mobile.core.DocScannerAlgorithms
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
 import cn.fwpt.pinshot.mobile.core.IdCardTemplate
+import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityState
+import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityTracker
 import cn.fwpt.pinshot.mobile.core.MediaSourceConfig
 import cn.fwpt.pinshot.mobile.core.NormPoint
 import cn.fwpt.pinshot.mobile.core.OcrStructuredResult
@@ -156,9 +159,18 @@ private enum class PdfConversionOp {
     PDF_TO_IMAGES,
     PDF_TO_DOCX,
     PDF_TO_XLSX,
+    PDF_TO_PPTX,
     PDF_TO_MARKDOWN,
     PDF_SPLIT,
-    PDF_COMPRESS_WATERMARK
+    PDF_COMPRESS_WATERMARK,
+    PDF_ENCRYPT,
+    PDF_UNLOCK
+}
+
+private enum class MultiImgExportTarget {
+    PDF,
+    DOCX,
+    PPTX
 }
 
 private data class PendingCloudUploadPayload(
@@ -252,6 +264,9 @@ fun DocScannerHubScreen(
     var docTitle by remember { mutableStateOf(defaultTimestampTitle("扫描文档")) }
     var scanWatermark by remember { mutableStateOf("") }
     var quadEditMode by remember { mutableStateOf(false) }
+    var liveAutoShutterEnabled by remember { mutableStateOf(true) }
+    val liveEdgeTracker = remember { LiveEdgeStabilityTracker(requiredSteadyFrames = 3) }
+    var liveEdgeState by remember { mutableStateOf<LiveEdgeStabilityState?>(null) }
     var showIdCardDialog by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
@@ -345,7 +360,13 @@ fun DocScannerHubScreen(
                     scanPages = scanPages + page
                     activePageIndex = scanPages.lastIndex
                     quadEditMode = false
-                    postMessage("已拍摄并自动切边（当前共 ${scanPages.size} 页）")
+                    val isMeaningful = page.quad != ScanQuad.FULL
+                    val tracked = liveEdgeTracker.update(page.quad, isValidDocument = isMeaningful)
+                    liveEdgeState = tracked
+                    val steadyHint = if (liveAutoShutterEnabled && tracked.shouldAutoCapture) {
+                        " · 稳拍已锁定"
+                    } else ""
+                    postMessage("已拍摄并自动切边（当前共 ${scanPages.size} 页$steadyHint）")
                 }.onFailure { err ->
                     postMessage("拍照导入失败：${err.message}")
                 }
@@ -531,7 +552,11 @@ fun DocScannerHubScreen(
     var textConvertBody by remember { mutableStateOf("") }
     var showPdfToWordOptionsDialog by remember { mutableStateOf(false) }
     var showPdfToImagesOptionsDialog by remember { mutableStateOf(false) }
-    var multiImgTargetIsWord by remember { mutableStateOf(false) }
+    var showPdfEncryptDialog by remember { mutableStateOf(false) }
+    var pdfEncryptPasswordInput by remember { mutableStateOf("") }
+    var showPdfUnlockDialog by remember { mutableStateOf(false) }
+    var pdfUnlockPasswordInput by remember { mutableStateOf("") }
+    var multiImgTarget by remember { mutableStateOf(MultiImgExportTarget.PDF) }
 
     val singlePdfPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -634,6 +659,84 @@ fun DocScannerHubScreen(
                         postMessage("已生成 Excel：${rec.title}（${table.rows.size} 行）")
                         onShareFile(File(rec.filePath), MIME_XLSX)
                     }.onFailure { postMessage("PDF 转 Excel 失败：${it.message}") }
+                }
+
+                PdfConversionOp.PDF_TO_PPTX -> {
+                    busyMessage = "正在将 PDF 逐页生成 PPT 演示文稿 (.pptx)..."
+                    val res = withContext(Dispatchers.IO) {
+                        AndroidDocHubBridge.convertPdfToPptx(
+                            context = appContext,
+                            pdfUri = uri,
+                            title = displayTitle,
+                            quality = 86
+                        ).mapCatching { (bytes, pageCount) ->
+                            val fname = "${displayTitle}.pptx"
+                            val rec = recordExportedFile(
+                                bytes = bytes,
+                                fileName = fname,
+                                format = "pptx",
+                                sourceTag = "PDF转PPT",
+                                mimeType = MIME_PPTX
+                            ).getOrThrow()
+                            rec to pageCount
+                        }
+                    }
+                    busyMessage = ""
+                    res.onSuccess { (rec, count) ->
+                        postMessage("已导出 PPT 演示文稿：${rec.title}（共 $count 页）")
+                        onShareFile(File(rec.filePath), MIME_PPTX)
+                    }.onFailure { postMessage("PDF 转 PPT 失败：${it.message}") }
+                }
+
+                PdfConversionOp.PDF_ENCRYPT -> {
+                    val pwd = pdfEncryptPasswordInput.trim()
+                    busyMessage = "正在对 PDF 施加 128 位打开密码保护..."
+                    val res = withContext(Dispatchers.IO) {
+                        AndroidDocHubBridge.encryptPdfWithPassword(
+                            context = appContext,
+                            pdfUri = uri,
+                            userPassword = pwd,
+                            quality = 86
+                        ).mapCatching { bytes ->
+                            recordExportedFile(
+                                bytes = bytes,
+                                fileName = "${displayTitle}_加密.pdf",
+                                format = "pdf",
+                                sourceTag = "PDF加密保护",
+                                mimeType = MIME_PDF
+                            ).getOrThrow()
+                        }
+                    }
+                    busyMessage = ""
+                    res.onSuccess { rec ->
+                        postMessage("PDF 加密保护完成：${rec.title}（${formatDocBytes(rec.sizeBytes)}）")
+                        onShareFile(File(rec.filePath), MIME_PDF)
+                    }.onFailure { postMessage("PDF 加密保护失败：${it.message}") }
+                }
+
+                PdfConversionOp.PDF_UNLOCK -> {
+                    val pwd = pdfUnlockPasswordInput.trim()
+                    busyMessage = "正在校验密码并解锁 PDF..."
+                    val res = withContext(Dispatchers.IO) {
+                        AndroidDocHubBridge.unlockPdfWithPassword(
+                            context = appContext,
+                            pdfUri = uri,
+                            password = pwd
+                        ).mapCatching { bytes ->
+                            recordExportedFile(
+                                bytes = bytes,
+                                fileName = "${displayTitle}_已解锁.pdf",
+                                format = "pdf",
+                                sourceTag = "PDF密码解锁",
+                                mimeType = MIME_PDF
+                            ).getOrThrow()
+                        }
+                    }
+                    busyMessage = ""
+                    res.onSuccess { rec ->
+                        postMessage("PDF 解锁成功，已生成无密版本：${rec.title}")
+                        onShareFile(File(rec.filePath), MIME_PDF)
+                    }.onFailure { postMessage("PDF 解锁失败：${it.message}") }
                 }
 
                 PdfConversionOp.PDF_TO_MARKDOWN -> {
@@ -763,9 +866,13 @@ fun DocScannerHubScreen(
         ActivityResultContracts.GetMultipleContents()
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val toWord = multiImgTargetIsWord
+        val target = multiImgTarget
         scope.launch {
-            busyMessage = if (toWord) "正在将 ${uris.size} 张图片转为 Word (.docx)..." else "正在将 ${uris.size} 张图片转为多页 PDF..."
+            busyMessage = when (target) {
+                MultiImgExportTarget.DOCX -> "正在将 ${uris.size} 张图片转为 Word (.docx)..."
+                MultiImgExportTarget.PPTX -> "正在将 ${uris.size} 张图片转为 PPT 演示文稿 (.pptx)..."
+                MultiImgExportTarget.PDF -> "正在将 ${uris.size} 张图片转为多页 PDF..."
+            }
             val res = withContext(Dispatchers.IO) {
                 val bitmaps = uris.take(30).mapNotNull { u ->
                     StudioBitmapEngine.loadBitmapFromUri(appContext, u, 1800)
@@ -774,48 +881,66 @@ fun DocScannerHubScreen(
                     Result.failure<ConvertedFileRecord>(IllegalStateException("未能读取所选图片"))
                 } else {
                     try {
-                        if (toWord) {
-                            val title = defaultTimestampTitle("图片转Word")
-                            val ocrRes = AndroidDocHubBridge.batchRecognizeOcr(bitmaps, pageBreak = true).getOrNull()
-                            val paragraphs = ocrRes?.formattedText
-                                ?.split('\n')
-                                ?.map { it.trim() }
-                                ?.filter { it.isNotEmpty() }
-                                .orEmpty()
-                            val jpegs = bitmaps.map { b ->
-                                Triple(
-                                    StudioBitmapEngine.encodeBitmapBytes(b, ExportImageFormat.JPEG, 84),
-                                    b.width,
-                                    b.height
+                        when (target) {
+                            MultiImgExportTarget.DOCX -> {
+                                val title = defaultTimestampTitle("图片转Word")
+                                val ocrRes = AndroidDocHubBridge.batchRecognizeOcr(bitmaps, pageBreak = true).getOrNull()
+                                val paragraphs = ocrRes?.formattedText
+                                    ?.split('\n')
+                                    ?.map { it.trim() }
+                                    ?.filter { it.isNotEmpty() }
+                                    .orEmpty()
+                                val jpegs = bitmaps.map { b ->
+                                    Triple(
+                                        StudioBitmapEngine.encodeBitmapBytes(b, ExportImageFormat.JPEG, 84),
+                                        b.width,
+                                        b.height
+                                    )
+                                }
+                                val docxBytes = OfficeOpenXmlExporter.buildDocx(
+                                    title = title,
+                                    paragraphs = paragraphs,
+                                    tables = listOfNotNull(ocrRes?.table),
+                                    embeddedPageJpegs = jpegs
+                                )
+                                recordExportedFile(
+                                    bytes = docxBytes,
+                                    fileName = "$title.docx",
+                                    format = "docx",
+                                    sourceTag = "多图转Word",
+                                    mimeType = MIME_DOCX
                                 )
                             }
-                            val docxBytes = OfficeOpenXmlExporter.buildDocx(
-                                title = title,
-                                paragraphs = paragraphs,
-                                tables = listOfNotNull(ocrRes?.table),
-                                embeddedPageJpegs = jpegs
-                            )
-                            recordExportedFile(
-                                bytes = docxBytes,
-                                fileName = "$title.docx",
-                                format = "docx",
-                                sourceTag = "多图转Word",
-                                mimeType = MIME_DOCX
-                            )
-                        } else {
-                            val title = defaultTimestampTitle("图片合成PDF")
-                            val pdfBytes = AndroidDocHubBridge.exportPagesToPdf(
-                                pages = bitmaps,
-                                mode = PdfPageSizeMode.A4_PORTRAIT,
-                                quality = 88
-                            ).getOrThrow()
-                            recordExportedFile(
-                                bytes = pdfBytes,
-                                fileName = "$title.pdf",
-                                format = "pdf",
-                                sourceTag = "多图转PDF",
-                                mimeType = MIME_PDF
-                            )
+                            MultiImgExportTarget.PPTX -> {
+                                val title = defaultTimestampTitle("图片转PPT")
+                                val pptxBytes = AndroidDocHubBridge.exportPagesToPptx(
+                                    title = title,
+                                    pages = bitmaps,
+                                    quality = 88
+                                ).getOrThrow()
+                                recordExportedFile(
+                                    bytes = pptxBytes,
+                                    fileName = "$title.pptx",
+                                    format = "pptx",
+                                    sourceTag = "多图转PPT",
+                                    mimeType = MIME_PPTX
+                                )
+                            }
+                            MultiImgExportTarget.PDF -> {
+                                val title = defaultTimestampTitle("图片合成PDF")
+                                val pdfBytes = AndroidDocHubBridge.exportPagesToPdf(
+                                    pages = bitmaps,
+                                    mode = PdfPageSizeMode.A4_PORTRAIT,
+                                    quality = 88
+                                ).getOrThrow()
+                                recordExportedFile(
+                                    bytes = pdfBytes,
+                                    fileName = "$title.pdf",
+                                    format = "pdf",
+                                    sourceTag = "多图转PDF",
+                                    mimeType = MIME_PDF
+                                )
+                            }
                         }
                     } finally {
                         bitmaps.forEach { it.recycle() }
@@ -825,7 +950,12 @@ fun DocScannerHubScreen(
             busyMessage = ""
             res.onSuccess { rec ->
                 postMessage("已生成 ${rec.title}（${formatDocBytes(rec.sizeBytes)}）")
-                onShareFile(File(rec.filePath), if (toWord) MIME_DOCX else MIME_PDF)
+                val shareMime = when (target) {
+                    MultiImgExportTarget.DOCX -> MIME_DOCX
+                    MultiImgExportTarget.PPTX -> MIME_PPTX
+                    MultiImgExportTarget.PDF -> MIME_PDF
+                }
+                onShareFile(File(rec.filePath), shareMime)
             }.onFailure { postMessage("图片转换失败：${it.message}") }
         }
     }
@@ -1061,6 +1191,14 @@ fun DocScannerHubScreen(
                     docTitle = docTitle,
                     watermarkText = scanWatermark,
                     quadEditMode = quadEditMode,
+                    liveAutoShutterEnabled = liveAutoShutterEnabled,
+                    liveEdgeState = liveEdgeState,
+                    onToggleLiveAutoShutter = { enabled ->
+                        liveAutoShutterEnabled = enabled
+                        liveEdgeTracker.reset()
+                        liveEdgeState = null
+                        postMessage(if (enabled) "已开启自动寻边稳拍：连续 3 帧边缘稳定后自动锁定切边" else "已关闭自动寻边稳拍")
+                    },
                     onDocTitleChange = { docTitle = it },
                     onWatermarkChange = { wm ->
                         scanWatermark = wm
@@ -1084,6 +1222,9 @@ fun DocScannerHubScreen(
                         if (idx in scanPages.indices) {
                             val updated = scanPages[idx].copy(quad = newQuad)
                             scanPages = scanPages.mapIndexed { i, p -> if (i == idx) updated else p }
+                            if (liveAutoShutterEnabled) {
+                                liveEdgeState = liveEdgeTracker.update(newQuad, isValidDocument = newQuad != ScanQuad.FULL)
+                            }
                             if (commit) rerenderScanPage(idx, updated)
                         }
                     },
@@ -1104,6 +1245,9 @@ fun DocScannerHubScreen(
                                 busyMessage = ""
                                 val updated = page.copy(quad = q)
                                 scanPages = scanPages.mapIndexed { i, p -> if (i == idx) updated else p }
+                                if (liveAutoShutterEnabled) {
+                                    liveEdgeState = liveEdgeTracker.update(q, isValidDocument = q != ScanQuad.FULL)
+                                }
                                 rerenderScanPage(idx, updated)
                                 postMessage("已自动定位文档四角边缘")
                             }
@@ -1254,6 +1398,35 @@ fun DocScannerHubScreen(
                                 postMessage("已生成 Word 文档：${rec.title}")
                                 onShareFile(File(rec.filePath), MIME_DOCX)
                             }.onFailure { err -> postMessage("导出 Word 失败：${err.message}") }
+                        }
+                    },
+                    onExportPptx = {
+                        if (scanPages.isEmpty()) return@ScannerSubTabContent
+                        scope.launch {
+                            busyMessage = "正在将 ${scanPages.size} 页扫描件生成 PPT 演示文稿 (.pptx)..."
+                            val res = withContext(Dispatchers.IO) {
+                                val bitmaps = scanPages.mapNotNull { StudioBitmapEngine.loadBitmapFromFile(it.processedPath, 1800) }
+                                if (bitmaps.isEmpty()) {
+                                    Result.failure<ConvertedFileRecord>(IllegalStateException("没有可导出的扫描页面"))
+                                } else {
+                                    try {
+                                        val titleClean = sanitizeDocFileName(docTitle, "扫描演示")
+                                        val pptxBytes = AndroidDocHubBridge.exportPagesToPptx(
+                                            title = titleClean,
+                                            pages = bitmaps,
+                                            quality = 88
+                                        ).getOrThrow()
+                                        recordExportedFile(pptxBytes, "$titleClean.pptx", "pptx", "扫描转PPT", true, MIME_PPTX)
+                                    } finally {
+                                        bitmaps.forEach { it.recycle() }
+                                    }
+                                }
+                            }
+                            busyMessage = ""
+                            res.onSuccess { rec ->
+                                postMessage("已导出 PPT 演示文稿：${rec.title}")
+                                onShareFile(File(rec.filePath), MIME_PPTX)
+                            }.onFailure { err -> postMessage("导出 PPT 失败：${err.message}") }
                         }
                     },
                     onSavePagesToGallery = {
@@ -1535,16 +1708,24 @@ fun DocScannerHubScreen(
                         pendingPdfOp = PdfConversionOp.PDF_TO_XLSX
                         singlePdfPicker.launch(arrayOf(MIME_PDF))
                     },
+                    onStartPdfToPptx = {
+                        pendingPdfOp = PdfConversionOp.PDF_TO_PPTX
+                        singlePdfPicker.launch(arrayOf(MIME_PDF))
+                    },
                     onStartPdfToMarkdown = {
                         pendingPdfOp = PdfConversionOp.PDF_TO_MARKDOWN
                         singlePdfPicker.launch(arrayOf(MIME_PDF))
                     },
                     onStartMultiImagesToPdf = {
-                        multiImgTargetIsWord = false
+                        multiImgTarget = MultiImgExportTarget.PDF
                         multiImgConvertPicker.launch("image/*")
                     },
                     onStartMultiImagesToWord = {
-                        multiImgTargetIsWord = true
+                        multiImgTarget = MultiImgExportTarget.DOCX
+                        multiImgConvertPicker.launch("image/*")
+                    },
+                    onStartMultiImagesToPptx = {
+                        multiImgTarget = MultiImgExportTarget.PPTX
                         multiImgConvertPicker.launch("image/*")
                     },
                     onStartMergePdfs = {
@@ -1552,6 +1733,8 @@ fun DocScannerHubScreen(
                     },
                     onStartSplitPdf = { showPdfSplitDialog = true },
                     onStartCompressWatermarkPdf = { showPdfCompressDialog = true },
+                    onStartEncryptPdf = { showPdfEncryptDialog = true },
+                    onStartUnlockPdf = { showPdfUnlockDialog = true },
                     onStartTextToDoc = { showTextConvertDialog = true },
                     onShareConverted = { rec ->
                         val f = File(rec.filePath)
@@ -2080,6 +2263,82 @@ fun DocScannerHubScreen(
         )
     }
 
+    // PDF Encrypt Protection Dialog
+    if (showPdfEncryptDialog) {
+        AlertDialog(
+            onDismissRequest = { showPdfEncryptDialog = false },
+            title = { Text("PDF 加密保护") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "设置打开密码后，任意 PDF 阅读器打开该文件时均需输入密码。请选择要加密保护的 PDF：",
+                        fontSize = 12.sp,
+                        color = StudioPalette.TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = pdfEncryptPasswordInput,
+                        onValueChange = { pdfEncryptPasswordInput = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("设置打开密码") },
+                        placeholder = { Text("请输入 4~32 位打开密码") }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pdfEncryptPasswordInput.trim().isNotEmpty(),
+                    onClick = {
+                        showPdfEncryptDialog = false
+                        pendingPdfOp = PdfConversionOp.PDF_ENCRYPT
+                        singlePdfPicker.launch(arrayOf(MIME_PDF))
+                    }
+                ) { Text("选择 PDF 并加密") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPdfEncryptDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // PDF Unlock Password Dialog
+    if (showPdfUnlockDialog) {
+        AlertDialog(
+            onDismissRequest = { showPdfUnlockDialog = false },
+            title = { Text("PDF 密码解锁") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "输入原 PDF 的打开密码，验证通过后将导出可直接阅读的无密码版本：",
+                        fontSize = 12.sp,
+                        color = StudioPalette.TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = pdfUnlockPasswordInput,
+                        onValueChange = { pdfUnlockPasswordInput = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("原文档打开密码") },
+                        placeholder = { Text("请输入当前 PDF 打开密码") }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pdfUnlockPasswordInput.trim().isNotEmpty(),
+                    onClick = {
+                        showPdfUnlockDialog = false
+                        pendingPdfOp = PdfConversionOp.PDF_UNLOCK
+                        singlePdfPicker.launch(arrayOf(MIME_PDF))
+                    }
+                ) { Text("选择 PDF 并解锁") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPdfUnlockDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
     // Plain Text / Markdown -> Word / PDF Dialog
     if (showTextConvertDialog) {
         AlertDialog(
@@ -2240,6 +2499,9 @@ private fun ScannerSubTabContent(
     docTitle: String,
     watermarkText: String,
     quadEditMode: Boolean,
+    liveAutoShutterEnabled: Boolean,
+    liveEdgeState: LiveEdgeStabilityState?,
+    onToggleLiveAutoShutter: (Boolean) -> Unit,
     onDocTitleChange: (String) -> Unit,
     onWatermarkChange: (String) -> Unit,
     onApplyWatermarkToActive: () -> Unit,
@@ -2259,6 +2521,7 @@ private fun ScannerSubTabContent(
     onDeleteActivePage: () -> Unit,
     onExportPdf: () -> Unit,
     onExportDocx: () -> Unit,
+    onExportPptx: () -> Unit,
     onSavePagesToGallery: () -> Unit,
     onSaveScannedDoc: () -> Unit,
     onUploadScannedPdfToCloud: () -> Unit
@@ -2303,6 +2566,44 @@ private fun ScannerSubTabContent(
                     Spacer(Modifier.width(4.dp))
                     Text("证件 A4", fontSize = 12.sp)
                 }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(StudioPalette.Elevated)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (liveAutoShutterEnabled) {
+                            val st = liveEdgeState
+                            if (st != null && st.shouldAutoCapture) {
+                                "自动寻边稳拍 · 已锁定 (${st.steadyFrameCount}/${st.requiredSteadyFrames})"
+                            } else if (st != null && st.isDocumentDetected) {
+                                "自动寻边稳拍 · 稳定跟踪 (${st.steadyFrameCount}/${st.requiredSteadyFrames})"
+                            } else {
+                                "自动寻边稳拍 · 连续 3 帧稳定自动锁边"
+                            }
+                        } else {
+                            "自动寻边稳拍（已关闭）"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (liveEdgeState?.shouldAutoCapture == true) StudioPalette.Success else StudioPalette.TextPrimary
+                    )
+                    Text(
+                        "开启后实时评估纸张四角稳态，达标即自动锁定透视裁切边界",
+                        fontSize = 10.5.sp,
+                        color = StudioPalette.TextMuted
+                    )
+                }
+                Switch(
+                    checked = liveAutoShutterEnabled,
+                    onCheckedChange = onToggleLiveAutoShutter
+                )
             }
             if (scanPages.isEmpty()) {
                 Surface(
@@ -2400,11 +2701,11 @@ private fun ScannerSubTabContent(
                 }
             }
 
-            // 8 Scan Enhance Filters Strip
+            // Scan Enhance & Exam Handwriting Eraser Filters Strip
             StudioSectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "8 种专业扫描滤镜",
+                        "专业扫描与试卷去手写滤镜 (${ScanEnhanceFilter.entries.size} 种)",
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = StudioPalette.BrandText,
@@ -2586,6 +2887,16 @@ private fun ScannerSubTabContent(
                         Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
                         Text("转 Word", fontSize = 12.5.sp)
+                    }
+                    Button(
+                        onClick = onExportPptx,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioPalette.Elevated)
+                    ) {
+                        Icon(Icons.Default.Slideshow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("导 PPT", fontSize = 12.5.sp)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
@@ -3119,12 +3430,16 @@ private fun PdfConverterSubTabContent(
     onStartPdfToImages: () -> Unit,
     onStartPdfToWord: () -> Unit,
     onStartPdfToExcel: () -> Unit,
+    onStartPdfToPptx: () -> Unit,
     onStartPdfToMarkdown: () -> Unit,
     onStartMultiImagesToPdf: () -> Unit,
     onStartMultiImagesToWord: () -> Unit,
+    onStartMultiImagesToPptx: () -> Unit,
     onStartMergePdfs: () -> Unit,
     onStartSplitPdf: () -> Unit,
     onStartCompressWatermarkPdf: () -> Unit,
+    onStartEncryptPdf: () -> Unit,
+    onStartUnlockPdf: () -> Unit,
     onStartTextToDoc: () -> Unit,
     onShareConverted: (ConvertedFileRecord) -> Unit,
     onUploadConverted: (ConvertedFileRecord) -> Unit,
@@ -3157,6 +3472,14 @@ private fun PdfConverterSubTabContent(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ConverterActionTile("PDF 合并", "多份 PDF 按序合为一份", "合并", Modifier.weight(1f), onStartMergePdfs)
                     ConverterActionTile("PDF 拆分提取", "按页码范围提取子文档", "拆分", Modifier.weight(1f), onStartSplitPdf)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ConverterActionTile("PDF 转 PPT", "逐页生成演示文稿 (.pptx)", "PPTX", Modifier.weight(1f), onStartPdfToPptx)
+                    ConverterActionTile("多图转 PPT", "多张图片一键排成幻灯片", "PPTX", Modifier.weight(1f), onStartMultiImagesToPptx)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ConverterActionTile("PDF 加密保护", "设置打开密码保护文档隐私", "加密", Modifier.weight(1f), onStartEncryptPdf)
+                    ConverterActionTile("PDF 密码解锁", "输入密码解除保护导出无密版", "解锁", Modifier.weight(1f), onStartUnlockPdf)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ConverterActionTile("PDF 压缩与水印", "调画质瘦身并加防盗水印", "瘦身", Modifier.weight(1f), onStartCompressWatermarkPdf)
@@ -3990,6 +4313,7 @@ private fun SignaturePadDialog(
 private const val MIME_PDF = "application/pdf"
 private const val MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 private const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+private const val MIME_PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 private fun defaultTimestampTitle(prefix: String): String =
     "${prefix}_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())}"
@@ -4017,6 +4341,7 @@ private fun guessMimeFromExtension(extRaw: String): String = when (extRaw.lowerc
     "doc" -> "application/msword"
     "xlsx" -> MIME_XLSX
     "xls" -> "application/vnd.ms-excel"
+    "pptx" -> MIME_PPTX
     "csv" -> "text/csv"
     "md" -> "text/markdown"
     "txt" -> "text/plain"

@@ -102,6 +102,7 @@ pub enum CaptureMode {
     Standard,
     WindowPick,
     Ocr,
+    OcrSilent,
     Scroll,
     GifRegion,
     RecordFullscreen,
@@ -509,7 +510,7 @@ pub enum PhotoBatchResizeMode {
     Exact,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PhotoBatchRequest {
     pub source_paths: Vec<String>,
@@ -536,6 +537,16 @@ pub struct PhotoBatchRequest {
     pub collage_corner_radius: u32,
     pub gif_fps: u32,
     pub gif_max_width: u32,
+    #[serde(default)]
+    pub crop_aspect_ratio: String,
+    #[serde(default)]
+    pub logo_watermark_path: String,
+    #[serde(default)]
+    pub logo_watermark_position: String,
+    #[serde(default)]
+    pub logo_watermark_scale_pct: u32,
+    #[serde(default)]
+    pub logo_watermark_opacity: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1331,7 +1342,11 @@ pub enum QuickAccessCorner {
     TopRight,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_quick_access_media_kind() -> String {
+    "image".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickAccessItem {
     pub id: String,
@@ -1345,6 +1360,10 @@ pub struct QuickAccessItem {
     pub height: u32,
     pub action_label: String,
     pub format_label: String,
+    #[serde(default = "default_quick_access_media_kind")]
+    pub media_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
     pub created_at: u64,
 }
 
@@ -1756,6 +1775,7 @@ pub enum TrayLeftClickAction {
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyAction {
     Capture,
+    CaptureWindow,
     DelayCapture,
     RepeatLastCapture,
     PinClipboard,
@@ -1766,6 +1786,7 @@ pub enum HotkeyAction {
     ToggleTeleprompter,
     ScrollCapture,
     OcrCapture,
+    CaptureTextSilent,
     RecordScreen,
     RecordRegion,
     RecordingMarker,
@@ -1792,6 +1813,13 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             action: HotkeyAction::Capture,
             label: "区域截图".to_string(),
             shortcut: "F1".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::CaptureWindow,
+            label: "单窗口截图（带柔和阴影）".to_string(),
+            shortcut: "Alt+F1".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -1862,6 +1890,13 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             action: HotkeyAction::OcrCapture,
             label: "离线 OCR 识字".to_string(),
             shortcut: "CommandOrControl+Shift+O".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::CaptureTextSilent,
+            label: "极速静默识字（直抄剪贴板）".to_string(),
+            shortcut: "Alt+Shift+O".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -2411,6 +2446,28 @@ pub struct AppSettings {
     /// Add clean transparent drop-shadow padding when capturing a single window.
     #[serde(default = "default_true")]
     pub window_capture_shadow_padding: bool,
+    /// Merge accidental line breaks during silent OCR capture-text-to-clipboard.
+    #[serde(default = "default_true")]
+    pub ocr_silent_merge_lines: bool,
+    /// Temporarily replace cluttered desktop wallpaper with a clean solid backdrop during capture/record.
+    #[serde(default)]
+    pub auto_clean_wallpaper_on_capture: bool,
+    /// Hex color used when temporary clean solid wallpaper mode is active.
+    #[serde(default = "default_clean_wallpaper_color")]
+    pub clean_wallpaper_color: String,
+    /// Suppress OS toast notifications during screen recording and restore automatically after.
+    #[serde(default)]
+    pub auto_enable_dnd_on_record: bool,
+    /// Display pressed shortcut keystrokes on screen during recording.
+    #[serde(default)]
+    pub recording_show_keystrokes: bool,
+    /// Highlight live mouse clicks with animated ripples during recording.
+    #[serde(default = "default_true")]
+    pub recording_highlight_clicks: bool,
+}
+
+fn default_clean_wallpaper_color() -> String {
+    "#0F172A".to_string()
 }
 
 fn default_quick_access_dismiss_sec() -> u32 {
@@ -2495,6 +2552,12 @@ impl Default for AppSettings {
             quick_access_auto_dismiss_sec: default_quick_access_dismiss_sec(),
             auto_hide_desktop_icons_on_capture: false,
             window_capture_shadow_padding: true,
+            ocr_silent_merge_lines: true,
+            auto_clean_wallpaper_on_capture: false,
+            clean_wallpaper_color: default_clean_wallpaper_color(),
+            auto_enable_dnd_on_record: false,
+            recording_show_keystrokes: false,
+            recording_highlight_clicks: true,
         }
     }
 }
@@ -2771,7 +2834,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.12.18");
+        assert_eq!(APP_VERSION, "1.13.0");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -2859,7 +2922,7 @@ mod tests {
             serde_json::to_string(&HotkeyAction::RecordRegion).unwrap(),
             "\"record_region\""
         );
-        assert_eq!(default_hotkeys().len(), 18);
+        assert_eq!(default_hotkeys().len(), 20);
         assert!(legacy_v105.clipboard_history_enabled);
         assert_eq!(legacy_v105.clipboard_max_items, 200);
         assert!(legacy_v105.clipboard_capture_images);

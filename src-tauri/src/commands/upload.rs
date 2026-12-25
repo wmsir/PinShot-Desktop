@@ -8,10 +8,10 @@ use pinshot_core::{
     build_public_asset_url, build_webdav_mkcol_urls, build_webdav_put_url,
     clamp_clipboard_max_items, extract_json_dot_path, format_export_file_name,
     format_uploaded_link, is_safe_http_url, normalize_object_key, render_beautified_rgba,
-    sha256_hex, sign_s3_put_request, upsert_clipboard_entry, BeautifyConfig, CaptureHistoryKind,
-    ClipboardEntry, ClipboardItemKind, CloudNasSyncReport, ImageExportFormat, ImageUploadConfig,
-    ImageUploadProvider, ImageUploadResult, ProFeatureKey, RectArea, S3SigV4Input,
-    UploadLinkFormat, APP_VERSION,
+    render_branded_share_html, sha256_hex, sign_s3_put_request, upsert_clipboard_entry,
+    BeautifyConfig, CaptureHistoryKind, ClipboardEntry, ClipboardItemKind, CloudNasSyncReport,
+    ImageExportFormat, ImageUploadConfig, ImageUploadProvider, ImageUploadResult, ProFeatureKey,
+    RectArea, S3SigV4Input, SharePageOptions, UploadLinkFormat, APP_VERSION,
 };
 use pinshot_platform::{
     copy_text_to_clipboard, crop_rgba, decode_image_file, encode_rgba_image, now_epoch_ms,
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_CLOUD_VIDEO_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST_KEYS: usize = 5000;
@@ -1625,6 +1625,68 @@ pub async fn upload_capture_binary(
     .map_err(|e| format!("解码待上传图像线程异常: {e}"))??;
 
     finish_overlay_upload(app, frame, "标注截图并上传云端").await
+}
+
+/// Generates a branded, optionally password-encrypted and expiring static HTML share page
+/// and uploads it to the user's configured cloud storage / WebDAV / S3 endpoint.
+#[tauri::command]
+pub async fn upload_share_page_binary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    options: SharePageOptions,
+) -> Result<ImageUploadResult, String> {
+    ensure_cloud_upload_pro(&app, false).await?;
+    ensure_upload_configured_fast(&state)?;
+
+    let app_ctx = app.clone();
+    let (settings, secret) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        let settings = st.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let secret = st.load_upload_secret().unwrap_or_default();
+        (settings, secret)
+    })
+    .await
+    .map_err(|e| format!("读取云存储配置异常: {e}"))?;
+
+    let cfg = settings.image_upload;
+    if !cfg.enabled || cfg.provider == ImageUploadProvider::None {
+        return Err("请先在「设置 → 云盘账号与 NAS」中开启并保存云存储配置".to_string());
+    }
+    if !is_safe_http_url(cfg.endpoint.trim()) {
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
+    }
+
+    let html_bytes = render_branded_share_html(&options).into_bytes();
+    let byte_size = html_bytes.len() as u64;
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let file_name = format!("share_{}.html", &uid[..10]);
+    let client = build_upload_client(30)?;
+    let uploaded_url = put_bytes_to_remote(
+        &client,
+        &cfg,
+        &secret,
+        "",
+        &file_name,
+        "text/html; charset=utf-8",
+        html_bytes,
+    )
+    .await?;
+
+    let link_copy = uploaded_url.clone();
+    let copied_to_clipboard =
+        tauri::async_runtime::spawn_blocking(move || copy_text_to_clipboard(&link_copy).is_ok())
+            .await
+            .unwrap_or(false);
+
+    Ok(ImageUploadResult {
+        url: uploaded_url.clone(),
+        formatted_link: uploaded_url,
+        format: UploadLinkFormat::Url,
+        copied_to_clipboard,
+        provider: cfg.provider,
+        file_name,
+        byte_size,
+    })
 }
 
 #[cfg(test)]

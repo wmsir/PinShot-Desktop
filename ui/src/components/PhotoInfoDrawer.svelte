@@ -1,12 +1,35 @@
 <script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
   import Icon from './Icon.svelte';
-  import { copyTextToClipboard } from '../lib/api';
+  import { copyTextToClipboard, isTauriRuntime } from '../lib/api';
   import {
     computeImageHistogram,
     formatExifSummaryText,
     formatTimestampLocal,
   } from '../lib/photoViewer';
   import { formatFileSize, type PhotoEditorSession } from '../lib/types';
+
+  export interface PhotoProPsdLayer {
+    index: number;
+    name: string;
+    width: number;
+    height: number;
+    opacity: number;
+    visible: boolean;
+  }
+
+  export interface PhotoProColorProfile {
+    profileName: string;
+    colorSpace: string;
+    isWideGamut: boolean;
+  }
+
+  export interface PhotoProMetadataSummary {
+    tiffPages: number;
+    psdLayers: PhotoProPsdLayer[];
+    colorProfile: PhotoProColorProfile;
+    isLosslessJpeg: boolean;
+  }
 
   interface Props {
     session: PhotoEditorSession;
@@ -17,6 +40,12 @@
     onRevealInFolder: () => void;
     onExportCleanNoExif: () => void;
     onNotify: (msg: string) => void;
+    proMeta?: PhotoProMetadataSummary | null;
+    activeTiffPage?: number;
+    onSelectTiffPage?: (pageIndex: number) => void | Promise<void>;
+    onLosslessRotateJpeg?: (clockwiseDegrees: number) => void | Promise<void>;
+    onLosslessStripPrivacy?: (overwrite: boolean) => void | Promise<void>;
+    onUpdateExifDatetime?: (datetimeText: string) => void | Promise<void>;
   }
 
   let {
@@ -28,10 +57,154 @@
     onRevealInFolder,
     onExportCleanNoExif,
     onNotify,
+    proMeta = undefined,
+    activeTiffPage = 0,
+    onSelectTiffPage,
+    onLosslessRotateJpeg,
+    onLosslessStripPrivacy,
+    onUpdateExifDatetime,
   }: Props = $props();
 
   let histCanvasEl = $state<HTMLCanvasElement | null>(null);
   let histMode = $state<'rgb' | 'luma'>('rgb');
+  let fetchedProMeta = $state<PhotoProMetadataSummary | null>(null);
+  let proBusy = $state(false);
+  let editingDate = $state(false);
+  let dateInput = $state('');
+
+  const resolvedProMeta = $derived(proMeta !== undefined ? proMeta : fetchedProMeta);
+  const effectiveTiffPages = $derived(
+    Math.max(
+      resolvedProMeta?.tiffPages ?? 0,
+      /^(TIF|TIFF)$/i.test(session.formatLabel) ? (session.multiPageCount ?? 1) : 0
+    )
+  );
+  const psdLayers = $derived(resolvedProMeta?.psdLayers ?? []);
+  const colorProfileBadge = $derived.by(() => {
+    const cp = resolvedProMeta?.colorProfile;
+    if (cp && cp.profileName) {
+      return {
+        label: cp.isWideGamut ? `${cp.profileName} 广色域` : `${cp.profileName} 标准色域`,
+        isWideGamut: cp.isWideGamut,
+      };
+    }
+    const exifCs = session.exif?.colorSpace?.trim() || '';
+    if (exifCs) {
+      const wide = /adobe|p3|prophoto|广色域|2020/i.test(exifCs);
+      return { label: exifCs, isWideGamut: wide };
+    }
+    return { label: 'sRGB 标准色域', isWideGamut: false };
+  });
+  const canLosslessJpeg = $derived(
+    Boolean(
+      session.sourcePath &&
+        (resolvedProMeta?.isLosslessJpeg || /^(JPG|JPEG|JPE|JFIF)$/i.test(session.formatLabel))
+    )
+  );
+  const canLosslessPrivacy = $derived(
+    Boolean(
+      session.sourcePath &&
+        (canLosslessJpeg || /^PNG$/i.test(session.formatLabel))
+    )
+  );
+
+  $effect(() => {
+    const srcPath = session.sourcePath;
+    if (proMeta !== undefined) return;
+    fetchedProMeta = null;
+    if (!srcPath || !isTauriRuntime()) return;
+    let cancelled = false;
+    void invoke<PhotoProMetadataSummary>('photo_inspect_pro_metadata', { filePath: srcPath })
+      .then((res) => {
+        if (!cancelled) fetchedProMeta = res;
+      })
+      .catch(() => {
+        // Silently ignore if backend inspection command is not active
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  function formatDefaultExifDate(): string {
+    if (session.exif?.dateTaken && session.exif.dateTaken.trim().length >= 19) {
+      return session.exif.dateTaken.trim().slice(0, 19);
+    }
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}:${pad(d.getMonth() + 1)}:${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function openDateEditor(): void {
+    dateInput = formatDefaultExifDate();
+    editingDate = true;
+  }
+
+  async function handleLosslessRotate(): Promise<void> {
+    if (proBusy) return;
+    proBusy = true;
+    try {
+      if (onLosslessRotateJpeg) {
+        await onLosslessRotateJpeg(90);
+      } else if (session.sourcePath && isTauriRuntime()) {
+        await invoke<number>('photo_lossless_rotate_jpeg', {
+          filePath: session.sourcePath,
+          clockwiseDegrees: 90,
+        });
+        onNotify('已完成 JPEG 无损旋转 90°（原图画质零损耗）');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err));
+    } finally {
+      proBusy = false;
+    }
+  }
+
+  async function handlePrivacyStripAction(): Promise<void> {
+    if (proBusy) return;
+    proBusy = true;
+    try {
+      if (onLosslessStripPrivacy) {
+        await onLosslessStripPrivacy(false);
+      } else if (canLosslessPrivacy && session.sourcePath && isTauriRuntime()) {
+        const res = await invoke<{ savedPath: string; bytesStripped: number }>(
+          'photo_strip_exif_privacy',
+          { filePath: session.sourcePath, overwrite: false }
+        );
+        onNotify(
+          `已无损清除隐私信息（移除 ${formatFileSize(res.bytesStripped)}），另存为：${res.savedPath}`
+        );
+      } else {
+        onExportCleanNoExif();
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err));
+    } finally {
+      proBusy = false;
+    }
+  }
+
+  async function handleSubmitDateEdit(): Promise<void> {
+    const val = dateInput.trim();
+    if (!val || proBusy) return;
+    proBusy = true;
+    try {
+      if (onUpdateExifDatetime) {
+        await onUpdateExifDatetime(val);
+      } else if (session.sourcePath && isTauriRuntime()) {
+        const updated = await invoke<string>('photo_update_exif_datetime', {
+          filePath: session.sourcePath,
+          datetimeText: val,
+        });
+        onNotify(`已无损更新拍摄时间为 ${updated}`);
+      }
+      editingDate = false;
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err));
+    } finally {
+      proBusy = false;
+    }
+  }
 
   const megapixels = $derived(
     ((Math.max(1, session.originalWidth) * Math.max(1, session.originalHeight)) / 1_000_000).toFixed(2)
@@ -234,6 +407,17 @@
             {#if session.isAnimated}
               <span class="pi-badge">动图 · {session.frameCount} 帧</span>
             {/if}
+            {#if effectiveTiffPages > 1}
+              <span class="pi-badge">多页 TIFF · {effectiveTiffPages} 页</span>
+            {/if}
+          </dd>
+        </div>
+        <div class="pi-row">
+          <dt>色彩配置文件</dt>
+          <dd>
+            <span class="pi-badge" class:pi-badge-gamut={colorProfileBadge.isWideGamut}>
+              {colorProfileBadge.label}
+            </span>
           </dd>
         </div>
         <div class="pi-row">
@@ -289,6 +473,52 @@
         {/if}
       </dl>
     </section>
+
+    <!-- Multi-Page TIFF Page Switcher -->
+    {#if effectiveTiffPages > 1}
+      <section class="pi-section">
+        <div class="pi-sec-row">
+          <span class="pi-sec-title">多页 TIFF 分页</span>
+          <span class="pi-badge mono">共 {effectiveTiffPages} 页</span>
+        </div>
+        <div class="pi-page-chips">
+          {#each Array.from({ length: Math.min(effectiveTiffPages, 24) }, (_, idx) => idx) as pageIdx (pageIdx)}
+            <button
+              type="button"
+              class="pi-page-btn mono"
+              class:active={activeTiffPage === pageIdx}
+              aria-label={`切换到 TIFF 第 ${pageIdx + 1} 页`}
+              onclick={() => onSelectTiffPage?.(pageIdx)}
+            >
+              P{pageIdx + 1}
+            </button>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
+    <!-- PSD Layer Inspector -->
+    {#if psdLayers.length > 0}
+      <section class="pi-section">
+        <div class="pi-sec-row">
+          <span class="pi-sec-title">PSD 图层结构</span>
+          <span class="pi-badge mono">{psdLayers.length} 层</span>
+        </div>
+        <div class="pi-layer-list">
+          {#each psdLayers as layer (layer.index)}
+            <div class="pi-layer-row" class:hidden-layer={!layer.visible}>
+              <span class="pi-layer-vis" title={layer.visible ? '可见图层' : '已隐藏'}>
+                <Icon name={layer.visible ? 'eye' : 'eye-off'} size={12} />
+              </span>
+              <span class="pi-layer-name" title={layer.name}>{layer.name}</span>
+              <span class="pi-layer-meta mono">
+                {layer.width}×{layer.height} · {Math.round((layer.opacity / 255) * 100)}%
+              </span>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
 
     <!-- Full EXIF Camera Shooting Parameters -->
     <section class="pi-section">
@@ -393,21 +623,81 @@
             </div>
           {/if}
         </dl>
-
-        <button
-          type="button"
-          class="btn btn-sm btn-soft pi-strip-btn"
-          aria-label="去除拍摄参数与定位信息后另存为隐私安全副本"
-          onclick={onExportCleanNoExif}
-        >
-          <Icon name="shield-check" size={13} />
-          清除 EXIF / GPS 隐私并另存副本
-        </button>
       {:else}
         <p class="pi-empty-exif">
           该图片未包含相机 EXIF 拍摄信息（如网页下载图、屏幕截图或已清除元数据）。
         </p>
       {/if}
+
+      <div class="pi-pro-actions">
+        <button
+          type="button"
+          class="btn btn-sm btn-soft pi-strip-btn"
+          disabled={proBusy}
+          aria-label="清除拍摄参数与定位隐私信息"
+          onclick={handlePrivacyStripAction}
+        >
+          <Icon name="shield-check" size={13} />
+          清除隐私信息 (EXIF/GPS)
+        </button>
+
+        {#if canLosslessJpeg}
+          <div class="pi-pro-pair">
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              disabled={proBusy}
+              aria-label="无损顺时针旋转 JPEG 照片 90 度"
+              onclick={handleLosslessRotate}
+            >
+              <Icon name="refresh" size={12} />
+              无损旋转 90° (JPEG)
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              disabled={proBusy}
+              aria-label="修改照片 EXIF 拍摄时间"
+              onclick={openDateEditor}
+            >
+              <Icon name="clock" size={12} />
+              修改拍摄时间
+            </button>
+          </div>
+        {/if}
+
+        {#if editingDate}
+          <div class="pi-date-editor">
+            <input
+              type="text"
+              class="pi-date-input mono"
+              bind:value={dateInput}
+              placeholder="2026:05:01 12:00:00"
+              aria-label="输入新的拍摄时间，格式为年:月:日 时:分:秒"
+            />
+            <div class="pi-date-acts">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={proBusy}
+                aria-label="保存修改后的拍摄时间"
+                onclick={handleSubmitDateEdit}
+              >
+                应用
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                disabled={proBusy}
+                aria-label="取消修改拍摄时间"
+                onclick={() => (editingDate = false)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        {/if}
+      </div>
     </section>
   </div>
 </aside>
@@ -609,6 +899,116 @@
   .pi-badge-ok {
     background: rgba(16, 185, 129, 0.14);
     color: #10b981;
+  }
+
+  .pi-badge-gamut {
+    background: var(--pro-badge-bg);
+    color: var(--pro-badge-text);
+    border: 1px solid var(--pro-badge-border);
+  }
+
+  .pi-page-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .pi-page-btn {
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .pi-page-btn.active {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-on-brand);
+  }
+
+  .pi-layer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 156px;
+    overflow-y: auto;
+  }
+
+  .pi-layer-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: var(--bg-surface-subtle);
+    font-size: 11.5px;
+  }
+
+  .pi-layer-row.hidden-layer {
+    opacity: 0.56;
+  }
+
+  .pi-layer-vis {
+    display: inline-flex;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .pi-layer-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+
+  .pi-layer-meta {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .pi-pro-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .pi-pro-pair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .pi-date-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 8px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pi-date-input {
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 11.5px;
+  }
+
+  .pi-date-acts {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
   }
 
   .pi-gps {

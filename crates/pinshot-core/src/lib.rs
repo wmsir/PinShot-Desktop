@@ -1,5 +1,6 @@
 pub mod beautifier;
 pub mod clipboard_store;
+pub mod doc_scanner;
 pub mod filename;
 pub mod gif_encoder;
 pub mod guide_export;
@@ -17,6 +18,7 @@ pub mod pin_transform;
 pub mod pinyin_initials;
 pub mod privacy_vault;
 pub mod qr_scan;
+pub mod share_page;
 pub mod smart_snap;
 pub mod sop_stamp;
 pub mod split_screen;
@@ -80,6 +82,7 @@ pub use qr_scan::{
     decode_qr_from_rgba, deduplicate_qr_items, is_safe_http_url, parse_qr_payload,
     parse_wifi_qr_payload, WifiQrInfo,
 };
+pub use share_page::{render_branded_share_html, SharePageOptions};
 pub use smart_snap::detect_smart_snap_regions;
 pub use sop_stamp::{
     render_sop_steps_long_rgba, stamp_sop_click_callout, stamp_sop_step_badge_only,

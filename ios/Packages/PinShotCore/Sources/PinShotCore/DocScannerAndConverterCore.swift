@@ -40,6 +40,8 @@ public enum ScanEnhanceFilter: String, CaseIterable, Codable, Sendable {
     case bwCrisp
     case grayscalePrint
     case removeHandwriting
+    case eraseHandwriting
+    case eraseBlueRedInk
     case bookCurveClean
     case invoiceRedKeep
 
@@ -50,7 +52,9 @@ public enum ScanEnhanceFilter: String, CaseIterable, Codable, Sendable {
         case .documentWhiten: return "去阴影增白"
         case .bwCrisp: return "高清黑白"
         case .grayscalePrint: return "省墨灰度"
-        case .removeHandwriting: return "试卷去手写"
+        case .removeHandwriting: return "去彩笔笔迹"
+        case .eraseHandwriting: return "试卷去手写"
+        case .eraseBlueRedInk: return "去蓝红笔迹"
         case .bookCurveClean: return "去底纹防眩"
         case .invoiceRedKeep: return "红章发票"
         }
@@ -877,6 +881,86 @@ public enum DocScannerAlgorithms {
                 }
             }
 
+        case .eraseBlueRedInk:
+            // Detect chromatic blue/cyan/red/purple handwritten ink (chroma > 28) + 1px halo cleanup,
+            // replacing colored ink cleanly with paper white while keeping neutral black print sharp
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 14)
+            let inkMask = buildChromaticInkMask(src: src, width: width, height: height)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let idx = y * width + x
+                    let o = idx * 4
+                    if inkMask[idx] {
+                        out[o] = 255
+                        out[o + 1] = 255
+                        out[o + 2] = 255
+                        out[o + 3] = src[o + 3]
+                    } else {
+                        let r = Double(src[o])
+                        let g = Double(src[o + 1])
+                        let b = Double(src[o + 2])
+                        let luma = r * 0.299 + g * 0.587 + b * 0.114
+                        let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                        let bgL = max(32.0, bgR * 0.299 + bgG * 0.587 + bgB * 0.114)
+                        let ratio = luma / bgL
+                        let clean: Double
+                        if ratio >= 0.82 {
+                            clean = 255.0
+                        } else if ratio <= 0.45 {
+                            clean = ratio * 90.0
+                        } else {
+                            let t = max(0.0, min(1.0, (ratio - 0.45) / 0.37))
+                            clean = 40.0 + pow(t, 1.35) * 215.0
+                        }
+                        let v = clampByte(clean)
+                        out[o] = v
+                        out[o + 1] = v
+                        out[o + 2] = v
+                        out[o + 3] = src[o + 3]
+                    }
+                }
+            }
+
+        case .eraseHandwriting:
+            // Full exam handwriting eraser: erases BOTH chromatic pen strokes AND lower-density
+            // gray pencil marks via adaptive local background lifting while keeping black print crisp
+            let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 14)
+            let inkMask = buildChromaticInkMask(src: src, width: width, height: height)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let idx = y * width + x
+                    let o = idx * 4
+                    if inkMask[idx] {
+                        out[o] = 255
+                        out[o + 1] = 255
+                        out[o + 2] = 255
+                        out[o + 3] = src[o + 3]
+                    } else {
+                        let r = Double(src[o])
+                        let g = Double(src[o + 1])
+                        let b = Double(src[o + 2])
+                        let luma = r * 0.299 + g * 0.587 + b * 0.114
+                        let (bgR, bgG, bgB) = bg.sample(x: x, y: y)
+                        let bgL = max(32.0, bgR * 0.299 + bgG * 0.587 + bgB * 0.114)
+                        let ratio = luma / bgL
+                        let clean: Double
+                        if ratio >= 0.58 {
+                            clean = 255.0
+                        } else if ratio <= 0.42 {
+                            clean = (ratio / 0.42) * 32.0
+                        } else {
+                            let t = max(0.0, min(1.0, (ratio - 0.42) / 0.16))
+                            clean = 32.0 + t * t * 223.0
+                        }
+                        let v = clampByte(clean)
+                        out[o] = v
+                        out[o + 1] = v
+                        out[o + 2] = v
+                        out[o + 3] = src[o + 3]
+                    }
+                }
+            }
+
         case .bookCurveClean:
             // Fine-grid spine-shadow equalization + faint pattern/glare suppression
             let bg = buildLocalPaperIllumination(src: src, width: width, height: height, gridDivisor: 22)
@@ -1553,6 +1637,56 @@ public enum DocScannerAlgorithms {
         if ratio >= whitePoint { return 1.0 }
         let norm = max(0.0, ratio / max(0.1, whitePoint))
         return pow(norm, gamma)
+    }
+
+    private static func buildChromaticInkMask(src: [UInt8], width: Int, height: Int) -> [Bool] {
+        let total = width * height
+        var core = [Bool](repeating: false, count: total)
+        for i in 0..<total {
+            let o = i * 4
+            let r = Int(src[o])
+            let g = Int(src[o + 1])
+            let b = Int(src[o + 2])
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let chroma = maxC - minC
+            if chroma <= 22 { continue }
+            let isBlueCyan = (b - r >= 18 && b >= g - 12) || (g - r >= 22 && b - r >= 18)
+            let isRedMagenta = r - g >= 22 && r - b >= 20
+            let isPurple = r - g >= 16 && b - g >= 16
+            let isStrongColor = chroma > 28 && (chroma * 100 >= max(1, maxC) * 18)
+            core[i] = isBlueCyan || isRedMagenta || isPurple || isStrongColor
+        }
+        var expanded = core
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = y * width + x
+                if core[idx] { continue }
+                let o = idx * 4
+                let r = Int(src[o])
+                let g = Int(src[o + 1])
+                let b = Int(src[o + 2])
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                let luma = (r * 77 + g * 150 + b * 29) >> 8
+                if chroma >= 12 && luma > 68 {
+                    var near = false
+                    outer: for dy in -1...1 {
+                        let ny = y + dy
+                        if ny < 0 || ny >= height { continue }
+                        for dx in -1...1 {
+                            let nx = x + dx
+                            if nx < 0 || nx >= width { continue }
+                            if core[ny * width + nx] {
+                                near = true
+                                break outer
+                            }
+                        }
+                    }
+                    if near { expanded[idx] = true }
+                }
+            }
+        }
+        return expanded
     }
 
     private struct LocalIlluminationGrid {
@@ -2506,6 +2640,233 @@ public enum OfficeOpenXmlExporter {
         ])
     }
 
+    public static func buildPptx(
+        title: String,
+        slideJpegs: [(data: Data, widthPx: Int, heightPx: Int)]
+    ) -> Data {
+        let validSlides = slideJpegs.filter { !$0.data.isEmpty && $0.widthPx > 0 && $0.heightPx > 0 }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeTitle = escapeXml(trimmedTitle.isEmpty ? "演示文稿" : trimmedTitle)
+        let slideCx: Int64 = 12_192_000
+        let slideCy: Int64 = 6_858_000
+
+        var contentTypes = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Default Extension="jpg" ContentType="image/jpeg"/>
+          <Default Extension="jpeg" ContentType="image/jpeg"/>
+          <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+          <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+          <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+          <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+          <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+          <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
+        """
+        for idx in 0..<validSlides.count {
+            let n = idx + 1
+            contentTypes += "\n  <Override PartName=\"/ppt/slides/slide\(n).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+        }
+        contentTypes += "\n</Types>"
+
+        let rootRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+          <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+        </Relationships>
+        """
+
+        let coreXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>\(safeTitle)</dc:title>
+          <dc:creator>PinShot</dc:creator>
+        </cp:coreProperties>
+        """
+
+        let appXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+          <Application>PinShot</Application>
+          <Slides>\(validSlides.count)</Slides>
+        </Properties>
+        """
+
+        var presXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+          <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rIdMaster1"/></p:sldMasterIdLst>
+          <p:sldIdLst>
+        """
+        var presRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rIdMaster1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
+        """
+        for idx in 0..<validSlides.count {
+            let n = idx + 1
+            presXml += "\n    <p:sldId id=\"\(255 + n)\" r:id=\"rIdSlide\(n)\"/>"
+            presRels += "\n  <Relationship Id=\"rIdSlide\(n)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide\(n).xml\"/>"
+        }
+        presXml += """
+
+          </p:sldIdLst>
+          <p:sldSz cx="\(slideCx)" cy="\(slideCy)"/>
+          <p:notesSz cx="\(slideCy)" cy="9144000"/>
+        </p:presentation>
+        """
+        presRels += "\n</Relationships>"
+
+        let themeXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="PinShot Theme">
+          <a:themeElements>
+            <a:clrScheme name="PinShot">
+              <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+              <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+              <a:dk2><a:srgbClr val="1E293B"/></a:dk2>
+              <a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>
+              <a:accent1><a:srgbClr val="004CCD"/></a:accent1>
+              <a:accent2><a:srgbClr val="0F62FE"/></a:accent2>
+              <a:accent3><a:srgbClr val="059669"/></a:accent3>
+              <a:accent4><a:srgbClr val="D97706"/></a:accent4>
+              <a:accent5><a:srgbClr val="7C3AED"/></a:accent5>
+              <a:accent6><a:srgbClr val="DC2626"/></a:accent6>
+              <a:hlink><a:srgbClr val="004CCD"/></a:hlink>
+              <a:folHlink><a:srgbClr val="4F46E5"/></a:folHlink>
+            </a:clrScheme>
+            <a:fontScheme name="PinShot">
+              <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="PingFang SC"/><a:cs typeface=""/></a:majorFont>
+              <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="PingFang SC"/><a:cs typeface=""/></a:minorFont>
+            </a:fontScheme>
+            <a:fmtScheme name="PinShot">
+              <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+              <a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="25400"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="38100"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+              <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+              <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+            </a:fmtScheme>
+          </a:themeElements>
+        </a:theme>
+        """
+
+        let slideMasterXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+          <p:cSld>
+            <p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+            <p:spTree>
+              <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+              <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+            </p:spTree>
+          </p:cSld>
+          <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+          <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+        </p:sldMaster>
+        """
+
+        let slideMasterRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+        </Relationships>
+        """
+
+        let slideLayoutXml = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1">
+          <p:cSld name="Blank">
+            <p:spTree>
+              <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+              <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+            </p:spTree>
+          </p:cSld>
+          <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+        </p:sldLayout>
+        """
+
+        let slideLayoutRels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+        </Relationships>
+        """
+
+        var entries: [(path: String, data: Data)] = [
+            ("[Content_Types].xml", Data(contentTypes.utf8)),
+            ("_rels/.rels", Data(rootRels.utf8)),
+            ("docProps/core.xml", Data(coreXml.utf8)),
+            ("docProps/app.xml", Data(appXml.utf8)),
+            ("ppt/presentation.xml", Data(presXml.utf8)),
+            ("ppt/_rels/presentation.xml.rels", Data(presRels.utf8)),
+            ("ppt/slideMasters/slideMaster1.xml", Data(slideMasterXml.utf8)),
+            ("ppt/slideMasters/_rels/slideMaster1.xml.rels", Data(slideMasterRels.utf8)),
+            ("ppt/slideLayouts/slideLayout1.xml", Data(slideLayoutXml.utf8)),
+            ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", Data(slideLayoutRels.utf8)),
+            ("ppt/theme/theme1.xml", Data(themeXml.utf8))
+        ]
+
+        let marginEmu = 180_000.0
+        let availW = Double(slideCx) - marginEmu * 2.0
+        let availH = Double(slideCy) - marginEmu * 2.0
+
+        for (idx, slide) in validSlides.enumerated() {
+            let n = idx + 1
+            let pw = Double(max(1, slide.widthPx))
+            let ph = Double(max(1, slide.heightPx))
+            let scale = min(availW / pw, availH / ph)
+            let cx = max(914_400, min(slideCx, Int64((pw * scale).rounded())))
+            let cy = max(914_400, min(slideCy, Int64((ph * scale).rounded())))
+            let offX = (slideCx - cx) / 2
+            let offY = (slideCy - cy) / 2
+
+            let slideXml = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+              <p:cSld>
+                <p:spTree>
+                  <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+                  <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+                  <p:pic>
+                    <p:nvPicPr>
+                      <p:cNvPr id="2" name="SlideImage\(n)"/>
+                      <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
+                      <p:nvPr/>
+                    </p:nvPicPr>
+                    <p:blipFill>
+                      <a:blip r:embed="rIdImg1"/>
+                      <a:stretch><a:fillRect/></a:stretch>
+                    </p:blipFill>
+                    <p:spPr>
+                      <a:xfrm><a:off x="\(offX)" y="\(offY)"/><a:ext cx="\(cx)" cy="\(cy)"/></a:xfrm>
+                      <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                    </p:spPr>
+                  </p:pic>
+                </p:spTree>
+              </p:cSld>
+              <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+            </p:sld>
+            """
+
+            let slideRels = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+              <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image\(n).jpg"/>
+            </Relationships>
+            """
+
+            entries.append(("ppt/slides/slide\(n).xml", Data(slideXml.utf8)))
+            entries.append(("ppt/slides/_rels/slide\(n).xml.rels", Data(slideRels.utf8)))
+            entries.append(("ppt/media/image\(n).jpg", slide.data))
+        }
+
+        return MinimalZipWriter.buildArchive(entries: entries)
+    }
+
     public static func excelColumnName(_ zeroBasedIndex: Int) -> String {
         var n = max(0, zeroBasedIndex) + 1
         var out = ""
@@ -2562,5 +2923,216 @@ public enum OfficeOpenXmlExporter {
             }
         }
         return out
+    }
+}
+
+// MARK: - Live Edge Stability Tracker (Auto-Shutter Lock)
+
+public struct LiveEdgeStabilityState: Equatable, Sendable {
+    public var isDocumentDetected: Bool
+    public var stabilityScore: Double
+    public var steadyFrameCount: Int
+    public var requiredSteadyFrames: Int
+    public var shouldAutoCapture: Bool
+    public var lockedQuad: ScanQuad
+
+    public init(
+        isDocumentDetected: Bool,
+        stabilityScore: Double,
+        steadyFrameCount: Int,
+        requiredSteadyFrames: Int,
+        shouldAutoCapture: Bool,
+        lockedQuad: ScanQuad
+    ) {
+        self.isDocumentDetected = isDocumentDetected
+        self.stabilityScore = stabilityScore
+        self.steadyFrameCount = steadyFrameCount
+        self.requiredSteadyFrames = requiredSteadyFrames
+        self.shouldAutoCapture = shouldAutoCapture
+        self.lockedQuad = lockedQuad
+    }
+}
+
+public struct LiveEdgeStabilityTracker: Sendable {
+    private let requiredSteadyFrames: Int
+    private let minIouThreshold: Double
+    private let maxCornerDrift: Double
+    private var lastQuad: ScanQuad?
+    private var steadyCount: Int
+
+    public init(
+        requiredSteadyFrames: Int = 3,
+        minIouThreshold: Double = 0.90,
+        maxCornerDrift: Double = 0.035
+    ) {
+        self.requiredSteadyFrames = max(1, requiredSteadyFrames)
+        self.minIouThreshold = minIouThreshold
+        self.maxCornerDrift = maxCornerDrift
+        self.lastQuad = nil
+        self.steadyCount = 0
+    }
+
+    public mutating func reset() {
+        lastQuad = nil
+        steadyCount = 0
+    }
+
+    public mutating func update(quad: ScanQuad, isValidDocument: Bool = true) -> LiveEdgeStabilityState {
+        let area = Self.polygonArea(Self.quadToPoints(quad))
+        if !isValidDocument || area < 0.06 {
+            reset()
+            return LiveEdgeStabilityState(
+                isDocumentDetected: false,
+                stabilityScore: 0.0,
+                steadyFrameCount: 0,
+                requiredSteadyFrames: requiredSteadyFrames,
+                shouldAutoCapture: false,
+                lockedQuad: .full
+            )
+        }
+
+        guard let prev = lastQuad else {
+            lastQuad = quad
+            steadyCount = 1
+            let score = min(1.0, max(0.0, 1.0 / Double(requiredSteadyFrames)))
+            return LiveEdgeStabilityState(
+                isDocumentDetected: true,
+                stabilityScore: score,
+                steadyFrameCount: steadyCount,
+                requiredSteadyFrames: requiredSteadyFrames,
+                shouldAutoCapture: steadyCount >= requiredSteadyFrames,
+                lockedQuad: quad
+            )
+        }
+
+        let iou = Self.quadIoU(prev, quad)
+        let drift = Self.maxCornerDistance(prev, quad)
+        if iou >= minIouThreshold && drift <= maxCornerDrift {
+            steadyCount += 1
+            let blended = Self.blendQuad(prev, quad, alpha: 0.35)
+            lastQuad = blended
+            let progress = min(1.0, Double(steadyCount) / Double(requiredSteadyFrames))
+            let score = min(1.0, max(0.0, progress * 0.65 + iou * 0.35))
+            return LiveEdgeStabilityState(
+                isDocumentDetected: true,
+                stabilityScore: score,
+                steadyFrameCount: steadyCount,
+                requiredSteadyFrames: requiredSteadyFrames,
+                shouldAutoCapture: steadyCount >= requiredSteadyFrames,
+                lockedQuad: blended
+            )
+        } else {
+            lastQuad = quad
+            steadyCount = 1
+            return LiveEdgeStabilityState(
+                isDocumentDetected: true,
+                stabilityScore: min(0.5, max(0.0, iou * 0.45)),
+                steadyFrameCount: 1,
+                requiredSteadyFrames: requiredSteadyFrames,
+                shouldAutoCapture: false,
+                lockedQuad: quad
+            )
+        }
+    }
+
+    private static func quadToPoints(_ q: ScanQuad) -> [NormPoint] {
+        [q.tl, q.tr, q.br, q.bl]
+    }
+
+    public static func polygonArea(_ pts: [NormPoint]) -> Double {
+        guard pts.count >= 3 else { return 0.0 }
+        var sum = 0.0
+        for i in 0..<pts.count {
+            let a = pts[i]
+            let b = pts[(i + 1) % pts.count]
+            sum += a.x * b.y - b.x * a.y
+        }
+        return abs(sum) * 0.5
+    }
+
+    public static func maxCornerDistance(_ a: ScanQuad, _ b: ScanQuad) -> Double {
+        let d0 = hypot(a.tl.x - b.tl.x, a.tl.y - b.tl.y)
+        let d1 = hypot(a.tr.x - b.tr.x, a.tr.y - b.tr.y)
+        let d2 = hypot(a.br.x - b.br.x, a.br.y - b.br.y)
+        let d3 = hypot(a.bl.x - b.bl.x, a.bl.y - b.bl.y)
+        return max(max(d0, d1), max(d2, d3))
+    }
+
+    private static func ensureCcw(_ pts: [NormPoint]) -> [NormPoint] {
+        var signed = 0.0
+        for i in 0..<pts.count {
+            let a = pts[i]
+            let b = pts[(i + 1) % pts.count]
+            signed += a.x * b.y - b.x * a.y
+        }
+        return signed < 0.0 ? pts.reversed() : pts
+    }
+
+    private static func clipPolygonByEdge(
+        _ poly: [NormPoint],
+        edgeStart: NormPoint,
+        edgeEnd: NormPoint
+    ) -> [NormPoint] {
+        guard !poly.isEmpty else { return [] }
+        func isInside(_ p: NormPoint) -> Bool {
+            let cross = (edgeEnd.x - edgeStart.x) * (p.y - edgeStart.y)
+                - (edgeEnd.y - edgeStart.y) * (p.x - edgeStart.x)
+            return cross >= -1e-9
+        }
+        func intersect(_ a: NormPoint, _ b: NormPoint) -> NormPoint {
+            let denom = (a.x - b.x) * (edgeStart.y - edgeEnd.y)
+                - (a.y - b.y) * (edgeStart.x - edgeEnd.x)
+            if abs(denom) < 1e-12 { return a }
+            let t = ((a.x - edgeStart.x) * (edgeStart.y - edgeEnd.y)
+                - (a.y - edgeStart.y) * (edgeStart.x - edgeEnd.x)) / denom
+            let tc = max(0.0, min(1.0, t))
+            return NormPoint(x: a.x + tc * (b.x - a.x), y: a.y + tc * (b.y - a.y))
+        }
+
+        var output: [NormPoint] = []
+        guard var prev = poly.last else { return [] }
+        var prevIn = isInside(prev)
+        for cur in poly {
+            let curIn = isInside(cur)
+            if curIn {
+                if !prevIn { output.append(intersect(prev, cur)) }
+                output.append(cur)
+            } else if prevIn {
+                output.append(intersect(prev, cur))
+            }
+            prev = cur
+            prevIn = curIn
+        }
+        return output
+    }
+
+    public static func quadIoU(_ a: ScanQuad, _ b: ScanQuad) -> Double {
+        let polyA = ensureCcw(quadToPoints(a))
+        let polyB = ensureCcw(quadToPoints(b))
+        let areaA = polygonArea(polyA)
+        let areaB = polygonArea(polyB)
+        guard areaA > 1e-6, areaB > 1e-6 else { return 0.0 }
+        var clipped = polyA
+        for i in 0..<polyB.count {
+            clipped = clipPolygonByEdge(clipped, edgeStart: polyB[i], edgeEnd: polyB[(i + 1) % polyB.count])
+            if clipped.count < 3 { return 0.0 }
+        }
+        let inter = polygonArea(clipped)
+        let union = areaA + areaB - inter
+        guard union > 1e-9 else { return 0.0 }
+        return max(0.0, min(1.0, inter / union))
+    }
+
+    private static func blendQuad(_ a: ScanQuad, _ b: ScanQuad, alpha: Double) -> ScanQuad {
+        let inv = 1.0 - alpha
+        func mix(_ p: NormPoint, _ q: NormPoint) -> NormPoint {
+            NormPoint(x: p.x * inv + q.x * alpha, y: p.y * inv + q.y * alpha)
+        }
+        return ScanQuad(
+            tl: mix(a.tl, b.tl),
+            tr: mix(a.tr, b.tr),
+            br: mix(a.br, b.br),
+            bl: mix(a.bl, b.bl)
+        )
     }
 }

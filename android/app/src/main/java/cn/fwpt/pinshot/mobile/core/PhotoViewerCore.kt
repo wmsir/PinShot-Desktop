@@ -1,5 +1,6 @@
 package cn.fwpt.pinshot.mobile.core
 
+import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -26,6 +27,7 @@ enum class CollageTemplateId(val label: String, val cellCount: Int) {
     GRID_3_COLS("3图三联", 3),
     GRID_1_PLUS_2("1大+2小", 3),
     GRID_2X2("4宫格", 4),
+    VERTICAL_STRIP("竖向长条", 4),
     GRID_3X2("6宫格", 6),
     GRID_3X3("9宫格", 9)
 }
@@ -118,6 +120,16 @@ data class DuplicateCluster(
 data class BatchRenamePreview(
     val before: String,
     val after: String
+)
+
+data class GifFrameMetadata(
+    val index: Int,
+    val delayMs: Int,
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
+    val disposalMethod: Int
 )
 
 /**
@@ -553,6 +565,12 @@ object PhotoViewerAlgorithms {
             CollageSlotRect(0f, 0.5f, 0.5f, 0.5f),
             CollageSlotRect(0.5f, 0.5f, 0.5f, 0.5f)
         ) to 1.0f
+        CollageTemplateId.VERTICAL_STRIP -> listOf(
+            CollageSlotRect(0f, 0f, 1f, 0.25f),
+            CollageSlotRect(0f, 0.25f, 1f, 0.25f),
+            CollageSlotRect(0f, 0.5f, 1f, 0.25f),
+            CollageSlotRect(0f, 0.75f, 1f, 0.25f)
+        ) to 0.42f
         CollageTemplateId.GRID_3X2 -> listOf(
             CollageSlotRect(0f, 0f, 1f / 3f, 0.5f),
             CollageSlotRect(1f / 3f, 0f, 1f / 3f, 0.5f),
@@ -625,5 +643,438 @@ object PhotoViewerAlgorithms {
             }
         }
         return lines.joinToString("\n")
+    }
+
+    /** Computes total reclaimable storage bytes across duplicate clusters (excluding each group's recommended keep). */
+    fun computeDuplicateReclaimableBytes(clusters: List<DuplicateCluster>): Long {
+        var total = 0L
+        for (cluster in clusters) {
+            if (cluster.items.size <= 1) continue
+            for (idx in 1 until cluster.items.size) {
+                val sz = cluster.items[idx].sizeBytes
+                if (sz > 0L) total += sz
+            }
+        }
+        return total
+    }
+
+    /** Pure-Kotlin GIF87a/GIF89a binary frame index & per-frame delay inspector. */
+    fun inspectGifFrames(bytes: ByteArray): List<GifFrameMetadata> {
+        if (bytes.size < 14) return emptyList()
+        val isGif = bytes[0] == 'G'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == '8'.code.toByte() &&
+            (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
+            bytes[5] == 'a'.code.toByte()
+        if (!isGif) return emptyList()
+
+        val lsdPacked = bytes[10].toInt() and 0xFF
+        var pos = 13
+        if ((lsdPacked and 0x80) != 0) {
+            val gctEntries = 1 shl ((lsdPacked and 0x07) + 1)
+            pos += gctEntries * 3
+        }
+        if (pos >= bytes.size) return emptyList()
+
+        val frames = mutableListOf<GifFrameMetadata>()
+        var pendingDelayMs = 100
+        var pendingDisposal = 0
+
+        fun skipSubBlocks(startPos: Int): Int {
+            var p = startPos
+            while (p < bytes.size) {
+                val len = bytes[p].toInt() and 0xFF
+                p++
+                if (len == 0) break
+                p += len
+            }
+            return p.coerceAtMost(bytes.size)
+        }
+
+        while (pos < bytes.size) {
+            val intro = bytes[pos].toInt() and 0xFF
+            pos++
+            when (intro) {
+                0x3B -> break // GIF Trailer
+                0x21 -> {
+                    if (pos >= bytes.size) break
+                    val label = bytes[pos].toInt() and 0xFF
+                    pos++
+                    if (label == 0xF9 && pos + 5 <= bytes.size) {
+                        val blockSize = bytes[pos].toInt() and 0xFF
+                        if (blockSize == 4 && pos + 5 < bytes.size) {
+                            val gcePacked = bytes[pos + 1].toInt() and 0xFF
+                            pendingDisposal = (gcePacked ushr 2) and 0x07
+                            val delayCs = (bytes[pos + 2].toInt() and 0xFF) or
+                                ((bytes[pos + 3].toInt() and 0xFF) shl 8)
+                            pendingDelayMs = if (delayCs <= 0) 100 else (delayCs * 10).coerceIn(20, 10_000)
+                        }
+                        pos = skipSubBlocks(pos)
+                    } else {
+                        pos = skipSubBlocks(pos)
+                    }
+                }
+                0x2C -> {
+                    if (pos + 9 > bytes.size) break
+                    val left = (bytes[pos].toInt() and 0xFF) or ((bytes[pos + 1].toInt() and 0xFF) shl 8)
+                    val top = (bytes[pos + 2].toInt() and 0xFF) or ((bytes[pos + 3].toInt() and 0xFF) shl 8)
+                    val fw = (bytes[pos + 4].toInt() and 0xFF) or ((bytes[pos + 5].toInt() and 0xFF) shl 8)
+                    val fh = (bytes[pos + 6].toInt() and 0xFF) or ((bytes[pos + 7].toInt() and 0xFF) shl 8)
+                    val imgPacked = bytes[pos + 8].toInt() and 0xFF
+                    pos += 9
+                    if ((imgPacked and 0x80) != 0) {
+                        val lctEntries = 1 shl ((imgPacked and 0x07) + 1)
+                        pos += lctEntries * 3
+                    }
+                    if (pos >= bytes.size) break
+                    pos++ // LZW minimum code size
+                    pos = skipSubBlocks(pos)
+                    frames.add(
+                        GifFrameMetadata(
+                            index = frames.size,
+                            delayMs = pendingDelayMs,
+                            left = left,
+                            top = top,
+                            width = fw,
+                            height = fh,
+                            disposalMethod = pendingDisposal
+                        )
+                    )
+                    pendingDelayMs = 100
+                    pendingDisposal = 0
+                }
+                else -> break
+            }
+        }
+        return frames
+    }
+
+    /** Detects whether raw bytes represent a multi-frame animated WebP container (`RIFF/WEBP` + `VP8X` anim flag or `ANIM` chunk). */
+    fun isAnimatedWebp(bytes: ByteArray): Boolean {
+        if (bytes.size < 20) return false
+        val isRiff = bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte()
+        val isWebp = bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() &&
+            bytes[11] == 'P'.code.toByte()
+        if (!isRiff || !isWebp) return false
+
+        var pos = 12
+        while (pos + 8 <= bytes.size) {
+            val c0 = bytes[pos].toInt().toChar()
+            val c1 = bytes[pos + 1].toInt().toChar()
+            val c2 = bytes[pos + 2].toInt().toChar()
+            val c3 = bytes[pos + 3].toInt().toChar()
+            val chunkSize = (bytes[pos + 4].toInt() and 0xFF) or
+                ((bytes[pos + 5].toInt() and 0xFF) shl 8) or
+                ((bytes[pos + 6].toInt() and 0xFF) shl 16) or
+                ((bytes[pos + 7].toInt() and 0xFF) shl 24)
+            if (chunkSize < 0) break
+            val payloadStart = pos + 8
+            if (c0 == 'A' && c1 == 'N' && c2 == 'I' && c3 == 'M') return true
+            if (c0 == 'A' && c1 == 'N' && c2 == 'M' && c3 == 'F') return true
+            if (c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == 'X' && payloadStart < bytes.size) {
+                val flags = bytes[payloadStart].toInt() and 0xFF
+                if ((flags and 0x02) != 0) return true
+            }
+            val padded = chunkSize + (chunkSize and 1)
+            val next = payloadStart + padded
+            if (next <= pos || next > bytes.size) break
+            pos = next
+        }
+        return false
+    }
+
+    private fun isIccProfilePayload(bytes: ByteArray, offset: Int, length: Int): Boolean {
+        if (length < 12 || offset + 12 > bytes.size) return false
+        val sig = "ICC_PROFILE"
+        for (i in sig.indices) {
+            if (bytes[offset + i] != sig[i].code.toByte()) return false
+        }
+        return bytes[offset + 11] == 0.toByte()
+    }
+
+    /** Returns true when a JPEG stream contains privacy-sensitive EXIF/XMP/IPTC/Comment segments. */
+    fun hasJpegExifOrMetadata(jpegBytes: ByteArray): Boolean {
+        if (jpegBytes.size < 4) return false
+        if ((jpegBytes[0].toInt() and 0xFF) != 0xFF || (jpegBytes[1].toInt() and 0xFF) != 0xD8) {
+            return false
+        }
+        var pos = 2
+        while (pos + 1 < jpegBytes.size) {
+            if ((jpegBytes[pos].toInt() and 0xFF) != 0xFF) break
+            while (pos < jpegBytes.size && (jpegBytes[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= jpegBytes.size) break
+            val marker = jpegBytes[pos].toInt() and 0xFF
+            pos++
+            if (marker == 0xDA || marker == 0xD9) break
+            if (marker in 0xD0..0xD8 || marker == 0x01) continue
+            if (pos + 2 > jpegBytes.size) break
+            val segLen = ((jpegBytes[pos].toInt() and 0xFF) shl 8) or (jpegBytes[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > jpegBytes.size) break
+            val payloadOff = pos + 2
+            val payloadLen = segLen - 2
+            if (marker == 0xE1 || marker == 0xED || marker == 0xFE) return true
+            if (marker == 0xE2 && !isIccProfilePayload(jpegBytes, payloadOff, payloadLen)) return true
+            pos += segLen
+        }
+        return false
+    }
+
+    /**
+     * Lossless JPEG EXIF / GPS / XMP / IPTC / Comment marker filter.
+     * Copies SOI, JFIF, ICC_PROFILE, quantization/Huffman tables, and entropy-coded SOS..EOI scan
+     * data verbatim with zero pixel recompression. Non-JPEG inputs are returned unchanged.
+     */
+    fun stripJpegExifLossless(jpegBytes: ByteArray): ByteArray {
+        if (jpegBytes.size < 4) return jpegBytes.copyOf()
+        if ((jpegBytes[0].toInt() and 0xFF) != 0xFF || (jpegBytes[1].toInt() and 0xFF) != 0xD8) {
+            return jpegBytes.copyOf()
+        }
+
+        val out = ByteArrayOutputStream(jpegBytes.size)
+        out.write(0xFF)
+        out.write(0xD8)
+
+        var pos = 2
+        while (pos < jpegBytes.size) {
+            if ((jpegBytes[pos].toInt() and 0xFF) != 0xFF) {
+                out.write(jpegBytes, pos, jpegBytes.size - pos)
+                break
+            }
+            while (pos < jpegBytes.size && (jpegBytes[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= jpegBytes.size) break
+            val marker = jpegBytes[pos].toInt() and 0xFF
+            pos++
+
+            if (marker == 0xDA) {
+                // Start of Scan: copy marker + entire remaining entropy-coded image stream verbatim
+                out.write(0xFF)
+                out.write(0xDA)
+                if (pos < jpegBytes.size) {
+                    out.write(jpegBytes, pos, jpegBytes.size - pos)
+                }
+                break
+            }
+            if (marker == 0xD9) {
+                out.write(0xFF)
+                out.write(0xD9)
+                break
+            }
+            if (marker in 0xD0..0xD8 || marker == 0x01) {
+                out.write(0xFF)
+                out.write(marker)
+                continue
+            }
+            if (pos + 2 > jpegBytes.size) {
+                out.write(0xFF)
+                out.write(marker)
+                out.write(jpegBytes, pos, jpegBytes.size - pos)
+                break
+            }
+            val segLen = ((jpegBytes[pos].toInt() and 0xFF) shl 8) or (jpegBytes[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > jpegBytes.size) {
+                out.write(0xFF)
+                out.write(marker)
+                out.write(jpegBytes, pos, jpegBytes.size - pos)
+                break
+            }
+
+            val payloadOff = pos + 2
+            val payloadLen = segLen - 2
+            val shouldStrip = marker == 0xE1 ||
+                marker == 0xED ||
+                marker == 0xFE ||
+                (marker == 0xE2 && !isIccProfilePayload(jpegBytes, payloadOff, payloadLen))
+
+            if (!shouldStrip) {
+                out.write(0xFF)
+                out.write(marker)
+                out.write(jpegBytes, pos, segLen)
+            }
+            pos += segLen
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Pure-Kotlin LZW GIF89a multi-frame encoder using a 256-entry 6×6×6 RGB + 40-step grayscale
+     * global palette and NETSCAPE2.0 looping extension.
+     */
+    fun encodeAnimatedGif89a(
+        framesRgba: List<ByteArray>,
+        width: Int,
+        height: Int,
+        delayMs: Int = 250,
+        loopCount: Int = 0
+    ): ByteArray {
+        require(framesRgba.isNotEmpty()) { "GIF encoding requires at least 1 frame" }
+        require(width in 1..4096 && height in 1..4096) { "Invalid GIF dimensions: ${width}x${height}" }
+        val expectedBytes = width * height * 4
+
+        val out = ByteArrayOutputStream(max(1024, width * height))
+        // Header: GIF89a
+        out.write(byteArrayOf('G'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), '8'.code.toByte(), '9'.code.toByte(), 'a'.code.toByte()))
+        // Logical Screen Descriptor
+        out.write(width and 0xFF); out.write((width ushr 8) and 0xFF)
+        out.write(height and 0xFF); out.write((height ushr 8) and 0xFF)
+        out.write(0xF7) // Global Color Table flag=1, color res=7, sort=0, size=7 (256 entries)
+        out.write(0x00) // Background color index
+        out.write(0x00) // Pixel aspect ratio
+
+        // Global Color Table: 6x6x6 RGB cube (0..215) + 40-step grayscale ramp (216..255)
+        val palR = IntArray(256)
+        val palG = IntArray(256)
+        val palB = IntArray(256)
+        var pIdx = 0
+        for (ri in 0..5) {
+            val rv = ri * 51
+            for (gi in 0..5) {
+                val gv = gi * 51
+                for (bi in 0..5) {
+                    val bv = bi * 51
+                    palR[pIdx] = rv; palG[pIdx] = gv; palB[pIdx] = bv
+                    out.write(rv); out.write(gv); out.write(bv)
+                    pIdx++
+                }
+            }
+        }
+        for (gi in 0 until 40) {
+            val v = ((gi * 255) / 39).coerceIn(0, 255)
+            palR[pIdx] = v; palG[pIdx] = v; palB[pIdx] = v
+            out.write(v); out.write(v); out.write(v)
+            pIdx++
+        }
+
+        // NETSCAPE2.0 looping application extension
+        val safeLoops = loopCount.coerceIn(0, 65535)
+        out.write(0x21); out.write(0xFF); out.write(0x0B)
+        out.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
+        out.write(0x03); out.write(0x01)
+        out.write(safeLoops and 0xFF); out.write((safeLoops ushr 8) and 0xFF)
+        out.write(0x00)
+
+        val delayCs = (delayMs / 10).coerceIn(2, 65535)
+        val pixelCount = width * height
+        val indices = ByteArray(pixelCount)
+
+        for (rgba in framesRgba) {
+            require(rgba.size >= expectedBytes) { "Frame RGBA buffer too small: ${rgba.size} < $expectedBytes" }
+
+            // Graphic Control Extension
+            out.write(0x21); out.write(0xF9); out.write(0x04)
+            out.write(0x04) // disposal=1 (do not dispose), no transparent index
+            out.write(delayCs and 0xFF); out.write((delayCs ushr 8) and 0xFF)
+            out.write(0x00); out.write(0x00)
+
+            // Image Descriptor
+            out.write(0x2C)
+            out.write(0x00); out.write(0x00) // left
+            out.write(0x00); out.write(0x00) // top
+            out.write(width and 0xFF); out.write((width ushr 8) and 0xFF)
+            out.write(height and 0xFF); out.write((height ushr 8) and 0xFF)
+            out.write(0x00) // no local color table
+
+            // Quantize RGBA to 256-entry palette
+            for (i in 0 until pixelCount) {
+                val off = i * 4
+                val r = rgba[off].toInt() and 0xFF
+                val g = rgba[off + 1].toInt() and 0xFF
+                val b = rgba[off + 2].toInt() and 0xFF
+                val ri = (r * 5 + 127) / 255
+                val gi = (g * 5 + 127) / 255
+                val bi = (b * 5 + 127) / 255
+                var best = ri * 36 + gi * 6 + bi
+                val dr1 = r - palR[best]; val dg1 = g - palG[best]; val db1 = b - palB[best]
+                val cubeDist = dr1 * dr1 + dg1 * dg1 + db1 * db1
+                if (abs(r - g) <= 14 && abs(g - b) <= 14) {
+                    val luma = (r * 77 + g * 150 + b * 29) ushr 8
+                    val grayIdx = 216 + ((luma * 39 + 127) / 255).coerceIn(0, 39)
+                    val dr2 = r - palR[grayIdx]; val dg2 = g - palG[grayIdx]; val db2 = b - palB[grayIdx]
+                    if (dr2 * dr2 + dg2 * dg2 + db2 * db2 < cubeDist) {
+                        best = grayIdx
+                    }
+                }
+                indices[i] = best.toByte()
+            }
+
+            writeLzwImageData(indices, out)
+        }
+
+        out.write(0x3B) // GIF Trailer
+        return out.toByteArray()
+    }
+
+    private fun writeLzwImageData(indices: ByteArray, out: ByteArrayOutputStream) {
+        val minCodeSize = 8
+        out.write(minCodeSize)
+        val clearCode = 1 shl minCodeSize
+        val eoiCode = clearCode + 1
+        var nextCode = eoiCode + 1
+        var codeSize = minCodeSize + 1
+
+        val subBuf = ByteArray(255)
+        var subLen = 0
+        var bitBuf = 0
+        var bitCount = 0
+
+        fun flushSubBlock() {
+            if (subLen > 0) {
+                out.write(subLen)
+                out.write(subBuf, 0, subLen)
+                subLen = 0
+            }
+        }
+
+        fun emitCode(code: Int) {
+            bitBuf = bitBuf or (code shl bitCount)
+            bitCount += codeSize
+            while (bitCount >= 8) {
+                subBuf[subLen++] = (bitBuf and 0xFF).toByte()
+                if (subLen == 255) flushSubBlock()
+                bitBuf = bitBuf ushr 8
+                bitCount -= 8
+            }
+        }
+
+        val table = HashMap<Int, Int>(4096)
+        emitCode(clearCode)
+        if (indices.isNotEmpty()) {
+            var prefix = indices[0].toInt() and 0xFF
+            for (i in 1 until indices.size) {
+                val k = indices[i].toInt() and 0xFF
+                val key = (prefix shl 8) or k
+                val existing = table[key]
+                if (existing != null) {
+                    prefix = existing
+                } else {
+                    emitCode(prefix)
+                    if (nextCode < 4096) {
+                        table[key] = nextCode
+                        if (nextCode == (1 shl codeSize) && codeSize < 12) {
+                            codeSize++
+                        }
+                        nextCode++
+                    } else {
+                        emitCode(clearCode)
+                        table.clear()
+                        nextCode = eoiCode + 1
+                        codeSize = minCodeSize + 1
+                    }
+                    prefix = k
+                }
+            }
+            emitCode(prefix)
+        }
+        emitCode(eoiCode)
+        if (bitCount > 0) {
+            subBuf[subLen++] = (bitBuf and 0xFF).toByte()
+        }
+        flushSubBlock()
+        out.write(0x00) // Block terminator
     }
 }

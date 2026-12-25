@@ -109,4 +109,91 @@ final class PhotoViewerCoreTests: XCTestCase {
         XCTAssertTrue(summary.contains("Apple iPhone 16 Pro"))
         XCTAssertTrue(summary.contains("ISO 100"))
     }
+
+    func testLosslessJpegExifStripPreservesJfifIccAndScanData() {
+        func makeSeg(_ marker: UInt8, _ payload: [UInt8]) -> [UInt8] {
+            let len = payload.count + 2
+            return [0xFF, marker, UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)] + payload
+        }
+
+        let jfif = Array("JFIF\0".utf8) + [1, 1, 0, 0, 1, 0, 1, 0, 0]
+        let exif = Array("Exif\0\0GPS_PRIVATE_TAG".utf8)
+        let icc = Array("ICC_PROFILE\0".utf8) + [1, 1, 0x53, 0x52, 0x47, 0x42]
+        let iptc = Array("IPTC_TAG_BLOCK\0PRIVATE".utf8)
+        let comment = Array("Secret camera note".utf8)
+        let dqt = [UInt8](repeating: 0x10, count: 8)
+        let scanTail: [UInt8] = [0x00, 0x06, 0x01, 0x11, 0x22, 0x33, 0x44, 0xFF, 0xD9]
+
+        var raw: [UInt8] = [0xFF, 0xD8]
+        raw += makeSeg(0xE0, jfif)
+        raw += makeSeg(0xE1, exif)
+        raw += makeSeg(0xE2, icc)
+        raw += makeSeg(0xED, iptc)
+        raw += makeSeg(0xFE, comment)
+        raw += makeSeg(0xDB, dqt)
+        raw += [0xFF, 0xDA]
+        raw += scanTail
+
+        let jpegData = Data(raw)
+        XCTAssertTrue(PhotoViewerAlgorithms.hasJpegExifOrMetadata(jpegData))
+
+        let stripped = PhotoViewerAlgorithms.stripJpegExifLossless(jpegData)
+        XCTAssertFalse(PhotoViewerAlgorithms.hasJpegExifOrMetadata(stripped))
+
+        let text = String(decoding: stripped, as: UTF8.self)
+        XCTAssertTrue(text.contains("JFIF"))
+        XCTAssertTrue(text.contains("ICC_PROFILE"))
+        XCTAssertFalse(text.contains("GPS_PRIVATE_TAG"))
+        XCTAssertFalse(text.contains("IPTC_TAG_BLOCK"))
+        XCTAssertFalse(text.contains("Secret camera note"))
+        XCTAssertEqual(Array(stripped.suffix(scanTail.count)), scanTail)
+
+        let nonJpeg = Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02])
+        XCTAssertEqual(PhotoViewerAlgorithms.stripJpegExifLossless(nonJpeg), nonJpeg)
+    }
+
+    func testCollageTemplatesIncludeVerticalStripAndReclaimableStorageMath() {
+        for tpl in CollageTemplateId.allCases {
+            let (cells, aspect) = PhotoViewerAlgorithms.computeCollageCells(template: tpl)
+            XCTAssertEqual(cells.count, tpl.cellCount)
+            XCTAssertGreaterThan(aspect, 0)
+            var area = 0.0
+            for c in cells {
+                XCTAssertGreaterThanOrEqual(c.x, -0.0001)
+                XCTAssertGreaterThanOrEqual(c.y, -0.0001)
+                XCTAssertLessThanOrEqual(c.x + c.w, 1.001)
+                XCTAssertLessThanOrEqual(c.y + c.h, 1.001)
+                area += c.w * c.h
+            }
+            XCTAssertGreaterThan(area, 0.98)
+            XCTAssertLessThan(area, 1.02)
+        }
+
+        let (stripCells, stripAspect) = PhotoViewerAlgorithms.computeCollageCells(template: .verticalStrip)
+        XCTAssertEqual(stripCells.count, 4)
+        XCTAssertLessThan(stripAspect, 0.6)
+
+        let clusters = [
+            DuplicateCluster(
+                id: "dup_1",
+                exactMatch: false,
+                similarityPct: 95,
+                items: [
+                    DuplicateProbe(id: "1", sourceKey: "k1", displayName: "hi.jpg", width: 4000, height: 3000, sizeBytes: 3_000_000, sha256: "a", dhash: 1),
+                    DuplicateProbe(id: "2", sourceKey: "k2", displayName: "mid.jpg", width: 1600, height: 1200, sizeBytes: 600_000, sha256: "b", dhash: 1),
+                    DuplicateProbe(id: "3", sourceKey: "k3", displayName: "low.jpg", width: 800, height: 600, sizeBytes: 150_000, sha256: "c", dhash: 1)
+                ]
+            )
+        ]
+        XCTAssertEqual(PhotoViewerAlgorithms.computeDuplicateReclaimableBytes(clusters: clusters), 750_000)
+
+        let pxWithAlpha = Data([
+            180, 20, 40, 255,
+            180, 20, 40, 255,
+            99, 99, 99, 0
+        ])
+        let hist = PhotoViewerAlgorithms.computeHistogram(rgba: pxWithAlpha, width: 3, height: 1)
+        XCTAssertEqual(hist.r[180], 2)
+        XCTAssertEqual(hist.r[99], 0)
+    }
 }

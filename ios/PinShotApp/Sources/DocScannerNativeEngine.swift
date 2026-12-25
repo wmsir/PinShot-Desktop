@@ -543,6 +543,149 @@ enum DocScannerNativeEngine {
         }
     }
 
+    static func exportPagesToPptx(
+        title: String,
+        pages: [UIImage],
+        quality: Int = 86
+    ) -> Result<Data, Error> {
+        guard !pages.isEmpty else {
+            return .failure(makeError(132, "导出演示文稿需要至少 1 张页面图像"))
+        }
+        let q = CGFloat(max(35, min(100, quality))) / 100.0
+        var slides: [(data: Data, widthPx: Int, heightPx: Int)] = []
+        slides.reserveCapacity(pages.count)
+        for img in pages.prefix(50) {
+            let norm = StudioImageEngine.normalizeOrientation(img, maxDimension: 2000)
+            if let jpg = norm.jpegData(compressionQuality: q) {
+                slides.append((
+                    data: jpg,
+                    widthPx: max(1, Int(norm.size.width.rounded())),
+                    heightPx: max(1, Int(norm.size.height.rounded()))
+                ))
+            }
+        }
+        guard !slides.isEmpty else {
+            return .failure(makeError(133, "页面图像编码失败，无法生成演示文稿"))
+        }
+        let pptxData = OfficeOpenXmlExporter.buildPptx(title: title, slideJpegs: slides)
+        return .success(pptxData)
+    }
+
+    static func convertPdfToPptx(
+        url: URL,
+        title: String,
+        quality: Int = 86,
+        maxPages: Int = 30
+    ) -> Result<(Data, Int), Error> {
+        let pages = renderPdfPages(url: url, maxPages: maxPages, maxEdge: 1600)
+        guard !pages.isEmpty else {
+            return .failure(makeError(134, "无法读取 PDF 页面，转换 PPT 失败"))
+        }
+        switch exportPagesToPptx(title: title, pages: pages, quality: quality) {
+        case .success(let data):
+            return .success((data, pages.count))
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+
+    static func encryptPdfWithPassword(
+        url: URL,
+        password: String
+    ) -> Result<Data, Error> {
+        let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPwd.isEmpty else {
+            return .failure(makeError(135, "请先输入要设置的 PDF 打开密码"))
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
+            return .failure(makeError(136, "无法读取所选 PDF 文档"))
+        }
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pinshot_enc_\(UUID().uuidString.prefix(8)).pdf")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let ok = doc.write(
+            to: tmpURL,
+            withOptions: [
+                .userPasswordOption: cleanPwd,
+                .ownerPasswordOption: cleanPwd
+            ]
+        )
+        guard ok, let data = try? Data(contentsOf: tmpURL), !data.isEmpty else {
+            return .failure(makeError(137, "PDF 加密保护写出失败"))
+        }
+        return .success(data)
+    }
+
+    static func exportEncryptedPagesToPdf(
+        pages: [UIImage],
+        password: String,
+        mode: PdfPageSizeMode = .a4Portrait,
+        quality: Int = 86,
+        watermarkText: String = ""
+    ) -> Result<Data, Error> {
+        let baseRes = exportPagesToPdf(pages: pages, mode: mode, quality: quality, watermarkText: watermarkText)
+        let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanPwd.isEmpty {
+            return baseRes
+        }
+        switch baseRes {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let rawData):
+            guard let doc = PDFDocument(data: rawData) else {
+                return .failure(makeError(138, "无法加载已生成的 PDF 进行加密保护"))
+            }
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("pinshot_scan_enc_\(UUID().uuidString.prefix(8)).pdf")
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            let ok = doc.write(
+                to: tmpURL,
+                withOptions: [
+                    .userPasswordOption: cleanPwd,
+                    .ownerPasswordOption: cleanPwd
+                ]
+            )
+            guard ok, let encData = try? Data(contentsOf: tmpURL), !encData.isEmpty else {
+                return .failure(makeError(139, "扫描 PDF 加密保护失败"))
+            }
+            return .success(encData)
+        }
+    }
+
+    static func unlockPdfWithPassword(
+        url: URL,
+        password: String
+    ) -> Result<Data, Error> {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        guard let doc = PDFDocument(url: url) else {
+            return .failure(makeError(170, "无法读取所选 PDF 文档"))
+        }
+        let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        if doc.isLocked {
+            let unlocked = doc.unlock(withPassword: cleanPwd)
+            if !unlocked || doc.isLocked {
+                return .failure(makeError(171, "PDF 打开密码不正确，请核对后重试"))
+            }
+        }
+        let outDoc = PDFDocument()
+        for idx in 0..<doc.pageCount {
+            if let page = doc.page(at: idx) {
+                let copied = (page.copy() as? PDFPage) ?? page
+                outDoc.insert(copied, at: outDoc.pageCount)
+            }
+        }
+        guard outDoc.pageCount > 0, let unlockedData = outDoc.dataRepresentation() else {
+            return .failure(makeError(172, "PDF 解锁导出失败"))
+        }
+        return .success(unlockedData)
+    }
+
     static func convertTextToPdf(title: String, text: String) -> Data {
         let pageRect = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
         let margin: CGFloat = 48.0

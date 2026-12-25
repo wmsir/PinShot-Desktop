@@ -35,14 +35,18 @@ private enum PdfConverterSingleAction: String {
     case toImages
     case toDocx
     case toXlsx
+    case toPptx
     case toTextMd
     case split
     case compressWatermark
+    case encryptPdf
+    case unlockPdf
 }
 
 private enum MultiImageTargetFormat: String {
     case pdf
     case docx
+    case pptx
 }
 
 private func docHubTimestampTag() -> String {
@@ -74,6 +78,7 @@ private func docHubMimeType(forExt ext: String) -> String {
     case "pdf": return "application/pdf"
     case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     case "csv": return "text/csv; charset=utf-8"
     case "md": return "text/markdown; charset=utf-8"
     case "txt": return "text/plain; charset=utf-8"
@@ -311,6 +316,9 @@ private struct DocScanTabView: View {
     @State private var pages: [ActiveScanPage] = []
     @State private var selectedIndex: Int = 0
     @State private var isEditingQuad: Bool = false
+    @State private var liveAutoShutterEnabled: Bool = true
+    @State private var edgeTracker = LiveEdgeStabilityTracker(requiredSteadyFrames: 3)
+    @State private var edgeStabilityState: LiveEdgeStabilityState?
     @State private var docTitle: String = "扫描文档_\(docHubTimestampTag())"
     @State private var watermarkText: String = ""
     @State private var pdfMode: PdfPageSizeMode = .a4Portrait
@@ -469,10 +477,44 @@ private struct DocScanTabView: View {
                 }
                 .buttonStyle(.bordered)
             }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(autoShutterStatusTitle)
+                        .font(.caption.bold())
+                        .foregroundStyle(edgeStabilityState?.shouldAutoCapture == true ? StudioTheme.success : StudioTheme.textPrimary)
+                    Text("开启后持续评估纸张四角稳态，连续 3 帧稳定即自动锁定切边")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                Spacer()
+                Toggle("", isOn: $liveAutoShutterEnabled)
+                    .labelsHidden()
+                    .onChange(of: liveAutoShutterEnabled) { enabled in
+                        edgeTracker.reset()
+                        edgeStabilityState = nil
+                        onNotify(enabled ? "已开启自动寻边稳拍：连续 3 帧稳定自动锁边" : "已关闭自动寻边稳拍")
+                    }
+            }
+            .padding(8)
+            .background(StudioTheme.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .padding(12)
         .background(StudioTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var autoShutterStatusTitle: String {
+        guard liveAutoShutterEnabled else { return "自动寻边稳拍（已关闭）" }
+        if let st = edgeStabilityState {
+            if st.shouldAutoCapture {
+                return "自动寻边稳拍 · 已锁定 (\(st.steadyFrameCount)/\(st.requiredSteadyFrames))"
+            } else if st.isDocumentDetected {
+                return "自动寻边稳拍 · 稳定跟踪 (\(st.steadyFrameCount)/\(st.requiredSteadyFrames))"
+            }
+        }
+        return "自动寻边稳拍 · 连续 3 帧稳定自动锁边"
     }
 
     private var emptyScannerCard: some View {
@@ -594,7 +636,7 @@ private struct DocScanTabView: View {
     private func filterStripCard(page: ActiveScanPage) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("扫描增强滤镜（8 种场景算法）")
+                Text("扫描增强与试卷去手写滤镜（\(ScanEnhanceFilter.allCases.count) 种）")
                     .font(.caption.bold())
                     .foregroundStyle(StudioTheme.brandText)
                 Spacer()
@@ -785,6 +827,16 @@ private struct DocScanTabView: View {
                 .tint(StudioTheme.elevated)
 
                 Button {
+                    exportScannedPptx()
+                } label: {
+                    Label("导出 PPT (.pptx)", systemImage: "rectangle.stack")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(StudioTheme.elevated)
+
+                Button {
                     saveAllPagesToPhotos()
                 } label: {
                     Label("存系统相册", systemImage: "photo.badge.arrow.down")
@@ -912,6 +964,9 @@ private struct DocScanTabView: View {
             busyMessage = ""
             if idx < pages.count {
                 pages[idx].quad = detected
+                if liveAutoShutterEnabled {
+                    edgeStabilityState = edgeTracker.update(quad: detected, isValidDocument: detected != .full)
+                }
                 onNotify("已自动定位文档四边角点")
             }
         }
@@ -1082,6 +1137,35 @@ private struct DocScanTabView: View {
             convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
             onNotify("Word 文档已导出：\(fname)")
             onShareURL(URL(fileURLWithPath: record.filePath))
+        }
+    }
+
+    private func exportScannedPptx() {
+        guard !pages.isEmpty else { return }
+        let imgs: [UIImage] = pages.map { p -> UIImage in p.processedImage }
+        let stem = docHubSafeFileStem(docTitle, fallback: "PinShot_Slides_\(docHubTimestampTag())")
+        let fname = "\(stem).pptx"
+        busyMessage = "正在将 \(imgs.count) 页扫描件封装为 PPT 演示文稿…"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.exportPagesToPptx(title: stem, pages: imgs, quality: 86)
+            }.value
+            busyMessage = ""
+            switch res {
+            case .success(let data):
+                let record = DocScannerNativeEngine.saveExportedFile(
+                    studio: studio,
+                    data: data,
+                    fileName: fname,
+                    format: "pptx",
+                    sourceTag: "扫描转 PPT"
+                )
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                onNotify("PPT 演示文稿已导出：\(fname)")
+                onShareURL(URL(fileURLWithPath: record.filePath))
+            case .failure(let err):
+                onNotify("导出 PPT 失败：\(err.localizedDescription)")
+            }
         }
     }
 
@@ -1814,6 +1898,8 @@ private struct PdfConverterTabView: View {
     @State private var splitRangeSpec: String = "1-3"
     @State private var compressQuality: Double = 62
     @State private var pdfWatermarkText: String = ""
+    @State private var pdfPasswordInput: String = ""
+    @State private var showPdfPassword: Bool = false
     @State private var renderedPdfThumbs: [UIImage] = []
 
     @State private var pendingSingleAction: PdfConverterSingleAction = .toDocx
@@ -1832,6 +1918,7 @@ private struct PdfConverterTabView: View {
                 }
 
                 pdfFormatConvertCard
+                pdfSecurityCard
                 pdfEditToolsCard
                 textAndImageConvertCard
 
@@ -1920,10 +2007,70 @@ private struct PdfConverterTabView: View {
                     pendingSingleAction = .toXlsx
                     showSinglePdfImporter = true
                 }
+                converterTile("PDF 转 PPT (.pptx)", "逐页生成演示文稿", "rectangle.stack") {
+                    pendingSingleAction = .toPptx
+                    showSinglePdfImporter = true
+                }
                 converterTile("PDF 转纯文本 / MD", "批量抽字导出文档", "doc.plaintext") {
                     pendingSingleAction = .toTextMd
                     showSinglePdfImporter = true
                 }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var pdfSecurityCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("PDF 加密保护与密码解锁")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.brandText)
+
+            HStack(spacing: 8) {
+                if showPdfPassword {
+                    TextField("输入 PDF 打开密码", text: $pdfPasswordInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                } else {
+                    SecureField("输入 PDF 打开密码", text: $pdfPasswordInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                }
+                Button {
+                    showPdfPassword.toggle()
+                } label: {
+                    Image(systemName: showPdfPassword ? "eye.slash" : "eye")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel(showPdfPassword ? "隐藏密码" : "显示密码")
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    pendingSingleAction = .encryptPdf
+                    showSinglePdfImporter = true
+                } label: {
+                    Label("PDF 加密保护", systemImage: "lock.doc")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(pdfPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    pendingSingleAction = .unlockPdf
+                    showSinglePdfImporter = true
+                } label: {
+                    Label("PDF 密码解锁", systemImage: "lock.open")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(pdfPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(.bordered)
             }
         }
         .padding(12)
@@ -2011,6 +2158,10 @@ private struct PdfConverterTabView: View {
                 }
                 converterTile("多图转 Word (.docx)", "图文识别一键成稿", "doc.badge.plus") {
                     pendingMultiImageFormat = .docx
+                    showMultiImagePicker = true
+                }
+                converterTile("多图转 PPT (.pptx)", "多图一键排成幻灯片", "rectangle.stack") {
+                    pendingMultiImageFormat = .pptx
                     showMultiImagePicker = true
                 }
             }
@@ -2206,6 +2357,65 @@ private struct PdfConverterTabView: View {
                 }
             }
 
+        case .toPptx:
+            busyMessage = "正在将 PDF 逐页生成 PPT 演示文稿 (.pptx)…"
+            Task {
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.convertPdfToPptx(url: localURL, title: stem, quality: 86)
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let pair):
+                    let fname = "\(stem).pptx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "pptx", sourceTag: "PDF 转 PPT")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("PDF 转 PPT 成功（共 \(pair.1) 页）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("PDF 转 PPT 失败：\(err.localizedDescription)")
+                }
+            }
+
+        case .encryptPdf:
+            let pwd = pdfPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            busyMessage = "正在对 PDF 施加打开密码保护…"
+            Task {
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.encryptPdfWithPassword(url: localURL, password: pwd)
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let data):
+                    let fname = "\(stem)_加密_\(docHubTimestampTag()).pdf"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "PDF 加密保护")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("PDF 加密保护完成：\(fname)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("PDF 加密保护失败：\(err.localizedDescription)")
+                }
+            }
+
+        case .unlockPdf:
+            let pwd = pdfPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            busyMessage = "正在验证密码并导出无密码版本…"
+            Task {
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.unlockPdfWithPassword(url: localURL, password: pwd)
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let data):
+                    let fname = "\(stem)_已解锁_\(docHubTimestampTag()).pdf"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pdf", sourceTag: "PDF 密码解锁")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("PDF 解锁成功：\(fname)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("PDF 解锁失败：\(err.localizedDescription)")
+                }
+            }
+
         case .toTextMd:
             busyMessage = "正在提取 PDF 全文并导出 Markdown…"
             Task {
@@ -2335,6 +2545,22 @@ private struct PdfConverterTabView: View {
                     onShareURL(URL(fileURLWithPath: rec.filePath))
                 case .failure(let err):
                     onNotify("多图转 PDF 失败：\(err.localizedDescription)")
+                }
+            } else if target == .pptx {
+                let stem = "PinShot_Slides_\(docHubTimestampTag())"
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.exportPagesToPptx(title: stem, pages: loaded, quality: 86)
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let data):
+                    let fname = "\(stem).pptx"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: data, fileName: fname, format: "pptx", sourceTag: "多图转 PPT")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("多图转 PPT 成功（共 \(loaded.count) 页）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("多图转 PPT 失败：\(err.localizedDescription)")
                 }
             } else {
                 let ocr = await DocScannerNativeEngine.batchRecognizeOcr(images: loaded, pageBreak: true)
@@ -3051,6 +3277,7 @@ private struct ConvertedFileRowView: View {
         case "pdf": return Color(red: 220/255, green: 38/255, blue: 38/255)
         case "docx", "doc": return StudioTheme.brandPrimary
         case "xlsx", "xls", "csv": return Color(red: 16/255, green: 155/255, blue: 105/255)
+        case "pptx", "ppt": return Color(red: 217/255, green: 119/255, blue: 6/255)
         default: return Color(red: 100/255, green: 116/255, blue: 139/255)
         }
     }

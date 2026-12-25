@@ -32,6 +32,7 @@ public enum CollageTemplateId: String, CaseIterable, Codable, Sendable {
     case grid3Cols = "grid_3_cols"
     case grid1Plus2 = "grid_1_plus_2"
     case grid2x2 = "grid_2x2"
+    case verticalStrip = "vertical_strip"
     case grid3x2 = "grid_3x2"
     case grid3x3 = "grid_3x3"
 
@@ -42,6 +43,7 @@ public enum CollageTemplateId: String, CaseIterable, Codable, Sendable {
         case .grid3Cols: return "3图三联"
         case .grid1Plus2: return "1大+2小"
         case .grid2x2: return "4宫格"
+        case .verticalStrip: return "竖向长条"
         case .grid3x2: return "6宫格"
         case .grid3x3: return "9宫格"
         }
@@ -51,7 +53,7 @@ public enum CollageTemplateId: String, CaseIterable, Codable, Sendable {
         switch self {
         case .grid2H, .grid2V: return 2
         case .grid3Cols, .grid1Plus2: return 3
-        case .grid2x2: return 4
+        case .grid2x2, .verticalStrip: return 4
         case .grid3x2: return 6
         case .grid3x3: return 9
         }
@@ -731,6 +733,13 @@ public enum PhotoViewerAlgorithms {
                 CollageSlotRect(x: 0, y: 0.5, w: 0.5, h: 0.5),
                 CollageSlotRect(x: 0.5, y: 0.5, w: 0.5, h: 0.5)
             ], 1.0)
+        case .verticalStrip:
+            return ([
+                CollageSlotRect(x: 0, y: 0, w: 1.0, h: 0.25),
+                CollageSlotRect(x: 0, y: 0.25, w: 1.0, h: 0.25),
+                CollageSlotRect(x: 0, y: 0.5, w: 1.0, h: 0.25),
+                CollageSlotRect(x: 0, y: 0.75, w: 1.0, h: 0.25)
+            ], 0.42)
         case .grid3x2:
             return ([
                 CollageSlotRect(x: 0, y: 0, w: 1.0 / 3.0, h: 0.5),
@@ -807,5 +816,125 @@ public enum PhotoViewerAlgorithms {
             }
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Computes total reclaimable bytes across duplicate clusters (excluding each group's top-ranked keep).
+    public static func computeDuplicateReclaimableBytes(clusters: [DuplicateCluster]) -> Int64 {
+        var total: Int64 = 0
+        for cluster in clusters {
+            guard cluster.items.count > 1 else { continue }
+            for idx in 1..<cluster.items.count {
+                let sz = cluster.items[idx].sizeBytes
+                if sz > 0 { total += sz }
+            }
+        }
+        return total
+    }
+
+    private static func isIccProfilePayload(_ bytes: [UInt8], offset: Int, length: Int) -> Bool {
+        let sig: [UInt8] = Array("ICC_PROFILE".utf8) + [0]
+        guard length >= sig.count, offset + sig.count <= bytes.count else { return false }
+        for i in 0..<sig.count {
+            if bytes[offset + i] != sig[i] { return false }
+        }
+        return true
+    }
+
+    /// Detects whether JPEG bytes contain privacy-sensitive EXIF / XMP / IPTC / Comment metadata segments.
+    public static func hasJpegExifOrMetadata(_ data: Data) -> Bool {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+        var pos = 2
+        while pos + 1 < bytes.count {
+            if bytes[pos] != 0xFF { break }
+            while pos < bytes.count && bytes[pos] == 0xFF { pos += 1 }
+            guard pos < bytes.count else { break }
+            let marker = bytes[pos]
+            pos += 1
+            if marker == 0xDA || marker == 0xD9 { break }
+            if (0xD0...0xD8).contains(marker) || marker == 0x01 { continue }
+            guard pos + 2 <= bytes.count else { break }
+            let segLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
+            guard segLen >= 2, pos + segLen <= bytes.count else { break }
+            let payloadOff = pos + 2
+            let payloadLen = segLen - 2
+            if marker == 0xE1 || marker == 0xED || marker == 0xFE { return true }
+            if marker == 0xE2 && !isIccProfilePayload(bytes, offset: payloadOff, length: payloadLen) {
+                return true
+            }
+            pos += segLen
+        }
+        return false
+    }
+
+    /// Lossless JPEG EXIF / GPS / XMP / IPTC / Comment marker filter.
+    /// Copies SOI, APP0 JFIF, APP2 ICC_PROFILE, quantization/Huffman tables, and entropy-coded
+    /// SOS..EOI image scan data verbatim with zero pixel recompression. Non-JPEG inputs pass through unchanged.
+    public static func stripJpegExifLossless(_ data: Data) -> Data {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return data }
+
+        var out = Data(capacity: bytes.count)
+        out.append(0xFF)
+        out.append(0xD8)
+
+        var pos = 2
+        while pos < bytes.count {
+            if bytes[pos] != 0xFF {
+                out.append(contentsOf: bytes[pos..<bytes.count])
+                break
+            }
+            while pos < bytes.count && bytes[pos] == 0xFF { pos += 1 }
+            guard pos < bytes.count else { break }
+            let marker = bytes[pos]
+            pos += 1
+
+            if marker == 0xDA {
+                out.append(0xFF)
+                out.append(0xDA)
+                if pos < bytes.count {
+                    out.append(contentsOf: bytes[pos..<bytes.count])
+                }
+                break
+            }
+            if marker == 0xD9 {
+                out.append(0xFF)
+                out.append(0xD9)
+                break
+            }
+            if (0xD0...0xD8).contains(marker) || marker == 0x01 {
+                out.append(0xFF)
+                out.append(marker)
+                continue
+            }
+            guard pos + 2 <= bytes.count else {
+                out.append(0xFF)
+                out.append(marker)
+                out.append(contentsOf: bytes[pos..<bytes.count])
+                break
+            }
+            let segLen = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1])
+            guard segLen >= 2, pos + segLen <= bytes.count else {
+                out.append(0xFF)
+                out.append(marker)
+                out.append(contentsOf: bytes[pos..<bytes.count])
+                break
+            }
+
+            let payloadOff = pos + 2
+            let payloadLen = segLen - 2
+            let shouldStrip = marker == 0xE1
+                || marker == 0xED
+                || marker == 0xFE
+                || (marker == 0xE2 && !isIccProfilePayload(bytes, offset: payloadOff, length: payloadLen))
+
+            if !shouldStrip {
+                out.append(0xFF)
+                out.append(marker)
+                out.append(contentsOf: bytes[pos..<(pos + segLen)])
+            }
+            pos += segLen
+        }
+        return out
     }
 }

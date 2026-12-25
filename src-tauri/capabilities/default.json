@@ -22,7 +22,9 @@
     "camera-bubble",
     "photo-editor",
     "media-player",
-    "quick-access"
+    "quick-access",
+    "live-assist",
+    "annotator"
   ],
   "permissions": [
     "core:default",

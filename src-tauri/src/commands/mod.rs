@@ -1,9 +1,13 @@
 pub mod capture;
 pub mod clipboard;
+pub mod doc_studio;
 pub mod license;
+pub mod live_assist;
 pub mod media;
 pub mod media_player;
 pub mod photo;
+pub mod photo_ai;
+pub mod photo_pro;
 pub mod pin;
 pub mod settings;
 pub mod sop;

@@ -3,12 +3,15 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     AnnotationHistory,
+    STICKER_PRESETS,
     TEXT_BG_PRESETS,
+    bringAnnotationToFront,
     clampTextEditorPosition,
     computeExportCropMapping,
     computeOverlayCanvasMetrics,
     computeTextFontSize,
     constrainPointWithShift,
+    duplicateAnnotation,
     exportAnnotatedSelectionRgba,
     getAnnotationBounds,
     getNextStepNumber,
@@ -19,6 +22,7 @@
     renderAnnotationsToContext,
     renderWatermarkToContext,
     resizeAnnotationHandle,
+    sendAnnotationToBack,
     type AnnotationItem,
     type AnnotationToolId,
     type HandleKind,
@@ -40,6 +44,7 @@
     loadHistoryFrameIntoOverlay,
     openExternalUrl,
     openPaywall,
+    openStandaloneAnnotator,
     resolveSaveTargetPath,
     runSmartAutoRedactBinary,
     runSmartAutoRedactRegion,
@@ -132,6 +137,7 @@
   let activeColor = $state('#EF4444');
   let strokeWidth = $state(4);
   let activeTextBg = $state<string>('transparent');
+  let activeSticker = $state<string>(STICKER_PRESETS[0]);
   let shapeFilled = $state(false);
   let annotationShadow = $state(true);
   let redactionStrength = $state(12);
@@ -145,12 +151,13 @@
   let dragAnnPrev = $state({ x: 0, y: 0 });
   let dragAnnDirty = $state(false);
 
-  // Text input overlay
+  // Text / callout input overlay
   let textDraft = $state<{
     x: number;
     y: number;
     value: string;
     editingId: string | null;
+    tool?: 'text' | 'callout';
   } | null>(null);
   let textAreaEl = $state<HTMLTextAreaElement | null>(null);
 
@@ -592,9 +599,9 @@
       }
       frameLoaded = true;
 
-      // Render local / re-annotate / window-pick images centered at natural aspect without stretching;
-      // Fullscreen captures align DPR strictly to physical bitmap / viewport ratio so preview is 1:1 crisp.
-      const isCenteredStage = next.mode === 're_annotate' || next.mode === 'window_pick';
+      // Render local / re-annotate images centered at natural aspect without stretching;
+      // Fullscreen & window-pick captures align DPR strictly to physical bitmap / viewport ratio so preview is 1:1 crisp.
+      const isCenteredStage = next.mode === 're_annotate';
       if (isCenteredStage) {
         const stageScale =
           typeof window !== 'undefined' && window.devicePixelRatio > 0
@@ -869,7 +876,7 @@
     const onResize = (): void => {
       viewportW = window.innerWidth;
       viewportH = window.innerHeight;
-      if (session && (session.mode === 're_annotate' || session.mode === 'window_pick') && baseCanvas && frameLoaded) {
+      if (session && session.mode === 're_annotate' && baseCanvas && frameLoaded) {
         dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : session.scaleFactor || 1;
         imageStageRect = computeCenteredStageRect(baseCanvas.width, baseCanvas.height, dpr);
       } else {
@@ -1055,6 +1062,7 @@
       y: item.startY,
       value: item.text ?? '',
       editingId: item.id,
+      tool: item.tool === 'callout' ? 'callout' : 'text',
     };
   }
 
@@ -1066,6 +1074,7 @@
     if (!textDraft) return;
     const draft = textDraft;
     const val = draft.value.trim();
+    const draftTool = draft.tool === 'callout' ? 'callout' : 'text';
     textDraft = null;
 
     if (draft.editingId) {
@@ -1079,7 +1088,12 @@
                   color: activeColor,
                   strokeWidth,
                   fontSize: computeTextFontSize(strokeWidth),
-                  backgroundColor: activeTextBg,
+                  backgroundColor:
+                    it.tool === 'callout'
+                      ? activeTextBg === 'transparent'
+                        ? '#FFFFFF'
+                        : activeTextBg
+                      : activeTextBg,
                 }
               : it
           )
@@ -1096,20 +1110,39 @@
 
     if (val.length > 0) {
       const clampedPos = clampTextEditorPosition(draft.x, draft.y, viewportW, viewportH, 280, 108);
-      const item: AnnotationItem = {
-        id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        tool: 'text',
-        color: activeColor,
-        strokeWidth,
-        startX: clampedPos.left,
-        startY: clampedPos.top,
-        endX: clampedPos.left + 120,
-        endY: clampedPos.top + 32,
-        points: [],
-        text: val,
-        fontSize: computeTextFontSize(strokeWidth),
-        backgroundColor: activeTextBg,
-      };
+      const item: AnnotationItem =
+        draftTool === 'callout'
+          ? {
+              id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              tool: 'callout',
+              color: activeColor,
+              strokeWidth,
+              startX: clampedPos.left,
+              startY: clampedPos.top,
+              endX: clampedPos.left + 180,
+              endY: clampedPos.top + 52,
+              controlX: clampedPos.left - 24,
+              controlY: clampedPos.top + 78,
+              points: [],
+              text: val,
+              fontSize: computeTextFontSize(strokeWidth),
+              backgroundColor: activeTextBg === 'transparent' ? '#FFFFFF' : activeTextBg,
+              shadow: annotationShadow,
+            }
+          : {
+              id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              tool: 'text',
+              color: activeColor,
+              strokeWidth,
+              startX: clampedPos.left,
+              startY: clampedPos.top,
+              endX: clampedPos.left + 120,
+              endY: clampedPos.top + 32,
+              points: [],
+              text: val,
+              fontSize: computeTextFontSize(strokeWidth),
+              backgroundColor: activeTextBg,
+            };
       commitAnnotations([...annotations, item]);
       selectedAnnId = item.id;
     }
@@ -1267,14 +1300,52 @@
         const hit = hitTestAnnotation(annotations, x, y, selectedAnnId);
         if (hit) {
           const existing = annotations.find((it) => it.id === hit.itemId);
-          if (existing && existing.tool === 'text') {
+          if (existing && (existing.tool === 'text' || existing.tool === 'callout')) {
             openExistingTextForEdit(existing);
             void focusOverlayWindow();
             return;
           }
         }
-        textDraft = { x, y, value: '', editingId: null };
+        textDraft = { x, y, value: '', editingId: null, tool: 'text' };
         void focusOverlayWindow();
+        return;
+      }
+
+      if (activeTool === 'callout') {
+        e.preventDefault();
+        const hit = hitTestAnnotation(annotations, x, y, selectedAnnId);
+        if (hit) {
+          const existing = annotations.find((it) => it.id === hit.itemId);
+          if (existing && (existing.tool === 'text' || existing.tool === 'callout')) {
+            openExistingTextForEdit(existing);
+            void focusOverlayWindow();
+            return;
+          }
+        }
+        textDraft = { x, y, value: '', editingId: null, tool: 'callout' };
+        void focusOverlayWindow();
+        return;
+      }
+
+      if (activeTool === 'sticker') {
+        const size = Math.max(36, Math.min(72, strokeWidth * 10));
+        const half = Math.round(size / 2);
+        const item: AnnotationItem = {
+          id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          tool: 'sticker',
+          color: activeColor,
+          strokeWidth,
+          startX: x - half,
+          startY: y - half,
+          endX: x + half,
+          endY: y + half,
+          points: [],
+          text: activeSticker,
+          fontSize: size,
+          shadow: annotationShadow,
+        };
+        commitAnnotations([...annotations, item]);
+        selectedAnnId = item.id;
         return;
       }
 
@@ -1481,6 +1552,8 @@
       if (selection && session) {
         if (session.mode === 'ocr') {
           void finalizeAction('ocr');
+        } else if (session.mode === 'ocr_silent') {
+          void finalizeAction('ocr_silent');
         } else if (session.mode === 'qr_scan') {
           void handleScanQr();
         } else if (session.mode === 'scroll') {
@@ -1637,8 +1710,43 @@
       showNotice('免费纯色遮挡条：不可逆纯色遮盖密码、密钥与隐私文本');
     } else if (tool === 'eraser') {
       showNotice('智能擦除：拖拽框选抹除原文字（自动吸取周围背景色），再按 T 键即可原地改字');
+    } else if (tool === 'callout') {
+      void focusOverlayWindow();
+      showNotice('指向气泡注释：点击选区任意位置输入文字（可拖拽气泡尖角指向目标）');
+    } else if (tool === 'sticker') {
+      showNotice(`印章贴纸 (${activeSticker})：在选区内单击即可快速盖章`);
     } else if (tool === 'loupe') {
       showNotice('2× 局部放大镜：拖拽绘制圆形细节放大镜（按住 Shift 锁定正圆）');
+    }
+  }
+
+  function handleDuplicateSelected(): void {
+    if (!selectedAnnId) return;
+    const target = annotations.find((it) => it.id === selectedAnnId);
+    if (!target) return;
+    const copy = duplicateAnnotation(target);
+    commitAnnotations([...annotations, copy]);
+    selectedAnnId = copy.id;
+    showNotice('已复制选中标注副本 (Ctrl+D)');
+  }
+
+  function handleBringToFront(): void {
+    if (!selectedAnnId) return;
+    commitAnnotations(bringAnnotationToFront(annotations, selectedAnnId));
+  }
+
+  function handleSendToBack(): void {
+    if (!selectedAnnId) return;
+    commitAnnotations(sendAnnotationToBack(annotations, selectedAnnId));
+  }
+
+  async function handleOpenStandaloneAnnotator(): Promise<void> {
+    if (actionBusy) return;
+    if (textDraft) commitTextDraft();
+    try {
+      await openStandaloneAnnotator();
+    } catch (err) {
+      showNotice(`打开独立标注工作室失败：${String(err)}`);
     }
   }
 
@@ -1890,10 +1998,12 @@
     };
   }
 
-  async function finalizeAction(action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr'): Promise<void> {
+  async function finalizeAction(
+    action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'ocr_silent' | 'qr'
+  ): Promise<void> {
     if (!selection || actionBusy) return;
     if (textDraft) commitTextDraft();
-    if (action === 'ocr') {
+    if (action === 'ocr' || action === 'ocr_silent') {
       const ok = await requireProPreservingCapture('offline_ocr');
       if (!ok) return;
     }
@@ -1926,6 +2036,7 @@
       const useBeautify = showBeautifyPanel && isPro;
       const canvasWatermark: WatermarkConfig | undefined =
         action !== 'ocr' &&
+        action !== 'ocr_silent' &&
         action !== 'qr' &&
         useBeautify &&
         beautifyConfig.watermark.enabled &&
@@ -2452,7 +2563,11 @@
     }
     if ((e.ctrlKey || e.metaKey) && k === 'd' && selection && !isRecordMode && !isEyedropper) {
       e.preventDefault();
-      void finalizeAction('dock');
+      if (selectedAnnId) {
+        handleDuplicateSelected();
+      } else {
+        void finalizeAction('dock');
+      }
       return;
     }
 
@@ -2645,6 +2760,10 @@
       void handleSelectTool('stepNumber');
     } else if (k === '8' || k === 't') {
       void handleSelectTool('text');
+    } else if (k === 'q') {
+      void handleSelectTool('callout');
+    } else if (k === 'j') {
+      void handleSelectTool('sticker');
     } else if (k === '9') {
       void handleSelectTool('ruler');
     } else if (k === 'm') {
@@ -2868,6 +2987,42 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出 GIF 录制选区"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
+        {:else if session.mode === 'window_pick'}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="单窗口透明阴影截图引导栏"
+            onmousedown={(e) => e.stopPropagation()}
+          >
+            <span class="mode-sub">🪟 悬停高亮任意窗口，左键单击即自动选中（支持柔和透明阴影边距）</span>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出单窗口截图"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
+        {:else if session.mode === 'ocr_silent'}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="极速静默识字引导栏"
+            onmousedown={(e) => e.stopPropagation()}
+          >
+            <span class="mode-sub">⚡ 左键拖拽框选文字，松手后自动离线识字并直接写入系统剪贴板（不弹结果窗）</span>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出静默识字"
               onclick={() => cancelCapture()}
             >
               ✕ 取消
@@ -3219,6 +3374,9 @@
         showRedactionStrengthControl={activeTool === 'mosaic' || activeTool === 'blur' || (activeTool === 'select' && selectedRedactionAnnotation !== null)}
         stepNextNumber={effectiveStepNext}
         showStepStartControl={activeTool === 'stepNumber'}
+        {activeSticker}
+        showStickerPicker={activeTool === 'sticker'}
+        hasSelection={Boolean(selectedAnnId)}
         annotationsCount={annotations.length}
         {canUndo}
         {canRedo}
@@ -3232,6 +3390,11 @@
         onSelectColor={handleSelectColor}
         onSelectStroke={handleSelectStroke}
         onSelectTextBg={handleSelectTextBg}
+        onSelectSticker={(sticker) => (activeSticker = sticker)}
+        onOpenStandaloneAnnotator={handleOpenStandaloneAnnotator}
+        onDuplicateSelected={handleDuplicateSelected}
+        onBringToFront={handleBringToFront}
+        onSendToBack={handleSendToBack}
         onToggleShapeFilled={handleToggleShapeFilled}
         onToggleShadow={handleToggleShadow}
         onChangeRedactionStrength={handleChangeRedactionStrength}

@@ -666,6 +666,114 @@ object AndroidDocHubBridge {
         }
     }
 
+    fun exportPagesToPptx(
+        title: String,
+        pages: List<Bitmap>,
+        quality: Int = 88
+    ): Result<ByteArray> = runCatching {
+        if (pages.isEmpty()) error("导出演示文稿需要至少 1 页画面")
+        val q = quality.coerceIn(40, 98)
+        val slides = mutableListOf<Triple<ByteArray, Int, Int>>()
+        for (bmp in pages.take(Pdf14Exporter.MAX_PDF_PAGES)) {
+            val jpg = StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, q)
+            slides.add(Triple(jpg, bmp.width, bmp.height))
+        }
+        OfficeOpenXmlExporter.buildPptx(
+            title = title.ifBlank { "演示文稿" },
+            slideJpegs = slides
+        )
+    }
+
+    suspend fun convertPdfToPptx(
+        context: Context,
+        pdfUri: Uri,
+        title: String,
+        quality: Int = 86,
+        maxPages: Int = 30
+    ): Result<Pair<ByteArray, Int>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val pages = renderPdfPagesToBitmaps(context, pdfUri, maxPages = maxPages, maxEdge = 1600).getOrThrow()
+            try {
+                val pptxBytes = exportPagesToPptx(title, pages, quality).getOrThrow()
+                pptxBytes to pages.size
+            } finally {
+                pages.forEach { runCatching { it.recycle() } }
+            }
+        }
+    }
+
+    fun exportEncryptedPagesToPdf(
+        pages: List<Bitmap>,
+        userPassword: String,
+        mode: PdfPageSizeMode = PdfPageSizeMode.A4_PORTRAIT,
+        quality: Int = 86,
+        watermarkText: String = ""
+    ): Result<ByteArray> = runCatching {
+        if (pages.isEmpty()) error("没有可导出的页面")
+        val q = quality.coerceIn(35, 100)
+        val inputs = mutableListOf<PdfPageInput>()
+        for (bmp in pages.take(Pdf14Exporter.MAX_PDF_PAGES)) {
+            val stamped = if (watermarkText.isNotBlank()) {
+                bmp.copy(Bitmap.Config.ARGB_8888, true).also { copy ->
+                    drawDocumentWatermark(Canvas(copy), copy.width, copy.height, watermarkText)
+                }
+            } else {
+                bmp
+            }
+            try {
+                val jpg = StudioBitmapEngine.encodeBitmapBytes(stamped, ExportImageFormat.JPEG, q)
+                inputs.add(PdfPageInput(stamped.width, stamped.height, jpg))
+            } finally {
+                if (stamped !== bmp) stamped.recycle()
+            }
+        }
+        val marginPt = if (mode == PdfPageSizeMode.A4_PORTRAIT) 20.0 else 0.0
+        PdfSecurityEngine.buildEncryptedPdfFromJpegs(
+            pages = inputs,
+            userPassword = userPassword,
+            ownerPassword = userPassword,
+            mode = mode,
+            marginPt = marginPt
+        ).getOrThrow()
+    }
+
+    fun encryptPdfWithPassword(
+        context: Context,
+        pdfUri: Uri,
+        userPassword: String,
+        quality: Int = 86
+    ): Result<ByteArray> = runCatching {
+        val pwd = userPassword.trim()
+        if (pwd.isEmpty()) error("请先设置 PDF 打开密码")
+        val pages = renderPdfPagesToBitmaps(
+            context = context,
+            pdfUri = pdfUri,
+            maxPages = Pdf14Exporter.MAX_PDF_PAGES,
+            maxEdge = 1600
+        ).getOrThrow()
+        try {
+            exportEncryptedPagesToPdf(
+                pages = pages,
+                userPassword = pwd,
+                mode = PdfPageSizeMode.FIT_IMAGE,
+                quality = quality
+            ).getOrThrow()
+        } finally {
+            pages.forEach { runCatching { it.recycle() } }
+        }
+    }
+
+    fun unlockPdfWithPassword(
+        context: Context,
+        pdfUri: Uri,
+        password: String
+    ): Result<ByteArray> = runCatching {
+        val raw = context.contentResolver.openInputStream(pdfUri)?.use { it.readBytes() }
+            ?: error("无法读取所选 PDF 文件")
+        if (raw.isEmpty()) error("所选 PDF 文件内容为空")
+        PdfSecurityEngine.decryptStandardPdf14Streams(raw, password.trim()).getOrThrow()
+    }
+
     private fun buildFallbackTableFromText(text: String): RecognizedTable {
         val nonEmpty = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (nonEmpty.isEmpty()) {
@@ -1056,6 +1164,7 @@ object AndroidDocHubBridge {
             "doc" -> "application/msword"
             "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             "xls" -> "application/vnd.ms-excel"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             "csv" -> "text/csv"
             "txt" -> "text/plain"
             "md" -> "text/markdown"

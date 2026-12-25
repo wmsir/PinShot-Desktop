@@ -200,6 +200,19 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                     .await,
                 );
             }
+            HotkeyAction::CaptureWindow => {
+                report_hotkey_failure(
+                    &app_owned,
+                    "单窗口截屏未能启动",
+                    commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::WindowPick),
+                        None,
+                    )
+                    .await,
+                );
+            }
             HotkeyAction::PinClipboard => {
                 report_hotkey_failure(
                     &app_owned,
@@ -239,6 +252,19 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                         app_owned.clone(),
                         state,
                         Some(CaptureMode::Ocr),
+                        None,
+                    )
+                    .await,
+                );
+            }
+            HotkeyAction::CaptureTextSilent => {
+                report_hotkey_failure(
+                    &app_owned,
+                    "极速静默识字未能启动",
+                    commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::OcrSilent),
                         None,
                     )
                     .await,
@@ -729,6 +755,13 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::Capture,
         &hotkeys,
     )?;
+    let item_capture_window = tray_hotkey_item(
+        app,
+        "tray_capture_window",
+        "单窗口截图",
+        HotkeyAction::CaptureWindow,
+        &hotkeys,
+    )?;
     let item_delay = tray_hotkey_item(
         app,
         "tray_delay",
@@ -805,6 +838,13 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::OcrCapture,
         &hotkeys,
     )?;
+    let item_ocr_silent = tray_hotkey_item(
+        app,
+        "tray_ocr_silent",
+        "极速静默识字",
+        HotkeyAction::CaptureTextSilent,
+        &hotkeys,
+    )?;
     let item_sop = tray_static_item(app, "tray_sop", "自动录制 SOP 手册")?;
     let item_record_full = tray_hotkey_item(
         app,
@@ -849,6 +889,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
 
     let menu = MenuBuilder::new(app)
         .item(&item_capture)
+        .item(&item_capture_window)
         .item(&item_delay)
         .item(&item_delayed_3s)
         .item(&item_repeat)
@@ -864,6 +905,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .item(&item_camera_bubble)
         .item(&item_scroll)
         .item(&item_ocr)
+        .item(&item_ocr_silent)
         .item(&item_sop)
         .separator()
         .item(&item_record_full)
@@ -899,6 +941,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id().as_ref() {
             "tray_capture" => dispatch_hotkey_action(handle, HotkeyAction::Capture),
+            "tray_capture_window" => dispatch_hotkey_action(handle, HotkeyAction::CaptureWindow),
             "tray_delay" => dispatch_hotkey_action(handle, HotkeyAction::DelayCapture),
             "tray_delayed_3s" => {
                 let app_owned = handle.clone();
@@ -1003,6 +1046,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             }
             "tray_scroll" => dispatch_hotkey_action(handle, HotkeyAction::ScrollCapture),
             "tray_ocr" => dispatch_hotkey_action(handle, HotkeyAction::OcrCapture),
+            "tray_ocr_silent" => dispatch_hotkey_action(handle, HotkeyAction::CaptureTextSilent),
             "tray_record_full" => dispatch_record_direct(handle, false),
             "tray_record_region" => dispatch_record_direct(handle, true),
             "tray_toggle_recorder_bar" => {
@@ -2115,6 +2159,38 @@ pub fn run() {
             commands::capture::quick_access_upload_item,
             commands::capture::quick_access_reveal_item,
             commands::capture::quick_access_delete_item,
+            commands::capture::start_quick_access_file_drag,
+            commands::capture::quick_access_open_video_editor,
+            commands::capture::open_standalone_annotator,
+            commands::live_assist::set_live_assist_draw_mode,
+            commands::live_assist::clear_live_assist_drawings,
+            commands::live_assist::get_live_assist_state,
+            commands::upload::upload_share_page_binary,
+            commands::photo_pro::get_photo_file_association_status,
+            commands::photo_pro::register_photo_file_associations,
+            commands::photo_pro::unregister_photo_file_associations,
+            commands::photo_pro::open_os_default_apps_settings,
+            commands::photo_pro::photo_inspect_pro_metadata,
+            commands::photo_pro::photo_extract_tiff_page,
+            commands::photo_pro::photo_lossless_rotate_jpeg,
+            commands::photo_pro::photo_strip_exif_privacy,
+            commands::photo_pro::photo_strip_exif_privacy_batch,
+            commands::photo_pro::photo_update_exif_datetime,
+            commands::photo_ai::get_vision_ai_packs,
+            commands::photo_ai::download_vision_ai_pack,
+            commands::photo_ai::import_vision_ai_pack_file,
+            commands::photo_ai::uninstall_vision_ai_pack,
+            commands::photo_ai::photo_ai_super_res,
+            commands::photo_ai::photo_ai_smart_cutout,
+            commands::photo_ai::photo_ai_smart_inpaint,
+            commands::doc_studio::doc_auto_detect_quad,
+            commands::doc_studio::doc_scan_enhance_file,
+            commands::doc_studio::doc_compose_id_card_a4,
+            commands::doc_studio::doc_export_pptx,
+            commands::doc_studio::doc_export_docx,
+            commands::doc_studio::doc_export_encrypted_pdf,
+            commands::doc_studio::doc_save_frame_to_file,
+            commands::doc_studio::doc_copy_frame_to_clipboard,
             commands::capture::get_color_swatches,
             commands::capture::delete_color_swatch,
             commands::capture::clear_color_swatches,

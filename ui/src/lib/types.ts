@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.12.18';
+export const APP_VERSION = '1.13.0';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -85,6 +85,7 @@ export type CaptureMode =
   | 'standard'
   | 'window_pick'
   | 'ocr'
+  | 'ocr_silent'
   | 'scroll'
   | 'gif_region'
   | 'record_fullscreen'
@@ -829,6 +830,8 @@ export interface QuickAccessItem {
   height: number;
   actionLabel: string;
   formatLabel: string;
+  mediaKind?: 'image' | 'video' | 'gif';
+  durationSec?: number;
   createdAt: number;
 }
 
@@ -1175,6 +1178,7 @@ export type TrayLeftClickAction = 'capture' | 'show_main';
 
 export type HotkeyAction =
   | 'capture'
+  | 'capture_window'
   | 'delay_capture'
   | 'repeat_last_capture'
   | 'pin_clipboard'
@@ -1185,6 +1189,7 @@ export type HotkeyAction =
   | 'toggle_teleprompter'
   | 'scroll_capture'
   | 'ocr_capture'
+  | 'capture_text_silent'
   | 'record_screen'
   | 'record_region'
   | 'recording_marker'
@@ -1704,6 +1709,12 @@ export interface AppSettings {
   quickAccessAutoDismissSec?: number;
   autoHideDesktopIconsOnCapture?: boolean;
   windowCaptureShadowPadding?: boolean;
+  ocrSilentMergeLines?: boolean;
+  autoCleanWallpaperOnCapture?: boolean;
+  cleanWallpaperColor?: string;
+  autoEnableDndOnRecord?: boolean;
+  recordingShowKeystrokes?: boolean;
+  recordingHighlightClicks?: boolean;
 }
 
 export type CaptureHistoryKind =
@@ -1917,6 +1928,7 @@ export const DEFAULT_CLIPBOARD_IGNORED_APPS: readonly string[] = [
 
 export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
   { action: 'capture', label: '区域截图', shortcut: 'F1', enabled: true, conflictMessage: '' },
+  { action: 'capture_window', label: '单窗口截图（透明阴影）', shortcut: 'Alt+F1', enabled: true, conflictMessage: '' },
   { action: 'delay_capture', label: '延时截图', shortcut: 'CommandOrControl+F1', enabled: true, conflictMessage: '' },
   { action: 'repeat_last_capture', label: '重复上次选区', shortcut: 'CommandOrControl+Alt+R', enabled: true, conflictMessage: '' },
   { action: 'pin_clipboard', label: '剪贴板贴图', shortcut: 'F3', enabled: true, conflictMessage: '' },
@@ -1927,6 +1939,7 @@ export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
   { action: 'toggle_teleprompter', label: '录屏隐形提词器', shortcut: 'CommandOrControl+Shift+P', enabled: true, conflictMessage: '' },
   { action: 'scroll_capture', label: '滚动长截图', shortcut: 'CommandOrControl+Shift+L', enabled: true, conflictMessage: '' },
   { action: 'ocr_capture', label: '离线 OCR 识字', shortcut: 'CommandOrControl+Shift+O', enabled: true, conflictMessage: '' },
+  { action: 'capture_text_silent', label: '极速静默识字（直抄剪贴板）', shortcut: 'Alt+Shift+O', enabled: true, conflictMessage: '' },
   { action: 'record_screen', label: '全屏录屏（开始/停止）', shortcut: 'CommandOrControl+Shift+R', enabled: true, conflictMessage: '' },
   { action: 'record_region', label: '区域录屏', shortcut: 'Alt+Shift+R', enabled: true, conflictMessage: '' },
   { action: 'recording_marker', label: '录屏实时打点标记', shortcut: 'CommandOrControl+Shift+M', enabled: true, conflictMessage: '' },
@@ -2009,6 +2022,12 @@ export function createDefaultAppSettings(): AppSettings {
     quickAccessAutoDismissSec: 8,
     autoHideDesktopIconsOnCapture: false,
     windowCaptureShadowPadding: true,
+    ocrSilentMergeLines: true,
+    autoCleanWallpaperOnCapture: false,
+    cleanWallpaperColor: '#0F172A',
+    autoEnableDndOnRecord: false,
+    recordingShowKeystrokes: false,
+    recordingHighlightClicks: true,
   };
 }
 
@@ -2228,6 +2247,9 @@ export const SUPPORTED_PHOTO_EXTENSIONS: readonly string[] = [
   'j2k',
   'exr',
   'icns',
+  'dxf',
+  'eps',
+  'ai',
 ];
 
 export interface PhotoExifMetadata {
@@ -2403,6 +2425,11 @@ export interface PhotoBatchRequest {
   collageCornerRadius?: number;
   gifFps?: number;
   gifMaxWidth?: number;
+  cropAspectRatio?: string;
+  logoWatermarkPath?: string;
+  logoWatermarkPosition?: string;
+  logoWatermarkScalePct?: number;
+  logoWatermarkOpacity?: number;
 }
 
 export interface PhotoBatchItemResult {
@@ -2718,4 +2745,132 @@ export function createDefaultMediaCustomBgInfo(): MediaCustomBgInfo {
     imageUrl: '',
     sizeBytes: 0,
   };
+}
+
+// ============================================================================
+// v1.13.0 Live Assist HUD, Branded Share Pages, Pro Photo Formats/Assoc,
+// Offline Vision AI Packs & Desktop Document Scanner Studio DTOs
+// ============================================================================
+
+export interface LiveInputEvent {
+  kind: string;
+  label: string;
+  x: number;
+  y: number;
+  button: string;
+  timestampMs: number;
+}
+
+export interface LiveAssistState {
+  showKeystrokes: boolean;
+  highlightClicks: boolean;
+  drawingMode: boolean;
+  recordingActive: boolean;
+}
+
+export interface SharePageOptions {
+  title: string;
+  brandName: string;
+  mediaUrl: string;
+  mediaKind: 'image' | 'video';
+  width: number;
+  height: number;
+  passwordHint: string;
+  encryptedPayloadB64: string;
+  saltB64: string;
+  ivB64: string;
+  expiresAtEpochMs: number;
+  allowDownload: boolean;
+  commentWebhookUrl: string;
+}
+
+export interface FileAssociationStatus {
+  registeredExtensions: string[];
+  contextMenuInstalled: boolean;
+  supportedExtensions: string[];
+  platformHint: string;
+}
+
+export interface PsdLayerInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  opacity: number;
+  visible: boolean;
+}
+
+export interface ColorProfileInfo {
+  profileName: string;
+  colorSpace: string;
+  isWideGamut: boolean;
+}
+
+export interface PhotoProMetadata {
+  tiffPages: number;
+  psdLayers: PsdLayerInfo[];
+  colorProfile: ColorProfileInfo;
+  isLosslessJpeg: boolean;
+}
+
+export interface PhotoPrivacyStripResult {
+  savedPath: string;
+  bytesStripped: number;
+}
+
+export type VisionPackId = 'super_res' | 'portrait_matte' | 'smart_inpaint';
+
+export interface VisionPackStatus {
+  id: VisionPackId;
+  displayName: string;
+  description: string;
+  sizeLabel: string;
+  fileName: string;
+  downloadUrl: string;
+  installed: boolean;
+  runtimeReady: boolean;
+  diskBytes: number;
+  filePath: string;
+  sha256: string;
+  installedAt: number;
+}
+
+export interface PhotoAiProcessResult {
+  frameId: string;
+  pngDataUrl: string;
+  width: number;
+  height: number;
+  usedAiPack: boolean;
+  elapsedMs: number;
+  modeLabel: string;
+}
+
+export interface DocPoint {
+  x: number;
+  y: number;
+}
+
+export interface DocQuad {
+  tl: DocPoint;
+  tr: DocPoint;
+  br: DocPoint;
+  bl: DocPoint;
+}
+
+export type DocScanFilter =
+  | 'original'
+  | 'brightDoc'
+  | 'shadowRemove'
+  | 'highContrastBw'
+  | 'grayscale'
+  | 'inkSaver'
+  | 'eraseHandwriting'
+  | 'eraseBlueRedInk';
+
+export type IdCardLayoutKind = 'idCard' | 'passport' | 'driverLicense' | 'householdBook';
+
+export interface DocFrameResult {
+  frameId: string;
+  width: number;
+  height: number;
 }

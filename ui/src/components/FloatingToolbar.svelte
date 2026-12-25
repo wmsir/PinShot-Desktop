@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     ANNOTATION_COLORS,
+    STICKER_PRESETS,
     STROKE_WIDTH_PRESETS,
     TEXT_BG_PRESETS,
     computeTextFontSize,
@@ -34,6 +35,9 @@
     showRedactionStrengthControl?: boolean;
     stepNextNumber?: number;
     showStepStartControl?: boolean;
+    activeSticker?: string;
+    showStickerPicker?: boolean;
+    hasSelection?: boolean;
     annotationsCount?: number;
     canUndo: boolean;
     canRedo: boolean;
@@ -47,6 +51,11 @@
     onSelectColor: (color: string) => void;
     onSelectStroke: (width: number) => void;
     onSelectTextBg?: (bg: string) => void;
+    onSelectSticker?: (sticker: string) => void;
+    onOpenStandaloneAnnotator?: () => void;
+    onDuplicateSelected?: () => void;
+    onBringToFront?: () => void;
+    onSendToBack?: () => void;
     onToggleShapeFilled?: () => void;
     onToggleShadow?: () => void;
     onChangeRedactionStrength?: (strength: number) => void;
@@ -86,6 +95,9 @@
     showRedactionStrengthControl = false,
     stepNextNumber = 1,
     showStepStartControl = false,
+    activeSticker = STICKER_PRESETS[0],
+    showStickerPicker = false,
+    hasSelection = false,
     annotationsCount = 0,
     canUndo,
     canRedo,
@@ -99,6 +111,11 @@
     onSelectColor,
     onSelectStroke,
     onSelectTextBg,
+    onSelectSticker,
+    onOpenStandaloneAnnotator,
+    onDuplicateSelected,
+    onBringToFront,
+    onSendToBack,
     onToggleShapeFilled,
     onToggleShadow,
     onChangeRedactionStrength,
@@ -132,6 +149,8 @@
     { id: 'highlight', icon: '🖍', label: '荧光笔', shortcut: '6', isPro: false },
     { id: 'stepNumber', icon: '①', label: '步骤序号', shortcut: '7', isPro: false },
     { id: 'text', icon: 'T', label: '文字标注', shortcut: '8', isPro: false },
+    { id: 'callout', icon: '💬', label: '指向气泡', shortcut: 'Q', isPro: false },
+    { id: 'sticker', icon: '⭐', label: '印章贴纸', shortcut: 'J', isPro: false },
     { id: 'ruler', icon: '📏', label: '像素标尺', shortcut: '9', isPro: false },
     { id: 'mosaic', icon: '▦', label: '免费马赛克打码', shortcut: 'M', isPro: false },
     { id: 'blur', icon: '◌', label: '免费高斯模糊', shortcut: 'B', isPro: false },
@@ -141,7 +160,7 @@
     { id: 'spotlight', icon: '✦', label: '聚光灯高亮', shortcut: 'S', isPro: true },
   ];
 
-  const ESTIMATED_W = 1040;
+  const ESTIMATED_W = 1120;
   const ESTIMATED_H = 82;
   let measuredW = $state(0);
   let measuredH = $state(0);
@@ -320,8 +339,44 @@
           {#if !isPro}<span class="pill-pro">PRO</span>{/if}
         </button>
       {/if}
+
+      {#if onOpenStandaloneAnnotator}
+        <button
+          type="button"
+          class="pill-btn"
+          disabled={busy}
+          title="在独立可缩放标注工作台窗口中继续精修"
+          aria-label="打开独立标注工作台窗口"
+          onclick={onOpenStandaloneAnnotator}
+        >
+          <span>独立窗</span>
+        </button>
+      {/if}
     </div>
   </div>
+
+  {#if showStickerPicker && onSelectSticker}
+    <div class="bar-row sticker-strip" role="group" aria-label="选择印章与表情贴纸">
+      <span class="bg-label">贴纸</span>
+      {#each STICKER_PRESETS as st (st)}
+        <button
+          type="button"
+          class="sticker-btn"
+          class:active={activeSticker === st}
+          title={`选择贴纸 ${st}`}
+          aria-label={`选择贴纸 ${st}`}
+          aria-pressed={activeSticker === st}
+          onmousedown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onclick={() => onSelectSticker(st)}
+        >
+          {st}
+        </button>
+      {/each}
+    </div>
+  {/if}
 
   <!-- Row 2: Color Swatches + Stroke Size + Output CTAs -->
   <div class="bar-row secondary">
@@ -469,6 +524,57 @@
             onclick={() => onSelectTextBg(preset.value)}
           ></button>
         {/each}
+      </div>
+    {/if}
+
+    {#if hasSelection && (onDuplicateSelected || onBringToFront || onSendToBack)}
+      <div class="divider"></div>
+      <div class="group selection-ops" role="group" aria-label="选中标注图层操作">
+        {#if onDuplicateSelected}
+          <button
+            type="button"
+            class="mini-op-btn"
+            title="复制选中标注 (Ctrl+D)"
+            aria-label="复制当前选中的标注"
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={onDuplicateSelected}
+          >
+            复制
+          </button>
+        {/if}
+        {#if onBringToFront}
+          <button
+            type="button"
+            class="mini-op-btn"
+            title="将选中标注置于顶层"
+            aria-label="将选中标注置顶"
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={onBringToFront}
+          >
+            置顶
+          </button>
+        {/if}
+        {#if onSendToBack}
+          <button
+            type="button"
+            class="mini-op-btn"
+            title="将选中标注置于底层"
+            aria-label="将选中标注置底"
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={onSendToBack}
+          >
+            置底
+          </button>
+        {/if}
       </div>
     {/if}
 
@@ -862,5 +968,50 @@
 
   .act-btn.primary:hover {
     background: #1d5ce0;
+  }
+
+  .sticker-strip {
+    padding-top: 4px;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    gap: 3px;
+  }
+
+  .sticker-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    font-size: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .sticker-btn:hover {
+    background: rgba(255, 255, 255, 0.18);
+  }
+
+  .sticker-btn.active {
+    background: #1d5ce0;
+    box-shadow: 0 0 0 1.5px rgba(56, 189, 248, 0.7);
+  }
+
+  .selection-ops {
+    gap: 3px;
+  }
+
+  .mini-op-btn {
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #e2e8f0;
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .mini-op-btn:hover {
+    background: rgba(56, 189, 248, 0.28);
+    color: #ffffff;
   }
 </style>

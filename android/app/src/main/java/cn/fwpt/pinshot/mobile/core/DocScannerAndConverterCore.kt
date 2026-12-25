@@ -2,6 +2,7 @@ package cn.fwpt.pinshot.mobile.core
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -42,7 +43,9 @@ enum class ScanEnhanceFilter(val label: String) {
     DOCUMENT_WHITEN("去阴影增白"),
     BW_CRISP("高清黑白"),
     GRAYSCALE_PRINT("省墨灰度"),
-    REMOVE_HANDWRITING("试卷去手写"),
+    REMOVE_HANDWRITING("去彩笔笔迹"),
+    ERASE_HANDWRITING("试卷去手写"),
+    ERASE_BLUE_RED_INK("去蓝红笔迹"),
     BOOK_CURVE_CLEAN("去底纹防眩"),
     INVOICE_RED_KEEP("红章发票")
 }
@@ -925,6 +928,141 @@ object DocScannerAlgorithms {
                                 else -> {
                                     val t = (norm - 115f) / 90f
                                     (87f + t * 168f).roundToInt().coerceIn(0, 255)
+                                }
+                            }.toByte()
+                            out[o] = clean; out[o + 1] = clean; out[o + 2] = clean; out[o + 3] = a
+                        }
+                    }
+                }
+            }
+
+            ScanEnhanceFilter.ERASE_BLUE_RED_INK -> {
+                // Detect chromatic blue/cyan/red/purple/green handwritten strokes (chroma > 28)
+                // and erase to clean paper white while keeping neutral black printed text razor sharp
+                val bg = estimatePaperIlluminationGrid(luma, width, height, 10, 12, 0.86f)
+                val inkMask = BooleanArray(total)
+                for (i in 0 until total) {
+                    val o = i * 4
+                    val r = rgba[o].toInt() and 0xFF
+                    val g = rgba[o + 1].toInt() and 0xFF
+                    val b = rgba[o + 2].toInt() and 0xFF
+                    val maxC = maxOf(r, g, b)
+                    val minC = minOf(r, g, b)
+                    val chroma = maxC - minC
+                    val satRatio = if (maxC > 0) chroma.toFloat() / maxC.toFloat() else 0f
+                    val isBlueCyan = (b - r >= 18 && b >= g - 12) || (g - r >= 22 && b - r >= 18)
+                    val isRedMagenta = r - g >= 22 && r - b >= 20
+                    val isPurple = r - g >= 16 && b - g >= 16
+                    val isStrongChroma = chroma > 28 && satRatio >= 0.18f
+                    inkMask[i] = chroma > 22 && (isBlueCyan || isRedMagenta || isPurple || isStrongChroma)
+                }
+
+                for (y in 0 until height) {
+                    val row = y * width
+                    for (x in 0 until width) {
+                        val idx = row + x
+                        val o = idx * 4
+                        val r = rgba[o].toInt() and 0xFF
+                        val g = rgba[o + 1].toInt() and 0xFF
+                        val b = rgba[o + 2].toInt() and 0xFF
+                        val a = rgba[o + 3]
+                        val chroma = maxOf(r, g, b) - minOf(r, g, b)
+                        var nearInk = false
+                        if (!inkMask[idx] && chroma >= 12 && luma[idx] > 68) {
+                            halo@ for (dy in -1..1) {
+                                val ny = y + dy
+                                if (ny !in 0 until height) continue
+                                for (dx in -1..1) {
+                                    val nx = x + dx
+                                    if (nx !in 0 until width) continue
+                                    if (inkMask[ny * width + nx]) {
+                                        nearInk = true
+                                        break@halo
+                                    }
+                                }
+                            }
+                        }
+                        if (inkMask[idx] || nearInk) {
+                            out[o] = 255.toByte()
+                            out[o + 1] = 255.toByte()
+                            out[o + 2] = 255.toByte()
+                            out[o + 3] = a
+                        } else {
+                            val ratio = (luma[idx].toFloat() / max(36f, bg[idx])).coerceIn(0f, 1.5f)
+                            val clean = when {
+                                ratio >= 0.82f -> 255
+                                ratio <= 0.45f -> (ratio * 90f).roundToInt().coerceIn(0, 255)
+                                else -> {
+                                    val t = ((ratio - 0.45f) / 0.37f).coerceIn(0f, 1f)
+                                    (40f + t * t * 215f).roundToInt().coerceIn(0, 255)
+                                }
+                            }.toByte()
+                            out[o] = clean; out[o + 1] = clean; out[o + 2] = clean; out[o + 3] = a
+                        }
+                    }
+                }
+            }
+
+            ScanEnhanceFilter.ERASE_HANDWRITING -> {
+                // Full exam handwriting eraser: removes BOTH colored pen strokes AND lower-density
+                // gray pencil marks via adaptive local background lifting while preserving dark print
+                val bg = estimatePaperIlluminationGrid(luma, width, height, 10, 12, 0.86f)
+                val inkMask = BooleanArray(total)
+                for (i in 0 until total) {
+                    val o = i * 4
+                    val r = rgba[o].toInt() and 0xFF
+                    val g = rgba[o + 1].toInt() and 0xFF
+                    val b = rgba[o + 2].toInt() and 0xFF
+                    val maxC = maxOf(r, g, b)
+                    val minC = minOf(r, g, b)
+                    val chroma = maxC - minC
+                    val satRatio = if (maxC > 0) chroma.toFloat() / maxC.toFloat() else 0f
+                    val isBlueCyan = (b - r >= 18 && b >= g - 12) || (g - r >= 22 && b - r >= 18)
+                    val isRedMagenta = r - g >= 22 && r - b >= 20
+                    val isPurple = r - g >= 16 && b - g >= 16
+                    val isStrongChroma = chroma > 28 && satRatio >= 0.18f
+                    inkMask[i] = chroma > 22 && (isBlueCyan || isRedMagenta || isPurple || isStrongChroma)
+                }
+
+                for (y in 0 until height) {
+                    val row = y * width
+                    for (x in 0 until width) {
+                        val idx = row + x
+                        val o = idx * 4
+                        val r = rgba[o].toInt() and 0xFF
+                        val g = rgba[o + 1].toInt() and 0xFF
+                        val b = rgba[o + 2].toInt() and 0xFF
+                        val a = rgba[o + 3]
+                        val chroma = maxOf(r, g, b) - minOf(r, g, b)
+                        var nearInk = false
+                        if (!inkMask[idx] && chroma >= 12 && luma[idx] > 68) {
+                            halo@ for (dy in -1..1) {
+                                val ny = y + dy
+                                if (ny !in 0 until height) continue
+                                for (dx in -1..1) {
+                                    val nx = x + dx
+                                    if (nx !in 0 until width) continue
+                                    if (inkMask[ny * width + nx]) {
+                                        nearInk = true
+                                        break@halo
+                                    }
+                                }
+                            }
+                        }
+                        if (inkMask[idx] || nearInk) {
+                            out[o] = 255.toByte()
+                            out[o + 1] = 255.toByte()
+                            out[o + 2] = 255.toByte()
+                            out[o + 3] = a
+                        } else {
+                            val ratio = (luma[idx].toFloat() / max(36f, bg[idx])).coerceIn(0f, 1.5f)
+                            val clean = when {
+                                // Lift pencil/lighter handwriting strokes cleanly to paper white
+                                ratio >= 0.58f -> 255
+                                ratio <= 0.42f -> ((ratio / 0.42f) * 32f).roundToInt().coerceIn(0, 255)
+                                else -> {
+                                    val t = ((ratio - 0.42f) / 0.16f).coerceIn(0f, 1f)
+                                    (32f + t * t * 223f).roundToInt().coerceIn(0, 255)
                                 }
                             }.toByte()
                             out[o] = clean; out[o + 1] = clean; out[o + 2] = clean; out[o + 3] = a
@@ -1932,5 +2070,724 @@ $sheetDataXml  </sheetData>
             putUtf8Entry(zos, "xl/worksheets/sheet1.xml", worksheetXml)
         }
         return baos.toByteArray()
+    }
+
+    private const val PPTX_SLIDE_CX_EMU = 12_192_000L
+    private const val PPTX_SLIDE_CY_EMU = 6_858_000L
+
+    private const val PPTX_THEME_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="PinShot Theme">
+  <a:themeElements>
+    <a:clrScheme name="PinShot">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1E293B"/></a:dk2>
+      <a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>
+      <a:accent1><a:srgbClr val="004CCD"/></a:accent1>
+      <a:accent2><a:srgbClr val="0F62FE"/></a:accent2>
+      <a:accent3><a:srgbClr val="059669"/></a:accent3>
+      <a:accent4><a:srgbClr val="D97706"/></a:accent4>
+      <a:accent5><a:srgbClr val="7C3AED"/></a:accent5>
+      <a:accent6><a:srgbClr val="DC2626"/></a:accent6>
+      <a:hlink><a:srgbClr val="004CCD"/></a:hlink>
+      <a:folHlink><a:srgbClr val="4F46E5"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="PinShot">
+      <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="PinShot">
+      <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+      <a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="25400"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="38100"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+      <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+      <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"""
+
+    private const val PPTX_SLIDE_MASTER_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+  <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+</p:sldMaster>"""
+
+    private const val PPTX_SLIDE_MASTER_RELS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"""
+
+    private const val PPTX_SLIDE_LAYOUT_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1">
+  <p:cSld name="Blank">
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sldLayout>"""
+
+    private const val PPTX_SLIDE_LAYOUT_RELS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"""
+
+    fun buildPptx(
+        title: String,
+        slideJpegs: List<Triple<ByteArray, Int, Int>>
+    ): ByteArray {
+        val validSlides = slideJpegs.filter { it.first.isNotEmpty() && it.second > 0 && it.third > 0 }
+        require(validSlides.isNotEmpty()) { "导出演示文稿需要至少 1 张有效图片" }
+
+        val safeTitle = escapeXml(title.trim().ifEmpty { "演示文稿" })
+
+        val contentTypesXml = buildString(1024) {
+            appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            appendLine("""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""")
+            appendLine("""  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>""")
+            appendLine("""  <Default Extension="xml" ContentType="application/xml"/>""")
+            appendLine("""  <Default Extension="jpg" ContentType="image/jpeg"/>""")
+            appendLine("""  <Default Extension="jpeg" ContentType="image/jpeg"/>""")
+            appendLine("""  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>""")
+            appendLine("""  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>""")
+            appendLine("""  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>""")
+            appendLine("""  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>""")
+            appendLine("""  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>""")
+            appendLine("""  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>""")
+            for (idx in 1..validSlides.size) {
+                appendLine("""  <Override PartName="/ppt/slides/slide$idx.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>""")
+            }
+            append("</Types>")
+        }
+
+        val rootRelsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+</Relationships>"""
+
+        val coreXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:title>$safeTitle</dc:title>
+  <dc:creator>PinShot</dc:creator>
+</cp:coreProperties>"""
+
+        val appXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+  <Application>PinShot</Application>
+  <Slides>${validSlides.size}</Slides>
+</Properties>"""
+
+        val presXml = buildString(1024) {
+            appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            appendLine("""<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">""")
+            appendLine("""  <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rIdMaster1"/></p:sldMasterIdLst>""")
+            appendLine("  <p:sldIdLst>")
+            for (idx in 1..validSlides.size) {
+                val sldId = 255 + idx
+                appendLine("""    <p:sldId id="$sldId" r:id="rIdSlide$idx"/>""")
+            }
+            appendLine("  </p:sldIdLst>")
+            appendLine("""  <p:sldSz cx="$PPTX_SLIDE_CX_EMU" cy="$PPTX_SLIDE_CY_EMU"/>""")
+            appendLine("""  <p:notesSz cx="$PPTX_SLIDE_CY_EMU" cy="9144000"/>""")
+            append("</p:presentation>")
+        }
+
+        val presRelsXml = buildString(1024) {
+            appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            appendLine("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
+            appendLine("""  <Relationship Id="rIdMaster1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>""")
+            for (idx in 1..validSlides.size) {
+                appendLine("""  <Relationship Id="rIdSlide$idx" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide$idx.xml"/>""")
+            }
+            append("</Relationships>")
+        }
+
+        val marginEmu = 180_000.0
+        val availW = PPTX_SLIDE_CX_EMU.toDouble() - marginEmu * 2.0
+        val availH = PPTX_SLIDE_CY_EMU.toDouble() - marginEmu * 2.0
+
+        val baos = ByteArrayOutputStream(16_384)
+        ZipOutputStream(baos).use { zos ->
+            putUtf8Entry(zos, "[Content_Types].xml", contentTypesXml)
+            putUtf8Entry(zos, "_rels/.rels", rootRelsXml)
+            putUtf8Entry(zos, "docProps/core.xml", coreXml)
+            putUtf8Entry(zos, "docProps/app.xml", appXml)
+            putUtf8Entry(zos, "ppt/presentation.xml", presXml)
+            putUtf8Entry(zos, "ppt/_rels/presentation.xml.rels", presRelsXml)
+            putUtf8Entry(zos, "ppt/slideMasters/slideMaster1.xml", PPTX_SLIDE_MASTER_XML)
+            putUtf8Entry(zos, "ppt/slideMasters/_rels/slideMaster1.xml.rels", PPTX_SLIDE_MASTER_RELS)
+            putUtf8Entry(zos, "ppt/slideLayouts/slideLayout1.xml", PPTX_SLIDE_LAYOUT_XML)
+            putUtf8Entry(zos, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", PPTX_SLIDE_LAYOUT_RELS)
+            putUtf8Entry(zos, "ppt/theme/theme1.xml", PPTX_THEME_XML)
+
+            validSlides.forEachIndexed { idx, (jpgBytes, wPx, hPx) ->
+                val num = idx + 1
+                val pw = max(1, wPx).toDouble()
+                val ph = max(1, hPx).toDouble()
+                val scale = min(availW / pw, availH / ph)
+                val cx = (pw * scale).toLong().coerceIn(914_400L, PPTX_SLIDE_CX_EMU)
+                val cy = (ph * scale).toLong().coerceIn(914_400L, PPTX_SLIDE_CY_EMU)
+                val offX = (PPTX_SLIDE_CX_EMU - cx) / 2L
+                val offY = (PPTX_SLIDE_CY_EMU - cy) / 2L
+
+                val slideXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+      <p:pic>
+        <p:nvPicPr>
+          <p:cNvPr id="2" name="SlideImage$num"/>
+          <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
+          <p:nvPr/>
+        </p:nvPicPr>
+        <p:blipFill>
+          <a:blip r:embed="rIdImg1"/>
+          <a:stretch><a:fillRect/></a:stretch>
+        </p:blipFill>
+        <p:spPr>
+          <a:xfrm><a:off x="$offX" y="$offY"/><a:ext cx="$cx" cy="$cy"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        </p:spPr>
+      </p:pic>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>"""
+
+                val slideRelsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image$num.jpg"/>
+</Relationships>"""
+
+                putUtf8Entry(zos, "ppt/slides/slide$num.xml", slideXml)
+                putUtf8Entry(zos, "ppt/slides/_rels/slide$num.xml.rels", slideRelsXml)
+                putBinaryEntry(zos, "ppt/media/image$num.jpg", jpgBytes)
+            }
+        }
+        return baos.toByteArray()
+    }
+}
+
+// ============================================================================
+// Live Edge Stability Tracker (Auto-Shutter Lock After Consecutive Steady Frames)
+// ============================================================================
+data class LiveEdgeStabilityState(
+    val isDocumentDetected: Boolean,
+    val stabilityScore: Float,
+    val steadyFrameCount: Int,
+    val requiredSteadyFrames: Int,
+    val shouldAutoCapture: Boolean,
+    val lockedQuad: ScanQuad
+)
+
+class LiveEdgeStabilityTracker(
+    private val requiredSteadyFrames: Int = 3,
+    private val minIouThreshold: Float = 0.90f,
+    private val maxCornerDrift: Float = 0.035f
+) {
+    private var lastQuad: ScanQuad? = null
+    private var steadyCount: Int = 0
+
+    fun reset() {
+        lastQuad = null
+        steadyCount = 0
+    }
+
+    fun update(quad: ScanQuad, isValidDocument: Boolean = true): LiveEdgeStabilityState {
+        val reqFrames = requiredSteadyFrames.coerceAtLeast(1)
+        val area = polygonArea(quadToPoints(quad))
+        if (!isValidDocument || area < 0.06f) {
+            reset()
+            return LiveEdgeStabilityState(
+                isDocumentDetected = false,
+                stabilityScore = 0f,
+                steadyFrameCount = 0,
+                requiredSteadyFrames = reqFrames,
+                shouldAutoCapture = false,
+                lockedQuad = ScanQuad.FULL
+            )
+        }
+
+        val prev = lastQuad
+        if (prev == null) {
+            lastQuad = quad
+            steadyCount = 1
+            val score = (1f / reqFrames.toFloat()).coerceIn(0f, 1f)
+            return LiveEdgeStabilityState(
+                isDocumentDetected = true,
+                stabilityScore = score,
+                steadyFrameCount = steadyCount,
+                requiredSteadyFrames = reqFrames,
+                shouldAutoCapture = steadyCount >= reqFrames,
+                lockedQuad = quad
+            )
+        }
+
+        val iou = quadIoU(prev, quad)
+        val drift = maxCornerDistance(prev, quad)
+        val isSteady = iou >= minIouThreshold && drift <= maxCornerDrift
+        if (isSteady) {
+            steadyCount += 1
+            val blended = blendQuad(prev, quad, 0.35f)
+            lastQuad = blended
+            val progress = (steadyCount.toFloat() / reqFrames.toFloat()).coerceIn(0f, 1f)
+            val score = (progress * 0.65f + iou * 0.35f).coerceIn(0f, 1f)
+            return LiveEdgeStabilityState(
+                isDocumentDetected = true,
+                stabilityScore = score,
+                steadyFrameCount = steadyCount,
+                requiredSteadyFrames = reqFrames,
+                shouldAutoCapture = steadyCount >= reqFrames,
+                lockedQuad = blended
+            )
+        } else {
+            lastQuad = quad
+            steadyCount = 1
+            return LiveEdgeStabilityState(
+                isDocumentDetected = true,
+                stabilityScore = (iou * 0.45f).coerceIn(0f, 0.5f),
+                steadyFrameCount = 1,
+                requiredSteadyFrames = reqFrames,
+                shouldAutoCapture = false,
+                lockedQuad = quad
+            )
+        }
+    }
+
+    companion object {
+        private fun quadToPoints(q: ScanQuad): List<NormPoint> = listOf(q.tl, q.tr, q.br, q.bl)
+
+        fun polygonArea(pts: List<NormPoint>): Float {
+            if (pts.size < 3) return 0f
+            var sum = 0.0
+            for (i in pts.indices) {
+                val a = pts[i]
+                val b = pts[(i + 1) % pts.size]
+                sum += a.x.toDouble() * b.y.toDouble() - b.x.toDouble() * a.y.toDouble()
+            }
+            return (abs(sum) * 0.5).toFloat()
+        }
+
+        fun maxCornerDistance(a: ScanQuad, b: ScanQuad): Float {
+            val d0 = hypot((a.tl.x - b.tl.x).toDouble(), (a.tl.y - b.tl.y).toDouble())
+            val d1 = hypot((a.tr.x - b.tr.x).toDouble(), (a.tr.y - b.tr.y).toDouble())
+            val d2 = hypot((a.br.x - b.br.x).toDouble(), (a.br.y - b.br.y).toDouble())
+            val d3 = hypot((a.bl.x - b.bl.x).toDouble(), (a.bl.y - b.bl.y).toDouble())
+            return maxOf(d0, d1, d2, d3).toFloat()
+        }
+
+        private fun ensureCcw(pts: List<NormPoint>): List<NormPoint> {
+            var signed = 0.0
+            for (i in pts.indices) {
+                val a = pts[i]
+                val b = pts[(i + 1) % pts.size]
+                signed += a.x.toDouble() * b.y.toDouble() - b.x.toDouble() * a.y.toDouble()
+            }
+            return if (signed < 0.0) pts.reversed() else pts
+        }
+
+        private fun clipPolygonByEdge(
+            poly: List<NormPoint>,
+            edgeStart: NormPoint,
+            edgeEnd: NormPoint
+        ): List<NormPoint> {
+            if (poly.isEmpty()) return emptyList()
+            fun isInside(p: NormPoint): Boolean {
+                val cross = (edgeEnd.x - edgeStart.x) * (p.y - edgeStart.y) -
+                    (edgeEnd.y - edgeStart.y) * (p.x - edgeStart.x)
+                return cross >= -1e-6f
+            }
+            fun intersect(a: NormPoint, b: NormPoint): NormPoint {
+                val ax = a.x.toDouble(); val ay = a.y.toDouble()
+                val bx = b.x.toDouble(); val by = b.y.toDouble()
+                val cx = edgeStart.x.toDouble(); val cy = edgeStart.y.toDouble()
+                val dx = edgeEnd.x.toDouble(); val dy = edgeEnd.y.toDouble()
+                val denom = (ax - bx) * (cy - dy) - (ay - by) * (cx - dx)
+                if (abs(denom) < 1e-12) return a
+                val t = ((ax - cx) * (cy - dy) - (ay - cy) * (cx - dx)) / denom
+                val tc = t.coerceIn(0.0, 1.0)
+                return NormPoint((ax + tc * (bx - ax)).toFloat(), (ay + tc * (by - ay)).toFloat())
+            }
+
+            val output = mutableListOf<NormPoint>()
+            var prev = poly.last()
+            var prevIn = isInside(prev)
+            for (cur in poly) {
+                val curIn = isInside(cur)
+                if (curIn) {
+                    if (!prevIn) output.add(intersect(prev, cur))
+                    output.add(cur)
+                } else if (prevIn) {
+                    output.add(intersect(prev, cur))
+                }
+                prev = cur
+                prevIn = curIn
+            }
+            return output
+        }
+
+        fun quadIoU(a: ScanQuad, b: ScanQuad): Float {
+            val polyA = ensureCcw(quadToPoints(a))
+            val polyB = ensureCcw(quadToPoints(b))
+            val areaA = polygonArea(polyA)
+            val areaB = polygonArea(polyB)
+            if (areaA <= 1e-5f || areaB <= 1e-5f) return 0f
+            var clipped = polyA
+            for (i in polyB.indices) {
+                clipped = clipPolygonByEdge(clipped, polyB[i], polyB[(i + 1) % polyB.size])
+                if (clipped.size < 3) return 0f
+            }
+            val inter = polygonArea(clipped)
+            val union = areaA + areaB - inter
+            return if (union <= 1e-6f) 0f else (inter / union).coerceIn(0f, 1f)
+        }
+
+        private fun blendQuad(a: ScanQuad, b: ScanQuad, alpha: Float): ScanQuad {
+            val inv = 1f - alpha
+            fun mix(p: NormPoint, q: NormPoint) = NormPoint(p.x * inv + q.x * alpha, p.y * inv + q.y * alpha)
+            return ScanQuad(mix(a.tl, b.tl), mix(a.tr, b.tr), mix(a.br, b.br), mix(a.bl, b.bl))
+        }
+    }
+}
+
+// ============================================================================
+// Pure-JVM Standard PDF 1.4 Password Encryption & Unlock Engine
+// ============================================================================
+object PdfSecurityEngine {
+
+    private val PADDING: ByteArray = byteArrayOf(
+        0x28, 0xBF.toByte(), 0x4E, 0x5E, 0x4E, 0x75, 0x8A.toByte(), 0x41,
+        0x64, 0x00, 0x4E, 0x56, 0xFF.toByte(), 0xFA.toByte(), 0x01, 0x08,
+        0x2E, 0x2E, 0x00, 0xB6.toByte(), 0xD0.toByte(), 0x68, 0x3E, 0x80.toByte(),
+        0x2F, 0x0C, 0xA9.toByte(), 0xFE.toByte(), 0x64, 0x53, 0x69, 0x7A
+    )
+
+    private fun md5(data: ByteArray): ByteArray =
+        MessageDigest.getInstance("MD5").digest(data)
+
+    private fun streamCipher(key: ByteArray, data: ByteArray): ByteArray {
+        val s = IntArray(256) { it }
+        val kLen = max(1, key.size)
+        var j = 0
+        for (i in 0 until 256) {
+            j = (j + s[i] + (key[i % kLen].toInt() and 0xFF)) and 0xFF
+            val tmp = s[i]
+            s[i] = s[j]
+            s[j] = tmp
+        }
+        val out = ByteArray(data.size)
+        var i = 0
+        var k = 0
+        for (idx in data.indices) {
+            i = (i + 1) and 0xFF
+            k = (k + s[i]) and 0xFF
+            val tmp = s[i]
+            s[i] = s[k]
+            s[k] = tmp
+            val ks = s[(s[i] + s[k]) and 0xFF]
+            out[idx] = ((data[idx].toInt() and 0xFF) xor ks).toByte()
+        }
+        return out
+    }
+
+    private fun padPassword(pwd: ByteArray): ByteArray {
+        val out = ByteArray(32)
+        val take = min(32, pwd.size)
+        System.arraycopy(pwd, 0, out, 0, take)
+        if (take < 32) {
+            System.arraycopy(PADDING, 0, out, take, 32 - take)
+        }
+        return out
+    }
+
+    private fun int32Le(v: Int): ByteArray = byteArrayOf(
+        (v and 0xFF).toByte(),
+        ((v ushr 8) and 0xFF).toByte(),
+        ((v ushr 16) and 0xFF).toByte(),
+        ((v ushr 24) and 0xFF).toByte()
+    )
+
+    private fun toHexUpper(bytes: ByteArray): String {
+        val chars = "0123456789ABCDEF"
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(chars[v ushr 4])
+            sb.append(chars[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    private fun fromHex(hex: String): ByteArray {
+        val clean = hex.trim().replace(Regex("""\s+"""), "")
+        val len = clean.length / 2
+        val out = ByteArray(len)
+        for (i in 0 until len) {
+            val hi = Character.digit(clean[i * 2], 16)
+            val lo = Character.digit(clean[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return ByteArray(0)
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
+    private fun deriveFileKey(
+        password: String,
+        oEntry: ByteArray,
+        permissions: Int,
+        fileId: ByteArray,
+        revision: Int,
+        keyLenBytes: Int
+    ): ByteArray {
+        val padded = padPassword(password.toByteArray(StandardCharsets.ISO_8859_1))
+        val buf = ByteArrayOutputStream(32 + oEntry.size + 4 + fileId.size)
+        buf.write(padded)
+        buf.write(oEntry)
+        buf.write(int32Le(permissions))
+        buf.write(fileId)
+        var hash = md5(buf.toByteArray())
+        if (revision >= 3) {
+            for (round in 0 until 50) {
+                hash = md5(hash.copyOf(keyLenBytes))
+            }
+        }
+        return hash.copyOf(keyLenBytes)
+    }
+
+    private fun objectKey(fileKey: ByteArray, objNum: Int): ByteArray {
+        val seed = ByteArray(fileKey.size + 5)
+        System.arraycopy(fileKey, 0, seed, 0, fileKey.size)
+        seed[fileKey.size] = (objNum and 0xFF).toByte()
+        seed[fileKey.size + 1] = ((objNum ushr 8) and 0xFF).toByte()
+        seed[fileKey.size + 2] = ((objNum ushr 16) and 0xFF).toByte()
+        seed[fileKey.size + 3] = 0
+        seed[fileKey.size + 4] = 0
+        val outLen = min(16, fileKey.size + 5)
+        return md5(seed).copyOf(outLen)
+    }
+
+    fun buildEncryptedPdfFromJpegs(
+        pages: List<PdfPageInput>,
+        userPassword: String,
+        ownerPassword: String = userPassword,
+        mode: PdfPageSizeMode = PdfPageSizeMode.FIT_IMAGE,
+        marginPt: Double = 24.0
+    ): Result<ByteArray> = runCatching {
+        val cleanPwd = userPassword.trim()
+        if (cleanPwd.isEmpty()) {
+            return@runCatching Pdf14Exporter.buildPdfFromJpegs(pages, mode, marginPt).getOrThrow()
+        }
+        if (pages.isEmpty()) error("PDF 导出需要至少 1 张图片")
+        if (pages.size > Pdf14Exporter.MAX_PDF_PAGES) error("单次最多支持导出 ${Pdf14Exporter.MAX_PDF_PAGES} 页 PDF")
+
+        val seedOut = ByteArrayOutputStream(96)
+        seedOut.write("PinShotPdfSec14:".toByteArray(StandardCharsets.ISO_8859_1))
+        seedOut.write(int32Le(pages.size))
+        var estimatedBytes = 2048
+        pages.forEachIndexed { idx, p ->
+            if (p.widthPx <= 0 || p.heightPx <= 0) error("第 ${idx + 1} 页图片尺寸无效")
+            if (p.jpegBytes.size < 4 || (p.jpegBytes[0].toInt() and 0xFF) != 0xFF || (p.jpegBytes[1].toInt() and 0xFF) != 0xD8) {
+                error("第 ${idx + 1} 页不是有效的 JPEG 图像数据")
+            }
+            estimatedBytes += p.jpegBytes.size + 512
+            if (idx == 0) seedOut.write(p.jpegBytes, 0, min(32, p.jpegBytes.size))
+            seedOut.write(int32Le(p.widthPx))
+            seedOut.write(int32Le(p.heightPx))
+        }
+
+        val fileId = md5(seedOut.toByteArray())
+        val permissions = -4
+        val userPadded = padPassword(cleanPwd.toByteArray(StandardCharsets.ISO_8859_1))
+        val ownerPadded = padPassword(ownerPassword.trim().ifEmpty { cleanPwd }.toByteArray(StandardCharsets.ISO_8859_1))
+
+        // Algorithm 3.3 -> /O (32 bytes, R=3 128-bit)
+        var oHash = md5(ownerPadded)
+        for (r in 0 until 50) oHash = md5(oHash)
+        var oVal = streamCipher(oHash, userPadded)
+        for (round in 1..19) {
+            val rKey = ByteArray(16) { k -> ((oHash[k].toInt() and 0xFF) xor round).toByte() }
+            oVal = streamCipher(rKey, oVal)
+        }
+
+        // Algorithm 3.2 -> file encryption key (16 bytes)
+        val fileKey = deriveFileKey(cleanPwd, oVal, permissions, fileId, revision = 3, keyLenBytes = 16)
+
+        // Algorithm 3.5 -> /U (32 bytes, R=3 128-bit)
+        val uSeed = ByteArray(48)
+        System.arraycopy(PADDING, 0, uSeed, 0, 32)
+        System.arraycopy(fileId, 0, uSeed, 32, 16)
+        var uEnc = streamCipher(fileKey, md5(uSeed))
+        for (round in 1..19) {
+            val rKey = ByteArray(16) { k -> ((fileKey[k].toInt() and 0xFF) xor round).toByte() }
+            uEnc = streamCipher(rKey, uEnc)
+        }
+        val uVal = ByteArray(32)
+        System.arraycopy(uEnc, 0, uVal, 0, 16)
+        System.arraycopy(PADDING, 0, uVal, 16, 16)
+
+        val baseObjects = 2 + pages.size * 3
+        val encryptId = baseObjects + 1
+        val totalObjects = encryptId
+        val offsets = IntArray(totalObjects + 1)
+        val out = ByteArrayOutputStream(estimatedBytes)
+        fun writeAscii(s: String) = out.write(s.toByteArray(StandardCharsets.ISO_8859_1))
+
+        out.write(byteArrayOf('%'.code.toByte(), 'P'.code.toByte(), 'D'.code.toByte(), 'F'.code.toByte(), '-'.code.toByte(), '1'.code.toByte(), '.'.code.toByte(), '4'.code.toByte(), '\n'.code.toByte(), '%'.code.toByte(), 0xE2.toByte(), 0xE3.toByte(), 0xCF.toByte(), 0xD3.toByte(), '\n'.code.toByte()))
+        offsets[1] = out.size()
+        writeAscii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+        offsets[2] = out.size()
+        val kids = (pages.indices).joinToString(" ") { "${3 + it * 3} 0 R" }
+        writeAscii("2 0 obj\n<< /Type /Pages /Kids [$kids] /Count ${pages.size} >>\nendobj\n")
+
+        pages.forEachIndexed { idx, p ->
+            val pageId = 3 + idx * 3
+            val imgId = pageId + 1
+            val contentId = pageId + 2
+            val g = Pdf14Exporter.computePageGeometry(p.widthPx, p.heightPx, mode, marginPt)
+
+            offsets[pageId] = out.size()
+            writeAscii(
+                String.format(
+                    Locale.ROOT,
+                    "%d 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject << /Im0 %d 0 R >> /ProcSet [/PDF /ImageC] >> /Contents %d 0 R >>\nendobj\n",
+                    pageId, g.pageWidthPt, g.pageHeightPt, imgId, contentId
+                )
+            )
+
+            val encImg = streamCipher(objectKey(fileKey, imgId), p.jpegBytes)
+            offsets[imgId] = out.size()
+            writeAscii("$imgId 0 obj\n<< /Type /XObject /Subtype /Image /Width ${p.widthPx} /Height ${p.heightPx} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${encImg.size} >>\nstream\n")
+            out.write(encImg)
+            writeAscii("\nendstream\nendobj\n")
+
+            val rawContent = String.format(
+                Locale.ROOT,
+                "q\n%.2f 0 0 %.2f %.2f %.2f cm\n/Im0 Do\nQ\n",
+                g.drawWidthPt, g.drawHeightPt, g.drawXPt, g.drawYPt
+            ).toByteArray(StandardCharsets.ISO_8859_1)
+            val encContent = streamCipher(objectKey(fileKey, contentId), rawContent)
+            offsets[contentId] = out.size()
+            writeAscii("$contentId 0 obj\n<< /Length ${encContent.size} >>\nstream\n")
+            out.write(encContent)
+            writeAscii("\nendstream\nendobj\n")
+        }
+
+        offsets[encryptId] = out.size()
+        writeAscii("$encryptId 0 obj\n<< /Filter /Standard /V 2 /R 3 /Length 128 /P $permissions /O <${toHexUpper(oVal)}> /U <${toHexUpper(uVal)}> >>\nendobj\n")
+
+        val xrefOffset = out.size()
+        writeAscii("xref\n0 ${totalObjects + 1}\n")
+        writeAscii("0000000000 65535 f \n")
+        for (i in 1..totalObjects) {
+            writeAscii(String.format(Locale.ROOT, "%010d 00000 n \n", offsets[i]))
+        }
+        val idHex = toHexUpper(fileId)
+        writeAscii("trailer\n<< /Size ${totalObjects + 1} /Root 1 0 R /Encrypt $encryptId 0 R /ID [<$idHex> <$idHex>] >>\nstartxref\n$xrefOffset\n%%EOF\n")
+        out.toByteArray()
+    }
+
+    private data class ParsedEncryptMeta(
+        val revision: Int,
+        val keyLenBytes: Int,
+        val permissions: Int,
+        val oEntry: ByteArray,
+        val uEntry: ByteArray,
+        val fileId: ByteArray
+    )
+
+    private fun parseEncryptMeta(pdfBytes: ByteArray): ParsedEncryptMeta? {
+        val latin = String(pdfBytes, StandardCharsets.ISO_8859_1)
+        if (!latin.contains("/Encrypt")) return null
+        val rVal = Regex("""/R\s+(\d+)""").find(latin)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val lenBits = Regex("""/Length\s+(\d+)""").find(latin)?.groupValues?.get(1)?.toIntOrNull() ?: if (rVal >= 3) 128 else 40
+        val pVal = Regex("""/P\s+(-?\d+)""").find(latin)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val oHex = Regex("""/O\s*<([0-9A-Fa-f\s]+)>""").find(latin)?.groupValues?.get(1) ?: return null
+        val uHex = Regex("""/U\s*<([0-9A-Fa-f\s]+)>""").find(latin)?.groupValues?.get(1) ?: return null
+        val idHex = Regex("""/ID\s*\[\s*<([0-9A-Fa-f\s]+)>""").find(latin)?.groupValues?.get(1) ?: return null
+        val oBytes = fromHex(oHex)
+        val uBytes = fromHex(uHex)
+        val idBytes = fromHex(idHex)
+        if (oBytes.size != 32 || uBytes.size != 32 || idBytes.isEmpty()) return null
+        return ParsedEncryptMeta(
+            revision = rVal,
+            keyLenBytes = (lenBits / 8).coerceIn(5, 16),
+            permissions = pVal,
+            oEntry = oBytes,
+            uEntry = uBytes,
+            fileId = idBytes
+        )
+    }
+
+    fun verifyPdfUserPassword(pdfBytes: ByteArray, password: String): Boolean {
+        val meta = parseEncryptMeta(pdfBytes) ?: return false
+        val fileKey = deriveFileKey(password, meta.oEntry, meta.permissions, meta.fileId, meta.revision, meta.keyLenBytes)
+        return if (meta.revision >= 3) {
+            val uSeed = ByteArray(32 + meta.fileId.size)
+            System.arraycopy(PADDING, 0, uSeed, 0, 32)
+            System.arraycopy(meta.fileId, 0, uSeed, 32, meta.fileId.size)
+            var uCheck = streamCipher(fileKey, md5(uSeed))
+            for (round in 1..19) {
+                val rKey = ByteArray(fileKey.size) { k -> ((fileKey[k].toInt() and 0xFF) xor round).toByte() }
+                uCheck = streamCipher(rKey, uCheck)
+            }
+            (0 until 16).all { i -> uCheck[i] == meta.uEntry[i] }
+        } else {
+            val uCheck = streamCipher(fileKey, PADDING)
+            uCheck.contentEquals(meta.uEntry)
+        }
+    }
+
+    /**
+     * Unlocks a standard PDF 1.4 password-protected image document by verifying the user password,
+     * decrypting embedded JPEG image streams, and re-packaging as a clean unencrypted PDF 1.4.
+     */
+    fun decryptStandardPdf14Streams(pdfBytes: ByteArray, password: String): Result<ByteArray> = runCatching {
+        val latin = String(pdfBytes, StandardCharsets.ISO_8859_1)
+        if (!latin.contains("/Encrypt")) {
+            return@runCatching pdfBytes
+        }
+        val meta = parseEncryptMeta(pdfBytes)
+            ?: error("该 PDF 使用了非标准或高版本加密格式，暂不支持直接解密")
+        if (!verifyPdfUserPassword(pdfBytes, password)) {
+            error("PDF 打开密码不正确，请检查后重试")
+        }
+        val fileKey = deriveFileKey(password, meta.oEntry, meta.permissions, meta.fileId, meta.revision, meta.keyLenBytes)
+
+        // Extract and decrypt every image XObject stream (/Subtype /Image ... /Filter /DCTDecode)
+        val objRegex = Regex("""(\d+)\s+0\s+obj\s*<<(.*?)>>\s*stream\r?\n""", setOf(RegexOption.DOT_MATCHES_ALL))
+        val recoveredPages = mutableListOf<PdfPageInput>()
+        for (match in objRegex.findAll(latin)) {
+            val objNum = match.groupValues[1].toIntOrNull() ?: continue
+            val dict = match.groupValues[2]
+            if (!dict.contains("/DCTDecode")) continue
+            val w = Regex("""/Width\s+(\d+)""").find(dict)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            val h = Regex("""/Height\s+(\d+)""").find(dict)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            val len = Regex("""/Length\s+(\d+)""").find(dict)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            val streamStart = match.range.last + 1
+            if (streamStart < 0 || streamStart + len > pdfBytes.size) continue
+            val encryptedSlice = pdfBytes.copyOfRange(streamStart, streamStart + len)
+            val plainJpeg = streamCipher(objectKey(fileKey, objNum), encryptedSlice)
+            if (plainJpeg.size >= 4 && (plainJpeg[0].toInt() and 0xFF) == 0xFF && (plainJpeg[1].toInt() and 0xFF) == 0xD8) {
+                recoveredPages.add(PdfPageInput(w, h, plainJpeg))
+            }
+        }
+        if (recoveredPages.isEmpty()) {
+            error("密码校验已通过，但未能提取到可重构的图片页面")
+        }
+        Pdf14Exporter.buildPdfFromJpegs(recoveredPages, PdfPageSizeMode.FIT_IMAGE, marginPt = 0.0).getOrThrow()
     }
 }

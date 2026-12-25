@@ -313,6 +313,40 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('quick_access_upload_item');
     expect(invoked).toContain('quick_access_reveal_item');
     expect(invoked).toContain('quick_access_delete_item');
+    // v1.13.0 Pro Capture, Quick-Access Drag-Out, Live Assist HUD, Annotator 3.0,
+    // Branded Share Pages, Pro Photo Assoc/Formats/AI Packs & Desktop Doc Studio
+    expect(invoked).toContain('start_quick_access_file_drag');
+    expect(invoked).toContain('quick_access_open_video_editor');
+    expect(invoked).toContain('open_standalone_annotator');
+    expect(invoked).toContain('set_live_assist_draw_mode');
+    expect(invoked).toContain('clear_live_assist_drawings');
+    expect(invoked).toContain('get_live_assist_state');
+    expect(invoked).toContain('upload_share_page_binary');
+    expect(invoked).toContain('get_photo_file_association_status');
+    expect(invoked).toContain('register_photo_file_associations');
+    expect(invoked).toContain('unregister_photo_file_associations');
+    expect(invoked).toContain('open_os_default_apps_settings');
+    expect(invoked).toContain('photo_inspect_pro_metadata');
+    expect(invoked).toContain('photo_extract_tiff_page');
+    expect(invoked).toContain('photo_lossless_rotate_jpeg');
+    expect(invoked).toContain('photo_strip_exif_privacy');
+    expect(invoked).toContain('photo_strip_exif_privacy_batch');
+    expect(invoked).toContain('photo_update_exif_datetime');
+    expect(invoked).toContain('get_vision_ai_packs');
+    expect(invoked).toContain('download_vision_ai_pack');
+    expect(invoked).toContain('import_vision_ai_pack_file');
+    expect(invoked).toContain('uninstall_vision_ai_pack');
+    expect(invoked).toContain('photo_ai_super_res');
+    expect(invoked).toContain('photo_ai_smart_cutout');
+    expect(invoked).toContain('photo_ai_smart_inpaint');
+    expect(invoked).toContain('doc_auto_detect_quad');
+    expect(invoked).toContain('doc_scan_enhance_file');
+    expect(invoked).toContain('doc_compose_id_card_a4');
+    expect(invoked).toContain('doc_export_pptx');
+    expect(invoked).toContain('doc_export_docx');
+    expect(invoked).toContain('doc_export_encrypted_pdf');
+    expect(invoked).toContain('doc_save_frame_to_file');
+    expect(invoked).toContain('doc_copy_frame_to_clipboard');
     expect(DEFAULT_BEAUTIFY_PRESETS.length).toBeGreaterThanOrEqual(12);
     expect(CAPTURE_SIZE_PRESETS.length).toBeGreaterThanOrEqual(5);
   });
@@ -409,7 +443,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.12.18');
+    expect(APP_VERSION).toBe('1.13.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -528,10 +562,15 @@ describe('api.ts contract & UI compliance', () => {
     expect(formatEpochDate(Date.UTC(2026, 4, 15))).toMatch(/^2026-05-1[45]$/);
   });
 
-  it('defines all 18 default hotkeys including split dock, delayed capture, paste stack, teleprompter, recording marker, and clipboard history', () => {
+  it('defines all 20 default hotkeys including window capture, silent OCR, split dock, delayed capture, paste stack, teleprompter, recording marker, and clipboard history', () => {
     const defaults = createDefaultAppSettings().hotkeys;
-    expect(DEFAULT_HOTKEYS).toHaveLength(18);
-    expect(defaults).toHaveLength(18);
+    expect(DEFAULT_HOTKEYS).toHaveLength(20);
+    expect(defaults).toHaveLength(20);
+
+    const captureWin = defaults.find((h) => h.action === 'capture_window');
+    const ocrSilent = defaults.find((h) => h.action === 'capture_text_silent');
+    expect(captureWin?.shortcut).toBe('Alt+F1');
+    expect(ocrSilent?.shortcut).toBe('Alt+Shift+O');
 
     const recordFull = defaults.find((h) => h.action === 'record_screen');
     const recordRegion = defaults.find((h) => h.action === 'record_region');

@@ -6,10 +6,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
@@ -159,33 +161,166 @@ object AndroidPhotoViewerBridge {
         }.getOrDefault(PhotoExifInfo())
     }
 
-    /** Decodes an animated GIF into frames + delays using Android Movie so users can pause, step, and extract frames. */
+    /**
+     * Decodes an animated GIF (using exact per-frame GIF89a timing from `inspectGifFrames` + Movie)
+     * or animated WebP (via API 28+ ImageDecoder + AnimatedImageDrawable) into stepped frames so
+     * users can play/pause, step prev/next, and extract individual or all frames as PNG.
+     */
     @Suppress("DEPRECATION")
-    fun decodeAnimatedGifFrames(context: Context, uri: Uri, maxFrames: Int = 36): AnimatedGifSequence? {
+    fun decodeAnimatedImageFrames(context: Context, uri: Uri, maxFrames: Int = 48): AnimatedGifSequence? {
         return runCatching {
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-            if (bytes.size < 6 || !(bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte())) {
-                return null
+            val isGif = bytes.size >= 6 &&
+                bytes[0] == 'G'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte()
+            if (isGif) {
+                val frameMeta = PhotoViewerAlgorithms.inspectGifFrames(bytes)
+                val movie = android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) ?: return null
+                val dur = movie.duration()
+                val w = movie.width().coerceIn(1, 1080)
+                val h = movie.height().coerceIn(1, 1080)
+                if (w <= 1 || h <= 1) return null
+
+                val count = if (frameMeta.size > 1) {
+                    frameMeta.size.coerceAtMost(maxFrames)
+                } else {
+                    if (dur <= 0) return null
+                    (dur / 100).coerceIn(2, maxFrames)
+                }
+                val frames = ArrayList<Bitmap>(count)
+                val delays = ArrayList<Int>(count)
+                var elapsedMs = 0
+                val fallbackStep = if (dur > 0) max(40, dur / count) else 100
+                for (i in 0 until count) {
+                    val delayMs = frameMeta.getOrNull(i)?.delayMs ?: fallbackStep
+                    val sampleTime = if (dur > 0) elapsedMs.coerceIn(0, max(0, dur - 1)) else 0
+                    movie.setTime(sampleTime)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bmp)
+                    movie.draw(canvas, 0f, 0f)
+                    frames.add(bmp)
+                    delays.add(delayMs.coerceIn(20, 10_000))
+                    elapsedMs += delayMs
+                }
+                return@runCatching if (frames.size > 1) AnimatedGifSequence(frames, delays) else null
             }
-            val movie = android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) ?: return null
-            val dur = movie.duration()
-            val w = movie.width().coerceIn(1, 1080)
-            val h = movie.height().coerceIn(1, 1080)
-            if (dur <= 0 || w <= 1 || h <= 1) return null
-            val count = (dur / 100).coerceIn(2, maxFrames)
-            val stepMs = max(40, dur / count)
-            val frames = ArrayList<Bitmap>(count)
-            val delays = ArrayList<Int>(count)
-            for (i in 0 until count) {
-                movie.setTime((i * stepMs).coerceAtMost(max(0, dur - 1)))
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bmp)
-                movie.draw(canvas, 0f, 0f)
-                frames.add(bmp)
-                delays.add(stepMs)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && PhotoViewerAlgorithms.isAnimatedWebp(bytes)) {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                val drawable = ImageDecoder.decodeDrawable(source)
+                if (drawable is AnimatedImageDrawable) {
+                    val rawW = drawable.intrinsicWidth.coerceAtLeast(1)
+                    val rawH = drawable.intrinsicHeight.coerceAtLeast(1)
+                    val scale = min(1f, 960f / max(rawW, rawH).toFloat())
+                    val tw = (rawW * scale).roundToInt().coerceIn(1, 960)
+                    val th = (rawH * scale).roundToInt().coerceIn(1, 960)
+                    drawable.setBounds(0, 0, tw, th)
+                    val frames = ArrayList<Bitmap>(12)
+                    val delays = ArrayList<Int>(12)
+                    val sampleStepMs = 90L
+                    val maxSamples = min(maxFrames, 14)
+                    try {
+                        drawable.start()
+                        var prevHash = 0L
+                        for (i in 0 until maxSamples) {
+                            val bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+                            val canvas = Canvas(bmp)
+                            drawable.draw(canvas)
+                            val rgba = StudioBitmapEngine.bitmapToRgbaBytes(bmp)
+                            val hash = PhotoViewerAlgorithms.computeRgbaDhash(rgba, tw, th)
+                            if (i == 0 || hash != prevHash) {
+                                frames.add(bmp)
+                                delays.add(sampleStepMs.toInt())
+                                prevHash = hash
+                            } else {
+                                bmp.recycle()
+                            }
+                            if (i + 1 < maxSamples) {
+                                Thread.sleep(sampleStepMs)
+                            }
+                        }
+                    } finally {
+                        drawable.stop()
+                    }
+                    if (frames.size > 1) {
+                        return@runCatching AnimatedGifSequence(frames, delays)
+                    }
+                    frames.forEach { it.recycle() }
+                }
             }
-            if (frames.size > 1) AnimatedGifSequence(frames, delays) else null
+            null
         }.getOrNull()
+    }
+
+    /** Backward-compatible alias for animated GIF / WebP frame decoding. */
+    fun decodeAnimatedGifFrames(context: Context, uri: Uri, maxFrames: Int = 48): AnimatedGifSequence? =
+        decodeAnimatedImageFrames(context, uri, maxFrames)
+
+    /** Extracts every frame of an active animated GIF / WebP sequence as PNG files to gallery. */
+    fun extractAllAnimationFramesToGallery(
+        context: Context,
+        sequence: AnimatedGifSequence,
+        prefix: String = "PinShot_Frame"
+    ): AndroidBatchResult {
+        if (sequence.frames.isEmpty()) return AndroidBatchResult(0, 0, "当前没有可导出的动画帧")
+        val stamp = System.currentTimeMillis() / 1000L
+        var ok = 0
+        var fail = 0
+        for ((idx, frame) in sequence.frames.withIndex()) {
+            val bytes = StudioBitmapEngine.encodeBitmapBytes(frame, ExportImageFormat.PNG, 100)
+            val fname = "${prefix}_${stamp}_F${(idx + 1).toString().padStart(3, '0')}.png"
+            if (StudioBitmapEngine.saveImageToGallery(context, bytes, fname, "image/png").isSuccess) {
+                ok++
+            } else {
+                fail++
+            }
+        }
+        return AndroidBatchResult(ok, fail, "动图拆帧完成：已保存 $ok 帧高清 PNG 至相册（失败 $fail 帧）")
+    }
+
+    /**
+     * Strips GPS / Camera EXIF / XMP / IPTC / Comment metadata cleanly.
+     * For JPEG inputs, uses lossless marker filtering (`stripJpegExifLossless`) with zero recompression.
+     * Returns `Pair(savedFileName, wasLossless)`.
+     */
+    fun exportLosslessExifStrippedPhoto(
+        context: Context,
+        uri: Uri?,
+        fallbackBitmap: Bitmap?
+    ): Result<Pair<String, Boolean>> = runCatching {
+        val stamp = System.currentTimeMillis() / 1000L
+        val raw = uri?.let { u ->
+            runCatching { context.contentResolver.openInputStream(u)?.use { it.readBytes() } }.getOrNull()
+        }
+        if (raw != null && raw.size >= 4 &&
+            (raw[0].toInt() and 0xFF) == 0xFF &&
+            (raw[1].toInt() and 0xFF) == 0xD8
+        ) {
+            val cleanJpeg = PhotoViewerAlgorithms.stripJpegExifLossless(raw)
+            val fname = "PinShot_CleanLossless_$stamp.jpg"
+            StudioBitmapEngine.saveImageToGallery(context, cleanJpeg, fname, "image/jpeg").getOrThrow()
+            Pair(fname, true)
+        } else {
+            val bmp = fallbackBitmap ?: error("没有可导出的图片画面")
+            val bytes = StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, 94)
+            val fname = "PinShot_Clean_$stamp.jpg"
+            StudioBitmapEngine.saveImageToGallery(context, bytes, fname, "image/jpeg").getOrThrow()
+            Pair(fname, false)
+        }
+    }
+
+    /** Safely removes selected duplicate photos from MediaStore where permitted by Android storage policy. */
+    fun deleteDuplicateUris(context: Context, uriStrings: Collection<String>): Int {
+        var deleted = 0
+        for (raw in uriStrings) {
+            val ok = runCatching {
+                val uri = Uri.parse(raw)
+                context.contentResolver.delete(uri, null, null) > 0
+            }.getOrDefault(false)
+            if (ok) deleted++
+        }
+        return deleted
     }
 
     fun getPdfPageCount(context: Context, uri: Uri): Int {
@@ -668,7 +803,10 @@ object AndroidPhotoViewerBridge {
                     b.recycle()
                     rgba
                 }
-                val gifBytes = Gif89aEncoder.encodeGif89a(rgbaFrames, tw, th, gifFps.coerceIn(1, 15)).getOrElse {
+                val delayMs = (1000 / gifFps.coerceIn(1, 15)).coerceAtLeast(50)
+                val gifBytes = runCatching {
+                    PhotoViewerAlgorithms.encodeAnimatedGif89a(rgbaFrames, tw, th, delayMs = delayMs, loopCount = 0)
+                }.getOrElse {
                     return AndroidBatchResult(0, uris.size, "GIF 编码失败：${it.message}")
                 }
                 val fname = "${renamePrefix.ifBlank { "PinShot_Anim" }}_$stamp.gif"
