@@ -3654,11 +3654,13 @@ mod tests {
                         | pinshot_core::HotkeyAction::ClipboardHistory
                         | pinshot_core::HotkeyAction::PasteStackNext
                         | pinshot_core::HotkeyAction::ToggleTeleprompter
+                        | pinshot_core::HotkeyAction::CaptureWindow
+                        | pinshot_core::HotkeyAction::CaptureTextSilent
                 )
             })
             .collect();
         assert_eq!(legacy_hotkeys.len(), 9);
-        assert_eq!(default_hotkeys().len(), 18);
+        assert_eq!(default_hotkeys().len(), 20);
         let legacy_settings = AppSettings {
             hotkeys: legacy_hotkeys.clone(),
             ..AppSettings::default()

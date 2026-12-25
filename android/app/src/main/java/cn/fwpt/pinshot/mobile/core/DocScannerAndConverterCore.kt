@@ -2770,7 +2770,8 @@ object PdfSecurityEngine {
         val fileKey = deriveFileKey(password, meta.oEntry, meta.permissions, meta.fileId, meta.revision, meta.keyLenBytes)
 
         // Extract and decrypt every image XObject stream (/Subtype /Image ... /Filter /DCTDecode)
-        val objRegex = Regex("""(\d+)\s+0\s+obj\s*<<(.*?)>>\s*stream\r?\n""", setOf(RegexOption.DOT_MATCHES_ALL))
+        // Guard against crossing `endobj` so non-stream objects (1 0 obj, 2 0 obj, etc.) are never spanned.
+        val objRegex = Regex("""(\d+)\s+0\s+obj\s*<<((?:(?!\bendobj\b)[\s\S])*?)>>\s*stream\r?\n""")
         val recoveredPages = mutableListOf<PdfPageInput>()
         for (match in objRegex.findAll(latin)) {
             val objNum = match.groupValues[1].toIntOrNull() ?: continue
