@@ -197,6 +197,7 @@ pub fn extract_pdf_embedded_jpegs(bytes: &[u8], max_images: usize) -> Vec<Vec<u8
 // 1b. OS-Native High-DPI Vector PDF Rasterizer (Windows.Data.Pdf & CoreGraphics)
 // =============================================================================
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn composite_rgba_over_opaque_white(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
         let a = u16::from(px[3]);
@@ -570,6 +571,12 @@ pub fn render_pdf_single_page_bytes_rgba(
     };
     let img = image::load_from_memory_with_format(jpg_bytes, image::ImageFormat::Jpeg)
         .map_err(|e| PlatformError::Image(format!("解码 PDF 页面图像失败: {e}")))?;
+    let clamped = max_dim.clamp(256, 4096);
+    let img = if img.width() > clamped || img.height() > clamped {
+        img.resize(clamped, clamped, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
     let rgba = img.to_rgba8();
     let frame = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())?;
     Ok((frame, total.max(1)))

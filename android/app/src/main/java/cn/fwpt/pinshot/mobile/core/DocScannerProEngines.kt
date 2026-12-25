@@ -2829,18 +2829,18 @@ object VerticalProToolsEngine {
         val audited = invoices.map { inv ->
             val key = inv.invoiceNumber.trim()
             val dupTotal = if (key.isNotEmpty()) (numberCounts[key] ?: 0) else 0
-            val isDup = dupTotal >= 2
-            val isSecondOccurrence = isDup && !seenOnce.add(key)
+            val hasDupGroup = dupTotal >= 2
+            val isRepeatCopy = hasDupGroup && !seenOnce.add(key)
             val note = buildString {
-                if (isDup) {
-                    append("【重复发票号预警：号码 $key 出现 ${dupTotal} 次")
-                    if (isSecondOccurrence) append("（重复项不计入有效报销合计）")
-                    append("】")
+                if (isRepeatCopy) {
+                    append("【重复发票号预警：号码 $key 出现 ${dupTotal} 次（重复项不计入有效报销合计）】")
+                } else if (hasDupGroup) {
+                    append("【批次存在同号副本（共 ${dupTotal} 张），已自动去重仅保留本首张】")
                 }
                 if (isNotEmpty()) append(" ")
                 append(inv.auditNote)
             }
-            inv.copy(isDuplicate = isDup, auditNote = note)
+            inv.copy(isDuplicate = isRepeatCopy, auditNote = note)
         }
 
         // Deduplicated valid summary totals (first occurrence of each invoice number)
