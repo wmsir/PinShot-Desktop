@@ -2941,7 +2941,8 @@ object VerticalProToolsEngine {
                 modifiedClauses++
                 val changedText = (leftSegs.filter { it.kind != ContractDiffKind.UNCHANGED }.joinToString("") { it.text } +
                     " -> " + rightSegs.filter { it.kind != ContractDiffKind.UNCHANGED }.joinToString("") { it.text })
-                val highRisk = HIGH_RISK_CONTRACT_RE.containsMatchIn(changedText)
+                val highRisk = HIGH_RISK_CONTRACT_RE.containsMatchIn(changedText) ||
+                    (changedText.any { it.isDigit() } && (HIGH_RISK_CONTRACT_RE.containsMatchIn(left) || HIGH_RISK_CONTRACT_RE.containsMatchIn(right)))
                 val reason = if (highRisk) "第 $clauseNum 段存在关键金额/期限/权责字词变更：$changedText" else ""
                 if (highRisk && alerts.size < 20) alerts.add(reason)
                 rows.add(

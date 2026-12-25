@@ -331,7 +331,8 @@ class DocScannerSectionOneUnitTest {
         assertTrue(diff.modifiedClauseCount >= 1)
         assertTrue(diff.addedCharCount > 0)
         val html = DocScannerAlgorithms.renderContractDiffHtml(diff)
-        assertTrue(html.contains("180,000"))
+        assertTrue(html.contains("<span class=\"add\">8</span>"))
+        assertTrue(html.replace(Regex("<[^>]+>"), "").contains("180,000"))
         val diffDocx = OfficeOpenXmlExporter.buildContractDiffDocx(diff)
         assertNotNull(readZipTextEntry(diffDocx, "word/document.xml"))
 
