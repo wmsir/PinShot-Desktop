@@ -1812,7 +1812,10 @@ object OfficeOpenXmlExporter {
                 append("""    <row r="$rowNum">""")
                 for (c in 0 until cols) {
                     val cellVal = row.getOrNull(c).orEmpty()
-                    val displayLen = cellVal.sumOf { if (it.code > 127) 2 else 1 }
+                    var displayLen = 0
+                    for (ch in cellVal) {
+                        displayLen += if (ch.code > 127) 2 else 1
+                    }
                     if (displayLen + 3 > colMaxChars[c]) {
                         colMaxChars[c] = min(48, displayLen + 3)
                     }

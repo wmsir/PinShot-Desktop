@@ -733,36 +733,13 @@ struct PhotoViewerWorkspaceView: View {
     private func modalContent(for modal: IosViewerActiveModal) -> some View {
         switch modal {
         case .exifInfo:
-            NavigationStack {
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let h = activeHistogram {
-                            histogramCanvasView(h)
-                        }
-                        if let item = activeItem {
-                            Text(PhotoViewerAlgorithms.formatExifSummary(item: item, exif: activeExif))
-                                .font(.caption.monospaced())
-                                .foregroundStyle(StudioTheme.textPrimary)
-                        }
-                        Button("无 EXIF 隐私另存到系统相册") {
-                            guard let img = displayedImage else { return }
-                            Task {
-                                if let cleanData = img.jpegData(compressionQuality: 0.94),
-                                   let cleanImg = UIImage(data: cleanData) {
-                                    let res = await StudioImageEngine.saveImageToPhotos(cleanImg)
-                                    bannerMessage = (try? res.get()) != nil ? "已导出清除 EXIF 的纯净图片" : "导出失败"
-                                }
-                                activeModal = nil
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .padding()
-                }
-                .background(StudioTheme.canvas)
-                .navigationTitle("图片属性 · EXIF · 直方图")
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { activeModal = nil } } }
-            }
+            IosExifInfoSheet(
+                histogram: activeHistogram,
+                summaryText: activeItem.map { PhotoViewerAlgorithms.formatExifSummary(item: $0, exif: activeExif) } ?? "",
+                displayedImage: displayedImage,
+                onNotify: { bannerMessage = $0 },
+                onClose: { activeModal = nil }
+            )
 
         case .cutoutId:
             if let img = displayedImage {
@@ -884,27 +861,6 @@ struct PhotoViewerWorkspaceView: View {
 
     // MARK: - Actions
 
-    private func histogramCanvasView(_ h: PhotoHistogram) -> some View {
-        Canvas { ctx, sz in
-            let bw = sz.width / 256.0
-            let denom = CGFloat(max(1, h.maxCount))
-            for i in 0..<256 {
-                let x = CGFloat(i) * bw
-                let lh = (CGFloat(h.luma[i]) / denom) * sz.height
-                let rh = (CGFloat(h.r[i]) / denom) * sz.height
-                let gh = (CGFloat(h.g[i]) / denom) * sz.height
-                let bh = (CGFloat(h.b[i]) / denom) * sz.height
-                ctx.fill(Path(CGRect(x: x, y: sz.height - lh, width: max(1, bw), height: lh)), with: .color(.white.opacity(0.35)))
-                ctx.fill(Path(CGRect(x: x, y: sz.height - rh, width: max(1, bw), height: rh)), with: .color(.red.opacity(0.45)))
-                ctx.fill(Path(CGRect(x: x, y: sz.height - gh, width: max(1, bw), height: gh)), with: .color(.green.opacity(0.45)))
-                ctx.fill(Path(CGRect(x: x, y: sz.height - bh, width: max(1, bw), height: bh)), with: .color(.blue.opacity(0.45)))
-            }
-        }
-        .frame(height: 90)
-        .background(StudioTheme.stage)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
     private func toggleFavorite(_ key: String) {
         if favoriteKeys.contains(key) { favoriteKeys.remove(key) } else { favoriteKeys.insert(key) }
         UserDefaults.standard.set(Array(favoriteKeys), forKey: "pinshot_viewer_favs_v1")
@@ -1012,7 +968,69 @@ struct PhotoViewerWorkspaceView: View {
     }
 }
 
-// MARK: - Sub-Sheets: Smart Cutout / ID Photo, Magic Eraser, Batch Toolkit, Multi-Up AirPrint
+// MARK: - Sub-Sheets: EXIF Info, Smart Cutout / ID Photo, Magic Eraser, Batch Toolkit, Multi-Up AirPrint
+
+private struct IosExifInfoSheet: View {
+    let histogram: PhotoHistogram?
+    let summaryText: String
+    let displayedImage: UIImage?
+    let onNotify: (String) -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let h = histogram {
+                        Canvas { ctx, sz in
+                            let bw = sz.width / 256.0
+                            let denom = CGFloat(max(1, h.maxCount))
+                            for i in 0..<256 {
+                                let x = CGFloat(i) * bw
+                                let lh = (CGFloat(h.luma[i]) / denom) * sz.height
+                                let rh = (CGFloat(h.r[i]) / denom) * sz.height
+                                let gh = (CGFloat(h.g[i]) / denom) * sz.height
+                                let bh = (CGFloat(h.b[i]) / denom) * sz.height
+                                ctx.fill(Path(CGRect(x: x, y: sz.height - lh, width: max(1, bw), height: lh)), with: .color(.white.opacity(0.35)))
+                                ctx.fill(Path(CGRect(x: x, y: sz.height - rh, width: max(1, bw), height: rh)), with: .color(.red.opacity(0.45)))
+                                ctx.fill(Path(CGRect(x: x, y: sz.height - gh, width: max(1, bw), height: gh)), with: .color(.green.opacity(0.45)))
+                                ctx.fill(Path(CGRect(x: x, y: sz.height - bh, width: max(1, bw), height: bh)), with: .color(.blue.opacity(0.45)))
+                            }
+                        }
+                        .frame(height: 90)
+                        .background(StudioTheme.stage)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    if !summaryText.isEmpty {
+                        Text(summaryText)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(StudioTheme.textPrimary)
+                    }
+                    Button("无 EXIF 隐私另存到系统相册") {
+                        guard let img = displayedImage else { return }
+                        Task {
+                            if let cleanData = img.jpegData(compressionQuality: 0.94),
+                               let cleanImg = UIImage(data: cleanData) {
+                                let res = await StudioImageEngine.saveImageToPhotos(cleanImg)
+                                onNotify((try? res.get()) != nil ? "已导出清除 EXIF 的纯净图片" : "导出失败")
+                            }
+                            onClose()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding()
+            }
+            .background(StudioTheme.canvas)
+            .navigationTitle("图片属性 · EXIF · 直方图")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭", action: onClose)
+                }
+            }
+        }
+    }
+}
 
 private struct IosCutoutIdPhotoSheet: View {
     @Environment(\.dismiss) private var dismiss
