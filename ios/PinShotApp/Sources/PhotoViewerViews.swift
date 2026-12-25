@@ -732,6 +732,16 @@ struct PhotoViewerWorkspaceView: View {
     @ViewBuilder
     private func modalContent(for modal: IosViewerActiveModal) -> some View {
         switch modal {
+        case .exifInfo, .cutoutId, .magicEraser, .batchToolkit, .duplicates, .printSheet:
+            viewerToolModalContent(for: modal)
+        case .annotate, .photoEditor, .ocr, .qr, .splitCompare:
+            studioHandoffModalContent(for: modal)
+        }
+    }
+
+    @ViewBuilder
+    private func viewerToolModalContent(for modal: IosViewerActiveModal) -> some View {
+        switch modal {
         case .exifInfo:
             IosExifInfoSheet(
                 histogram: activeHistogram,
@@ -780,43 +790,29 @@ struct PhotoViewerWorkspaceView: View {
             )
 
         case .duplicates:
-            NavigationStack {
-                List {
-                    if dupScanning {
-                        HStack { ProgressView(); Text("正在比对相册 SHA-256 与视觉指纹…") }
-                    } else if dupClusters.isEmpty {
-                        Text("未发现重复或高度相似照片。")
-                    } else {
-                        ForEach(Array(dupClusters.enumerated()), id: \.element.id) { idx, cl in
-                            Section("第 \(idx + 1) 组 · \(cl.exactMatch ? "完全相同" : "相似度 \(cl.similarityPct)%")") {
-                                ForEach(Array(cl.items.enumerated()), id: \.element.id) { pos, item in
-                                    Button {
-                                        if let found = filteredAlbum.first(where: { $0.sourceKey == item.sourceKey }) {
-                                            openItem(found)
-                                            activeModal = nil
-                                        }
-                                    } label: {
-                                        HStack {
-                                            Text("\(pos == 0 ? "[推荐保留] " : "")\(item.displayName)")
-                                                .foregroundStyle(pos == 0 ? StudioTheme.success : StudioTheme.textPrimary)
-                                            Spacer()
-                                            Text("\(item.width)×\(item.height)")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(StudioTheme.textMuted)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            IosDuplicatesModalSheet(
+                scanning: dupScanning,
+                clusters: dupClusters,
+                onPickSourceKey: { key in
+                    if let found = filteredAlbum.first(where: { $0.sourceKey == key }) {
+                        openItem(found)
+                        activeModal = nil
                     }
-                }
-                .navigationTitle("相似与重复照片清理")
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { activeModal = nil } } }
-            }
+                },
+                onClose: { activeModal = nil }
+            )
 
         case .printSheet:
             IosMultiUpPrintSheet(image: displayedImage) { activeModal = nil }
 
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func studioHandoffModalContent(for modal: IosViewerActiveModal) -> some View {
+        switch modal {
         case .annotate:
             if let img = displayedImage {
                 AnnotationStudioSheetView(
@@ -853,9 +849,11 @@ struct PhotoViewerWorkspaceView: View {
                 sheet: .splitCompare,
                 images: compareImages,
                 videoURL: nil,
-                onRequirePro: { msg in bannerMessage = msg; activeModal = nil; selectedTab = 4 },
                 onNotify: { bannerMessage = $0 }
             )
+
+        default:
+            EmptyView()
         }
     }
 
@@ -1026,6 +1024,50 @@ private struct IosExifInfoSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭", action: onClose)
+                }
+            }
+        }
+    }
+}
+
+private struct IosDuplicatesModalSheet: View {
+    let scanning: Bool
+    let clusters: [DuplicateCluster]
+    let onPickSourceKey: (String) -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if scanning {
+                    HStack { ProgressView(); Text("正在比对相册 SHA-256 与视觉指纹…") }
+                } else if clusters.isEmpty {
+                    Text("未发现重复或高度相似照片。")
+                } else {
+                    ForEach(Array(clusters.enumerated()), id: \.element.id) { idx, cl in
+                        Section("第 \(idx + 1) 组 · \(cl.exactMatch ? "完全相同" : "相似度 \(cl.similarityPct)%")") {
+                            ForEach(Array(cl.items.enumerated()), id: \.element.id) { pos, item in
+                                Button {
+                                    onPickSourceKey(item.sourceKey)
+                                } label: {
+                                    HStack {
+                                        Text("\(pos == 0 ? "[推荐保留] " : "")\(item.displayName)")
+                                            .foregroundStyle(pos == 0 ? StudioTheme.success : StudioTheme.textPrimary)
+                                        Spacer()
+                                        Text("\(item.width)×\(item.height)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(StudioTheme.textMuted)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("相似与重复照片清理")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成", action: onClose)
                 }
             }
         }
