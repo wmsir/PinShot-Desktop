@@ -766,8 +766,10 @@ mod tests {
         let body = &bytes[20..];
         assert_eq!(body.len() % 2, 0);
         let units: Vec<u16> = body
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         assert!(units.len() >= 3);
         assert_eq!(units[units.len() - 2], 0);

@@ -945,7 +945,7 @@ pub fn apply_doc_scan_filter_rgba(
 
         DocScanFilter::BrightDoc => {
             let mut hist = [0usize; 256];
-            for px in rgba[..total * 4].chunks_exact(4) {
+            for px in rgba[..total * 4].as_chunks::<4>().0 {
                 let l = ((u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29)
                     >> 8)
                     .min(255) as usize;
@@ -975,8 +975,10 @@ pub fn apply_doc_scan_filter_rgba(
             let lo_f = f32::from(lo);
             let mut balanced = vec![255u8; total * 4];
             for (src, dst) in rgba[..total * 4]
-                .chunks_exact(4)
-                .zip(balanced.chunks_exact_mut(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(balanced.as_chunks_mut::<4>().0.iter_mut())
             {
                 let r = ((f32::from(src[0]) - lo_f) * 255.0 / span).clamp(0.0, 255.0);
                 let g = ((f32::from(src[1]) - lo_f) * 255.0 / span).clamp(0.0, 255.0);
@@ -1630,7 +1632,7 @@ pub fn encode_rgba_to_jpeg(
     }
 
     let mut rgb = Vec::with_capacity(pixels * 3);
-    for px in rgba[..expected].chunks_exact(4) {
+    for px in rgba[..expected].as_chunks::<4>().0 {
         let a = u16::from(px[3]);
         if a == 255 {
             rgb.push(px[0]);
@@ -2135,10 +2137,10 @@ fn md5_digest(input: &[u8]) -> [u8; 16] {
     let mut c0: u32 = 0x98ba_dcfe;
     let mut d0: u32 = 0x1032_5476;
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (idx, word) in chunk.chunks_exact(4).enumerate() {
-            m[idx] = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        for (idx, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[idx] = u32::from_le_bytes(*word);
         }
         let mut a = a0;
         let mut b = b0;
@@ -2475,8 +2477,8 @@ mod tests {
 
     fn make_rgba(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
         let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
-        for px in buf.chunks_exact_mut(4) {
-            px.copy_from_slice(&color);
+        for px in buf.as_chunks_mut::<4>().0 {
+            *px = color;
         }
         buf
     }

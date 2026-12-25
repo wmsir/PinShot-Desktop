@@ -786,11 +786,8 @@ pub fn render_dxf_str_preview_rgba(dxf_text: &str, max_dim: u32) -> PlatformResu
 
     // Dark CAD blueprint backdrop (#0B1220) with subtle engineering grid (#152238)
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    for px in rgba.chunks_exact_mut(4) {
-        px[0] = 11;
-        px[1] = 18;
-        px[2] = 32;
-        px[3] = 255;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        *px = [11, 18, 32, 255];
     }
     let grid_step = (clamped_max / 16).max(24) as usize;
     for y in (0..height as usize).step_by(grid_step) {
@@ -1181,7 +1178,7 @@ fn classify_raw_icc_bytes(icc: &[u8]) -> ColorProfileInfo {
     }
     // Also decode UTF-16BE `mluc` strings (common in Apple Display P3 ICC v4 profiles)
     let mut ascii_from_utf16 = String::new();
-    for pair in icc[..scan_limit].chunks_exact(2) {
+    for pair in icc[..scan_limit].as_chunks::<2>().0 {
         if pair[0] == 0 && (0x20..=0x7E).contains(&pair[1]) {
             ascii_from_utf16.push(pair[1] as char);
         } else {
@@ -1283,7 +1280,7 @@ pub fn convert_wide_gamut_to_srgb_rgba(rgba: &mut [u8], profile_name: &str) {
         ],
     };
 
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         if px[3] == 0 {
             continue;
         }
@@ -2070,7 +2067,9 @@ mod tests {
         assert!(frame.height >= 240);
         let lit_pixels = frame
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 80 || px[1] > 80 || px[2] > 100)
             .count();
         assert!(lit_pixels > 50, "expected drawn DXF geometry pixels");

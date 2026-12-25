@@ -2078,11 +2078,9 @@ fn stamp_rgba_logo_watermark(
     }
     let pct = if scale_pct == 0 { 16 } else { scale_pct.clamp(5, 60) };
     let target_w = ((u64::from(dst.width) * u64::from(pct)) / 100)
-        .max(12)
-        .min(u64::from(dst.width)) as u32;
+        .clamp(12, u64::from(dst.width).max(12)) as u32;
     let target_h = ((u64::from(logo.height) * u64::from(target_w)) / u64::from(logo.width.max(1)))
-        .max(12)
-        .min(u64::from(dst.height)) as u32;
+        .clamp(12, u64::from(dst.height).max(12)) as u32;
     let scaled_logo = resize_rgba_bilinear_platform(logo, target_w, target_h);
     let pad = ((dst.width.min(dst.height) as f32) * 0.03).round().max(10.0) as u32;
     let (ox, oy) = match position.trim() {
