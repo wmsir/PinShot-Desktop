@@ -734,27 +734,10 @@ struct PhotoViewerWorkspaceView: View {
         switch modal {
         case .exifInfo:
             NavigationStack {
-                ScrollView {
+                ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 12) {
                         if let h = activeHistogram {
-                            Canvas { ctx, sz in
-                                let bw = sz.width / 256.0
-                                let denom = CGFloat(max(1, h.maxCount))
-                                for i in 0..<256 {
-                                    let x = CGFloat(i) * bw
-                                    let lh = (CGFloat(h.luma[i]) / denom) * sz.height
-                                    let rh = (CGFloat(h.r[i]) / denom) * sz.height
-                                    let gh = (CGFloat(h.g[i]) / denom) * sz.height
-                                    let bh = (CGFloat(h.b[i]) / denom) * sz.height
-                                    ctx.fill(Path(CGRect(x: x, y: sz.height - lh, width: max(1, bw), height: lh)), with: .color(.white.opacity(0.35)))
-                                    ctx.fill(Path(CGRect(x: x, y: sz.height - rh, width: max(1, bw), height: rh)), with: .color(.red.opacity(0.45)))
-                                    ctx.fill(Path(CGRect(x: x, y: sz.height - gh, width: max(1, bw), height: gh)), with: .color(.green.opacity(0.45)))
-                                    ctx.fill(Path(CGRect(x: x, y: sz.height - bh, width: max(1, bw), height: bh)), with: .color(.blue.opacity(0.45)))
-                                }
-                            }
-                            .frame(height: 90)
-                            .background(StudioTheme.stage)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            histogramCanvasView(h)
                         }
                         if let item = activeItem {
                             Text(PhotoViewerAlgorithms.formatExifSummary(item: item, exif: activeExif))
@@ -900,6 +883,27 @@ struct PhotoViewerWorkspaceView: View {
     }
 
     // MARK: - Actions
+
+    private func histogramCanvasView(_ h: PhotoHistogram) -> some View {
+        Canvas { ctx, sz in
+            let bw = sz.width / 256.0
+            let denom = CGFloat(max(1, h.maxCount))
+            for i in 0..<256 {
+                let x = CGFloat(i) * bw
+                let lh = (CGFloat(h.luma[i]) / denom) * sz.height
+                let rh = (CGFloat(h.r[i]) / denom) * sz.height
+                let gh = (CGFloat(h.g[i]) / denom) * sz.height
+                let bh = (CGFloat(h.b[i]) / denom) * sz.height
+                ctx.fill(Path(CGRect(x: x, y: sz.height - lh, width: max(1, bw), height: lh)), with: .color(.white.opacity(0.35)))
+                ctx.fill(Path(CGRect(x: x, y: sz.height - rh, width: max(1, bw), height: rh)), with: .color(.red.opacity(0.45)))
+                ctx.fill(Path(CGRect(x: x, y: sz.height - gh, width: max(1, bw), height: gh)), with: .color(.green.opacity(0.45)))
+                ctx.fill(Path(CGRect(x: x, y: sz.height - bh, width: max(1, bw), height: bh)), with: .color(.blue.opacity(0.45)))
+            }
+        }
+        .frame(height: 90)
+        .background(StudioTheme.stage)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
 
     private func toggleFavorite(_ key: String) {
         if favoriteKeys.contains(key) { favoriteKeys.remove(key) } else { favoriteKeys.insert(key) }
@@ -1283,7 +1287,7 @@ private struct IosBatchToolkitSheet: View {
                 }
 
             case .mergePdf:
-                let pages: [PdfPageInput] = loaded.compactMap { img in
+                let pages: [PdfPageInput] = loaded.compactMap { img -> PdfPageInput? in
                     guard let jpg = img.jpegData(compressionQuality: CGFloat(quality) / 100.0) else { return nil }
                     return PdfPageInput(widthPx: Int(img.size.width), heightPx: Int(img.size.height), jpegBytes: jpg)
                 }
@@ -1300,7 +1304,7 @@ private struct IosBatchToolkitSheet: View {
                 let tw = Int(min(480, max(64, loaded[0].size.width)))
                 let th = Int(min(480, max(64, loaded[0].size.height)))
                 let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1.0
-                let frames: [Data] = loaded.compactMap { img in
+                let frames: [Data] = loaded.compactMap { img -> Data? in
                     let norm = UIGraphicsImageRenderer(size: CGSize(width: tw, height: th), format: fmt).image { _ in
                         img.draw(in: CGRect(x: 0, y: 0, width: tw, height: th))
                     }

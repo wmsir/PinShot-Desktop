@@ -296,7 +296,7 @@ fn read_zip_entry_capped(
         })
     };
 
-    let mut file = match idx {
+    let file = match idx {
         Some(i) => archive.by_index(i).ok()?,
         None => archive.by_name(path).ok()?,
     };
@@ -989,17 +989,17 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default();
             zw.start_file("OFD.xml", opts).expect("ofd.xml");
             zw.write_all(
-                br#"<?xml version="1.0" encoding="UTF-8"?><ofd:OFD><ofd:DocBody><ofd:DocInfo><ofd:Title>电子普通发票</ofd:Title><ofd:Creator>税务开票系统</ofd:Creator></ofd:DocInfo><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>"#,
+                r#"<?xml version="1.0" encoding="UTF-8"?><ofd:OFD><ofd:DocBody><ofd:DocInfo><ofd:Title>电子普通发票</ofd:Title><ofd:Creator>税务开票系统</ofd:Creator></ofd:DocInfo><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>"#.as_bytes(),
             )
             .expect("write");
             zw.start_file("Doc_0/Document.xml", opts).expect("doc.xml");
             zw.write_all(
-                br#"<ofd:Document><ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 210 140</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData><ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages></ofd:Document>"#,
+                r#"<ofd:Document><ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 210 140</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData><ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages></ofd:Document>"#.as_bytes(),
             )
             .expect("write");
             zw.start_file("Doc_0/Pages/Page_0/Content.xml", opts).expect("page0");
             zw.write_all(
-                br#"<ofd:Page><ofd:Content><ofd:Layer><ofd:TextObject Boundary="20 15 100 10" Size="4.5"><ofd:TextCode X="0" Y="4">增值税电子普通发票</ofd:TextCode></ofd:TextObject></ofd:Layer></ofd:Content></ofd:Page>"#,
+                r#"<ofd:Page><ofd:Content><ofd:Layer><ofd:TextObject Boundary="20 15 100 10" Size="4.5"><ofd:TextCode X="0" Y="4">增值税电子普通发票</ofd:TextCode></ofd:TextObject></ofd:Layer></ofd:Content></ofd:Page>"#.as_bytes(),
             )
             .expect("write");
             zw.finish().expect("finish");

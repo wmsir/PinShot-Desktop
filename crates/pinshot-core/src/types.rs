@@ -3568,6 +3568,10 @@ mod tests {
             created_at_ms: 1_765_000_000_000,
             modified_at_ms: 1_765_000_000_000,
             folder_path: Some("/tmp".to_string()),
+            document_kind: PhotoDocumentKind::Image,
+            multi_page_count: 1,
+            pdf_summary: None,
+            ofd_document: None,
         };
         let raw = serde_json::to_string(&sess).expect("serialize PhotoEditorSession");
         assert!(raw.contains("\"exifOrientation\":6"));
