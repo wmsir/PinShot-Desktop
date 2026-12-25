@@ -508,9 +508,9 @@ fn edge_aware_unsharp_rgba(frame: &RgbaFrame, amount: f32) -> RgbaFrame {
     let mut dst = src.clone();
 
     let mut luma = vec![0.0f32; w * h];
-    for i in 0..(w * h) {
+    for (i, slot) in luma.iter_mut().enumerate() {
         let off = i * 4;
-        luma[i] = 0.299 * f32::from(src[off])
+        *slot = 0.299 * f32::from(src[off])
             + 0.587 * f32::from(src[off + 1])
             + 0.114 * f32::from(src[off + 2]);
     }
@@ -699,7 +699,7 @@ fn rgb_to_lab(r: u8, g: u8, b: u8) -> [f32; 3] {
 
     let x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047;
     let y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
-    let z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / 1.08883;
+    let z = (0.0193339 * rl + 0.119_192 * gl + 0.9503041 * bl) / 1.08883;
 
     let fx = lab_f(x);
     let fy = lab_f(y);
@@ -1034,9 +1034,9 @@ fn try_portrait_matte_ai_pack(
 
     let radius = (feather_px.round() as usize).clamp(1, 8);
     let mut guide = vec![0.0f32; w * h];
-    for i in 0..(w * h) {
+    for (i, slot) in guide.iter_mut().enumerate() {
         let off = i * 4;
-        guide[i] = (0.299 * f32::from(frame.rgba[off])
+        *slot = (0.299 * f32::from(frame.rgba[off])
             + 0.587 * f32::from(frame.rgba[off + 1])
             + 0.114 * f32::from(frame.rgba[off + 2]))
             / 255.0;
@@ -1044,10 +1044,10 @@ fn try_portrait_matte_ai_pack(
     let refined = guided_filter_alpha(&guide, &alpha, w, h, radius);
 
     let mut out = frame.rgba.clone();
-    for i in 0..(w * h) {
+    for (i, &ref_alpha) in refined.iter().enumerate() {
         let off = i * 4;
         let orig_a = f32::from(out[off + 3]) / 255.0;
-        out[off + 3] = (orig_a * refined[i] * 255.0).round().clamp(0.0, 255.0) as u8;
+        out[off + 3] = (orig_a * ref_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
     }
     RgbaFrame::new(frame.width, frame.height, out).ok()
 }
