@@ -1173,14 +1173,18 @@ async fn execute_capture_action(
         win_shadow.show_window_chrome = false;
         win_shadow.inset_px = 0;
         win_shadow.watermark.enabled = false;
-        if let Ok(Ok(shadowed)) = tauri::async_runtime::spawn_blocking(move || {
-            let (rgba, w, h) =
-                render_beautified_rgba(&frame.rgba, frame.width, frame.height, &win_shadow)?;
-            RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())
+        let (next_frame, applied) = tauri::async_runtime::spawn_blocking(move || {
+            match render_beautified_rgba(&frame.rgba, frame.width, frame.height, &win_shadow)
+                .and_then(|(rgba, w, h)| RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string()))
+            {
+                Ok(shadowed) => (shadowed, true),
+                Err(_) => (frame, false),
+            }
         })
         .await
-        {
-            frame = shadowed;
+        .map_err(|e| format!("窗口阴影渲染线程异常: {e}"))?;
+        frame = next_frame;
+        if applied {
             beautify_applied = true;
         }
     }
