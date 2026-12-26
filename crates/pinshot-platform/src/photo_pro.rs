@@ -4391,6 +4391,7 @@ fn update_png_exif_datetime_bytes(bytes: &[u8], dt_20: &[u8; 20]) -> PlatformRes
 
 // ---------- HEIC / AVIF ISO-BMFF Lossless Rotation, Privacy Strip & Timestamp ----------
 
+#[derive(Clone, Copy)]
 struct IsoBoxSpan {
     start: usize,
     payload_start: usize,

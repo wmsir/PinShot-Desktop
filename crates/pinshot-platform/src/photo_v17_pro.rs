@@ -1784,6 +1784,7 @@ fn expand_cad_insert_recursive(
                         child.layer.clone()
                     },
                     color_hex: child.color_hex.clone(),
+                    layout: ins.layout.clone(),
                     x: cp[0],
                     y: cp[1],
                     scale_x: child.scale_x * ins.scale_x,
@@ -2485,6 +2486,7 @@ fn parse_dxf_expanded_entities_slice(
                         block_name: blk_name,
                         layer: layer.clone(),
                         color_hex: color_hex.clone(),
+                        layout: resolve_dxf_entity_layout(fields),
                         x: 0.0,
                         y: 0.0,
                         scale_x: 1.0,
@@ -12668,7 +12670,7 @@ fn decode_animated_isobmff_frames_v18(
                 frame,
                 label: Some(lbl),
             });
-        } else if let Ok(frame) = decode_heic_avif_jxl_container_fallback(bytes, safe_max) {
+        } else if let Some((frame, _, _, _)) = decode_heic_avif_jxl_container_fallback(bytes, safe_max) {
             let lbl = format!("{format_label} 容器预览 ({}×{})", frame.width, frame.height);
             frames.push(DecodedAnimFrameV17 {
                 index: 0,

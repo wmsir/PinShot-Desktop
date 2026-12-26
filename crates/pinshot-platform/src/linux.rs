@@ -427,7 +427,7 @@ pub fn recognize_rgba_offline_with_options(
                 line_count,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 engine_name: "Linux PP-OCRv5 离线引擎".to_string(),
-                language_used: opts.preferred_language.clone(),
+                language_used: opts.language.clone(),
                 enhanced_applied: opts.enhance_preprocessing,
                 created_at: now_epoch_ms(),
             });
@@ -437,7 +437,7 @@ pub fn recognize_rgba_offline_with_options(
     // 3. System `tesseract` CLI with chi_sim+eng support & bounding-box TSV parsing
     if let Some(tess_bin) = find_program_in_path("tesseract") {
         let installed = query_tesseract_installed_langs();
-        let lang_arg = resolve_tesseract_lang_arg(&opts.preferred_language, &installed);
+        let lang_arg = resolve_tesseract_lang_arg(&opts.language, &installed);
         let tsv_out = Command::new(&tess_bin)
             .arg(&tmp_path)
             .arg("stdout")
