@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 
 const A4_PT_W: f64 = 595.28;
 const A4_PT_H: f64 = 841.89;
@@ -1306,7 +1307,7 @@ fn parse_exam_question_anchor(line: &str) -> Option<(String, bool)> {
             if matches!(sep, '.' | '、' | '．' | ')' | '）' | ':') {
                 // Guard against decimal numbers like `3.14`
                 let next_after_sep = after[sep.len_utf8()..].chars().next();
-                if !next_after_sep.is_some_and(char::is_ascii_digit) {
+                if !next_after_sep.is_some_and(|c| c.is_ascii_digit()) {
                     return Some((digits, false));
                 }
             }
@@ -1320,7 +1321,7 @@ fn parse_exam_question_anchor(line: &str) -> Option<(String, bool)> {
                 let tok = inner[..end].trim();
                 if !tok.is_empty()
                     && tok.len() <= 6
-                    && (tok.chars().all(char::is_ascii_digit) || tok.contains("题") || tok.contains("例"))
+                    && (tok.chars().all(|c| c.is_ascii_digit()) || tok.contains("题") || tok.contains("例"))
                 {
                     return Some((format!("({tok})"), false));
                 }
@@ -1636,9 +1637,11 @@ pub fn compose_mistake_practice_exam_pdf(
     );
     let mut cursor_y = rule_y - 16.0;
 
-    let flush_exam_page = |pages: &mut Vec<VectorCjkPdfPage<'_>>,
-                           stream: &mut String,
-                           jpegs: &mut Vec<(&[u8], u32, u32, String)>| {
+    fn flush_exam_page<'a>(
+        pages: &mut Vec<VectorCjkPdfPage<'a>>,
+        stream: &mut String,
+        jpegs: &mut Vec<(&'a [u8], u32, u32, String)>,
+    ) {
         let p_no = pages.len() + 1;
         let footer = format!("第 {p_no} 页");
         write_pdf_vector_text_cmd(stream, &footer, A4_PT_W * 0.5 - 18.0, 24.0, 9.0, [148, 163, 184]);
@@ -1649,7 +1652,7 @@ pub fn compose_mistake_practice_exam_pdf(
             content_stream: std::mem::take(stream),
             widget_indices: Vec::new(),
         });
-    };
+    }
 
     for (idx, (item, jpg, iw, ih)) in items_with_jpegs.iter().enumerate() {
         if built_pages.len() >= MAX_DOC_EXPORT_PAGES {

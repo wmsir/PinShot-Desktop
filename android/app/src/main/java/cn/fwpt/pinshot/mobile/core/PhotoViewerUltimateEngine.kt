@@ -2120,7 +2120,12 @@ object PhotoViewerUltimateEngine {
                 val chSpecs = ArrayList<Pair<Int, Int>>(numCh)
                 var chOk = true
                 for (c in 0 until numCh) {
-                    val chId = readBeI16(bytes, lCur) ?: run { chOk = false; break }
+                    val chIdOrNull = readBeI16(bytes, lCur)
+                    if (chIdOrNull == null) {
+                        chOk = false
+                        break
+                    }
+                    val chId = chIdOrNull
                     val chLen = if (isPsb) {
                         val v = (readBeI64(bytes, lCur + 2) ?: -1L).toInt()
                         lCur += 10

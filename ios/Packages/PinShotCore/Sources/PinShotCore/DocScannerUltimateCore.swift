@@ -2976,7 +2976,19 @@ public enum NativePdfStyledOfficeExporter {
     }
 
     private static func xmlEsc(_ s: String) -> String {
-        MathChemFormulaRecognizer.xmlEscape(s)
+        var out = ""
+        out.reserveCapacity(s.count + 8)
+        for ch in s {
+            switch ch {
+            case "&": out.append("&amp;")
+            case "<": out.append("&lt;")
+            case ">": out.append("&gt;")
+            case "\"": out.append("&quot;")
+            case "'": out.append("&apos;")
+            default: out.append(ch)
+            }
+        }
+        return out
     }
 }
 

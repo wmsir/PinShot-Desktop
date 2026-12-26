@@ -1204,6 +1204,25 @@ public enum CadGeometricEntity: Equatable, Sendable {
         case .arc(_, let c, _, _, _, _, _): return c
         }
     }
+
+    public static func == (lhs: CadGeometricEntity, rhs: CadGeometricEntity) -> Bool {
+        switch (lhs, rhs) {
+        case let (.line(l1, c1, ax1, ay1, ax2, ay2), .line(l2, c2, bx1, by1, bx2, by2)):
+            return l1 == l2 && c1 == c2 && ax1 == bx1 && ay1 == by1 && ax2 == bx2 && ay2 == by2
+        case let (.polyline(l1, c1, p1, cl1), .polyline(l2, c2, p2, cl2)):
+            guard l1 == l2 && c1 == c2 && cl1 == cl2 && p1.count == p2.count else { return false }
+            for i in 0..<p1.count where p1[i].0 != p2[i].0 || p1[i].1 != p2[i].1 {
+                return false
+            }
+            return true
+        case let (.circle(l1, c1, cx1, cy1, r1), .circle(l2, c2, cx2, cy2, r2)):
+            return l1 == l2 && c1 == c2 && cx1 == cx2 && cy1 == cy2 && r1 == r2
+        case let (.arc(l1, c1, cx1, cy1, r1, s1, e1), .arc(l2, c2, cx2, cy2, r2, s2, e2)):
+            return l1 == l2 && c1 == c2 && cx1 == cx2 && cy1 == cy2 && r1 == r2 && s1 == s2 && e1 == e2
+        default:
+            return false
+        }
+    }
 }
 
 public struct CadTextAnnotation: Identifiable, Equatable, Sendable {
