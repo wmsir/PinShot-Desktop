@@ -717,7 +717,7 @@ pub fn compose_multi_photo_animated_gif(
     let canvas_w = ((f64::from(first.width) * scale).round() as u32).clamp(16, safe_edge);
     let canvas_h = ((f64::from(first.height) * scale).round() as u32).clamp(16, safe_edge);
 
-    let bg_rgb = parse_hex_color_rgb(&opts.background_hex).unwrap_or([15, 23, 42]);
+    let bg_rgb = parse_hex_color_rgb(&opts.background_hex, [15, 23, 42]);
     let cover = opts.fit_mode.trim().eq_ignore_ascii_case("cover");
 
     let mut normalized: Vec<RgbaFrame> = Vec::with_capacity(frames.len());

@@ -1087,27 +1087,54 @@ object DocScannerUltimateEngine {
         if (pages.isEmpty()) return emptyList()
         val first = pages.first()
         val aspect = first.width.toFloat() / max(1, first.height).toFloat()
+        val targetSealHNorm = 0.24f
+        val targetSealDiameter = max(72, (first.height * targetSealHNorm).roundToInt())
         val slices = generateStraddleSealSlicesRgba(
             sealConfig = sealConfig,
             pageCount = pages.size,
-            sealDiameterPx = max(120, (first.height * 0.18f).roundToInt()),
+            sealDiameterPx = targetSealDiameter,
             centerYNorm = centerYNorm,
+            sealHeightNormOnPage = targetSealHNorm,
             pageWidthToHeightAspect = aspect
         )
         return pages.mapIndexed { idx, pg ->
             val slice = slices[idx]
-            val dstW = ((slice.targetRightNorm - slice.targetLeftNorm) * pg.width).roundToInt().coerceIn(2, pg.width)
-            val dstH = ((slice.targetBottomNorm - slice.targetTopNorm) * pg.height).roundToInt().coerceIn(8, pg.height)
+            val dstW = ((slice.targetRightNorm - slice.targetLeftNorm) * pg.width).roundToInt().coerceIn(4, pg.width)
+            val dstH = ((slice.targetBottomNorm - slice.targetTopNorm) * pg.height).roundToInt().coerceIn(12, pg.height)
             val dstX0 = (pg.width - dstW).coerceAtLeast(0)
             val dstY0 = (slice.targetTopNorm * pg.height).roundToInt().coerceIn(0, max(0, pg.height - dstH))
 
-            val scaledSlice = PhotoViewerUltimateEngine.resizeRgbaBilinear(
-                slice.sliceRgba,
-                slice.sliceWidth,
-                slice.sliceHeight,
-                dstW,
-                dstH
-            )
+            // Premultiplied-alpha area-max resampling preserves crisp saturated red ink strokes on narrow 1/N strips
+            val scaledSlice = ByteArray(dstW * dstH * 4)
+            for (dy in 0 until dstH) {
+                val sy0 = (dy * slice.sliceHeight) / dstH
+                val sy1 = max(sy0 + 1, ((dy + 1) * slice.sliceHeight) / dstH).coerceAtMost(slice.sliceHeight)
+                for (dx in 0 until dstW) {
+                    val sx0 = (dx * slice.sliceWidth) / dstW
+                    val sx1 = max(sx0 + 1, ((dx + 1) * slice.sliceWidth) / dstW).coerceAtMost(slice.sliceWidth)
+                    var bestA = 0
+                    var bestR = 0
+                    var bestG = 0
+                    var bestB = 0
+                    for (sy in sy0 until sy1) {
+                        for (sx in sx0 until sx1) {
+                            val so = (sy * slice.sliceWidth + sx) * 4
+                            val sa = slice.sliceRgba[so + 3].toInt() and 0xFF
+                            if (sa > bestA) {
+                                bestA = sa
+                                bestR = slice.sliceRgba[so].toInt() and 0xFF
+                                bestG = slice.sliceRgba[so + 1].toInt() and 0xFF
+                                bestB = slice.sliceRgba[so + 2].toInt() and 0xFF
+                            }
+                        }
+                    }
+                    val doff = (dy * dstW + dx) * 4
+                    scaledSlice[doff] = bestR.toByte()
+                    scaledSlice[doff + 1] = bestG.toByte()
+                    scaledSlice[doff + 2] = bestB.toByte()
+                    scaledSlice[doff + 3] = bestA.toByte()
+                }
+            }
             val copy = pg.rgba.copyOf()
             for (sy in 0 until dstH) {
                 val py = dstY0 + sy
@@ -1193,6 +1220,12 @@ object DocScannerUltimateEngine {
 
     private fun extractPdfKeyStringValue(dictBody: String, key: String): String? {
         val m = Regex("""/$key\s*(\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]*>|/[A-Za-z0-9_.-]+)""").find(dictBody)
+            ?: return null
+        return decodePdfStringToken(m.groupValues[1])
+    }
+
+    private fun extractPdfStringLiteralOnly(dictBody: String, key: String): String? {
+        val m = Regex("""/$key\s*(\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]+>)""").find(dictBody)
             ?: return null
         return decodePdfStringToken(m.groupValues[1])
     }
@@ -1721,11 +1754,11 @@ object DocScannerUltimateEngine {
             for (aId in annRefs) {
                 val aBody = objMap[aId] ?: continue
                 val rect = extractPdfRect(aBody) ?: continue
-                var uri = extractPdfKeyStringValue(aBody, "URI")
+                var uri = extractPdfStringLiteralOnly(aBody, "URI")
                 if (uri == null) {
                     val actionRef = Regex("""/A\s+(\d+)\s+\d+\s+R""").find(aBody)?.groupValues?.get(1)?.toIntOrNull()
                     if (actionRef != null) {
-                        uri = objMap[actionRef]?.let { extractPdfKeyStringValue(it, "URI") }
+                        uri = objMap[actionRef]?.let { extractPdfStringLiteralOnly(it, "URI") }
                     }
                 }
                 if (!uri.isNullOrBlank()) {

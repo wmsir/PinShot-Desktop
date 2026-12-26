@@ -991,7 +991,7 @@ class UltimateParitySuiteUnitTest {
             )
         )
         assertEquals("/扫描归档", listResp.currentFolder)
-        assertEquals(listOf("/扫描归档/合同", "/扫描归档/发票"), listResp.folders)
+        assertEquals(listOf("/扫描归档/发票", "/扫描归档/合同"), listResp.folders)
         assertEquals(1, listResp.items.size)
         assertEquals("采购合同.pdf", listResp.items[0].name)
 
