@@ -4856,13 +4856,12 @@ pub async fn doc_translate_pdf_document(
                 let mut blocks = Vec::new();
 
                 for (idx, (jpg, iw, ih)) in rendered.into_iter().take(40).enumerate() {
+                    let aspect = (ih.max(1) as f32) / (iw.max(1) as f32);
+                    let fallback_pt = (595.28, (595.28 * aspect).clamp(320.0, 1400.0));
                     let (pw, ph) = rich_pages
                         .get(idx)
                         .map(|rp| (rp.width_pt, rp.height_pt))
-                        .unwrap_or_else(|| {
-                            let aspect = (ih.max(1) as f32) / (iw.max(1) as f32);
-                            (595.28, (595.28 * aspect).clamp(320.0, 1400.0))
-                        });
+                        .unwrap_or(fallback_pt);
                     dims.push((pw, ph));
 
                     let mut page_blks = rich_pages
@@ -5210,13 +5209,12 @@ pub async fn doc_pdf_fill_forms(
             .iter()
             .enumerate()
             .map(|(idx, (_, iw, ih))| {
+                let aspect = (*ih).max(1) as f32 / (*iw).max(1) as f32;
+                let fallback_pt = (595.28, (595.28 * aspect).clamp(300.0, 1400.0));
                 rich_pages
                     .get(idx)
                     .map(|rp| (rp.width_pt, rp.height_pt))
-                    .unwrap_or_else(|| {
-                        let aspect = (*ih).max(1) as f32 / (*iw).max(1) as f32;
-                        (595.28, (595.28 * aspect).clamp(300.0, 1400.0))
-                    })
+                    .unwrap_or(fallback_pt)
             })
             .collect();
         let refs: Vec<(&[u8], u32, u32)> = page_jpegs

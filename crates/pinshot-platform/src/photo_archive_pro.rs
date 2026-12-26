@@ -1599,7 +1599,7 @@ fn parse_psd_document_structure(bytes: &[u8]) -> PlatformResult<PsdParsedDocumen
         }
         cursor += ch_table_len;
 
-        let mut blend_key = [b'n', b'o', b'r', b'm'];
+        let mut blend_key = *b"norm";
         if let Some(bk) = bytes.get(cursor + 4..cursor + 8) {
             blend_key.copy_from_slice(bk);
         }
@@ -2074,19 +2074,18 @@ pub fn render_psd_layers_bytes_rgba(
                     // Straight-alpha Porter-Duff Source-Over
                     let inv_sa = 255 - sa;
                     let out_a = sa + (da * inv_sa + 127) / 255;
-                    if out_a > 0 {
-                        let dst_weight = (da * inv_sa + 127) / 255;
-                        canvas[di] = ((br * sa + u32::from(canvas[di]) * dst_weight + out_a / 2)
-                            / out_a)
-                            .min(255) as u8;
-                        canvas[di + 1] =
-                            ((bg * sa + u32::from(canvas[di + 1]) * dst_weight + out_a / 2)
-                                / out_a)
-                                .min(255) as u8;
-                        canvas[di + 2] =
-                            ((bb * sa + u32::from(canvas[di + 2]) * dst_weight + out_a / 2)
-                                / out_a)
-                                .min(255) as u8;
+                    let dst_weight = (da * inv_sa + 127) / 255;
+                    if let (Some(cr), Some(cg), Some(cb)) = (
+                        (br * sa + u32::from(canvas[di]) * dst_weight + out_a / 2)
+                            .checked_div(out_a),
+                        (bg * sa + u32::from(canvas[di + 1]) * dst_weight + out_a / 2)
+                            .checked_div(out_a),
+                        (bb * sa + u32::from(canvas[di + 2]) * dst_weight + out_a / 2)
+                            .checked_div(out_a),
+                    ) {
+                        canvas[di] = cr.min(255) as u8;
+                        canvas[di + 1] = cg.min(255) as u8;
+                        canvas[di + 2] = cb.min(255) as u8;
                         canvas[di + 3] = out_a.min(255) as u8;
                     }
                 }

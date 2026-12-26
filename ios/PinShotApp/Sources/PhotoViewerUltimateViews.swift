@@ -1912,140 +1912,184 @@ struct IosCadDwgDxfViewerSheet: View {
             let spanY = max(1e-3, scene.maxY - scene.minY)
             let pad: CGFloat = 24.0
             let fitScale = min((geo.size.width - pad * 2) / CGFloat(spanX), (geo.size.height - pad * 2) / CGFloat(spanY))
+            cadInteractiveStageBody(scene: scene, spanX: spanX, spanY: spanY, fitScale: fitScale)
+        }
+    }
 
-            ZStack {
-                Color(red: 11/255, green: 18/255, blue: 32/255)
-
-                if scene.entities.isEmpty, let previewBytes = scene.embeddedPreviewData, let img = UIImage(data: previewBytes) {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(zoomScale)
-                        .offset(panOffset)
-                } else {
-                    Canvas { ctx, size in
-                        let drawW = CGFloat(spanX) * fitScale
-                        let drawH = CGFloat(spanY) * fitScale
-                        let ox = (size.width - drawW) * 0.5
-                        let oy = (size.height - drawH) * 0.5
-
-                        func mapPt(_ x: Double, _ y: Double) -> CGPoint {
-                            let bx = ox + CGFloat(x - scene.minX) * fitScale
-                            let by = oy + CGFloat(scene.maxY - y) * fitScale
-                            let cx = size.width * 0.5
-                            let cy = size.height * 0.5
-                            return CGPoint(
-                                x: cx + (bx - cx) * zoomScale + panOffset.width,
-                                y: cy + (by - cy) * zoomScale + panOffset.height
-                            )
-                        }
-
-                        for ent in scene.entities where visibleLayers.contains(ent.layerName) {
-                            let strokeColor = Color(uiColor: UIColor(pinHex: ent.colorHex, fallback: .cyan))
-                            switch ent {
-                            case .line(_, _, let x1, let y1, let x2, let y2):
-                                var p = Path()
-                                p.move(to: mapPt(x1, y1))
-                                p.addLine(to: mapPt(x2, y2))
-                                ctx.stroke(p, with: .color(strokeColor), lineWidth: 1.4)
-
-                            case .polyline(_, _, let pts, let closed):
-                                guard pts.count >= 2 else { continue }
-                                var p = Path()
-                                p.move(to: mapPt(pts[0].0, pts[0].1))
-                                for pt in pts.dropFirst() {
-                                    p.addLine(to: mapPt(pt.0, pt.1))
-                                }
-                                if closed { p.closeSubpath() }
-                                ctx.stroke(p, with: .color(strokeColor), lineWidth: 1.4)
-
-                            case .circle(_, _, let cx, let cy, let r):
-                                let c = mapPt(cx, cy)
-                                let rad = CGFloat(r) * fitScale * zoomScale
-                                let rect = CGRect(x: c.x - rad, y: c.y - rad, width: rad * 2, height: rad * 2)
-                                ctx.stroke(Path(ovalIn: rect), with: .color(strokeColor), lineWidth: 1.4)
-
-                            case .arc(_, _, let cx, let cy, let r, let sDeg, let eDeg):
-                                var p = Path()
-                                var sweep = eDeg - sDeg
-                                if sweep <= 0 { sweep += 360.0 }
-                                let steps = 28
-                                for s in 0...steps {
-                                    let deg = sDeg + sweep * Double(s) / Double(steps)
-                                    let rad = deg * Double.pi / 180.0
-                                    let pt = mapPt(cx + r * Foundation.cos(rad), cy + r * Foundation.sin(rad))
-                                    if s == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
-                                }
-                                ctx.stroke(p, with: .color(strokeColor), lineWidth: 1.4)
-                            }
-                        }
+    private func cadInteractiveStageBody(
+        scene: CadParsedScene,
+        spanX: Double,
+        spanY: Double,
+        fitScale: CGFloat
+    ) -> some View {
+        ZStack {
+            Color(red: 11 / 255, green: 18 / 255, blue: 32 / 255)
+            cadPrimarySurface(scene: scene, spanX: spanX, spanY: spanY, fitScale: fitScale)
+            cadMeasureOverlayPath
+            cadStageTopBadgeBar(scene: scene)
+        }
+        .contentShape(Rectangle())
+        .gesture(
+            MagnificationGesture()
+                .onChanged { val in
+                    guard !measureMode else { return }
+                    zoomScale = max(0.5, min(16.0, lastZoom * val))
+                }
+                .onEnded { _ in lastZoom = zoomScale }
+        )
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 4)
+                .onChanged { g in
+                    if measureMode {
+                        measureStart = g.startLocation
+                        measureEnd = g.location
+                        let pxDist = Foundation.hypot(
+                            Double(g.location.x - g.startLocation.x),
+                            Double(g.location.y - g.startLocation.y)
+                        )
+                        let unitScale = max(1e-5, Double(fitScale * zoomScale))
+                        measuredCadDistance = pxDist / unitScale
+                    } else {
+                        panOffset = CGSize(
+                            width: lastPan.width + g.translation.width,
+                            height: lastPan.height + g.translation.height
+                        )
                     }
                 }
-
-                if measureMode, let s = measureStart, let e = measureEnd {
-                    Path { p in
-                        p.move(to: s)
-                        p.addLine(to: e)
-                    }
-                    .stroke(Color.yellow, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+                .onEnded { _ in
+                    if !measureMode { lastPan = panOffset }
                 }
+        )
+    }
 
-                VStack {
-                    HStack {
-                        Text("\(scene.formatLabel) · 图元 \(scene.entities.count) · 图层 \(scene.layers.count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.cyan)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.72))
-                            .clipShape(Capsule())
-                        if let dist = measuredCadDistance {
-                            Text(String(format: "测距：%.2f 图纸单位", dist))
-                                .font(.caption2.bold().monospacedDigit())
-                                .foregroundStyle(.yellow)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.80))
-                                .clipShape(Capsule())
-                        }
-                        Spacer()
-                    }
-                    .padding(10)
-                    Spacer()
-                }
+    @ViewBuilder
+    private func cadPrimarySurface(
+        scene: CadParsedScene,
+        spanX: Double,
+        spanY: Double,
+        fitScale: CGFloat
+    ) -> some View {
+        if scene.entities.isEmpty,
+           let previewBytes = scene.embeddedPreviewData,
+           let img = UIImage(data: previewBytes) {
+            Image(uiImage: img)
+                .resizable()
+                .scaledToFit()
+                .scaleEffect(zoomScale)
+                .offset(panOffset)
+        } else {
+            Canvas { ctx, size in
+                drawCadSceneEntities(
+                    ctx: ctx,
+                    size: size,
+                    scene: scene,
+                    spanX: spanX,
+                    spanY: spanY,
+                    fitScale: fitScale
+                )
             }
-            .contentShape(Rectangle())
-            .gesture(
-                MagnificationGesture()
-                    .onChanged { val in
-                        guard !measureMode else { return }
-                        zoomScale = max(0.5, min(16.0, lastZoom * val))
-                    }
-                    .onEnded { _ in lastZoom = zoomScale }
+        }
+    }
+
+    private func drawCadSceneEntities(
+        ctx: GraphicsContext,
+        size: CGSize,
+        scene: CadParsedScene,
+        spanX: Double,
+        spanY: Double,
+        fitScale: CGFloat
+    ) {
+        let drawW = CGFloat(spanX) * fitScale
+        let drawH = CGFloat(spanY) * fitScale
+        let ox = (size.width - drawW) * 0.5
+        let oy = (size.height - drawH) * 0.5
+        let cx = size.width * 0.5
+        let cy = size.height * 0.5
+
+        func mapPt(_ x: Double, _ y: Double) -> CGPoint {
+            let bx = ox + CGFloat(x - scene.minX) * fitScale
+            let by = oy + CGFloat(scene.maxY - y) * fitScale
+            return CGPoint(
+                x: cx + (bx - cx) * zoomScale + panOffset.width,
+                y: cy + (by - cy) * zoomScale + panOffset.height
             )
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 4)
-                    .onChanged { g in
-                        if measureMode {
-                            measureStart = g.startLocation
-                            measureEnd = g.location
-                            let pxDist = Foundation.hypot(
-                                Double(g.location.x - g.startLocation.x),
-                                Double(g.location.y - g.startLocation.y)
-                            )
-                            let unitScale = max(1e-5, Double(fitScale * zoomScale))
-                            measuredCadDistance = pxDist / unitScale
-                        } else {
-                            panOffset = CGSize(
-                                width: lastPan.width + g.translation.width,
-                                height: lastPan.height + g.translation.height
-                            )
-                        }
-                    }
-                    .onEnded { _ in
-                        if !measureMode { lastPan = panOffset }
-                    }
-            )
+        }
+
+        for ent in scene.entities where visibleLayers.contains(ent.layerName) {
+            let strokeColor = Color(uiColor: UIColor(pinHex: ent.colorHex, fallback: .cyan))
+            switch ent {
+            case .line(_, _, let x1, let y1, let x2, let y2):
+                var p = Path()
+                p.move(to: mapPt(x1, y1))
+                p.addLine(to: mapPt(x2, y2))
+                ctx.stroke(p, with: .color(strokeColor), lineWidth: 1.4)
+
+            case .polyline(_, _, let pts, let closed):
+                guard pts.count >= 2 else { continue }
+                var p = Path()
+                p.move(to: mapPt(pts[0].0, pts[0].1))
+                for pt in pts.dropFirst() {
+                    p.addLine(to: mapPt(pt.0, pt.1))
+                }
+                if closed { p.closeSubpath() }
+                ctx.stroke(p, with: .color(strokeColor), lineWidth: 1.4)
+
+            case .circle(_, _, let centerX, let centerY, let r):
+                let c = mapPt(centerX, centerY)
+                let rad = CGFloat(r) * fitScale * zoomScale
+                let rect = CGRect(x: c.x - rad, y: c.y - rad, width: rad * 2, height: rad * 2)
+                ctx.stroke(Path(ovalIn: rect), with: .color(strokeColor), lineWidth: 1.4)
+
+            case .arc(_, _, let centerX, let centerY, let r, let sDeg, let eDeg):
+                var p = Path()
+                var sweep = eDeg - sDeg
+                if sweep <= 0 { sweep += 360.0 }
+                let steps = 28
+                for s in 0...steps {
+                    let deg = sDeg + sweep * Double(s) / Double(steps)
+                    let rad = deg * Double.pi / 180.0
+                    let pt = mapPt(centerX + r * Foundation.cos(rad), centerY + r * Foundation.sin(rad))
+                    if s == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+                }
+                ctx.stroke(p, with: .color(strokeColor), lineWidth: 1.4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var cadMeasureOverlayPath: some View {
+        if measureMode, let s = measureStart, let e = measureEnd {
+            Path { p in
+                p.move(to: s)
+                p.addLine(to: e)
+            }
+            .stroke(Color.yellow, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+        }
+    }
+
+    private func cadStageTopBadgeBar(scene: CadParsedScene) -> some View {
+        VStack {
+            HStack {
+                Text("\(scene.formatLabel) · 图元 \(scene.entities.count) · 图层 \(scene.layers.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.cyan)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.72))
+                    .clipShape(Capsule())
+                if let dist = measuredCadDistance {
+                    Text(String(format: "测距：%.2f 图纸单位", dist))
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.80))
+                        .clipShape(Capsule())
+                }
+                Spacer()
+            }
+            .padding(10)
+            Spacer()
         }
     }
 

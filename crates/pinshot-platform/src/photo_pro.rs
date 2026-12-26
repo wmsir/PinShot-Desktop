@@ -6961,18 +6961,17 @@ fn decode_bayer_cfa_linear_planes(bytes: &[u8], max_edge: u32) -> Option<BayerCf
 
     let default_white = ((1u32 << bits) - 1) as f32;
     let max_observed = f32::from(raw_u16.iter().copied().max().unwrap_or(1));
+    // Auto-detect 12/14-bit sensor data stored inside 16-bit DNG/TIFF containers
+    let auto_white = if bits == 16 && max_observed > 255.0 && max_observed <= 4095.0 {
+        4095.0
+    } else if bits == 16 && max_observed > 4095.0 && max_observed <= 16383.0 {
+        16383.0
+    } else {
+        default_white
+    };
     let white_level = white_level_opt
         .filter(|&w| w > 16.0)
-        .unwrap_or_else(|| {
-            // Auto-detect 12/14-bit sensor data stored inside 16-bit DNG/TIFF containers
-            if bits == 16 && max_observed > 255.0 && max_observed <= 4095.0 {
-                4095.0
-            } else if bits == 16 && max_observed > 4095.0 && max_observed <= 16383.0 {
-                16383.0
-            } else {
-                default_white
-            }
-        });
+        .unwrap_or(auto_white);
 
     let mut cfa_norm = vec![0.0f32; total_px];
     for y in 0..h_us {
