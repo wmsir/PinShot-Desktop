@@ -2038,7 +2038,7 @@ struct IosCadDwgDxfViewerSheet: View {
                 let c = mapPt(centerX, centerY)
                 let rad = CGFloat(r) * fitScale * zoomScale
                 let rect = CGRect(x: c.x - rad, y: c.y - rad, width: rad * 2, height: rad * 2)
-                ctx.stroke(Path(ovalIn: rect), with: .color(strokeColor), lineWidth: 1.4)
+                ctx.stroke(Path(ellipseIn: rect), with: .color(strokeColor), lineWidth: 1.4)
 
             case .arc(_, _, let centerX, let centerY, let r, let sDeg, let eDeg):
                 var p = Path()
