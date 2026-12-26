@@ -620,7 +620,7 @@ impl AesEncryptor {
         for (dst, &rk) in s.iter_mut().zip(self.round_keys[0].iter()) {
             *dst ^= rk;
         }
-        for round in 1..=nr {
+        for (step, rk_round) in self.round_keys[1..=nr].iter().enumerate() {
             // SubBytes
             for byte in &mut s {
                 *byte = AES_SBOX[usize::from(*byte)];
@@ -643,7 +643,7 @@ impl AesEncryptor {
             s[15] = t[11];
 
             // MixColumns (skipped on final round)
-            if round < nr {
+            if step + 1 < nr {
                 for col in 0..4 {
                     let i = col * 4;
                     let a0 = s[i];
@@ -658,7 +658,7 @@ impl AesEncryptor {
                 }
             }
             // AddRoundKey
-            for (dst, &rk) in s.iter_mut().zip(self.round_keys[round].iter()) {
+            for (dst, &rk) in s.iter_mut().zip(rk_round.iter()) {
                 *dst ^= rk;
             }
         }
@@ -1363,15 +1363,11 @@ pub fn sample_cad_spline_points(
             // Synthesize a uniform clamped knot vector
             let mut k = Vec::with_capacity(expected_knots);
             let internal = n.saturating_sub(p);
-            for _ in 0..=p {
-                k.push(0.0);
-            }
+            k.extend(std::iter::repeat_n(0.0, p + 1));
             for j in 1..internal {
                 k.push((j as f64) / (internal as f64));
             }
-            for _ in 0..=p {
-                k.push(1.0);
-            }
+            k.extend(std::iter::repeat_n(1.0, p + 1));
             auto_knots = k;
             &auto_knots
         };
@@ -5885,7 +5881,7 @@ pub fn decode_canon_cr3_bytes(bytes: &[u8], max_dim: u32) -> PlatformResult<Cr3D
     );
 
     // Pick largest valid JPEG track/preview
-    jpeg_ranges.sort_by(|a, b| b.1.cmp(&a.1));
+    jpeg_ranges.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut best_frame: Option<RgbaFrame> = None;
     let mut best_area = 0u64;
     for &(off, len) in jpeg_ranges.iter().take(8) {
@@ -7307,7 +7303,7 @@ pub fn inspect_isobmff_heic_avif(bytes: &[u8]) -> Option<(ContainerImageMetaV17,
         let Ok(len) = usize::try_from(len_u64) else {
             continue;
         };
-        if len < 64 || len > 32 * 1024 * 1024 {
+        if !(64..=32 * 1024 * 1024).contains(&len) {
             continue;
         }
         let candidate = if method == 1 {
@@ -7722,12 +7718,14 @@ fn blit_anim_subframe(
             let inv = 255 - sa;
             let dst_w = (da * inv + 127) / 255;
             let out_a = sa + dst_w;
-            if out_a > 0 {
-                for ch_i in 0..3 {
-                    let v = (u32::from(s[ch_i]) * sa + u32::from(canvas[di + ch_i]) * dst_w + out_a / 2)
-                        / out_a;
+            let half_a = out_a / 2;
+            for ch_i in 0..3 {
+                let num = u32::from(s[ch_i]) * sa + u32::from(canvas[di + ch_i]) * dst_w + half_a;
+                if let Some(v) = num.checked_div(out_a) {
                     canvas[di + ch_i] = v.min(255) as u8;
                 }
+            }
+            if out_a > 0 {
                 canvas[di + 3] = out_a.min(255) as u8;
             }
         }
