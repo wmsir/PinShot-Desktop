@@ -34,7 +34,7 @@ use pinshot_core::doc_scanner::{
     PageTurnShutterState, PageTurnShutterVerdict, ParsedInvoiceItem, PdfAcroFormField,
     PdfFormFillItem, PdfSecuritySummary, PdfStraddleSealSpec, PdfTranslationExportMode,
     PdfVisualPageEdit, PdfVisualPagePreview, PptxLayoutMode, RecognizedFormulaItem,
-    MAX_DOC_EXPORT_PAGES,
+    SegmentedExamQuestion, MAX_DOC_EXPORT_PAGES,
 };
 use pinshot_core::media_sources::{
     build_aliyun_complete_upload_payload, build_aliyun_create_folder_payload,
@@ -4516,7 +4516,7 @@ pub async fn doc_save_mistake_item(
         }
 
         let target_frame: RgbaFrame = if let Some(rf) = frame_from_store {
-            rf
+            (*rf).clone()
         } else if let Some(ref src_path) = request
             .source_file_path
             .as_ref()

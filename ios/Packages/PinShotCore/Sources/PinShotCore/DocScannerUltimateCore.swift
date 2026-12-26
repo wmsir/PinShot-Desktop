@@ -1269,36 +1269,65 @@ public enum PdfAcroFormCore {
         }
     }
 
+    fileprivate static func findPdfKeyTails(forKey key: String, in dict: String) -> [String] {
+        guard !key.isEmpty else { return [] }
+        var tails: [String] = []
+        var searchStart = dict.startIndex
+        while searchStart < dict.endIndex,
+              let r = dict.range(of: key, range: searchStart..<dict.endIndex) {
+            let prevOk: Bool = {
+                guard r.lowerBound > dict.startIndex else { return true }
+                let prev = dict[dict.index(before: r.lowerBound)]
+                return prev.isWhitespace || "[]<>(){}".contains(prev)
+            }()
+            let nextOk: Bool = {
+                guard r.upperBound < dict.endIndex else { return true }
+                let next = dict[r.upperBound]
+                return next.isWhitespace || "[]<>()/{}%".contains(next)
+            }()
+            if prevOk && nextOk {
+                let tail = String(dict[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                tails.append(tail)
+            }
+            searchStart = r.upperBound
+        }
+        return tails
+    }
+
     fileprivate static func extractIndirectRefList(
         forKey key: String,
         in dict: String,
         objects: [Int: PdfRawObject]
     ) -> [Int]? {
-        guard let keyRange = dict.range(of: key) else { return nil }
-        let tail = String(dict[keyRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let arrayBody: String
-        if tail.hasPrefix("["), let close = tail.firstIndex(of: "]") {
-            arrayBody = String(tail[tail.index(after: tail.startIndex)..<close])
-        } else if let indirectObj = parseLeadingIndirectRef(tail),
-                  let resolved = objects[indirectObj]?.dictText,
-                  let open = resolved.firstIndex(of: "["),
-                  let close = resolved.lastIndex(of: "]"),
-                  open < close {
-            arrayBody = String(resolved[resolved.index(after: open)..<close])
-        } else {
-            return nil
-        }
         guard let re = try? NSRegularExpression(pattern: #"(\d+)\s+\d+\s+R\b"#) else { return nil }
-        let ns = arrayBody as NSString
-        return re.matches(in: arrayBody, range: NSRange(location: 0, length: ns.length)).compactMap { m in
-            Int(ns.substring(with: m.range(at: 1)))
+        for tail in findPdfKeyTails(forKey: key, in: dict) {
+            let arrayBody: String
+            if tail.hasPrefix("["), let close = tail.firstIndex(of: "]") {
+                arrayBody = String(tail[tail.index(after: tail.startIndex)..<close])
+            } else if let indirectObj = parseLeadingIndirectRef(tail),
+                      let resolved = objects[indirectObj]?.dictText,
+                      let open = resolved.firstIndex(of: "["),
+                      let close = resolved.lastIndex(of: "]"),
+                      open < close {
+                arrayBody = String(resolved[resolved.index(after: open)..<close])
+            } else {
+                continue
+            }
+            let ns = arrayBody as NSString
+            return re.matches(in: arrayBody, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+                Int(ns.substring(with: m.range(at: 1)))
+            }
         }
+        return nil
     }
 
     fileprivate static func extractFirstIndirectRef(forKey key: String, in dict: String) -> Int? {
-        guard let r = dict.range(of: key) else { return nil }
-        let tail = String(dict[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return parseLeadingIndirectRef(tail)
+        for tail in findPdfKeyTails(forKey: key, in: dict) {
+            if let num = parseLeadingIndirectRef(tail) {
+                return num
+            }
+        }
+        return nil
     }
 
     private static func parseLeadingIndirectRef(_ s: String) -> Int? {
@@ -1309,31 +1338,37 @@ public enum PdfAcroFormCore {
     }
 
     fileprivate static func extractPdfNameValue(forKey key: String, in dict: String) -> String? {
-        guard let r = dict.range(of: key) else { return nil }
-        let tail = String(dict[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard tail.hasPrefix("/") else { return nil }
-        var end = tail.index(after: tail.startIndex)
-        while end < tail.endIndex && !tail[end].isWhitespace && !"[]<>()/".contains(tail[end]) {
-            end = tail.index(after: end)
+        for tail in findPdfKeyTails(forKey: key, in: dict) {
+            guard tail.hasPrefix("/") else { continue }
+            var end = tail.index(after: tail.startIndex)
+            while end < tail.endIndex && !tail[end].isWhitespace && !"[]<>()/".contains(tail[end]) {
+                end = tail.index(after: end)
+            }
+            if end > tail.index(after: tail.startIndex) {
+                return String(tail[..<end])
+            }
         }
-        return String(tail[..<end])
+        return nil
     }
 
     fileprivate static func extractPdfIntValue(forKey key: String, in dict: String) -> Int? {
-        guard let r = dict.range(of: key) else { return nil }
-        let tail = String(dict[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let numStr = tail.prefix { $0.isNumber || $0 == "-" }
-        return Int(numStr)
+        for tail in findPdfKeyTails(forKey: key, in: dict) {
+            let numStr = tail.prefix { $0.isNumber || $0 == "-" }
+            if let v = Int(numStr) {
+                return v
+            }
+        }
+        return nil
     }
 
     fileprivate static func extractPdfStringOrHexValue(forKey key: String, in dict: String) -> String? {
-        guard let r = dict.range(of: key) else { return nil }
-        let tail = String(dict[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        if tail.hasPrefix("(") {
-            return decodePdfLiteralString(tail)
-        }
-        if tail.hasPrefix("<") && !tail.hasPrefix("<<") {
-            return decodePdfHexString(tail)
+        for tail in findPdfKeyTails(forKey: key, in: dict) {
+            if tail.hasPrefix("("), let decoded = decodePdfLiteralString(tail) {
+                return decoded
+            }
+            if tail.hasPrefix("<") && !tail.hasPrefix("<<"), let decoded = decodePdfHexString(tail) {
+                return decoded
+            }
         }
         return nil
     }
@@ -1347,42 +1382,45 @@ public enum PdfAcroFormCore {
     }
 
     fileprivate static func extractPdfRect(in dict: String, key: String = "/Rect") -> (Double, Double, Double, Double)? {
-        guard let r = dict.range(of: key) else { return nil }
-        let tail = String(dict[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard tail.hasPrefix("["), let close = tail.firstIndex(of: "]") else { return nil }
-        let inner = String(tail[tail.index(after: tail.startIndex)..<close])
-        let nums = inner.split(whereSeparator: { $0.isWhitespace }).compactMap { Double($0) }
-        guard nums.count >= 4 else { return nil }
-        return (nums[0], nums[1], nums[2], nums[3])
+        for tail in findPdfKeyTails(forKey: key, in: dict) {
+            guard tail.hasPrefix("["), let close = tail.firstIndex(of: "]") else { continue }
+            let inner = String(tail[tail.index(after: tail.startIndex)..<close])
+            let nums = inner.split(whereSeparator: { $0.isWhitespace }).compactMap { Double($0) }
+            if nums.count >= 4 {
+                return (nums[0], nums[1], nums[2], nums[3])
+            }
+        }
+        return nil
     }
 
     private static func extractPdfOptionsArray(in dict: String) -> [String] {
-        guard let r = dict.range(of: "/Opt") else { return [] }
-        let tail = String(dict[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard tail.hasPrefix("["), let close = tail.firstIndex(of: "]") else { return [] }
-        let inner = String(tail[tail.index(after: tail.startIndex)..<close])
-        var opts: [String] = []
-        var cursor = inner.startIndex
-        while cursor < inner.endIndex {
-            let ch = inner[cursor]
-            if ch == "(" {
-                let sub = String(inner[cursor...])
-                if let s = decodePdfLiteralString(sub), !s.isEmpty { opts.append(s) }
-                if let nextClose = inner[cursor...].firstIndex(of: ")") {
-                    cursor = inner.index(after: nextClose)
-                    continue
+        for tail in findPdfKeyTails(forKey: "/Opt", in: dict) {
+            guard tail.hasPrefix("["), let close = tail.firstIndex(of: "]") else { continue }
+            let inner = String(tail[tail.index(after: tail.startIndex)..<close])
+            var opts: [String] = []
+            var cursor = inner.startIndex
+            while cursor < inner.endIndex {
+                let ch = inner[cursor]
+                if ch == "(" {
+                    let sub = String(inner[cursor...])
+                    if let s = decodePdfLiteralString(sub), !s.isEmpty { opts.append(s) }
+                    if let nextClose = inner[cursor...].firstIndex(of: ")") {
+                        cursor = inner.index(after: nextClose)
+                        continue
+                    }
+                } else if ch == "<" {
+                    let sub = String(inner[cursor...])
+                    if let s = decodePdfHexString(sub), !s.isEmpty { opts.append(s) }
+                    if let nextClose = inner[cursor...].firstIndex(of: ">") {
+                        cursor = inner.index(after: nextClose)
+                        continue
+                    }
                 }
-            } else if ch == "<" {
-                let sub = String(inner[cursor...])
-                if let s = decodePdfHexString(sub), !s.isEmpty { opts.append(s) }
-                if let nextClose = inner[cursor...].firstIndex(of: ">") {
-                    cursor = inner.index(after: nextClose)
-                    continue
-                }
+                cursor = inner.index(after: cursor)
             }
-            cursor = inner.index(after: cursor)
+            return opts
         }
-        return opts
+        return []
     }
 
     fileprivate static func decodePdfLiteralString(_ sliceStartingWithParen: String) -> String? {
@@ -3248,7 +3286,9 @@ public enum OneIdPersonalVaultCodec {
         if let rawFolders = root["folders"] as? [Any] {
             for f in rawFolders {
                 if let fs = f as? String {
-                    let nf = normalizeFolderPath(fs)
+                    let trimmed = fs.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    let nf = normalizeFolderPath(trimmed.hasPrefix("/") ? trimmed : "\(curFolder)/\(trimmed)")
                     if nf != "/" && !folders.contains(nf) { folders.append(nf) }
                 } else if let fd = f as? [String: Any], let p = (fd["folderPath"] as? String) ?? (fd["path"] as? String) ?? (fd["name"] as? String) {
                     let nf = normalizeFolderPath(p.hasPrefix("/") ? p : "\(curFolder)/\(p)")

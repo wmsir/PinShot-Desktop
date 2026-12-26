@@ -4763,8 +4763,8 @@ pub async fn drag_out_capture_file(
     if let Some(ref qa_id) = item_id.as_ref().filter(|s| !s.trim().is_empty()) {
         return start_quick_access_file_drag(state, qa_id.trim().to_string()).await;
     }
-    if let Some(ref fp) = file_path.as_ref().filter(|s| !s.trim().is_empty()) {
-        if let Ok(()) = drag_out_existing_file(state.clone(), fp.clone(), frame_id.clone()).await {
+    if let Some(fp) = file_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(()) = drag_out_existing_file(state.clone(), fp.to_string(), frame_id.clone()).await {
             return Ok(());
         }
     }
