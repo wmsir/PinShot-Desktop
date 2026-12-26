@@ -244,6 +244,7 @@ impl TelemetryCollector {
             cursor_samples: self.cursor_samples,
             clicks: self.clicks,
             markers: recorded_markers,
+            keystrokes: Vec::new(),
         };
         if let Ok(json) = serde_json::to_string(&sidecar) {
             let _ = fs::write(telemetry_sidecar_path(video_path), json);

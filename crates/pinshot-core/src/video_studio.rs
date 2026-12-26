@@ -516,6 +516,8 @@ pub struct RecordingTelemetrySidecar {
     pub cursor_samples: Vec<CursorSample>,
     pub clicks: Vec<ClickEvent>,
     pub markers: Vec<RecordingMarker>,
+    #[serde(default)]
+    pub keystrokes: Vec<RecordedKeystrokeEvent>,
 }
 
 impl Default for RecordingTelemetrySidecar {
@@ -529,6 +531,7 @@ impl Default for RecordingTelemetrySidecar {
             cursor_samples: Vec::new(),
             clicks: Vec::new(),
             markers: Vec::new(),
+            keystrokes: Vec::new(),
         }
     }
 }
@@ -3514,6 +3517,7 @@ mod tests {
                 },
             ],
             markers: vec![],
+            keystrokes: vec![],
         };
         let zooms = generate_auto_zoom_segments(&telemetry, 12_000, 2.0);
         assert_eq!(zooms.len(), 2);
@@ -3588,6 +3592,7 @@ mod tests {
                 button: "left".to_string(),
             }],
             markers: vec![],
+            keystrokes: vec![],
         };
         let mut project = build_default_studio_project(
             "demo.mp4".to_string(),

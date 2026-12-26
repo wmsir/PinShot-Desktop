@@ -953,7 +953,11 @@ public enum DocUltimateV17Core {
     }
 
     private static func appendLatin1(_ data: inout Data, _ s: String) {
-        if let d = s.data(using: .isoLatin1) { data.append(d) }
+        if let d = s.data(using: .isoLatin1) {
+            data.append(d)
+        } else {
+            data.append(Data(s.utf8))
+        }
     }
 
     private static func escapePdf(_ s: String) -> String {

@@ -4587,7 +4587,11 @@ pub fn build_styled_docx_from_native_pdf(
                 if is_first_kept && joined_from_prev && open_joined_paragraph {
                     // Continue directly inside the previous page's open paragraph
                     let first_text = para.runs.first().map(|r| r.text.as_str()).unwrap_or("");
-                    if first_text.chars().next().is_some_and(char::is_ascii_alphanumeric) {
+                    if first_text
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
                         body_xml.push_str("<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
                     }
                     for run in &para.runs {
