@@ -57,6 +57,7 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
     private var avItemStatusObserver: NSKeyValueObservation?
     private var vlcTimer: Timer?
     private var activeSecurityScopedURL: URL?
+    private var activeFolderSecurityScopedURL: URL?
     private var lastSecurityScopedURL: URL?
     private var lastAspect: VideoAspectMode = .fit
     private var lastSmbUsername: String = ""
@@ -118,7 +119,21 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             cmd.removeTarget(token)
         }
         activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
+        activeFolderSecurityScopedURL?.stopAccessingSecurityScopedResource()
         NotificationCenter.default.removeObserver(self)
+    }
+
+    func retainFolderSecurityScope(_ folderURL: URL?) {
+        activeFolderSecurityScopedURL?.stopAccessingSecurityScopedResource()
+        activeFolderSecurityScopedURL = nil
+        if let folder = folderURL, folder.startAccessingSecurityScopedResource() {
+            activeFolderSecurityScopedURL = folder
+        }
+    }
+
+    func releaseFolderSecurityScope() {
+        activeFolderSecurityScopedURL?.stopAccessingSecurityScopedResource()
+        activeFolderSecurityScopedURL = nil
     }
 
     private func ensureAudioSessionActive() {

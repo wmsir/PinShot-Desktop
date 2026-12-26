@@ -8,7 +8,7 @@
 
 import type { PhotoEditorSession, PhotoSiblingEntry } from './types';
 
-export type ViewerBackdropId = 'obsidian' | 'light' | 'neutral' | 'checker';
+export type ViewerBackdropId = 'follow_app' | 'obsidian' | 'light' | 'neutral' | 'checker';
 export type ViewerWheelMode = 'zoom' | 'navigate';
 export type ViewerSortField = 'name' | 'modified' | 'size' | 'format';
 export type SlideshowTransitionId = 'fade' | 'zoom' | 'none';
@@ -27,7 +27,7 @@ export interface PhotoViewerPrefs {
 }
 
 export const DEFAULT_PHOTO_VIEWER_PREFS: PhotoViewerPrefs = {
-  backdrop: 'obsidian',
+  backdrop: 'follow_app',
   wheelMode: 'zoom',
   loopNavigation: true,
   showFilmstrip: true,
@@ -39,24 +39,36 @@ export const DEFAULT_PHOTO_VIEWER_PREFS: PhotoViewerPrefs = {
   sortAsc: true,
 };
 
-const PREFS_STORAGE_KEY = 'pinshot.photoViewer.prefs.v1';
+const PREFS_STORAGE_KEY_V2 = 'pinshot.photoViewer.prefs.v2';
+const PREFS_STORAGE_KEY_V1 = 'pinshot.photoViewer.prefs.v1';
+
+function isValidViewerBackdrop(val: unknown): val is ViewerBackdropId {
+  return (
+    val === 'follow_app' ||
+    val === 'obsidian' ||
+    val === 'light' ||
+    val === 'neutral' ||
+    val === 'checker'
+  );
+}
 
 export function loadPhotoViewerPrefs(): PhotoViewerPrefs {
   if (typeof localStorage === 'undefined') {
     return { ...DEFAULT_PHOTO_VIEWER_PREFS };
   }
   try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    const rawV2 = localStorage.getItem(PREFS_STORAGE_KEY_V2);
+    const rawV1 = rawV2 ? null : localStorage.getItem(PREFS_STORAGE_KEY_V1);
+    const raw = rawV2 ?? rawV1;
     if (!raw) return { ...DEFAULT_PHOTO_VIEWER_PREFS };
     const parsed = JSON.parse(raw) as Partial<PhotoViewerPrefs>;
+    const backdrop: ViewerBackdropId = rawV2
+      ? isValidViewerBackdrop(parsed.backdrop)
+        ? parsed.backdrop
+        : DEFAULT_PHOTO_VIEWER_PREFS.backdrop
+      : 'follow_app';
     return {
-      backdrop:
-        parsed.backdrop === 'obsidian' ||
-        parsed.backdrop === 'light' ||
-        parsed.backdrop === 'neutral' ||
-        parsed.backdrop === 'checker'
-          ? parsed.backdrop
-          : DEFAULT_PHOTO_VIEWER_PREFS.backdrop,
+      backdrop,
       wheelMode:
         parsed.wheelMode === 'zoom' || parsed.wheelMode === 'navigate'
           ? parsed.wheelMode
@@ -103,7 +115,7 @@ export function loadPhotoViewerPrefs(): PhotoViewerPrefs {
 export function savePhotoViewerPrefs(prefs: PhotoViewerPrefs): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    localStorage.setItem(PREFS_STORAGE_KEY_V2, JSON.stringify(prefs));
   } catch {
     // Ignore storage quota errors
   }
@@ -114,6 +126,11 @@ export const VIEWER_BACKDROP_OPTIONS: ReadonlyArray<{
   label: string;
   swatch: string;
 }> = [
+  {
+    id: 'follow_app',
+    label: '随主界面',
+    swatch: 'linear-gradient(135deg, #faf8ff 0%, #e7e7f4 48%, #191b24 52%, #0b0e16 100%)',
+  },
   { id: 'obsidian', label: '暗夜护眼', swatch: '#0e1117' },
   { id: 'neutral', label: '中性影灰', swatch: '#2b303b' },
   { id: 'light', label: '纯净亮白', swatch: '#f3f5f8' },

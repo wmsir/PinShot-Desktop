@@ -1,10 +1,13 @@
+#if canImport(AuthenticationServices)
 import AuthenticationServices
+#endif
 import Foundation
 import PDFKit
 import PinShotCore
 import UIKit
 import UniformTypeIdentifiers
 
+#if canImport(AuthenticationServices)
 @MainActor
 private final class DocOAuthWebSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var activeSession: ASWebAuthenticationSession?
@@ -55,6 +58,7 @@ private final class DocOAuthWebSessionPresenter: NSObject, ASWebAuthenticationPr
         }
     }
 }
+#endif
 
 extension DocScannerNativeEngine {
     private static let vaultCheckpointPrefix = "pinshot_doc_vault_cp_v1_"
@@ -746,6 +750,56 @@ extension DocScannerNativeEngine {
         KeychainSecretStore.removeSecret(forKey: oauthBundleKeychainKey(sourceId: sourceId))
     }
 
+    static func prepareBrowserOAuthSession(
+        provider: CloudOAuthProvider,
+        clientId: String,
+        redirectUri: String = CloudOAuthPkceCodec.defaultRedirectUri
+    ) -> Result<(authorizeURL: URL, state: String, codeVerifier: String), Error> {
+        let cleanClientId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanClientId.isEmpty else {
+            return .failure(makeError(312, "请先填写开放平台应用的客户端应用 ID"))
+        }
+        let verifier = CloudOAuthPkceCodec.generateCodeVerifier()
+        let challenge = CloudOAuthPkceCodec.computeCodeChallengeS256(verifier: verifier)
+        let state = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        guard let authURL = DocUltimateV18Core.buildOAuthAuthorizeURL(
+            provider: provider,
+            clientId: cleanClientId,
+            redirectUri: redirectUri,
+            state: state,
+            codeChallenge: challenge
+        ) else {
+            return .failure(makeError(313, "无法构建云盘安全授权链接"))
+        }
+        return .success((authURL, state, verifier))
+    }
+
+    static func completeOAuthCodeExchange(
+        provider: CloudOAuthProvider,
+        clientId: String,
+        clientSecret: String = "",
+        rawCodeOrCallbackUrl: String,
+        expectedState: String = "",
+        codeVerifier: String,
+        redirectUri: String = CloudOAuthPkceCodec.defaultRedirectUri,
+        sourceId: String = ""
+    ) async -> Result<CloudOAuthTokenBundle, Error> {
+        switch CloudOAuthPkceCodec.extractAuthorizationCodeFromInput(rawCodeOrCallbackUrl, expectedState: expectedState) {
+        case .failure(let apiErr):
+            return .failure(apiErr)
+        case .success(let code):
+            return await exchangeOAuthCodeForTokens(
+                provider: provider,
+                clientId: clientId.trimmingCharacters(in: .whitespacesAndNewlines),
+                clientSecret: clientSecret.trimmingCharacters(in: .whitespacesAndNewlines),
+                code: code,
+                redirectUri: redirectUri,
+                codeVerifier: codeVerifier,
+                sourceId: sourceId
+            )
+        }
+    }
+
     @MainActor
     static func authorizeCloudDriveWithPkce(
         provider: CloudOAuthProvider,
@@ -762,7 +816,7 @@ extension DocScannerNativeEngine {
         let challenge = CloudOAuthPkceCodec.computeCodeChallengeS256(verifier: verifier)
         let state = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
-        guard let authURL = CloudOAuthPkceCodec.buildAuthorizationURL(
+        guard let authURL = DocUltimateV18Core.buildOAuthAuthorizeURL(
             provider: provider,
             clientId: cleanClientId,
             redirectUri: redirectUri,
@@ -772,6 +826,7 @@ extension DocScannerNativeEngine {
             return .failure(makeError(313, "无法构建云盘安全授权链接"))
         }
 
+        #if canImport(AuthenticationServices)
         let scheme = URL(string: redirectUri)?.scheme ?? CloudOAuthPkceCodec.defaultCallbackScheme
         let presenter = DocOAuthWebSessionPresenter()
         let callbackRes = await presenter.startAuthorization(url: authURL, callbackScheme: scheme)
@@ -795,6 +850,9 @@ extension DocScannerNativeEngine {
                 )
             }
         }
+        #else
+        return .failure(makeError(311, "当前系统环境不支持内嵌授权会话，请使用浏览器打开授权页并粘贴授权码"))
+        #endif
     }
 
     static func exchangeOAuthCodeForTokens(

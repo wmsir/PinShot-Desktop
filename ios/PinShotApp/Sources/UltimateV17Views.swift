@@ -2,6 +2,7 @@ import Foundation
 import PinShotCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // ============================================================================
 // App Group Shared Import Queue Reader (group.cn.fwpt.pinshot)
@@ -206,16 +207,33 @@ struct MediaKaraokeAndHdrV17Sheet: View {
     @Binding var lyricsOffsetMs: Int64
     @Binding var hdrMode: HdrTransferModeV17
     @Binding var toneCurve: ToneMapCurvePresetV17
+    var activeMediaURL: URL? = nil
+    var exportsDir: URL = FileManager.default.temporaryDirectory
+    var onPlayIsolatedTrack: ((URL, VocalIsolationModeV17) -> Void)? = nil
+    var onNotify: ((String) -> Void)? = nil
     let onSaveMetadata: (String, String) -> Void
     let onDismiss: () -> Void
 
     @State private var tagTitle: String = ""
     @State private var tagLyrics: String = ""
+    @State private var exportVocalMode: VocalIsolationModeV17 = .karaokeAccompaniment
+    @State private var isolationStrength: Double = 0.92
+    @State private var pickedAudioURL: URL? = nil
+    @State private var exportedIsolatedURL: URL? = nil
+    @State private var shareIsolatedURL: URL? = nil
+    @State private var showAudioImporter: Bool = false
+    @State private var isolatingBusy: Bool = false
+    @State private var isolationStatus: String = ""
+
+    private var effectiveSourceURL: URL? {
+        pickedAudioURL ?? activeMediaURL
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 vocalAndLyricsSection
+                offlineVocalIsolationExportSection
                 hdrSection
                 audioTagsSection
             }
@@ -224,6 +242,22 @@ struct MediaKaraokeAndHdrV17Sheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { onDismiss() }
+                }
+            }
+            .fileImporter(
+                isPresented: $showAudioImporter,
+                allowedContentTypes: [.audio, .movie, .data, .item],
+                allowsMultipleSelection: false
+            ) { res in
+                if case .success(let urls) = res, let u = urls.first {
+                    pickedAudioURL = copyPickedAudioToSandbox(u)
+                    exportedIsolatedURL = nil
+                    isolationStatus = "已载入音频：\(u.lastPathComponent)"
+                }
+            }
+            .sheet(isPresented: Binding(get: { shareIsolatedURL != nil }, set: { if !$0 { shareIsolatedURL = nil } })) {
+                if let shareURL = shareIsolatedURL {
+                    AudioTrackShareActivityView(url: shareURL)
                 }
             }
         }
@@ -251,6 +285,131 @@ struct MediaKaraokeAndHdrV17Sheet: View {
                     lyricsOffsetMs = CloudVaultAndKaraokeV17Core.adjustLyricsOffsetMs(lyricsOffsetMs, deltaStepsOf100Ms: 1)
                 }
                 .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var offlineVocalIsolationExportSection: some View {
+        Section("离线人声 / 伴奏分轨提取与导出 (.wav)") {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("待处理音频源")
+                        .font(.caption.bold())
+                    Text(effectiveSourceURL?.lastPathComponent ?? "尚未选择本地音频文件")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("选择音频文件") {
+                    showAudioImporter = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Picker("分离目标音轨", selection: $exportVocalMode) {
+                Text("卡拉OK伴奏（消除人声）").tag(VocalIsolationModeV17.karaokeAccompaniment)
+                Text("纯净人声（提取清唱）").tag(VocalIsolationModeV17.pureVocalExtract)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("分离深度：\(Int((isolationStrength * 100).rounded()))%")
+                    .font(.caption)
+                Slider(value: $isolationStrength, in: 0.50...1.0, step: 0.02)
+            }
+
+            Button {
+                runOfflineVocalIsolation()
+            } label: {
+                HStack {
+                    if isolatingBusy {
+                        ProgressView().padding(.trailing, 4)
+                    }
+                    Text(isolatingBusy ? "正在端侧离线分离音轨…" : "开始离线分离并生成独立音轨")
+                        .bold()
+                }
+            }
+            .disabled(isolatingBusy || effectiveSourceURL == nil)
+
+            if !isolationStatus.isEmpty {
+                Text(isolationStatus)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let outURL = exportedIsolatedURL {
+                HStack(spacing: 10) {
+                    Button("立即试听分离音轨") {
+                        vocalMode = exportVocalMode
+                        onPlayIsolatedTrack?(outURL, exportVocalMode)
+                        onDismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("导出 / 分享音轨") {
+                        shareIsolatedURL = outURL
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func copyPickedAudioToSandbox(_ url: URL) -> URL {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let ext = url.pathExtension.isEmpty ? "wav" : url.pathExtension
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vocal_in_\(UUID().uuidString.prefix(6))_\(url.deletingPathExtension().lastPathComponent).\(ext)")
+        try? FileManager.default.removeItem(at: dst)
+        if (try? FileManager.default.copyItem(at: url, to: dst)) != nil {
+            return dst
+        }
+        return url
+    }
+
+    private func runOfflineVocalIsolation() {
+        guard let srcURL = effectiveSourceURL else {
+            isolationStatus = "请先选择本地音频文件（支持 WAV / MP3 / M4A / FLAC / AAC）"
+            return
+        }
+        let targetMode = exportVocalMode
+        let strengthVal = isolationStrength
+        let outDir = exportsDir
+        isolatingBusy = true
+        isolationStatus = "正在执行端侧相位声场分离…"
+
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                PhotoViewerNativeEngine.isolateVocalsFromAudioFileURL(
+                    srcURL,
+                    mode: targetMode,
+                    strength: strengthVal
+                )
+            }.value
+            isolatingBusy = false
+            switch res {
+            case .failure(let err):
+                isolationStatus = err.localizedDescription
+            case .success(let wavData):
+                try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                let stem = srcURL.deletingPathExtension().lastPathComponent
+                let suffix = targetMode == .pureVocalExtract ? "纯净人声" : "伴奏音轨"
+                let outURL = outDir.appendingPathComponent("\(stem)_\(suffix)_\(Int(Date().timeIntervalSince1970)).wav")
+                do {
+                    try wavData.write(to: outURL, options: .atomic)
+                    exportedIsolatedURL = outURL
+                    let kb = max(1, wavData.count / 1024)
+                    let msg = "已导出\(suffix)：\(outURL.lastPathComponent)（\(kb) KB）"
+                    isolationStatus = msg
+                    onNotify?(msg)
+                } catch {
+                    isolationStatus = "保存分离音轨失败：\(error.localizedDescription)"
+                }
             }
         }
     }
@@ -637,4 +796,14 @@ struct DocUltimateV18SheetView: View {
             }
         }
     }
+}
+
+private struct AudioTrackShareActivityView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

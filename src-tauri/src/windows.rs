@@ -105,6 +105,7 @@ pub fn apply_surface_theme_to_window(app: &AppHandle, win: &WebviewWindow) {
 pub fn sync_main_window_theme(app: &AppHandle) {
     for label in [
         WINDOW_MAIN,
+        WINDOW_PHOTO_EDITOR,
         WINDOW_MEDIA_PLAYER,
         WINDOW_OCR_RESULT,
         WINDOW_PAYWALL,
@@ -119,7 +120,7 @@ pub fn sync_main_window_theme(app: &AppHandle) {
 }
 
 pub fn is_dark_studio_window(label: &str) -> bool {
-    matches!(label, WINDOW_VIDEO_PREVIEW | WINDOW_PHOTO_EDITOR)
+    matches!(label, WINDOW_VIDEO_PREVIEW)
 }
 
 /// Configures `main` during `.setup()` while still hidden (`visible: false` in `tauri.conf.json`):
@@ -1813,7 +1814,7 @@ pub fn open_or_focus_tool_window(
             .theme(Some(Theme::Dark));
     } else if decorations && !transparent {
         builder = builder.background_color(surface_bg).theme(surface_theme);
-        if label == WINDOW_MEDIA_PLAYER {
+        if matches!(label, WINDOW_MEDIA_PLAYER | WINDOW_PHOTO_EDITOR) {
             builder = builder.min_inner_size(860.0, 560.0);
         }
     }
@@ -1831,7 +1832,7 @@ pub fn open_or_focus_tool_window(
         apply_window_capture_exclusion(&win, true);
     }
     // Keep newly built decorated tool windows hidden until the frontend completes its first
-    // painted frame (`notify_window_ready`), backed by a 240ms safety fallback so windows never
+    // painted frame (`notify_window_ready`), backed by a 1200ms safety fallback so windows never
     // flash solid white or stall behind `main` on cold WebView2 boot.
     if decorations {
         if let Ok(mut pending) = pending_reveal_set().lock() {
@@ -1851,7 +1852,7 @@ pub fn open_or_focus_tool_window(
         let app_fb = app.clone();
         let label_fb = label.to_string();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(240)).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
             notify_window_ready(&app_fb, &label_fb);
         });
     } else {

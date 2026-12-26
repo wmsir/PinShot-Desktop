@@ -4,9 +4,109 @@ import {
   clampCurtainPercent,
   computeCompareFitScale,
   computeRgbaPixelDiff,
+  createDefaultGifPlaybackState,
+  isGifMediaPath,
+  isVideoMediaPath,
+  parseSplitCompareMediaSlot,
+  parseSplitDockMediaMarker,
+  replayGifPlaybackState,
+  resolveGifDisplaySrc,
+  syncCompareGifStates,
+  toggleGifPlaybackState,
 } from '../splitCompare';
 
 describe('splitCompare utilities', () => {
+  it('parses Split Dock and Split Compare animated .gif & video markers accurately', () => {
+    expect(isGifMediaPath('C:\\Captures\\demo.GIF')).toBe(true);
+    expect(isGifMediaPath('/tmp/anim.gif')).toBe(true);
+    expect(isGifMediaPath('/tmp/clip.mp4')).toBe(false);
+    expect(isVideoMediaPath('/tmp/clip.webm')).toBe(true);
+
+    expect(
+      parseSplitDockMediaMarker('image', 'pinshot-media::med_123::C:\\Captures\\loop.gif')
+    ).toEqual({
+      kind: 'gif',
+      mediaId: 'med_123',
+      filePath: 'C:\\Captures\\loop.gif',
+    });
+    expect(
+      parseSplitDockMediaMarker('image', 'pinshot-media::med_456::/Users/me/rec.mp4')
+    ).toEqual({
+      kind: 'video',
+      mediaId: 'med_456',
+      filePath: '/Users/me/rec.mp4',
+    });
+    expect(parseSplitDockMediaMarker('text', 'pinshot-media::med_123::a.gif')).toBeNull();
+
+    expect(
+      parseSplitCompareMediaSlot({ sourceKind: 'gif:med_77:/tmp/a.gif', label: 'a.gif' })
+    ).toEqual({
+      kind: 'gif',
+      mediaId: 'med_77',
+      filePath: '/tmp/a.gif',
+    });
+    expect(
+      parseSplitCompareMediaSlot({ sourceKind: 'video:med_88:/tmp/b.GIF', label: 'b.GIF' })
+    ).toEqual({
+      kind: 'gif',
+      mediaId: 'med_88',
+      filePath: '/tmp/b.GIF',
+    });
+    expect(
+      parseSplitCompareMediaSlot({ sourceKind: 'video:med_99:/tmp/c.mov', label: 'c.mov' })
+    ).toEqual({
+      kind: 'video',
+      mediaId: 'med_99',
+      filePath: '/tmp/c.mov',
+    });
+  });
+
+  it('manages Split Dock & Split Compare GIF play/pause freeze, replay nonce & dual-slot sync', () => {
+    const animUrl = 'http://pinshot.localhost/media/med_123';
+    const staticUrl = 'http://pinshot.localhost/frame/frm_cover_1';
+
+    const init = createDefaultGifPlaybackState();
+    expect(init).toEqual({ playing: true, replayNonce: 0 });
+    expect(resolveGifDisplaySrc(animUrl, staticUrl, init)).toBe(animUrl);
+
+    const paused = toggleGifPlaybackState(init);
+    expect(paused.playing).toBe(false);
+    expect(resolveGifDisplaySrc(animUrl, staticUrl, paused)).toBe(staticUrl);
+
+    const resumed = toggleGifPlaybackState(paused);
+    expect(resumed.playing).toBe(true);
+    expect(resumed.replayNonce).toBe(1);
+    expect(resolveGifDisplaySrc(animUrl, staticUrl, resumed)).toBe(`${animUrl}?replay=1`);
+
+    const replayed = replayGifPlaybackState(resumed);
+    expect(replayed).toEqual({ playing: true, replayNonce: 2 });
+    expect(resolveGifDisplaySrc(`${animUrl}?token=abc`, staticUrl, replayed)).toBe(
+      `${animUrl}?token=abc&replay=2`
+    );
+
+    // Dual-slot sync: when A is playing and B is paused, toggle brings both into synchronized play
+    const syncedPlay = syncCompareGifStates(
+      { playing: true, replayNonce: 1 },
+      { playing: false, replayNonce: 0 },
+      'toggle'
+    );
+    expect(syncedPlay.left.playing).toBe(true);
+    expect(syncedPlay.right.playing).toBe(true);
+    expect(syncedPlay.right.replayNonce).toBe(1);
+
+    // Toggle again when both are playing pauses both simultaneously
+    const syncedPause = syncCompareGifStates(syncedPlay.left, syncedPlay.right, 'toggle');
+    expect(syncedPause.left.playing).toBe(false);
+    expect(syncedPause.right.playing).toBe(false);
+
+    // Replay restarts both slots together
+    const syncedReplay = syncCompareGifStates(syncedPause.left, syncedPause.right, 'replay');
+    expect(syncedReplay.left.playing).toBe(true);
+    expect(syncedReplay.right.playing).toBe(true);
+    expect(syncedReplay.left.replayNonce).toBeGreaterThan(syncedPause.left.replayNonce);
+    expect(syncedReplay.right.replayNonce).toBeGreaterThan(syncedPause.right.replayNonce);
+  });
+
   it('clamps curtain percentages and zoom safely', () => {
     expect(clampCurtainPercent(-12)).toBe(0);
     expect(clampCurtainPercent(145)).toBe(100);

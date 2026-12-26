@@ -485,7 +485,9 @@ public enum PhotoUltimateV17Core {
         var packPos: UInt64 = 0
         var packSizes: [UInt64] = []
         var unpackSizes: [UInt64] = []
+        var folderUnpackSize: UInt64 = 0
         var fileNames: [String] = []
+        var coderIdsHex: [String] = []
         var methodLabel: String = "Copy"
         var isEncrypted: Bool = false
         var isEncodedHeader: Bool = false
@@ -550,6 +552,7 @@ public enum PhotoUltimateV17Core {
                 }
             } else if nid == 0x07 {
                 var numFolders = 1
+                var folderOutStreamsCount: [Int] = []
                 while c.remaining > 0 {
                     let sub = try c.readU8()
                     if sub == 0x00 { break }
@@ -559,6 +562,8 @@ public enum PhotoUltimateV17Core {
                         if ext == 0 {
                             for _ in 0..<numFolders {
                                 let numCoders = Int(try c.read7zUint64())
+                                var totalInStreams = 0
+                                var totalOutStreams = 0
                                 for _ in 0..<numCoders {
                                     let flags = Int(try c.readU8())
                                     let idSize = flags & 0x0F
@@ -566,35 +571,63 @@ public enum PhotoUltimateV17Core {
                                     let hasAttrs = (flags & 0x20) != 0
                                     let cid = try c.readBytes(idSize)
                                     if isComplex {
-                                        _ = try c.read7zUint64()
-                                        _ = try c.read7zUint64()
+                                        totalInStreams += max(1, Int(try c.read7zUint64()))
+                                        totalOutStreams += max(1, Int(try c.read7zUint64()))
+                                    } else {
+                                        totalInStreams += 1
+                                        totalOutStreams += 1
                                     }
                                     if hasAttrs {
                                         let ps = Int(try c.read7zUint64())
                                         _ = try c.readBytes(ps)
                                     }
+                                    let hexId = cid.map { String(format: "%02x", $0) }.joined()
+                                    meta.coderIdsHex.append(hexId)
                                     if cid == [0x06, 0xF1, 0x07, 0x01] {
                                         meta.isEncrypted = true
                                         meta.methodLabel = "7z-AES256"
                                     } else if cid == [0x00] {
-                                        meta.methodLabel = "Copy"
+                                        if meta.methodLabel == "Copy" { meta.methodLabel = "Copy" }
                                     } else if cid == [0x21] {
                                         meta.methodLabel = "LZMA2"
                                     } else if cid == [0x03, 0x01, 0x01] {
                                         meta.methodLabel = "LZMA"
+                                    } else if cid == [0x04, 0x02, 0x02] {
+                                        meta.methodLabel = "BZip2"
+                                    } else if cid == [0x03, 0x04, 0x01] {
+                                        meta.methodLabel = "PPMdH"
+                                    } else if cid == [0x03, 0x03, 0x01, 0x03] {
+                                        meta.methodLabel = "BCJ"
+                                    } else if cid == [0x03, 0x03, 0x01, 0x1B] {
+                                        meta.methodLabel = "BCJ2"
+                                    } else if cid == [0x04, 0x01, 0x08] {
+                                        meta.methodLabel = "Deflate"
+                                    } else if cid == [0x04, 0xF7, 0x11, 0x01] {
+                                        meta.methodLabel = "Zstd"
                                     }
                                 }
-                                if numCoders > 1 {
-                                    for _ in 0..<(numCoders - 1) {
-                                        _ = try c.read7zUint64()
+                                let numBindPairs = max(0, totalOutStreams - 1)
+                                for _ in 0..<numBindPairs {
+                                    _ = try c.read7zUint64()
+                                    _ = try c.read7zUint64()
+                                }
+                                let numPackStreams = max(0, totalInStreams - numBindPairs)
+                                if numPackStreams > 1 {
+                                    for _ in 0..<numPackStreams {
                                         _ = try c.read7zUint64()
                                     }
                                 }
+                                folderOutStreamsCount.append(max(1, totalOutStreams))
                             }
                         }
                     } else if sub == 0x0C {
-                        for _ in 0..<max(1, numFolders) {
-                            meta.unpackSizes.append(try c.read7zUint64())
+                        let expectedUnpackEntries = folderOutStreamsCount.isEmpty
+                            ? max(1, numFolders)
+                            : folderOutStreamsCount.reduce(0, +)
+                        for _ in 0..<expectedUnpackEntries {
+                            let u = try c.read7zUint64()
+                            meta.unpackSizes.append(u)
+                            if u > meta.folderUnpackSize { meta.folderUnpackSize = u }
                         }
                     } else if sub == 0x0A {
                         let allDef = try c.readU8()
@@ -686,14 +719,46 @@ public enum PhotoUltimateV17Core {
             guard packStart + totalPack <= bytes.count else {
                 return .failure(makeErr("7z 数据流越界"))
             }
-            let packed = Array(bytes[packStart..<(packStart + totalPack)])
+            let expectedTotal = Int(meta.folderUnpackSize > 0 ? meta.folderUnpackSize : meta.unpackSizes.reduce(0, +))
             let unpacked: [UInt8]
-            if meta.methodLabel == "Copy" {
-                unpacked = packed
-            } else if meta.methodLabel == "LZMA2" {
-                unpacked = try decodeLzma2UncompressedAndRaw(packed)
+            if meta.coderIdsHex.contains("0303011b") && meta.packSizes.count >= 4 {
+                // Multi-stream 7z BCJ2 folder (4 pack streams: main, call, jump, range)
+                var sOff = packStart
+                var subStreams: [Data] = []
+                for pSz in meta.packSizes.prefix(4) {
+                    let len = Int(pSz)
+                    subStreams.append(Data(bytes[sOff..<(sOff + len)]))
+                    sOff += len
+                }
+                switch ExtendedArchiveDecoderV18.applyX86Bcj2InverseFilterV18(
+                    mainStream: subStreams[0],
+                    callStream: subStreams[1],
+                    jumpStream: subStreams[2],
+                    rangeStream: subStreams[3],
+                    expectedSize: expectedTotal
+                ) {
+                case .success(let dec): unpacked = [UInt8](dec)
+                case .failure(let err): return .failure(err)
+                }
             } else {
-                return .failure(makeErr("不支持的 7z 压缩方法: \(meta.methodLabel)"))
+                let packed = Array(bytes[packStart..<(packStart + totalPack)])
+                if meta.methodLabel == "Copy" && (meta.coderIdsHex.isEmpty || meta.coderIdsHex == ["00"]) {
+                    unpacked = packed
+                } else if meta.methodLabel == "LZMA2" && meta.coderIdsHex == ["21"] {
+                    unpacked = try decodeLzma2UncompressedAndRaw(packed)
+                } else if !meta.coderIdsHex.isEmpty {
+                    var working = Data(packed)
+                    for hexId in meta.coderIdsHex {
+                        if hexId == "06f10701" { continue }
+                        switch ExtendedArchiveDecoderV18.decode7zCoderStreamV18(working, coderIdHex: hexId, expectedSize: expectedTotal) {
+                        case .success(let stageOut): working = stageOut
+                        case .failure(let err): return .failure(err)
+                        }
+                    }
+                    unpacked = [UInt8](working)
+                } else {
+                    return .failure(makeErr("不支持的 7z 压缩方法: \(meta.methodLabel)"))
+                }
             }
 
             var out: [String: Data] = [:]
@@ -827,6 +892,101 @@ public enum PhotoUltimateV17Core {
         appendLE32(&full, crc32(startBody))
         full.append(contentsOf: startBody)
         full.append(contentsOf: packed)
+        full.append(contentsOf: hdr)
+        return Data(full)
+    }
+
+    public static func buildSynthetic7zCustomCoderArchive(
+        entries: [String: Data],
+        coderId: [UInt8],
+        packStreams: [Data]
+    ) -> Data {
+        let sortedKeys = entries.keys.sorted()
+        var unpackTotal: UInt64 = 0
+        var sizes: [UInt64] = []
+        for k in sortedKeys {
+            let sz = UInt64(entries[k]?.count ?? 0)
+            unpackTotal += sz
+            sizes.append(sz)
+        }
+        func append7zU64(_ out: inout [UInt8], _ v: UInt64) {
+            if v < 0x80 {
+                out.append(UInt8(v))
+            } else if v < 0x4000 {
+                out.append(UInt8(0x80 | ((v >> 8) & 0x3F)))
+                out.append(UInt8(v & 0xFF))
+            } else {
+                out.append(UInt8(0xC0 | ((v >> 16) & 0x1F)))
+                out.append(UInt8(v & 0xFF))
+                out.append(UInt8((v >> 8) & 0xFF))
+            }
+        }
+
+        let safeStreams = packStreams.isEmpty ? [Data()] : packStreams
+        var packedAll = Data()
+        for s in safeStreams { packedAll.append(s) }
+
+        var hdr: [UInt8] = [0x01, 0x04, 0x06]
+        append7zU64(&hdr, 0)
+        append7zU64(&hdr, UInt64(safeStreams.count))
+        hdr.append(0x09)
+        for s in safeStreams {
+            append7zU64(&hdr, UInt64(s.count))
+        }
+        hdr.append(0x00)
+        hdr.append(contentsOf: [0x07, 0x0B])
+        append7zU64(&hdr, 1) // 1 folder
+        hdr.append(0x00)
+        append7zU64(&hdr, 1) // 1 coder
+        let isComplex = safeStreams.count > 1
+        let flags = UInt8((coderId.count & 0x0F) | (isComplex ? 0x10 : 0x00))
+        hdr.append(flags)
+        hdr.append(contentsOf: coderId)
+        if isComplex {
+            append7zU64(&hdr, UInt64(safeStreams.count)) // numInStreams
+            append7zU64(&hdr, 1) // numOutStreams
+            for idx in 0..<safeStreams.count {
+                append7zU64(&hdr, UInt64(idx)) // packedStreamIndices
+            }
+        }
+        hdr.append(0x0C)
+        append7zU64(&hdr, unpackTotal)
+        hdr.append(0x00)
+        if sizes.count > 1 {
+            hdr.append(contentsOf: [0x08, 0x0D])
+            append7zU64(&hdr, UInt64(sizes.count))
+            for i in 0..<(sizes.count - 1) {
+                hdr.append(0x09)
+                append7zU64(&hdr, sizes[i])
+            }
+            hdr.append(0x00)
+        }
+        hdr.append(0x00)
+        hdr.append(0x05)
+        append7zU64(&hdr, UInt64(sortedKeys.count))
+        var namePayload: [UInt8] = [0x00]
+        for k in sortedKeys {
+            if let u16 = k.data(using: .utf16LittleEndian) {
+                namePayload.append(contentsOf: u16)
+            }
+            namePayload.append(contentsOf: [0x00, 0x00])
+        }
+        hdr.append(0x11)
+        append7zU64(&hdr, UInt64(namePayload.count))
+        hdr.append(contentsOf: namePayload)
+        hdr.append(contentsOf: [0x00, 0x00])
+
+        var startBody: [UInt8] = []
+        appendLE64(&startBody, UInt64(packedAll.count))
+        appendLE64(&startBody, UInt64(hdr.count))
+        appendLE32(&startBody, crc32(hdr))
+
+        var full: [UInt8] = []
+        full.append(contentsOf: sevenZSig)
+        full.append(contentsOf: [0x00, 0x04])
+        appendLE32(&full, crc32(startBody))
+        full.append(contentsOf: startBody)
+        full.append(contentsOf: packedAll)
         full.append(contentsOf: hdr)
         return Data(full)
     }

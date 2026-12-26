@@ -31,6 +31,12 @@ fn is_video_file_path(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mov"))
 }
 
+fn is_gif_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
 fn encode_split_dock_video_marker(media_id: &str, path: &Path) -> String {
     format!("{SPLIT_VIDEO_PREFIX}{media_id}::{}", path.to_string_lossy())
 }
@@ -93,6 +99,42 @@ fn load_video_compare_slot(
         width: w,
         height: h,
         source_kind: format!("video:{media_id}:{}", resolved.to_string_lossy()),
+    })
+}
+
+fn build_gif_cover_or_fallback_frame(state: &AppState, path: &Path) -> RgbaFrame {
+    if let Ok(frame) = decode_image_file(path) {
+        if frame.width > 0 && frame.height > 0 {
+            return frame;
+        }
+    }
+    build_video_cover_or_fallback_frame(state, path)
+}
+
+fn load_gif_compare_slot(
+    state: &AppState,
+    resolved: &Path,
+    label_override: Option<&str>,
+) -> Result<CompareImageSlot, String> {
+    let media_id = state.register_media_file(resolved);
+    let cover = build_gif_cover_or_fallback_frame(state, resolved);
+    let (fid, w, h) = store_frame_pinned(state, cover, "cmp_gif")?;
+    let label = label_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            resolved
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("动图 ({w}×{h})"))
+        });
+    Ok(CompareImageSlot {
+        label,
+        frame_id: fid,
+        width: w,
+        height: h,
+        source_kind: format!("gif:{media_id}:{}", resolved.to_string_lossy()),
     })
 }
 
@@ -401,7 +443,11 @@ fn load_image_slot_from_source(
             let source_kind = if let Some((media_id, file_path)) =
                 parse_split_dock_video_marker(&item.text_content)
             {
-                format!("video:{media_id}:{file_path}")
+                if is_gif_file_path(Path::new(&file_path)) {
+                    format!("gif:{media_id}:{file_path}")
+                } else {
+                    format!("video:{media_id}:{file_path}")
+                }
             } else {
                 "dock".to_string()
             };
@@ -430,6 +476,9 @@ fn load_image_slot_from_source(
             let resolved = state
                 .resolve_existing_media_path(&hist.file_path, hist.kind)
                 .ok_or_else(|| "历史媒体文件已移动或超出受管目录".to_string())?;
+            if hist.kind == CaptureHistoryKind::Gif || is_gif_file_path(&resolved) {
+                return load_gif_compare_slot(state, &resolved, Some(&hist.title));
+            }
             if hist.kind == CaptureHistoryKind::Recording || is_video_file_path(&resolved) {
                 return load_video_compare_slot(state, &resolved, Some(&hist.title));
             }
@@ -462,6 +511,9 @@ fn load_image_slot_from_source(
                     let resolved = state
                         .resolve_existing_clipboard_image_path(img_path)
                         .ok_or_else(|| "剪贴板图片文件已移动或超出受管目录".to_string())?;
+                    if is_gif_file_path(&resolved) {
+                        return load_gif_compare_slot(state, &resolved, Some("剪贴板动图"));
+                    }
                     let frame = decode_image_file(&resolved)
                         .map_err(|e| format!("读取剪贴板图片失败: {e}"))?;
                     let (fid, w, h) = store_frame_pinned(state, frame, "cmp")?;
@@ -496,6 +548,12 @@ fn load_image_slot_from_source(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "请选择有效的本地图片或视频文件".to_string())?;
             let p = Path::new(path);
+            if is_gif_file_path(p) {
+                if !p.is_file() {
+                    return Err("目标本地动图文件不存在或无法访问".to_string());
+                }
+                return load_gif_compare_slot(state, p, None);
+            }
             if is_video_file_path(p) {
                 if !p.is_file() {
                     return Err("目标本地视频文件不存在或无法访问".to_string());
@@ -865,6 +923,48 @@ pub async fn add_item_to_split_dock(
             let resolved = state
                 .resolve_existing_media_path(&hist.file_path, hist.kind)
                 .ok_or_else(|| "历史媒体文件已移动或超出受管目录".to_string())?;
+            if hist.kind == CaptureHistoryKind::Gif || is_gif_file_path(&resolved) {
+                record_active_external_window();
+                let media_id = state.register_media_file(&resolved);
+                let marker = encode_split_dock_video_marker(&media_id, &resolved);
+                let app_bg = app.clone();
+                let resolved_bg = resolved.clone();
+                let cover = tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_bg.state::<AppState>();
+                    build_gif_cover_or_fallback_frame(&st, &resolved_bg)
+                })
+                .await
+                .map_err(|e| format!("提取动图首帧线程异常: {e}"))?;
+                let (fid, w, h) = store_frame_pinned(&state, cover, "dock_gif")?;
+                let title = if hist.title.trim().is_empty() {
+                    resolved
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("动图参考 ({w}×{h})"))
+                } else {
+                    hist.title
+                };
+                let item = SplitDockItem {
+                    id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
+                    kind: SplitDockItemKind::Image,
+                    title,
+                    frame_id: fid,
+                    width: w,
+                    height: h,
+                    text_content: marker,
+                    created_at: now_epoch_ms(),
+                };
+                {
+                    let mut dock = state
+                        .split_dock
+                        .lock()
+                        .map_err(|_| "split_dock lock poisoned".to_string())?;
+                    dock.items.insert(0, item);
+                    dock.open = true;
+                    dock.collapsed = false;
+                }
+                return apply_split_dock_window_and_work_area(&app, &state, true);
+            }
             if hist.kind == CaptureHistoryKind::Recording || is_video_file_path(&resolved) {
                 record_active_external_window();
                 let media_id = state.register_media_file(&resolved);
@@ -935,6 +1035,40 @@ pub async fn add_item_to_split_dock(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "本地媒体".to_string());
+            if is_gif_file_path(&path) {
+                record_active_external_window();
+                let media_id = state.register_media_file(&path);
+                let marker = encode_split_dock_video_marker(&media_id, &path);
+                let app_bg = app.clone();
+                let path_bg = path.clone();
+                let cover = tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_bg.state::<AppState>();
+                    build_gif_cover_or_fallback_frame(&st, &path_bg)
+                })
+                .await
+                .map_err(|e| format!("提取动图首帧线程异常: {e}"))?;
+                let (fid, w, h) = store_frame_pinned(&state, cover, "dock_gif")?;
+                let item = SplitDockItem {
+                    id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
+                    kind: SplitDockItemKind::Image,
+                    title: file_label,
+                    frame_id: fid,
+                    width: w,
+                    height: h,
+                    text_content: marker,
+                    created_at: now_epoch_ms(),
+                };
+                {
+                    let mut dock = state
+                        .split_dock
+                        .lock()
+                        .map_err(|_| "split_dock lock poisoned".to_string())?;
+                    dock.items.insert(0, item);
+                    dock.open = true;
+                    dock.collapsed = false;
+                }
+                return apply_split_dock_window_and_work_area(&app, &state, true);
+            }
             if is_video_file_path(&path) {
                 record_active_external_window();
                 let media_id = state.register_media_file(&path);
@@ -991,6 +1125,40 @@ pub async fn add_item_to_split_dock(
                     let resolved = state
                         .resolve_existing_clipboard_image_path(&img_path)
                         .ok_or_else(|| "剪贴板图片文件已移动或超出受管目录".to_string())?;
+                    if is_gif_file_path(&resolved) {
+                        record_active_external_window();
+                        let media_id = state.register_media_file(&resolved);
+                        let marker = encode_split_dock_video_marker(&media_id, &resolved);
+                        let app_bg = app.clone();
+                        let resolved_bg = resolved.clone();
+                        let cover = tauri::async_runtime::spawn_blocking(move || {
+                            let st = app_bg.state::<AppState>();
+                            build_gif_cover_or_fallback_frame(&st, &resolved_bg)
+                        })
+                        .await
+                        .map_err(|e| format!("提取剪贴板动图首帧线程异常: {e}"))?;
+                        let (fid, w, h) = store_frame_pinned(&state, cover, "dock_gif")?;
+                        let item = SplitDockItem {
+                            id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
+                            kind: SplitDockItemKind::Image,
+                            title: format!("剪贴板动图 ({w}×{h})"),
+                            frame_id: fid,
+                            width: w,
+                            height: h,
+                            text_content: marker,
+                            created_at: now_epoch_ms(),
+                        };
+                        {
+                            let mut dock = state
+                                .split_dock
+                                .lock()
+                                .map_err(|_| "split_dock lock poisoned".to_string())?;
+                            dock.items.insert(0, item);
+                            dock.open = true;
+                            dock.collapsed = false;
+                        }
+                        return apply_split_dock_window_and_work_area(&app, &state, true);
+                    }
                     let frame = tauri::async_runtime::spawn_blocking(move || {
                         decode_image_file(&resolved)
                             .map_err(|e| format!("读取剪贴板图片失败: {e}"))
@@ -1316,6 +1484,43 @@ pub async fn save_split_dock_item(
         .cloned()
         .ok_or_else(|| "未找到目标分屏参考卡".to_string())?;
 
+    let default_dir = state.effective_images_dir();
+    if let Some((media_id, marker_path)) = parse_split_dock_video_marker(&item.text_content) {
+        if is_gif_file_path(Path::new(&marker_path)) {
+            let wants_gif = target_path.as_deref().is_none_or(|tp| {
+                tp.trim().is_empty() || is_gif_file_path(Path::new(tp.trim()))
+            });
+            if wants_gif {
+                if let Some(src_gif) = state
+                    .resolve_media_file_path(&media_id)
+                    .filter(|p| p.is_file())
+                {
+                    let dest = target_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| {
+                            default_dir.join(format!("SplitDock_{}.gif", now_epoch_ms()))
+                        });
+                    return tauri::async_runtime::spawn_blocking(move || {
+                        if let Some(parent) = dest.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent)
+                                    .map_err(|e| format!("创建保存目录失败: {e}"))?;
+                            }
+                        }
+                        std::fs::copy(&src_gif, &dest)
+                            .map_err(|e| format!("保存动图文件失败: {e}"))?;
+                        Ok(dest.to_string_lossy().into_owned())
+                    })
+                    .await
+                    .map_err(|e| format!("保存分屏动图线程异常: {e}"))?;
+                }
+            }
+        }
+    }
+
     let frame = state
         .frames
         .lock()
@@ -1324,7 +1529,6 @@ pub async fn save_split_dock_item(
         .ok_or_else(|| "分屏参考图源帧已释放".to_string())?;
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
-    let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
         save_frame_with_policy(
             &frame,

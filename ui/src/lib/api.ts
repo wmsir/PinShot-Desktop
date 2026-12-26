@@ -117,6 +117,7 @@ import {
   type VideoTranscodeProfile,
   type VideoTrimSpeedRequest,
   type BilingualSubtitleCue,
+  type LocalMediaQueueEntry,
   type MediaCustomBgInfo,
   type MediaPlayerSession,
   type MediaPosterItem,
@@ -2758,6 +2759,26 @@ export async function broadcastMediaPlayerPrefsUpdated(prefs: unknown): Promise<
   if (!isTauriRuntime()) return;
   try {
     await emit('media-player-prefs-updated', prefs);
+  } catch {
+    // Ignore when running outside full Tauri event bus
+  }
+}
+
+export async function scanLocalMediaFolder(
+  folderPath: string,
+  recursive = true
+): Promise<LocalMediaQueueEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LocalMediaQueueEntry[]>('scan_local_media_folder', {
+    folderPath,
+    recursive,
+  });
+}
+
+export async function broadcastMediaQueueUpdated(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>('broadcast_media_queue_updated');
   } catch {
     // Ignore when running outside full Tauri event bus
   }

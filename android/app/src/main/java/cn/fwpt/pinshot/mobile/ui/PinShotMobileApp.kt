@@ -148,6 +148,7 @@ import cn.fwpt.pinshot.mobile.core.ClipboardStudioEngine
 import cn.fwpt.pinshot.mobile.core.ClipboardTextTransform
 import cn.fwpt.pinshot.mobile.core.CloudUploadAndTranslateClient
 import cn.fwpt.pinshot.mobile.core.CloudUploadConfig
+import cn.fwpt.pinshot.mobile.core.CloudVaultAndKaraokeV17Engine
 import cn.fwpt.pinshot.mobile.core.ColorSwatchItem
 import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
 import cn.fwpt.pinshot.mobile.core.FREE_PIN_LIMIT
@@ -159,6 +160,8 @@ import cn.fwpt.pinshot.mobile.core.HistoryRecordItem
 import cn.fwpt.pinshot.mobile.core.MediaAssetKind
 import cn.fwpt.pinshot.mobile.core.MediaFormatCatalog
 import cn.fwpt.pinshot.mobile.core.MediaPosterItem
+import cn.fwpt.pinshot.mobile.core.MediaQueueKindFilter
+import cn.fwpt.pinshot.mobile.core.MediaRepeatMode
 import cn.fwpt.pinshot.mobile.core.MediaSourceClient
 import cn.fwpt.pinshot.mobile.core.MediaSourceConfig
 import cn.fwpt.pinshot.mobile.core.MediaSourceKind
@@ -312,6 +315,11 @@ fun PinShotMobileApp(
     var playerPrefs by remember { mutableStateOf(MobilePlayerPreferences()) }
     var activeItem by remember { mutableStateOf<MediaPosterItem?>(null) }
     var posters by remember { mutableStateOf<List<MediaPosterItem>>(emptyList()) }
+    var queueKindFilter by remember { mutableStateOf(MediaQueueKindFilter.ALL) }
+    var queueSearchQuery by remember { mutableStateOf("") }
+    var includeSubfoldersInScan by remember { mutableStateOf(true) }
+    var shuffleDeck by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var shuffleCursor by remember { mutableIntStateOf(-1) }
     var sources by remember { mutableStateOf<List<MediaSourceConfig>>(emptyList()) }
     var vocabCards by remember { mutableStateOf<List<VocabCardItem>>(emptyList()) }
     var subtitles by remember { mutableStateOf<List<BilingualSubtitleCue>>(emptyList()) }
@@ -563,10 +571,17 @@ fun PinShotMobileApp(
         billingManager?.connect { offers -> storeOffers = offers }
     }
 
+    val filteredQueueItems = remember(posters, queueKindFilter, queueSearchQuery) {
+        MediaFormatCatalog.filterPosterQueueItems(posters, queueKindFilter, queueSearchQuery)
+    }
+
     val latestInPip by rememberUpdatedState(isInPipMode)
     val latestPlayerPrefs by rememberUpdatedState(playerPrefs)
     val latestActiveItem by rememberUpdatedState(activeItem)
     val latestPosters by rememberUpdatedState(posters)
+    val latestFilteredQueue by rememberUpdatedState(filteredQueueItems)
+    val latestShuffleDeck by rememberUpdatedState(shuffleDeck)
+    val latestShuffleCursor by rememberUpdatedState(shuffleCursor)
     val latestOnVideoSizeChanged by rememberUpdatedState(onVideoSizeChanged)
 
     DisposableEffect(lifecycleOwner) {
@@ -728,20 +743,41 @@ fun PinShotMobileApp(
         hudText = "正在重试播放..."
     }
 
-    fun playAdjacentTrack(direction: Int, switchToPlayerTab: Boolean = false) {
-        val queue = latestPosters
+    fun reshuffleActiveQueue() {
+        val queue = latestFilteredQueue.ifEmpty { latestPosters }
         if (queue.isEmpty()) {
-            statusBanner = "播放队列为空，请先在「海报墙」扫描本机或刮削片源"
+            statusBanner = "当前播放队列为空，请先打开文件夹或媒体文件"
             return
         }
         val curIdx = queue.indexOfFirst { it.id == latestActiveItem?.id }.takeIf { it >= 0 } ?: 0
-        val nextIdx = PlayerPreferencesStore.computeNextQueueIndex(
+        shuffleDeck = MediaFormatCatalog.buildShuffledOrder(queue.size, anchorIndex = curIdx)
+        shuffleCursor = 0
+        hudText = "已重新洗牌 (${queue.size} 首)"
+        statusBanner = "已重新洗牌播放队列，共 ${queue.size} 个音视频"
+    }
+
+    fun playAdjacentTrack(direction: Int, switchToPlayerTab: Boolean = false, manualSkip: Boolean = true) {
+        val queue = latestFilteredQueue.ifEmpty { latestPosters }
+        if (queue.isEmpty()) {
+            statusBanner = "播放队列为空，请先点击「打开文件夹」或扫描本机片源"
+            return
+        }
+        val curIdx = queue.indexOfFirst { it.id == latestActiveItem?.id }.takeIf { it >= 0 } ?: 0
+        val step = MediaFormatCatalog.stepQueueIndex(
             currentIndex = curIdx,
             queueSize = queue.size,
-            repeatMode = latestPlayerPrefs.repeatMode,
-            direction = direction
+            repeatMode = MediaRepeatMode.fromMobileRepeatMode(latestPlayerPrefs.repeatMode),
+            direction = direction,
+            shuffleDeck = latestShuffleDeck,
+            shuffleCursor = latestShuffleCursor,
+            manualSkip = manualSkip
         )
+        shuffleDeck = step.shuffleDeck
+        shuffleCursor = step.shuffleCursor
+        val nextIdx = step.nextIndex
         if (nextIdx == null) {
+            playerController.exoPlayer.pause()
+            hudText = "顺序播放已完成"
             statusBanner = "已到达播放列表末尾"
         } else {
             openMedia(queue[nextIdx], switchToPlayerTab = switchToPlayerTab)
@@ -791,8 +827,13 @@ fun PinShotMobileApp(
                     } else if (curPrefs.repeatMode == MobileRepeatMode.ONE) {
                         player.seekTo(curPrefs.skipIntroSec * 1000L)
                         player.play()
-                    } else if (curPrefs.autoPlayNext && latestPosters.size > 1) {
-                        playAdjacentTrack(1, switchToPlayerTab = false)
+                    } else if (
+                        (curPrefs.autoPlayNext ||
+                            curPrefs.repeatMode == MobileRepeatMode.LIST ||
+                            curPrefs.repeatMode == MobileRepeatMode.SHUFFLE) &&
+                        latestPosters.isNotEmpty()
+                    ) {
+                        playAdjacentTrack(1, switchToPlayerTab = false, manualSkip = false)
                     }
                 }
             }
@@ -922,24 +963,58 @@ fun PinShotMobileApp(
             val fname = queryUriDisplayName(appContext, uri)
                 ?: MediaFormatCatalog.extractFileName(uri.lastPathSegment ?: uri.toString()).ifEmpty { "local_media.mkv" }
             val parsed = MediaFormatCatalog.parseMediaFilename(fname)
-            openMedia(
-                MediaPosterItem(
-                    id = "pick_${uri.toString().hashCode()}",
-                    sourceId = "local",
-                    sourceKind = MediaSourceKind.LOCAL_DEVICE,
-                    title = parsed.cleanTitle,
-                    mediaType = parsed.mediaType,
-                    assetKind = MediaFormatCatalog.classifyAssetKind(fname).let {
-                        if (it == MediaAssetKind.UNKNOWN) MediaAssetKind.VIDEO else it
-                    },
-                    playUri = uri.toString(),
-                    fileName = fname,
-                    extension = MediaFormatCatalog.extractExtension(fname).ifEmpty { "mp4" },
-                    resolution = parsed.resolution,
-                    hdrTag = parsed.hdrTag,
-                    audioTag = parsed.audioTag
-                )
+            val pickedItem = MediaPosterItem(
+                id = "pick_${uri.toString().hashCode()}",
+                sourceId = "local",
+                sourceKind = MediaSourceKind.LOCAL_DEVICE,
+                title = parsed.cleanTitle,
+                mediaType = parsed.mediaType,
+                assetKind = MediaFormatCatalog.classifyAssetKind(fname).let {
+                    if (it == MediaAssetKind.UNKNOWN) MediaAssetKind.VIDEO else it
+                },
+                playUri = uri.toString(),
+                fileName = fname,
+                extension = MediaFormatCatalog.extractExtension(fname).ifEmpty { "mp4" },
+                resolution = parsed.resolution,
+                hdrTag = parsed.hdrTag,
+                audioTag = parsed.audioTag
             )
+            if (posters.none { it.id == pickedItem.id }) {
+                val merged = listOf(pickedItem) + posters
+                posters = merged
+                shuffleDeck = MediaFormatCatalog.buildShuffledOrder(merged.size, anchorIndex = 0)
+                shuffleCursor = 0
+            }
+            openMedia(pickedItem)
+        }
+    }
+
+    val mediaFolderTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                appContext.contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            scope.launch {
+                statusBanner = "正在递归扫描文件夹内的音频与视频..."
+                val folderEntries = MediaSourceClient.scanDocumentTreeMediaRecursive(
+                    context = appContext,
+                    treeUri = treeUri,
+                    recursive = includeSubfoldersInScan
+                )
+                if (folderEntries.isEmpty()) {
+                    statusBanner = "所选文件夹内未找到受支持的音频或视频文件"
+                } else {
+                    val folderPosters = folderEntries.map { it.toMediaPosterItem() }
+                    val merged = folderPosters + posters.filterNot { it.sourceId == "folder_local" }
+                    posters = merged
+                    queueKindFilter = MediaQueueKindFilter.ALL
+                    queueSearchQuery = ""
+                    shuffleDeck = MediaFormatCatalog.buildShuffledOrder(folderPosters.size, anchorIndex = 0)
+                    shuffleCursor = 0
+                    openMedia(folderPosters.first(), switchToPlayerTab = true)
+                    statusBanner = "已从文件夹载入 ${folderPosters.size} 个音视频（支持列表循环 / 单曲循环 / 随机播放 / 顺序播放）"
+                }
+            }
         }
     }
 
@@ -1597,7 +1672,29 @@ fun PinShotMobileApp(
                                 0 -> PlayerTabScreen(
                         playerController = playerController,
                         activeItem = activeItem,
-                        queueItems = posters,
+                        queueItems = filteredQueueItems,
+                        totalQueueCount = posters.size,
+                        queueKindFilter = queueKindFilter,
+                        queueSearchQuery = queueSearchQuery,
+                        includeSubfoldersInScan = includeSubfoldersInScan,
+                        onQueueKindFilterChanged = { nextFilter ->
+                            queueKindFilter = nextFilter
+                            shuffleDeck = emptyList()
+                            shuffleCursor = -1
+                        },
+                        onQueueSearchQueryChanged = { nextQuery ->
+                            queueSearchQuery = nextQuery
+                            shuffleDeck = emptyList()
+                            shuffleCursor = -1
+                        },
+                        onToggleIncludeSubfolders = { includeSubfoldersInScan = !includeSubfoldersInScan },
+                        onReshuffleQueue = { reshuffleActiveQueue() },
+                        onClearQueue = {
+                            posters = emptyList()
+                            shuffleDeck = emptyList()
+                            shuffleCursor = -1
+                            statusBanner = "已清空当前播放队列"
+                        },
                         subtitles = subtitles,
                         entitlement = entitlement,
                         playerPrefs = playerPrefs,
@@ -1640,9 +1737,10 @@ fun PinShotMobileApp(
                         onRetryPlayback = { retryCurrentPlayback() },
                         onUpdatePrefs = { updatePrefs(it) },
                         onPlayQueueItem = { openMedia(it) },
-                        onPlayAdjacent = { playAdjacentTrack(it, switchToPlayerTab = true) },
+                        onPlayAdjacent = { playAdjacentTrack(it, switchToPlayerTab = true, manualSkip = true) },
                         onEnterPip = onEnterPip,
                         onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) },
+                        onPickMediaFolder = { mediaFolderTreeLauncher.launch(null) },
                         onPickSubtitle = { subtitlePicker.launch(arrayOf("*/*")) },
                         onPickFont = { fontPicker.launch(arrayOf("font/*", "*/*")) },
                         onRunWhisper = {
@@ -1719,6 +1817,7 @@ fun PinShotMobileApp(
                         onPlay = { openMedia(it) },
                         onScanLocalDevice = { requestPermissionsAndScanLocalMedia() },
                         onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) },
+                        onPickMediaFolder = { mediaFolderTreeLauncher.launch(null) },
                         onOpenSources = { mediaSubTab = 2 }
                     )
 
@@ -1981,9 +2080,16 @@ fun PinShotMobileApp(
                             statusBanner = "已在极速看图 / 归档直读中打开分享文件"
                         }
                         SharedQuickRouteAction.SAVE_CLOUD_VAULT -> {
-                            docScannerInitialTab = 3
-                            showDocScannerHub = true
-                            statusBanner = "已进入个人云空间（支持 4 MB 分片续传与秒传）"
+                            val sharedName = queryUriDisplayName(appContext, firstUri)
+                                ?: firstUri.lastPathSegment?.substringAfterLast('/').orEmpty()
+                            if (sharedName.isNotBlank() && !CloudVaultAndKaraokeV17Engine.isVaultFileExtensionAllowed(sharedName)) {
+                                statusBanner = CloudVaultAndKaraokeV17Engine.validateVaultUploadFileName(sharedName)
+                                    .exceptionOrNull()?.message ?: "云文档空间暂不支持上传该文件类型"
+                            } else {
+                                docScannerInitialTab = 3
+                                showDocScannerHub = true
+                                statusBanner = "已进入个人云空间（支持 4 MB 分片续传与秒传）"
+                            }
                         }
                         SharedQuickRouteAction.FLOATING_PIN -> {
                             scope.launch {
@@ -2035,6 +2141,9 @@ fun PinShotMobileApp(
                 initialLyricsOffsetMs = lyricsOffsetMs,
                 initialHdrMode = hdrTransferMode,
                 initialToneCurve = toneCurvePreset,
+                activeAudioUri = activeItem?.playUri?.let { raw -> runCatching { Uri.parse(raw) }.getOrNull() },
+                activeAudioName = activeItem?.fileName.orEmpty(),
+                onNotify = { statusBanner = it },
                 onApply = { vm, off, hm, tc, tagTitle, tagLyrics ->
                     vocalIsolationMode = vm
                     lyricsOffsetMs = off
@@ -2262,6 +2371,15 @@ private fun PlayerTabScreen(
     playerController: UniversalPlayerController,
     activeItem: MediaPosterItem?,
     queueItems: List<MediaPosterItem>,
+    totalQueueCount: Int,
+    queueKindFilter: MediaQueueKindFilter,
+    queueSearchQuery: String,
+    includeSubfoldersInScan: Boolean,
+    onQueueKindFilterChanged: (MediaQueueKindFilter) -> Unit,
+    onQueueSearchQueryChanged: (String) -> Unit,
+    onToggleIncludeSubfolders: () -> Unit,
+    onReshuffleQueue: () -> Unit,
+    onClearQueue: () -> Unit,
     subtitles: List<BilingualSubtitleCue>,
     entitlement: EntitlementSnapshot,
     playerPrefs: MobilePlayerPreferences,
@@ -2304,6 +2422,7 @@ private fun PlayerTabScreen(
     onPlayAdjacent: (Int) -> Unit,
     onEnterPip: () -> Boolean,
     onPickLocalMedia: () -> Unit,
+    onPickMediaFolder: () -> Unit,
     onPickSubtitle: () -> Unit,
     onPickFont: () -> Unit,
     onRunWhisper: () -> Unit,
@@ -2524,16 +2643,25 @@ private fun PlayerTabScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                SmallActionPill("队列(${queueItems.size})", active = showQueueOverlay) { showQueueOverlay = !showQueueOverlay }
+                Spacer(Modifier.width(6.dp))
+                SmallActionPill("队列(${queueItems.size}/$totalQueueCount)", active = showQueueOverlay) { showQueueOverlay = !showQueueOverlay }
+                Spacer(Modifier.width(6.dp))
+                OutlinedButton(
+                    onClick = onPickMediaFolder,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text("打开文件夹", fontSize = 11.5.sp)
+                }
                 Spacer(Modifier.width(6.dp))
                 Button(
                     onClick = onPickLocalMedia,
                     shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.height(34.dp)
                 ) {
-                    Text("打开文件", fontSize = 12.sp)
+                    Text("打开文件", fontSize = 11.5.sp)
                 }
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(PinShotColors.BorderSubtle))
@@ -2769,11 +2897,19 @@ private fun PlayerTabScreen(
                         textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(16.dp))
-                    Button(
-                        onClick = onPickLocalMedia,
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("立即打开本机视频 / 音频")
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onPickMediaFolder,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("打开文件夹")
+                        }
+                        OutlinedButton(
+                            onClick = onPickLocalMedia,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("打开单个文件")
+                        }
                     }
                 }
             } else if (activeItem.assetKind == MediaAssetKind.AUDIO) {
@@ -2897,30 +3033,96 @@ private fun PlayerTabScreen(
                 }
             }
 
-            // Play Queue Overlay
+            // Play Queue Overlay (with Folder Scan, ALL/AUDIO/VIDEO Filter, Search & 4 Repeat Modes)
             if (showQueueOverlay && !screenLocked && !isInPipMode) {
                 Card(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(10.dp)
-                        .fillMaxWidth(0.78f)
-                        .heightIn(max = 280.dp),
+                        .fillMaxWidth(0.90f)
+                        .heightIn(max = 390.dp),
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, PinShotColors.BorderStrong),
-                    colors = CardDefaults.cardColors(containerColor = PinShotColors.Card.copy(alpha = 0.96f))
+                    colors = CardDefaults.cardColors(containerColor = PinShotColors.Card.copy(alpha = 0.98f))
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("播放队列 (${queueItems.size})", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = PinShotColors.TextPrimary, modifier = Modifier.weight(1f))
+                            Text(
+                                "播放队列 (${queueItems.size}/$totalQueueCount)",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                color = PinShotColors.TextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            SmallActionPill("含子目录", active = includeSubfoldersInScan) { onToggleIncludeSubfolders() }
+                            Spacer(Modifier.width(4.dp))
+                            SmallActionPill("打开文件夹", active = true) { onPickMediaFolder() }
                             IconButton(onClick = { showQueueOverlay = false }, modifier = Modifier.size(28.dp)) {
                                 Icon(Icons.Default.Close, contentDescription = "关闭播放队列", tint = PinShotColors.TextMuted, modifier = Modifier.size(16.dp))
                             }
                         }
-                        Spacer(Modifier.height(6.dp))
+
+                        // 4-Mode Playback Switcher: 列表循环 / 单曲循环 / 随机播放 / 顺序播放
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MobileRepeatMode.entries.forEach { mode ->
+                                SmallActionPill(
+                                    text = mode.label,
+                                    active = playerPrefs.repeatMode == mode
+                                ) {
+                                    onUpdatePrefs(playerPrefs.copy(repeatMode = mode))
+                                    if (mode == MobileRepeatMode.SHUFFLE) onReshuffleQueue()
+                                    onHudTextChanged("播放模式：${mode.label}")
+                                }
+                            }
+                            if (playerPrefs.repeatMode == MobileRepeatMode.SHUFFLE && queueItems.size > 1) {
+                                SmallActionPill("重洗牌") { onReshuffleQueue() }
+                            }
+                            if (totalQueueCount > 0) {
+                                SmallActionPill("清空") { onClearQueue() }
+                            }
+                        }
+
+                        // Kind Filter Pills: 全部 / 音频 / 视频
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MediaQueueKindFilter.entries.forEach { kf ->
+                                SmallActionPill(
+                                    text = kf.label,
+                                    active = queueKindFilter == kf
+                                ) { onQueueKindFilterChanged(kf) }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = queueSearchQuery,
+                            onValueChange = onQueueSearchQueryChanged,
+                            singleLine = true,
+                            placeholder = { Text("搜索队列曲目 / 文件名 / 格式…", fontSize = 11.5.sp) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
                         if (queueItems.isEmpty()) {
-                            Text("暂无队列，请先在海报墙扫描本机或刮削片源。", fontSize = 12.sp, color = PinShotColors.TextMuted)
+                            Text(
+                                if (totalQueueCount == 0) "暂无队列，点击上方「打开文件夹」即可递归载入整个目录的音视频。"
+                                else "当前筛选条件下没有匹配的音视频条目。",
+                                fontSize = 12.sp,
+                                color = PinShotColors.TextMuted
+                            )
                         } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            LazyColumn(
+                                modifier = Modifier.heightIn(max = 185.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 items(queueItems, key = { it.id }) { q ->
                                     val isCur = q.id == activeItem?.id
                                     Row(
@@ -2932,12 +3134,23 @@ private fun PlayerTabScreen(
                                                 onPlayQueueItem(q)
                                                 showQueueOverlay = false
                                             }
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(q.title, fontSize = 12.sp, color = if (isCur) Color.White else PinShotColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Text(
+                                            q.title,
+                                            fontSize = 12.sp,
+                                            color = if (isCur) Color.White else PinShotColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                         Spacer(Modifier.width(6.dp))
-                                        Text(q.extension.uppercase(), fontSize = 10.5.sp, color = if (isCur) Color(0xFFDBEAFE) else PinShotColors.TextMuted)
+                                        Text(
+                                            q.extension.uppercase(),
+                                            fontSize = 10.5.sp,
+                                            color = if (isCur) Color(0xFFDBEAFE) else PinShotColors.TextMuted
+                                        )
                                     }
                                 }
                             }
@@ -3281,6 +3494,7 @@ private fun PosterWallTabScreen(
     onPlay: (MediaPosterItem) -> Unit,
     onScanLocalDevice: () -> Unit,
     onPickLocalMedia: () -> Unit,
+    onPickMediaFolder: () -> Unit,
     onOpenSources: () -> Unit
 ) {
     var filter by remember { mutableStateOf("ALL") }
@@ -3309,17 +3523,25 @@ private fun PosterWallTabScreen(
             OutlinedButton(
                 onClick = onScanLocalDevice,
                 shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
             ) {
-                Text("扫描本机", fontSize = 12.sp)
+                Text("扫描本机", fontSize = 11.5.sp)
+            }
+            Spacer(Modifier.width(6.dp))
+            OutlinedButton(
+                onClick = onPickMediaFolder,
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+            ) {
+                Text("打开文件夹", fontSize = 11.5.sp)
             }
             Spacer(Modifier.width(6.dp))
             Button(
                 onClick = onPickLocalMedia,
                 shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
             ) {
-                Text("打开", fontSize = 12.sp)
+                Text("打开", fontSize = 11.5.sp)
             }
         }
 

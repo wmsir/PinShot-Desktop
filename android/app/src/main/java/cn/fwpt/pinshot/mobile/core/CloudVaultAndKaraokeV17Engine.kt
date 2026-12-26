@@ -100,18 +100,23 @@ data class DecodedWavAudio(
 val VAULT_ALLOWED_EXT_MIMES_V18: Map<String, String> = mapOf(
     // Archives
     "zip" to "application/zip",
+    "cbz" to "application/vnd.comicbook+zip",
     "7z" to "application/x-7z-compressed",
+    "cb7" to "application/x-cb7",
     "rar" to "application/vnd.rar",
+    "cbr" to "application/vnd.comicbook-rar",
     "tar" to "application/x-tar",
     "gz" to "application/gzip",
     "tgz" to "application/gzip",
+    "zst" to "application/zstd",
+    "tzst" to "application/zstd",
     // Design / CAD / RAW / Photo
     "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "png" to "image/png",
     "webp" to "image/webp", "gif" to "image/gif", "bmp" to "image/bmp",
     "psd" to "image/vnd.adobe.photoshop", "psb" to "image/vnd.adobe.photoshop",
     "dwg" to "image/vnd.dwg", "dxf" to "image/vnd.dxf",
     "heic" to "image/heic", "heif" to "image/heif", "avif" to "image/avif", "jxl" to "image/jxl",
-    "svg" to "image/svg+xml", "ico" to "image/x-icon",
+    "svg" to "image/svg+xml", "ico" to "image/x-icon", "cur" to "image/x-icon",
     "tif" to "image/tiff", "tiff" to "image/tiff",
     "exr" to "image/x-exr", "hdr" to "image/vnd.radiance",
     "dng" to "image/x-adobe-dng", "cr2" to "image/x-canon-cr2", "cr3" to "image/x-canon-cr3",
@@ -129,8 +134,9 @@ val VAULT_ALLOWED_EXT_MIMES_V18: Map<String, String> = mapOf(
     "txt" to "text/plain; charset=utf-8", "md" to "text/markdown; charset=utf-8",
     "csv" to "text/csv; charset=utf-8", "vcf" to "text/vcard; charset=utf-8",
     // Audio & Video
-    "mp3" to "audio/mpeg", "flac" to "audio/flac", "m4a" to "audio/mp4",
+    "mp3" to "audio/mpeg", "flac" to "audio/flac", "m4a" to "audio/mp4", "aac" to "audio/aac",
     "wav" to "audio/wav", "ogg" to "audio/ogg", "opus" to "audio/opus",
+    "ape" to "audio/x-ape", "wv" to "audio/x-wavpack",
     "mp4" to "video/mp4", "webm" to "video/webm", "mov" to "video/quicktime", "mkv" to "video/x-matroska"
 )
 
@@ -2119,3 +2125,47 @@ private fun readLe32Int(b: ByteArray, off: Int): Int =
 
 private fun le32Bytes(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
 private fun be32Bytes(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(v).array()
+
+typealias AudioTagAndLyricsV17 = AudioMetadataTagEditor
+
+object CloudVaultAndKaraokeV17Engine {
+    fun isVaultFileExtensionAllowed(fileName: String): Boolean =
+        CloudVaultV17Client.isVaultFileExtensionAllowed(fileName)
+
+    fun guessVaultMimeType(fileName: String): String =
+        CloudVaultV17Client.guessVaultMimeType(fileName)
+
+    /**
+     * Pre-validates a Cloud Vault upload filename and returns a clear user-facing rejection reason if disallowed.
+     */
+    fun validateVaultUploadFileName(fileName: String): Result<String> {
+        val clean = fileName.trim()
+        val ext = clean.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (clean.isEmpty() || !clean.contains('.') || ext.isEmpty()) {
+            return Result.failure(IllegalArgumentException("所选文件缺少可识别的文件扩展名，请确认文件格式后再上传"))
+        }
+        if (!isVaultFileExtensionAllowed(clean)) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "云文档空间暂不支持上传 .$ext 类型文件，请选择常用文档、图片、设计稿、压缩包或音视频文件"
+                )
+            )
+        }
+        return Result.success(guessVaultMimeType(clean))
+    }
+
+    fun decodeUniversalWav(wavBytes: ByteArray): Result<DecodedWavAudio> =
+        VocalIsolationDspEngine.decodeUniversalWav(wavBytes)
+
+    fun isolateVocalsFromWavBytes(
+        wavBytes: ByteArray,
+        mode: VocalIsolationMode,
+        strength: Float = 0.92f
+    ): Result<ByteArray> = VocalIsolationDspEngine.isolateVocalsFromWavBytes(wavBytes, mode, strength)
+
+    fun readTags(bytes: ByteArray, fileNameHint: String = ""): Result<AudioMetadataTags> =
+        AudioTagAndLyricsV17.readTags(bytes, fileNameHint)
+
+    fun writeTags(bytes: ByteArray, tags: AudioMetadataTags, fileNameHint: String = ""): Result<ByteArray> =
+        AudioTagAndLyricsV17.writeTags(bytes, tags, fileNameHint)
+}

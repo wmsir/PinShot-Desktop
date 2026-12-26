@@ -80,8 +80,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import cn.fwpt.pinshot.mobile.core.AndroidDocHubBridge
 import cn.fwpt.pinshot.mobile.core.AnswerSpacePreset
+import cn.fwpt.pinshot.mobile.core.CloudVaultAndKaraokeV17Engine
 import cn.fwpt.pinshot.mobile.core.ConvertedFileRecord
 import cn.fwpt.pinshot.mobile.core.DocScannerUltimateEngine
+import cn.fwpt.pinshot.mobile.core.DocUltimateV18Engine
 import cn.fwpt.pinshot.mobile.core.ExamSubjectTag
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
 import cn.fwpt.pinshot.mobile.core.MistakeBankItem
@@ -633,91 +635,18 @@ internal object DocScannerUltimateBridge {
         rawPdfBytes: ByteArray,
         fields: List<PdfAcroFormField>,
         values: Map<String, String>,
-        stampTamperDigestFooter: Boolean
-    ): Result<Pair<ByteArray, String>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val pages = AndroidDocHubBridge.renderPdfPagesToBitmaps(context, pdfUri, maxPages = 40, maxEdge = 1500).getOrThrow()
-            try {
-                if (pages.isEmpty()) {
-                    return@runCatching DocScannerUltimateEngine.fillPdfAcroFormFieldsPureJvm(rawPdfBytes, values)
-                }
-                val (_, rawDigest) = DocScannerUltimateEngine.fillPdfAcroFormFieldsPureJvm(rawPdfBytes, values)
-                val pdf = PdfDocument()
-                try {
-                    val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    val fieldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = android.graphics.Color.rgb(15, 23, 42)
-                        textSize = 11.5f
-                        typeface = Typeface.DEFAULT_BOLD
-                    }
-                    val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = android.graphics.Color.rgb(100, 116, 139)
-                        textSize = 8.5f
-                        typeface = Typeface.MONOSPACE
-                    }
-
-                    for ((pIdx, bmp) in pages.withIndex()) {
-                        val firstFieldOnPage = fields.firstOrNull { it.pageIndex == pIdx }
-                        val pw = (firstFieldOnPage?.pageWidthPt?.roundToInt() ?: 595).coerceIn(200, 1600)
-                        val ph = (firstFieldOnPage?.pageHeightPt?.roundToInt() ?: (pw * bmp.height / max(1, bmp.width))).coerceIn(200, 2000)
-                        val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, pIdx + 1).create())
-                        val c = page.canvas
-                        c.drawColor(android.graphics.Color.WHITE)
-                        c.drawBitmap(bmp, null, Rect(0, 0, pw, ph), bmpPaint)
-
-                        for (f in fields) {
-                            if (f.pageIndex != pIdx) continue
-                            val v = values[f.name]?.trim().orEmpty()
-                            if (v.isEmpty()) continue
-                            val lx = f.leftNorm * pw
-                            val ty = f.topNorm * ph
-                            val rx = f.rightNorm * pw
-                            val by = f.bottomNorm * ph
-                            val boxH = (by - ty).coerceAtLeast(12f)
-
-                            if (f.kind == PdfFormFieldKind.CHECKBOX) {
-                                val checked = v.equals("true", ignoreCase = true) || v == "1" || v.equals("yes", ignoreCase = true)
-                                if (checked) {
-                                    fieldPaint.textSize = (boxH * 0.85f).coerceIn(10f, 22f)
-                                    c.drawText("✓", lx + 2f, by - boxH * 0.15f, fieldPaint)
-                                }
-                            } else {
-                                fieldPaint.textSize = (boxH * 0.62f).coerceIn(9f, 16f)
-                                drawWrappedTextLines(
-                                    canvas = c,
-                                    text = v,
-                                    x = lx + 3f,
-                                    startY = ty + fieldPaint.textSize + 1f,
-                                    maxWidth = (rx - lx - 4f).coerceAtLeast(24f),
-                                    paint = fieldPaint,
-                                    maxLines = 3
-                                )
-                            }
-                        }
-
-                        if (stampTamperDigestFooter && pIdx == pages.lastIndex) {
-                            c.drawText(
-                                "防篡改校验摘要 (SHA-256): ${rawDigest.take(32)}...",
-                                24f,
-                                ph - 12f,
-                                footerPaint
-                            )
-                        }
-                        pdf.finishPage(page)
-                    }
-
-                    val bos = ByteArrayOutputStream()
-                    pdf.writeTo(bos)
-                    val outBytes = bos.toByteArray()
-                    outBytes to DocScannerUltimateEngine.sha256Hex(outBytes)
-                } finally {
-                    pdf.close()
-                }
-            } finally {
-                pages.forEach { runCatching { it.recycle() } }
-            }
-        }
-    }
+        stampTamperDigestFooter: Boolean,
+        pdfPassword: String? = null
+    ): Result<Pair<ByteArray, String>> =
+        AndroidDocHubBridge.fillPdfAcroFormAndroid(
+            context = context,
+            pdfUri = pdfUri,
+            rawPdfBytes = rawPdfBytes,
+            fields = fields,
+            values = values,
+            password = pdfPassword,
+            stampTamperDigestFooter = stampTamperDigestFooter
+        )
 }
 
 // ============================================================================
@@ -967,7 +896,19 @@ fun OneIdPersonalCloudVaultCard(
                     if (c.moveToFirst()) c.getString(0) else null
                 }
             }.getOrNull()?.takeIf { it.isNotBlank() } ?: "文档_${System.currentTimeMillis() / 1000}.pdf"
-            val mime = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
+            // #17 Cloud Vault Upload Extension Pre-Check with clear user-facing feedback
+            if (!CloudVaultAndKaraokeV17Engine.isVaultFileExtensionAllowed(fname)) {
+                val reason = CloudVaultAndKaraokeV17Engine.validateVaultUploadFileName(fname)
+                    .exceptionOrNull()?.message ?: "云文档空间暂不支持上传该文件类型"
+                vaultErr = reason
+                onNotify(reason)
+                return@launch
+            }
+            vaultErr = ""
+            val rawMime = appContext.contentResolver.getType(uri).orEmpty()
+            val mime = if (rawMime.isBlank() || rawMime == "application/octet-stream") {
+                CloudVaultAndKaraokeV17Engine.guessVaultMimeType(fname)
+            } else rawMime
             onSetBusy("正在加密直传「$fname」到官方个人云空间...")
             val tok = withValidToken()
             val res = withContext(Dispatchers.IO) {
@@ -1094,6 +1035,14 @@ fun OneIdPersonalCloudVaultCard(
                                 onNotify("最新转换成品本地文件不存在")
                                 return@OutlinedButton
                             }
+                            if (!CloudVaultAndKaraokeV17Engine.isVaultFileExtensionAllowed(latest.title)) {
+                                val reason = CloudVaultAndKaraokeV17Engine.validateVaultUploadFileName(latest.title)
+                                    .exceptionOrNull()?.message ?: "云文档空间暂不支持上传该文件格式"
+                                vaultErr = reason
+                                onNotify(reason)
+                                return@OutlinedButton
+                            }
+                            vaultErr = ""
                             scope.launch {
                                 onSetBusy("正在同步「${latest.title}」至官方个人云空间...")
                                 val tok = withValidToken()
@@ -1103,7 +1052,7 @@ fun OneIdPersonalCloudVaultCard(
                                             accessToken = tok ?: error("未登录"),
                                             folderPath = currentFolder,
                                             fileName = latest.title,
-                                            mimeType = "application/octet-stream",
+                                            mimeType = CloudVaultAndKaraokeV17Engine.guessVaultMimeType(latest.title),
                                             bytes = f.readBytes()
                                         ).getOrThrow()
                                     }
@@ -1879,10 +1828,13 @@ fun PdfStraddleSealAndAcroFormDialog(
     var sealStar by remember { mutableStateOf(true) }
     var centerYNorm by remember { mutableFloatStateOf(0.50f) }
 
-    // AcroForm inspector & filler state
+    // AcroForm inspector & lossless incremental filler state (#12)
     var formFields by remember { mutableStateOf<List<PdfAcroFormField>>(emptyList()) }
     var fieldValues by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var stampDigestFooter by remember { mutableStateOf(true) }
+    var pdfOpenPassword by remember { mutableStateOf("") }
+    var isEncryptedPdf by remember { mutableStateOf(false) }
+    var isXrefStreamPdf by remember { mutableStateOf(false) }
     var customFieldName by remember { mutableStateOf("") }
     var customFieldVal by remember { mutableStateOf("") }
     var customFieldXNorm by remember { mutableFloatStateOf(0.20f) }
@@ -1900,11 +1852,15 @@ fun PdfStraddleSealAndAcroFormDialog(
                 val loaded = withContext(Dispatchers.IO) {
                     val bytes = appContext.contentResolver.openInputStream(u)?.use { it.readBytes() }
                     val fields = if (bytes != null) DocScannerUltimateEngine.inspectPdfAcroFormFields(bytes) else emptyList()
-                    bytes to fields
+                    val enc = bytes != null && DocUltimateV18Engine.parseModernEncryptDict(bytes) != null
+                    val xrefStm = bytes != null && DocUltimateV18Engine.parseLastXrefStream(bytes) != null
+                    Pair(bytes to fields, enc to xrefStm)
                 }
-                rawPdfBytes = loaded.first
-                formFields = loaded.second
-                fieldValues = loaded.second.associate { it.name to it.value }
+                rawPdfBytes = loaded.first.first
+                formFields = loaded.first.second
+                fieldValues = loaded.first.second.associate { it.name to it.value }
+                isEncryptedPdf = loaded.second.first
+                isXrefStreamPdf = loaded.second.second
             }
         }
     }
@@ -1967,9 +1923,30 @@ fun PdfStraddleSealAndAcroFormDialog(
                         }
                     } else {
                         StudioSectionCard {
-                            Text("交互式表单域 (/AcroForm) 识别与填写 (${formFields.size} 项)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = StudioPalette.BrandText)
+                            Text("交互式表单域 (/AcroForm) 无损增量识别与填写 (${formFields.size} 项)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = StudioPalette.BrandText)
+                            if (rawPdfBytes != null) {
+                                Text(
+                                    text = buildString {
+                                        append("采用无损增量更新引擎，100% 保留原文档矢量文字与清晰度")
+                                        if (isXrefStreamPdf) append(" · 已支持压缩交叉引用流")
+                                        if (isEncryptedPdf) append(" · 已检测到密码保护 PDF")
+                                    },
+                                    fontSize = 11.sp,
+                                    color = StudioPalette.Success
+                                )
+                            }
+                            if (isEncryptedPdf || pdfOpenPassword.isNotEmpty()) {
+                                OutlinedTextField(
+                                    value = pdfOpenPassword,
+                                    onValueChange = { pdfOpenPassword = it },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    label = { Text("加密 PDF 打开密码（用于无损增量填表）", fontSize = 11.5.sp) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                             if (rawPdfBytes != null && formFields.isEmpty()) {
-                                Text("当前 PDF 未内嵌标准交互表单域，您可在下方添加自定义坐标填空项直接印制到页面上：", fontSize = 11.5.sp, color = StudioPalette.TextMuted)
+                                Text("当前 PDF 未内嵌标准交互表单域，您可在下方添加自定义坐标填空项无损追加到页面上：", fontSize = 11.5.sp, color = StudioPalette.TextMuted)
                             }
                             formFields.forEach { field ->
                                 val curVal = fieldValues[field.name].orEmpty()
@@ -2090,7 +2067,8 @@ fun PdfStraddleSealAndAcroFormDialog(
                                     rawPdfBytes = bytes,
                                     fields = formFields,
                                     values = fieldValues,
-                                    stampTamperDigestFooter = stampDigestFooter
+                                    stampTamperDigestFooter = stampDigestFooter,
+                                    pdfPassword = pdfOpenPassword.takeIf { it.isNotBlank() }
                                 ).mapCatching { (filledBytes, digest) ->
                                     val rec = onSaveExportedPdf(filledBytes, "${pdfTitle}_已填表.pdf", "PDF表单填写").getOrThrow()
                                     rec to digest

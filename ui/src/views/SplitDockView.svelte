@@ -15,6 +15,7 @@
     listDisplays,
     mediaUrl,
     openSplitCompare,
+    pickLocalImagePath,
     pickLocalMediaFile,
     popDockItemToPin,
     removeSplitDockItem,
@@ -28,6 +29,14 @@
     updateSplitDockLayout,
   } from '../lib/api';
   import {
+    createDefaultGifPlaybackState,
+    parseSplitDockMediaMarker,
+    replayGifPlaybackState,
+    resolveGifDisplaySrc,
+    toggleGifPlaybackState,
+    type GifPlaybackControlState,
+  } from '../lib/splitCompare';
+  import {
     createDefaultSplitDockState,
     previewFilenameTemplate,
     type DisplayTargetInfo,
@@ -37,7 +46,6 @@
   } from '../lib/types';
 
   const WIDTH_PRESETS = [320, 380, 460, 560] as const;
-  const SPLIT_VIDEO_PREFIX = 'pinshot-media::';
 
   interface SplitDockVideoInfo {
     mediaId: string;
@@ -63,30 +71,45 @@
   let busy = $state(false);
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let videoControlMap = $state<Record<string, VideoCardControlState>>({});
+  let gifControlMap = $state<Record<string, GifPlaybackControlState>>({});
   const videoElMap = new Map<string, HTMLVideoElement>();
 
-  function isVideoPath(path: string): boolean {
-    return /\.(mp4|webm|mov)$/i.test(path.trim());
+  function resolveDockVideoInfo(item: SplitDockItem): SplitDockVideoInfo | null {
+    const parsed = parseSplitDockMediaMarker(item.kind, item.textContent);
+    if (!parsed || parsed.kind !== 'video') return null;
+    return {
+      mediaId: parsed.mediaId,
+      filePath: parsed.filePath,
+      src: parsed.mediaId ? mediaUrl(parsed.mediaId) : parsed.filePath,
+    };
   }
 
-  function resolveDockVideoInfo(item: SplitDockItem): SplitDockVideoInfo | null {
-    if (item.kind === 'text') return null;
-    const raw = (item.textContent || '').trim();
-    if (raw.startsWith(SPLIT_VIDEO_PREFIX)) {
-      const rest = raw.slice(SPLIT_VIDEO_PREFIX.length);
-      const sep = rest.indexOf('::');
-      if (sep > 0) {
-        const mediaId = rest.slice(0, sep).trim();
-        const filePath = rest.slice(sep + 2).trim();
-        if (mediaId && isVideoPath(filePath)) {
-          return { mediaId, filePath, src: mediaUrl(mediaId) };
-        }
-      }
-    }
-    if (raw && isVideoPath(raw)) {
-      return { mediaId: '', filePath: raw, src: raw };
-    }
-    return null;
+  function resolveDockGifInfo(item: SplitDockItem): SplitDockVideoInfo | null {
+    const parsed = parseSplitDockMediaMarker(item.kind, item.textContent);
+    if (!parsed || parsed.kind !== 'gif') return null;
+    return {
+      mediaId: parsed.mediaId,
+      filePath: parsed.filePath,
+      src: parsed.mediaId ? mediaUrl(parsed.mediaId) : parsed.filePath,
+    };
+  }
+
+  function getGifControlState(itemId: string): GifPlaybackControlState {
+    return gifControlMap[itemId] ?? createDefaultGifPlaybackState();
+  }
+
+  function handleToggleGifPlay(itemId: string): void {
+    gifControlMap = {
+      ...gifControlMap,
+      [itemId]: toggleGifPlaybackState(gifControlMap[itemId]),
+    };
+  }
+
+  function handleReplayGif(itemId: string): void {
+    gifControlMap = {
+      ...gifControlMap,
+      [itemId]: replayGifPlaybackState(gifControlMap[itemId]),
+    };
   }
 
   function getVideoControlState(itemId: string): VideoCardControlState {
@@ -171,6 +194,21 @@
     } finally {
       canvas.width = 0;
       canvas.height = 0;
+    }
+  }
+
+  async function handleAddLocalImageOrGif(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try {
+      const picked = await pickLocalImagePath('选择图片或 GIF 动图加入分屏参考栏');
+      if (!picked) return;
+      dock = await addItemToSplitDock({ sourceKind: 'file', sourceId: picked });
+      flashStatus(/\.(gif)$/i.test(picked) ? '已加入 GIF 动图参考卡' : '已加入本地图片参考卡');
+    } catch (err) {
+      flashStatus(String(err));
+    } finally {
+      busy = false;
     }
   }
 
@@ -474,18 +512,19 @@
   async function handleSaveImage(item: SplitDockItem): Promise<void> {
     try {
       const st = await getAppSettings();
-      const ext = st.exportFormat === 'jpeg' ? 'jpg' : st.exportFormat;
+      const gifInfo = resolveDockGifInfo(item);
+      const ext = gifInfo ? 'gif' : st.exportFormat === 'jpeg' ? 'jpg' : st.exportFormat;
       const baseName = previewFilenameTemplate(st.filenameTemplate, 'splitdock');
       const targetPath = await resolveSaveTargetPath(
         st.autoSaveToDownloadDir,
         baseName,
         ext,
-        `${ext.toUpperCase()} 图片`
+        gifInfo ? 'GIF 动图' : `${ext.toUpperCase()} 图片`
       );
       if (targetPath === null) return;
       const saved = await saveSplitDockItem(item.id, targetPath);
       if (saved) {
-        flashStatus('参考图已保存');
+        flashStatus(gifInfo ? 'GIF 动图已保存' : '参考图已保存');
       }
     } catch (err) {
       flashStatus(`保存失败：${String(err)}`);
@@ -727,8 +766,18 @@
           type="button"
           class="act-btn"
           disabled={busy}
-          title="载入本地视频或动图到侧边参考栏边播边对照"
-          aria-label="添加本地视频或动图到分屏停靠栏"
+          title="载入本地图片或 GIF 动图到侧边参考栏边播边对照"
+          aria-label="添加本地图片或 GIF 动图到分屏停靠栏"
+          onclick={handleAddLocalImageOrGif}
+        >
+          + 图/GIF
+        </button>
+        <button
+          type="button"
+          class="act-btn"
+          disabled={busy}
+          title="载入本地视频到侧边参考栏边播边对照"
+          aria-label="添加本地视频到分屏停靠栏"
           onclick={handleAddLocalVideoOrMedia}
         >
           + 视频
@@ -801,6 +850,8 @@
     </header>
 
     {#if focusedItem}
+      {@const focusedGifInfo = resolveDockGifInfo(focusedItem)}
+      {@const focusedGifCtrl = getGifControlState(focusedItem.id)}
       <section class="focus-viewer" aria-label="单卡放大精查视图">
         <div class="focus-bar">
           <button
@@ -816,6 +867,24 @@
           </button>
           <span class="focus-title">{focusedItem.title}</span>
           <span class="mono zoom-tag">{Math.round(focusZoom * 100)}%</span>
+          {#if focusedGifInfo}
+            <button
+              type="button"
+              class="mini-btn"
+              aria-label={focusedGifCtrl.playing ? '暂停当前放大查看的 GIF 动图' : '播放当前放大查看的 GIF 动图'}
+              onclick={() => focusedItem && handleToggleGifPlay(focusedItem.id)}
+            >
+              {focusedGifCtrl.playing ? '⏸ 暂停' : '▶ 播放'}
+            </button>
+            <button
+              type="button"
+              class="mini-btn"
+              aria-label="重头播放当前放大查看的 GIF 动图"
+              onclick={() => focusedItem && handleReplayGif(focusedItem.id)}
+            >
+              ↺ 重播
+            </button>
+          {/if}
           <button
             type="button"
             class="mini-btn"
@@ -848,7 +917,9 @@
           ondblclick={() => (focusZoom = 1.0)}
         >
           <img
-            src={frameUrl(focusedItem.frameId)}
+            src={focusedGifInfo
+              ? resolveGifDisplaySrc(focusedGifInfo.src, frameUrl(focusedItem.frameId), focusedGifCtrl)
+              : frameUrl(focusedItem.frameId)}
             alt={focusedItem.title}
             class="focus-img"
             style:width={`${Math.round(focusZoom * 100)}%`}
@@ -885,17 +956,56 @@
           <div class="card-stack">
             {#each dock.items as item, idx (item.id)}
               {@const videoInfo = resolveDockVideoInfo(item)}
+              {@const gifInfo = resolveDockGifInfo(item)}
               {@const videoCtrl = getVideoControlState(item.id)}
+              {@const gifCtrl = getGifControlState(item.id)}
               <article class="ref-card">
                 <div class="card-head">
                   <span class="card-title" title={item.title}>{item.title}</span>
                   <span class="card-dim mono">
-                    {#if videoInfo}视频 · {/if}{item.width}×{item.height}
+                    {#if videoInfo}视频 · {:else if gifInfo}GIF 动图 · {/if}{item.width}×{item.height}
                   </span>
                 </div>
 
                 {#if item.kind === 'text' && item.textContent}
                   <pre class="text-preview">{item.textContent}</pre>
+                {:else if gifInfo}
+                  <div class="video-card-wrap">
+                    <button
+                      type="button"
+                      class="img-trigger"
+                      title="点击进入放大精查模式"
+                      aria-label={`点击放大查看 GIF 动图 ${item.title}`}
+                      onclick={() => {
+                        focusedItemId = item.id;
+                        focusZoom = 1.0;
+                      }}
+                    >
+                      <img
+                        src={resolveGifDisplaySrc(gifInfo.src, frameUrl(item.frameId), gifCtrl)}
+                        alt={item.title}
+                        class="thumb-img"
+                      />
+                    </button>
+                    <div class="video-controls" role="toolbar" aria-label={`GIF 动图 ${item.title} 播放控制`}>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        aria-label={gifCtrl.playing ? `暂停动图 ${item.title}` : `播放动图 ${item.title}`}
+                        onclick={() => handleToggleGifPlay(item.id)}
+                      >
+                        {gifCtrl.playing ? '⏸ 暂停' : '▶ 播放'}
+                      </button>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        aria-label={`从头重播动图 ${item.title}`}
+                        onclick={() => handleReplayGif(item.id)}
+                      >
+                        ↺ 重播
+                      </button>
+                    </div>
+                  </div>
                 {:else if videoInfo}
                   <div class="video-card-wrap">
                     <video

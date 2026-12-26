@@ -14,6 +14,7 @@ public struct ZipDirectArchiveEntry: Identifiable, Codable, Equatable, Sendable 
     public var uncompressedSize: Int
     public var localHeaderOffset: Int
     public var crc32: UInt32
+    public var preloadedPayload: Data?
 
     public init(
         id: String,
@@ -25,7 +26,8 @@ public struct ZipDirectArchiveEntry: Identifiable, Codable, Equatable, Sendable 
         compressedSize: Int,
         uncompressedSize: Int,
         localHeaderOffset: Int,
-        crc32: UInt32
+        crc32: UInt32,
+        preloadedPayload: Data? = nil
     ) {
         self.id = id
         self.index = index
@@ -37,6 +39,7 @@ public struct ZipDirectArchiveEntry: Identifiable, Codable, Equatable, Sendable 
         self.uncompressedSize = uncompressedSize
         self.localHeaderOffset = localHeaderOffset
         self.crc32 = crc32
+        self.preloadedPayload = preloadedPayload
     }
 }
 
@@ -53,40 +56,106 @@ public struct ZipDirectArchiveIndex: Equatable, Sendable {
 }
 
 public enum ZipDirectArchiveReader {
-    public static let supportedArchiveExtensions: Set<String> = ["zip", "cbz"]
+    public static let supportedArchiveExtensions: Set<String> = [
+        "zip", "cbz", "7z", "cb7", "rar", "cbr", "epub", "tar", "tgz", "tzst"
+    ]
     public static let supportedImageExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "tif", "tiff", "avif"
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "tif", "tiff", "avif", "ico", "svg"
     ]
     private static let maxSingleEntryUncompressedBytes: Int = 64 * 1024 * 1024
     private static let maxEocdSearchTailBytes: Int = 65_557
 
     public static func isArchiveExtension(_ ext: String) -> Bool {
-        supportedArchiveExtensions.contains(ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". ")))
+        let cleaned = ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if supportedArchiveExtensions.contains(cleaned) { return true }
+        return PhotoUltimateV18Core.isSupportedImageArchiveFileNameV18("file.\(cleaned)")
+    }
+
+    public static func isArchiveFileName(_ fileNameOrPath: String) -> Bool {
+        let lower = fileNameOrPath.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if PhotoUltimateV18Core.isSupportedImageArchiveFileNameV18(lower) { return true }
+        let ext = (lower as NSString).pathExtension
+        return !ext.isEmpty && supportedArchiveExtensions.contains(ext)
+    }
+
+    private static func requiresExtendedV18Dispatch(fileName: String) -> Bool {
+        let lower = fileName.lowercased()
+        if lower.hasSuffix(".zip") || lower.hasSuffix(".cbz") {
+            return false
+        }
+        return PhotoUltimateV18Core.isSupportedImageArchiveFileNameV18(lower)
+    }
+
+    private static func convertExtendedEntriesToIndex(
+        _ entries: [ExtendedArchiveImageEntryV18],
+        archiveName: String,
+        totalBytes: Int64
+    ) -> Result<ZipDirectArchiveIndex, Error> {
+        guard !entries.isEmpty else {
+            return .failure(makeError(405, "压缩包内未找到可直接浏览的图片页面"))
+        }
+        let mapped: [ZipDirectArchiveEntry] = entries.enumerated().map { idx, item in
+            let ext = (item.displayName as NSString).pathExtension.uppercased()
+            return ZipDirectArchiveEntry(
+                id: "ext_page_\(idx)",
+                index: idx,
+                entryPath: item.path,
+                displayName: item.displayName,
+                formatExt: ext.isEmpty ? "IMG" : ext,
+                compressionMethod: 0,
+                compressedSize: item.payload.count,
+                uncompressedSize: item.payload.count,
+                localHeaderOffset: 0,
+                crc32: computeCrc32(item.payload),
+                preloadedPayload: item.payload
+            )
+        }
+        return .success(ZipDirectArchiveIndex(archiveName: archiveName, totalFileBytes: totalBytes, entries: mapped))
     }
 
     /// Streams ONLY the End-of-Central-Directory tail and Central Directory table from disk via `FileHandle`
-    /// without loading the full archive into memory or extracting any files to disk.
+    /// for `.zip/.cbz`, and dispatches `.7z/.cb7/.rar/.cbr/.epub/.tar/.tar.gz/.tgz/.tar.zst/.tzst` cleanly through `PhotoUltimateV18Core`.
     public static func inspectArchive(at url: URL) -> Result<ZipDirectArchiveIndex, Error> {
+        let name = url.lastPathComponent.isEmpty ? "archive.cbz" : url.lastPathComponent
+        if requiresExtendedV18Dispatch(fileName: name) {
+            do {
+                let rawData = try Data(contentsOf: url)
+                switch PhotoUltimateV18Core.readExtendedImageArchiveV18(rawData, fileName: name) {
+                case .success(let extEntries):
+                    return convertExtendedEntriesToIndex(extEntries, archiveName: name, totalBytes: Int64(rawData.count))
+                case .failure(let err):
+                    return .failure(err)
+                }
+            } catch {
+                return .failure(makeError(406, "读取扩展归档失败：\(error.localizedDescription)"))
+            }
+        }
         do {
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
 
             let totalSizeU64 = try handle.seekToEnd()
             let totalSize = Int64(totalSizeU64)
-            guard totalSize >= 22 else {
+            guard totalSize >= 6 else {
                 return .failure(makeError(401, "压缩包体积过小或已损坏"))
             }
 
             let tailLen = Int(min(Int64(maxEocdSearchTailBytes), totalSize))
             let tailStart = UInt64(totalSize - Int64(tailLen))
             try handle.seek(toOffset: tailStart)
-            guard let tailData = try handle.read(upToCount: tailLen), tailData.count >= 22 else {
+            guard let tailData = try handle.read(upToCount: tailLen) else {
                 return .failure(makeError(402, "无法读取压缩包目录尾部索引"))
             }
 
             let tailBytes = [UInt8](tailData)
-            guard let localEocd = findEocdOffset(in: tailBytes) else {
-                return .failure(makeError(403, "未找到有效的 ZIP 中央目录结尾签名"))
+            guard tailBytes.count >= 22, let localEocd = findEocdOffset(in: tailBytes) else {
+                // Fallback to PhotoUltimateV18Core magic-byte detection (7z / TAR / GZIP / ZSTD / RAR)
+                let rawData = try Data(contentsOf: url)
+                if case .success(let extEntries) = PhotoUltimateV18Core.readExtendedImageArchiveV18(rawData, fileName: name),
+                   !extEntries.isEmpty {
+                    return convertExtendedEntriesToIndex(extEntries, archiveName: name, totalBytes: Int64(rawData.count))
+                }
+                return .failure(makeError(403, "未找到有效的压缩包目录签名"))
             }
 
             let totalEntries = Int(readLE16(tailBytes, localEocd + 10))
@@ -113,15 +182,27 @@ public enum ZipDirectArchiveReader {
         }
     }
 
-    /// Inspects Central Directory directly from an in-memory `.zip` / `.cbz` buffer.
+    /// Inspects Central Directory directly from an in-memory `.zip` / `.cbz` buffer or dispatches extended v18 archives.
     public static func inspectArchive(data: Data, archiveName: String = "archive.cbz") -> Result<ZipDirectArchiveIndex, Error> {
-        guard data.count >= 22 else {
+        if requiresExtendedV18Dispatch(fileName: archiveName) {
+            switch PhotoUltimateV18Core.readExtendedImageArchiveV18(data, fileName: archiveName) {
+            case .success(let extEntries):
+                return convertExtendedEntriesToIndex(extEntries, archiveName: archiveName, totalBytes: Int64(data.count))
+            case .failure(let err):
+                return .failure(err)
+            }
+        }
+        guard data.count >= 6 else {
             return .failure(makeError(401, "压缩包体积过小或已损坏"))
         }
         let bytes = [UInt8](data)
         let tailStart = max(0, bytes.count - maxEocdSearchTailBytes)
         let tailSlice = Array(bytes[tailStart..<bytes.count])
-        guard let relEocd = findEocdOffset(in: tailSlice) else {
+        guard bytes.count >= 22, let relEocd = findEocdOffset(in: tailSlice) else {
+            if case .success(let extEntries) = PhotoUltimateV18Core.readExtendedImageArchiveV18(data, fileName: archiveName),
+               !extEntries.isEmpty {
+                return convertExtendedEntriesToIndex(extEntries, archiveName: archiveName, totalBytes: Int64(data.count))
+            }
             return .failure(makeError(403, "未找到有效的 ZIP 中央目录结尾签名"))
         }
         let eocd = tailStart + relEocd
@@ -146,6 +227,9 @@ public enum ZipDirectArchiveReader {
     /// Streams and decompresses a single image entry directly into memory via `FileHandle` + `COMPRESSION_ZLIB`
     /// without writing any temporary file to disk.
     public static func readEntryData(at url: URL, entry: ZipDirectArchiveEntry) -> Result<Data, Error> {
+        if let preloaded = entry.preloadedPayload {
+            return .success(preloaded)
+        }
         guard entry.uncompressedSize <= maxSingleEntryUncompressedBytes,
               entry.compressedSize >= 0,
               entry.compressedSize <= maxSingleEntryUncompressedBytes else {
@@ -190,6 +274,9 @@ public enum ZipDirectArchiveReader {
 
     /// Streams and decompresses a single image entry from an in-memory `.zip` / `.cbz` buffer.
     public static func readEntryData(from archiveData: Data, entry: ZipDirectArchiveEntry) -> Result<Data, Error> {
+        if let preloaded = entry.preloadedPayload {
+            return .success(preloaded)
+        }
         guard entry.uncompressedSize <= maxSingleEntryUncompressedBytes,
               entry.compressedSize >= 0,
               entry.compressedSize <= maxSingleEntryUncompressedBytes else {

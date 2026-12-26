@@ -736,7 +736,7 @@ public let defaultMediaSourcePresets: [MediaSourcePreset] = [
         rootPathDefault: "/",
         accountLabel: "SMB 用户名（可留空）",
         secretLabel: "SMB 密码",
-        hint: "局域网共享支持影音直连；移动端文档可通过系统「文件」App 挂载 SMB 共享后直接导入转换，或在 NAS 开启 WebDAV 直连。",
+        hint: "支持 TCP 445 局域网直连浏览目录、拉取文档转换与回传，同时兼容系统「文件」本地挂载共享目录及 WebDAV 访问。",
         supportsDocHub: true
     ),
     MediaSourcePreset(

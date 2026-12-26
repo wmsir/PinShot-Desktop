@@ -13,9 +13,9 @@ enum class SwipeGestureAction(val label: String) {
 
 enum class MobileRepeatMode(val label: String) {
     LIST("列表循环"),
-    ONE("单曲 / 单集循环"),
+    ONE("单曲循环"),
     SHUFFLE("随机播放"),
-    OFF("顺序播完停");
+    OFF("顺序播放");
 
     fun next(): MobileRepeatMode = entries[(ordinal + 1) % entries.size]
 }

@@ -2,6 +2,8 @@ package cn.fwpt.pinshot.mobile.core
 
 import android.content.ContentUris
 import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import jcifs.CIFSContext
 import jcifs.config.PropertyConfiguration
@@ -768,4 +770,103 @@ object MediaSourceClient {
         }
         result
     }
+
+    /**
+     * Recursively traverses an Android SAF `OpenDocumentTree` directory URI via `ContentResolver` +
+     * `DocumentsContract.buildChildDocumentsUriUsingTree`, returning all playable audio & video items
+     * sorted naturally with depth (`<= 12`) and cycle (`visitedDocIds`) guards.
+     */
+    suspend fun scanDocumentTreeMediaRecursive(
+        context: Context,
+        treeUri: Uri,
+        recursive: Boolean = true,
+        maxItems: Int = 5000,
+        maxDepth: Int = 12
+    ): List<MediaFolderQueueItem> = withContext(Dispatchers.IO) {
+        val safeMax = maxItems.coerceIn(1, 20_000)
+        val safeDepth = maxDepth.coerceIn(0, 24)
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            ?: return@withContext emptyList()
+        val visitedDocIds = HashSet<String>()
+        val collected = ArrayList<MediaFolderQueueItem>()
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+        val skippedDirs = setOf(".git", "node_modules", "\$recycle.bin", ".trash", "__macosx")
+        val rootLabel = rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "文件夹" }
+
+        fun walkDocumentDir(docId: String, relPrefix: String, folderLabel: String, depth: Int) {
+            if (collected.size >= safeMax || depth > safeDepth) return
+            if (!visitedDocIds.add(docId)) return
+            val childrenUri = runCatching {
+                DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            }.getOrNull() ?: return
+
+            val entries = ArrayList<QuadEntry>()
+            runCatching {
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    while (cursor.moveToNext()) {
+                        val cid = if (idCol >= 0) cursor.getString(idCol).orEmpty() else ""
+                        val cname = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                        val cmime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                        val csize = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+                        if (cid.isNotEmpty() && cname.isNotEmpty()) {
+                            entries.add(QuadEntry(cid, cname, cmime, csize))
+                        }
+                    }
+                }
+            }
+            entries.sortWith { a, b -> MediaFormatCatalog.compareNaturalMediaNames(a.name, b.name) }
+
+            for (entry in entries) {
+                if (collected.size >= safeMax) break
+                if (entry.name.startsWith(".")) continue
+                val isDir = entry.mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+                val relPath = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
+                if (isDir) {
+                    if (recursive && depth < safeDepth && entry.name.lowercase(Locale.ROOT) !in skippedDirs) {
+                        walkDocumentDir(entry.docId, relPath, entry.name, depth + 1)
+                    }
+                } else if (MediaFormatCatalog.isPlayableMedia(entry.name)) {
+                    val kind = MediaFormatCatalog.classifyAssetKind(entry.name)
+                    if (kind != MediaAssetKind.AUDIO && kind != MediaAssetKind.VIDEO) continue
+                    val docUri = runCatching {
+                        DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.docId)
+                    }.getOrNull() ?: continue
+                    val ext = MediaFormatCatalog.extractExtension(entry.name)
+                    val parsed = MediaFormatCatalog.parseMediaFilename(entry.name)
+                    collected.add(
+                        MediaFolderQueueItem(
+                            id = "saf_${docUri.toString().hashCode()}",
+                            title = parsed.cleanTitle.ifBlank { entry.name.substringBeforeLast('.') },
+                            fileName = entry.name,
+                            relativePath = relPath,
+                            folderName = folderLabel,
+                            playUri = docUri.toString(),
+                            extension = ext,
+                            assetKind = kind,
+                            sizeBytes = entry.sizeBytes.coerceAtLeast(0L)
+                        )
+                    )
+                }
+            }
+        }
+
+        walkDocumentDir(rootDocId, "", rootLabel, 0)
+        collected.sortedWith { a, b -> MediaFormatCatalog.compareNaturalMediaNames(a.relativePath, b.relativePath) }
+    }
+
+    private data class QuadEntry(
+        val docId: String,
+        val name: String,
+        val mimeType: String,
+        val sizeBytes: Long
+    )
 }

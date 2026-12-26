@@ -17,6 +17,7 @@
   } from '../lib/apiMediaV17';
   import {
     broadcastMediaPlayerPrefsUpdated,
+    broadcastMediaQueueUpdated,
     browseMediaSourceDir,
     cancelFfmpegDownload,
     cancelWhisperTranscribe,
@@ -63,6 +64,7 @@
     saveMediaPlaybackProgress,
     saveMediaSource,
     saveVocabCard,
+    scanLocalMediaFolder,
     scrapeMediaSourceLibrary,
     setActiveWhisperModel,
     setMediaCustomBackground,
@@ -112,30 +114,48 @@
     CUSTOM_BG_ATMOSPHERE_PRESETS,
     EQ_BAND_FREQUENCIES_HZ,
     MEDIA_BG_THEMES,
+    MEDIA_PLAY_QUEUE_STORAGE_KEY,
     SUBTITLE_TARGET_LANG_OPTIONS,
+    buildShuffledQueueOrder,
     classifyDroppedMediaPath,
     computeClampedPopoverPosition,
     computeNextQueueIndex,
+    createDefaultSavedMediaQueueState,
     cycleAspectMode,
     cycleRepeatMode,
+    extractFolderBaseName,
+    extractParentFolderPath,
+    filterMediaQueueItems,
     findAdjacentCueStartMs,
     formatRepeatModeLabel,
     getEqGainsForPreferences,
     getMediaBgThemeDef,
     loadActiveHubView,
     loadMediaPlayerPreferences,
+    loadSavedMediaQueue,
+    localEntryToMediaQueueItem,
+    mergeMediaQueueItems,
     normalizeKeyboardEventCombo,
+    normalizeMediaQueuePathKey,
     parseJumpTimestampToMs,
+    posterToMediaQueueItem,
     resolveShortcutAction,
     sanitizeMediaPlayerPreferences,
     saveActiveHubView,
     saveMediaPlayerPreferences,
+    saveMediaQueue,
+    singlePathToMediaQueueItem,
+    sortMediaQueueItemsNaturally,
+    stepShuffleDeck,
     type AspectMode,
     type AudioEqPresetId,
     type ChineseScriptMode,
     type ClampedPopoverPos,
     type MediaBgThemeId,
     type MediaPlayerPreferences,
+    type MediaQueueFilterKind,
+    type MediaQueueItem,
+    type SavedMediaQueueState,
     type SubtitleTargetLang,
   } from '../lib/mediaPlayerSettings';
   import {
@@ -368,8 +388,35 @@
   let lookupLoadingAi = $state(false);
   let vocabCards = $state<VocabCardItem[]>([]);
 
-  // Poster Wall & Cloud/NAS Sources
+  // Poster Wall, Unified Folder Queue & Cloud/NAS Sources
   let posterItems = $state<MediaPosterItem[]>([]);
+  let localQueueState = $state<SavedMediaQueueState>(loadSavedMediaQueue());
+  let queueSearchQuery = $state('');
+  let queueScanning = $state(false);
+  let shuffleDeck = $state<number[]>([]);
+  let shuffleCursor = $state(-1);
+
+  const usingLocalQueue = $derived(localQueueState.items.length > 0);
+  const activeQueue = $derived<MediaQueueItem[]>(
+    usingLocalQueue
+      ? localQueueState.items
+      : posterItems.map((p) => posterToMediaQueueItem(p))
+  );
+  const playbackPoolQueue = $derived<MediaQueueItem[]>(
+    filterMediaQueueItems(activeQueue, localQueueState.filterKind, '')
+  );
+  const visibleFilteredQueue = $derived<MediaQueueItem[]>(
+    filterMediaQueueItems(activeQueue, localQueueState.filterKind, queueSearchQuery)
+  );
+  const queueFolderBadge = $derived(
+    usingLocalQueue
+      ? extractFolderBaseName(localQueueState.rootFolderPath) ||
+          localQueueState.items[0]?.folderName ||
+          '本地队列'
+      : posterItems.length > 0
+        ? '海报墙队列'
+        : ''
+  );
   let posterFilter = $state<'all' | ScrapedMediaType>('all');
   let posterSearch = $state('');
   let sourcePresets = $state<MediaSourcePreset[]>([]);
@@ -799,14 +846,245 @@
     }
   }
 
+  function persistAndSyncLocalQueue(
+    next: SavedMediaQueueState,
+    broadcast = true,
+    resetShuffle = true
+  ): void {
+    const stamped: SavedMediaQueueState = {
+      ...next,
+      updatedAt: Date.now(),
+    };
+    localQueueState = stamped;
+    if (resetShuffle) {
+      shuffleDeck = [];
+      shuffleCursor = -1;
+    }
+    saveMediaQueue(stamped);
+    if (broadcast) {
+      void broadcastMediaQueueUpdated();
+    }
+  }
+
+  function isQueueItemActive(item: MediaQueueItem): boolean {
+    if (!session) return false;
+    if (item.source === 'poster' && item.posterId) {
+      return session.posterItemId === item.posterId;
+    }
+    if (!item.filePath || !session.filePathOrUri) return false;
+    return (
+      normalizeMediaQueuePathKey(item.filePath) ===
+      normalizeMediaQueuePathKey(session.filePathOrUri)
+    );
+  }
+
+  function findActiveIndexInQueue(list: readonly MediaQueueItem[]): number {
+    if (!session || list.length === 0) return -1;
+    return list.findIndex((it) => isQueueItemActive(it));
+  }
+
+  async function playQueueItem(item: MediaQueueItem): Promise<void> {
+    if (item.source === 'poster' && item.posterId) {
+      const matched = posterItems.find((p) => p.id === item.posterId);
+      if (matched) {
+        await handleOpenPoster(matched);
+        return;
+      }
+      const reqSeq = ++sessionLoadSeq;
+      try {
+        const loaded = await openPosterItemInPlayer(item.posterId, false);
+        if (reqSeq !== sessionLoadSeq) return;
+        await applyLoadedSession(loaded);
+        flashHud(`正在播放：${item.title}`);
+      } catch (e) {
+        if (reqSeq === sessionLoadSeq) notify(errMsg(e));
+      }
+      return;
+    }
+
+    const reqSeq = ++sessionLoadSeq;
+    try {
+      const loaded = await openMediaFileInPlayer(item.filePath, false);
+      if (reqSeq !== sessionLoadSeq) return;
+      await applyLoadedSession(loaded);
+      flashHud(`正在播放：${loaded.title}`);
+    } catch (e) {
+      if (reqSeq === sessionLoadSeq) notify(errMsg(e));
+    }
+  }
+
+  function handleReshuffleQueue(): void {
+    const len = playbackPoolQueue.length;
+    if (len <= 1) {
+      flashHud('队列至少包含 2 首音视频时可重新洗牌');
+      return;
+    }
+    const curIdx = findActiveIndexInQueue(playbackPoolQueue);
+    shuffleDeck = buildShuffledQueueOrder(len, curIdx);
+    shuffleCursor = curIdx >= 0 ? 0 : -1;
+    if (playerPrefs.repeatMode !== 'shuffle') {
+      updatePlayerPrefs({ ...playerPrefs, repeatMode: 'shuffle' });
+    }
+    flashHud(`已重新洗牌（共 ${len} 项，全曲轮播无重复）`);
+  }
+
+  function handleSetQueueFilter(kind: MediaQueueFilterKind): void {
+    persistAndSyncLocalQueue({ ...localQueueState, filterKind: kind }, true, true);
+  }
+
+  async function handleToggleIncludeSubfolders(nextChecked: boolean): Promise<void> {
+    const rootDir = localQueueState.rootFolderPath;
+    if (rootDir) {
+      queueScanning = true;
+      try {
+        const scanned = await scanLocalMediaFolder(rootDir, nextChecked);
+        const mapped = scanned.map((e) => localEntryToMediaQueueItem(e));
+        persistAndSyncLocalQueue(
+          {
+            ...localQueueState,
+            includeSubfolders: nextChecked,
+            items: mapped,
+          },
+          true,
+          true
+        );
+        flashHud(
+          nextChecked
+            ? `已递归包含子文件夹（共 ${mapped.length} 项）`
+            : `仅当前目录（共 ${mapped.length} 项）`
+        );
+        return;
+      } catch {
+        // Fall through to persist flag only
+      } finally {
+        queueScanning = false;
+      }
+    }
+    persistAndSyncLocalQueue(
+      { ...localQueueState, includeSubfolders: nextChecked },
+      true,
+      false
+    );
+  }
+
+  function handleRemoveQueueItem(itemId: string): void {
+    if (!usingLocalQueue) return;
+    const nextItems = localQueueState.items.filter((it) => it.id !== itemId);
+    persistAndSyncLocalQueue(
+      {
+        ...localQueueState,
+        items: nextItems,
+        rootFolderPath: nextItems.length > 0 ? localQueueState.rootFolderPath : '',
+      },
+      true,
+      true
+    );
+  }
+
+  function handleClearLocalQueue(): void {
+    persistAndSyncLocalQueue(
+      {
+        ...createDefaultSavedMediaQueueState(),
+        includeSubfolders: localQueueState.includeSubfolders,
+      },
+      true,
+      true
+    );
+    queueSearchQuery = '';
+    flashHud('已清空本地播放队列');
+  }
+
+  async function handleOpenLocalFolder(append = false): Promise<void> {
+    if (queueScanning) return;
+    try {
+      const pickedDir = await pickDirectoryPath(
+        append ? '选择要追加到队列的音视频文件夹' : '选择包含音视频的文件夹'
+      );
+      if (!pickedDir) return;
+      queueScanning = true;
+      const entries = await scanLocalMediaFolder(pickedDir, localQueueState.includeSubfolders);
+      if (!entries || entries.length === 0) {
+        notify('所选文件夹内未找到受支持的视频或音频文件');
+        return;
+      }
+      const incoming = entries.map((e) => localEntryToMediaQueueItem(e));
+      const mergedItems = append
+        ? mergeMediaQueueItems(localQueueState.items, incoming)
+        : incoming;
+      persistAndSyncLocalQueue(
+        {
+          ...localQueueState,
+          items: mergedItems,
+          rootFolderPath: append && localQueueState.rootFolderPath
+            ? localQueueState.rootFolderPath
+            : pickedDir,
+          filterKind: 'all',
+        },
+        true,
+        true
+      );
+      hubView = 'player';
+      saveActiveHubView('player');
+      if (!append || !session) {
+        await playQueueItem(incoming[0]);
+      }
+      flashHud(
+        append
+          ? `已追加 ${incoming.length} 项（队列共 ${mergedItems.length} 项）`
+          : `已载入文件夹队列（共 ${mergedItems.length} 项）`
+      );
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      queueScanning = false;
+    }
+  }
+
+  async function handleLoadSiblingFolderToQueue(): Promise<void> {
+    const curPath = session?.filePathOrUri || '';
+    const parentDir = extractParentFolderPath(curPath);
+    if (!parentDir || queueScanning) {
+      notify('当前没有可扫描的本地文件所在目录');
+      return;
+    }
+    queueScanning = true;
+    try {
+      const entries = await scanLocalMediaFolder(parentDir, localQueueState.includeSubfolders);
+      if (!entries || entries.length === 0) {
+        notify('同目录下未找到其他受支持的音视频文件');
+        return;
+      }
+      const mapped = entries.map((e) => localEntryToMediaQueueItem(e));
+      persistAndSyncLocalQueue(
+        {
+          ...localQueueState,
+          items: mapped,
+          rootFolderPath: parentDir,
+        },
+        true,
+        true
+      );
+      flashHud(`已载入同目录全部音视频（共 ${mapped.length} 项）`);
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      queueScanning = false;
+    }
+  }
+
   async function handleDroppedLocalPaths(paths: string[]): Promise<void> {
     if (!paths || paths.length === 0) return;
     let handled = 0;
-    for (const rawPath of paths.slice(0, 4)) {
-      const lowerRaw = rawPath.trim().toLowerCase();
+    const droppedQueueItems: MediaQueueItem[] = [];
+    let droppedFolderRoot = '';
+
+    for (const rawPath of paths.slice(0, 64)) {
+      const trimmedPath = rawPath.trim();
+      if (!trimmedPath) continue;
+      const lowerRaw = trimmedPath.toLowerCase();
       if (lowerRaw.endsWith('.sup') || lowerRaw.endsWith('.idx') || lowerRaw.endsWith('.sub')) {
         try {
-          await handleLoadBitmapSubtitlePath(rawPath);
+          await handleLoadBitmapSubtitlePath(trimmedPath);
           handled += 1;
           continue;
         } catch (e) {
@@ -814,44 +1092,82 @@
           return;
         }
       }
-      const kind = classifyDroppedMediaPath(rawPath);
+      const kind = classifyDroppedMediaPath(trimmedPath);
       try {
         if (kind === 'media') {
-          const reqSeq = sessionLoadSeq;
-          const loaded = await openMediaFileInPlayer(rawPath, false);
-          if (reqSeq === sessionLoadSeq) {
-            await applyLoadedSession(loaded);
-            flashHud(`已载入：${loaded.title}`);
-          }
+          droppedQueueItems.push(singlePathToMediaQueueItem(trimmedPath));
           handled += 1;
-          break;
         } else if (kind === 'subtitle') {
-          const doc = await loadSubtitleFile(rawPath, undefined, false);
+          const doc = await loadSubtitleFile(trimmedPath, undefined, false);
           cues = doc.cues;
           cueSearchQuery = '';
           flashHud(`已拖入加载字幕（${doc.cues.length} 条 · ${doc.format.toUpperCase()}）`);
           handled += 1;
         } else if (kind === 'image') {
-          const saved = await setMediaCustomBackground(rawPath);
+          const saved = await setMediaCustomBackground(trimmedPath);
           customBgInfo = saved;
           updatePlayerPrefs({ ...playerPrefs, uiBgTheme: 'custom_image' }, true);
           flashHud(`已应用拖入的背景图片：${saved.fileName}`);
           handled += 1;
         } else if (kind === 'font') {
-          const asset = await registerExternalFontFile(rawPath);
+          const asset = await registerExternalFontFile(trimmedPath);
           await loadExternalFontFace(asset.familyName, asset.fontUrl);
           registeredFonts = [...registeredFonts.filter((f) => f.id !== asset.id), asset];
           activeFontFamily = asset.familyName;
           flashHud(`已载入外挂字体：${asset.familyName}`);
           handled += 1;
+        } else {
+          // Unknown extension or folder path -> attempt recursive folder media scan
+          try {
+            const folderEntries = await scanLocalMediaFolder(
+              trimmedPath,
+              localQueueState.includeSubfolders
+            );
+            if (folderEntries.length > 0) {
+              if (!droppedFolderRoot) droppedFolderRoot = trimmedPath;
+              for (const fe of folderEntries) {
+                droppedQueueItems.push(localEntryToMediaQueueItem(fe));
+              }
+              handled += 1;
+            }
+          } catch {
+            // Not a media folder
+          }
         }
       } catch (e) {
         notify(errMsg(e));
         return;
       }
     }
+
+    if (droppedQueueItems.length > 0) {
+      const sortedIncoming = droppedFolderRoot
+        ? droppedQueueItems
+        : sortMediaQueueItemsNaturally(droppedQueueItems);
+      const nextItems =
+        droppedFolderRoot || sortedIncoming.length > 1
+          ? mergeMediaQueueItems([], sortedIncoming)
+          : mergeMediaQueueItems(localQueueState.items, sortedIncoming);
+      persistAndSyncLocalQueue(
+        {
+          ...localQueueState,
+          items: nextItems,
+          rootFolderPath: droppedFolderRoot || localQueueState.rootFolderPath,
+        },
+        true,
+        true
+      );
+      hubView = 'player';
+      saveActiveHubView('player');
+      await playQueueItem(sortedIncoming[0]);
+      if (sortedIncoming.length > 1) {
+        flashHud(`已载入 ${sortedIncoming.length} 项音视频至播放队列`);
+      }
+      return;
+    }
+
     if (handled === 0) {
-      notify('支持拖入视频、音频、字幕歌词（SRT/ASS/LRC/VTT）、背景图片或字体文件');
+      notify('支持拖入音视频文件夹、视频/音频文件、字幕歌词（SRT/ASS/LRC/VTT）、背景图片或字体文件');
     }
   }
 
@@ -939,21 +1255,41 @@
     }
   }
 
-  async function playAdjacentQueueItem(direction: 1 | -1): Promise<void> {
-    if (posterItems.length === 0) {
-      flashHud('当前播放队列为空，可在海报墙添加片源');
+  async function playAdjacentQueueItem(direction: 1 | -1, isAutoEnded = false): Promise<void> {
+    const pool = playbackPoolQueue;
+    if (pool.length === 0) {
+      flashHud('当前播放队列为空，可点击「打开文件夹」载入音视频');
       return;
     }
-    const curIdx = session?.posterItemId
-      ? posterItems.findIndex((p) => p.id === session?.posterItemId)
-      : -1;
+    const curIdx = findActiveIndexInQueue(pool);
+    if (playerPrefs.repeatMode === 'shuffle') {
+      const step = stepShuffleDeck(
+        shuffleDeck,
+        shuffleCursor,
+        direction,
+        pool.length,
+        Math.random,
+        curIdx
+      );
+      shuffleDeck = step.deck;
+      shuffleCursor = step.cursor;
+      if (step.nextIndex === null) {
+        flashHud('已到达播放队列末尾');
+        return;
+      }
+      await playQueueItem(pool[step.nextIndex]);
+      return;
+    }
+
     const baseIdx = curIdx >= 0 ? curIdx : 0;
-    const nextIdx = computeNextQueueIndex(baseIdx, posterItems.length, playerPrefs.repeatMode, direction);
+    const effectiveMode =
+      !isAutoEnded && playerPrefs.repeatMode === 'one' ? 'list' : playerPrefs.repeatMode;
+    const nextIdx = computeNextQueueIndex(baseIdx, pool.length, effectiveMode, direction);
     if (nextIdx === null) {
-      flashHud('已到达播放列表末尾');
+      flashHud('顺序播放已完成，到达队列末尾');
       return;
     }
-    await handleOpenPoster(posterItems[nextIdx]);
+    await playQueueItem(pool[nextIdx]);
   }
 
   async function toggleWindowAlwaysOnTop(): Promise<void> {
@@ -1032,8 +1368,12 @@
       void videoEl?.play().catch(() => {});
       return;
     }
-    if (playerPrefs.autoPlayNext && posterItems.length > 1) {
-      void playAdjacentQueueItem(1);
+    if (playerPrefs.autoPlayNext && playbackPoolQueue.length > 0) {
+      if (playerPrefs.repeatMode === 'off' && playbackPoolQueue.length <= 1) {
+        flashHud('顺序播放已完成');
+        return;
+      }
+      void playAdjacentQueueItem(1, true);
     }
   }
 
@@ -1231,9 +1571,25 @@
     try {
       const picked = await pickLocalMediaFile();
       if (!picked) return;
-      const reqSeq = sessionLoadSeq;
+      const reqSeq = ++sessionLoadSeq;
       const loaded = await openMediaFileInPlayer(picked, false);
       if (reqSeq !== sessionLoadSeq) return;
+      const singleItem = singlePathToMediaQueueItem(
+        picked,
+        loaded.title,
+        loaded.assetKind
+      );
+      const mergedItems = mergeMediaQueueItems(localQueueState.items, [singleItem]);
+      if (mergedItems.length !== localQueueState.items.length) {
+        persistAndSyncLocalQueue(
+          {
+            ...localQueueState,
+            items: mergedItems,
+          },
+          true,
+          true
+        );
+      }
       await applyLoadedSession(loaded);
       flashHud(`已载入：${loaded.title}`);
     } catch (e) {
@@ -2990,6 +3346,15 @@
           customBgInfo = payload;
         }
       }),
+      subscribeEvent<boolean>('media-queue-updated', () => {
+        if (disposed) return;
+        const freshQueue = loadSavedMediaQueue();
+        if (JSON.stringify(freshQueue) !== JSON.stringify(localQueueState)) {
+          localQueueState = freshQueue;
+          shuffleDeck = [];
+          shuffleCursor = -1;
+        }
+      }),
     ];
     if (standalone) {
       subPromises.push(
@@ -3084,6 +3449,10 @@
     const onStorageSync = (ev: StorageEvent) => {
       if (ev.key === 'pinshot_media_player_prefs_v1' && !inTauri) {
         updatePlayerPrefs(loadMediaPlayerPreferences(), false);
+      } else if (ev.key === MEDIA_PLAY_QUEUE_STORAGE_KEY) {
+        localQueueState = loadSavedMediaQueue();
+        shuffleDeck = [];
+        shuffleCursor = -1;
       } else if (ev.key === 'pinshot.theme.v1') {
         const saved = getSavedThemePreference();
         if (saved) appThemeMode = saved;
@@ -3292,8 +3661,18 @@
         aria-label="打开本地任意视频或音频文件"
         onclick={handleOpenLocalMedia}
       >
-        <Icon name="folder" size={14} />
+        <Icon name="play" size={14} />
         <span>打开音视频</span>
+      </button>
+      <button
+        type="button"
+        class="btn-ghost-sm"
+        disabled={queueScanning}
+        aria-label="打开本地音视频文件夹并递归载入播放队列"
+        onclick={() => void handleOpenLocalFolder(false)}
+      >
+        <Icon name="folder" size={14} />
+        <span>{queueScanning ? '扫描中…' : '打开文件夹'}</span>
       </button>
       {#if !standalone}
         <button
@@ -3382,7 +3761,17 @@
                 onclick={handleOpenLocalMedia}
               >
                 <Icon name="play" size={15} />
-                <span>打开本地视频 / 音频</span>
+                <span>打开音视频</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ghost"
+                disabled={queueScanning}
+                aria-label="选择包含音频或视频的本地文件夹组建连播队列"
+                onclick={() => void handleOpenLocalFolder(false)}
+              >
+                <Icon name="folder" size={15} />
+                <span>{queueScanning ? '扫描文件夹中…' : '打开文件夹'}</span>
               </button>
               <button
                 type="button"
@@ -3423,7 +3812,7 @@
                 onclick={() => (showQueueDrawer = !showQueueDrawer)}
               >
                 <Icon name="layers" size={14} />
-                <span>队列 ({posterItems.length})</span>
+                <span>队列 ({activeQueue.length})</span>
               </button>
               <button
                 type="button"
@@ -3706,18 +4095,32 @@
             {/if}
 
             {#if showQueueDrawer}
-              <div class="queue-drawer" role="region" aria-label="播放队列与连播列表">
+              <div class="queue-drawer" role="region" aria-label="播放队列与文件夹连播列表">
                 <div class="qd-head">
-                  <strong>播放队列 ({posterItems.length})</strong>
+                  <div class="qd-title-wrap">
+                    <strong>播放队列 ({activeQueue.length})</strong>
+                    {#if queueFolderBadge}
+                      <span class="qd-source-badge" title={localQueueState.rootFolderPath || queueFolderBadge}>
+                        {queueFolderBadge}
+                      </span>
+                    {/if}
+                  </div>
                   <div class="qd-ops">
                     <button
                       type="button"
                       class="mini-chip"
-                      aria-label="切换循环播放模式"
+                      aria-label="切换循环或随机播放模式"
                       onclick={() => {
                         const m = cycleRepeatMode(playerPrefs.repeatMode);
                         updatePlayerPrefs({ ...playerPrefs, repeatMode: m });
-                        flashHud(`循环模式：${formatRepeatModeLabel(m)}`);
+                        if (m === 'shuffle') {
+                          shuffleDeck = buildShuffledQueueOrder(
+                            playbackPoolQueue.length,
+                            findActiveIndexInQueue(playbackPoolQueue)
+                          );
+                          shuffleCursor = 0;
+                        }
+                        flashHud(`播放模式：${formatRepeatModeLabel(m)}`);
                       }}
                     >
                       {formatRepeatModeLabel(playerPrefs.repeatMode)}
@@ -3727,22 +4130,147 @@
                     </button>
                   </div>
                 </div>
-                {#if posterItems.length === 0}
-                  <p class="muted-empty">请先在「刮削海报墙」导入本地或云盘/NAS 片源组成播放队列。</p>
+
+                <div class="qd-toolbar">
+                  <button
+                    type="button"
+                    class="mini-chip"
+                    disabled={queueScanning}
+                    aria-label="打开文件夹替换当前播放队列"
+                    onclick={() => void handleOpenLocalFolder(false)}
+                  >
+                    打开文件夹
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-chip"
+                    disabled={queueScanning}
+                    aria-label="追加另一个文件夹中的音视频到播放队列"
+                    onclick={() => void handleOpenLocalFolder(true)}
+                  >
+                    追加文件夹
+                  </button>
+                  {#if session?.filePathOrUri && session.sourceKind === 'local_folder'}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      disabled={queueScanning}
+                      aria-label="扫描当前播放文件所在目录加入队列"
+                      onclick={() => void handleLoadSiblingFolderToQueue()}
+                    >
+                      加载同目录
+                    </button>
+                  {/if}
+                  {#if activeQueue.length > 1}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label="重新随机洗牌当前播放队列"
+                      onclick={handleReshuffleQueue}
+                    >
+                      重新洗牌
+                    </button>
+                  {/if}
+                  {#if usingLocalQueue}
+                    <button
+                      type="button"
+                      class="mini-chip qd-danger-chip"
+                      aria-label="清空当前本地播放队列"
+                      onclick={handleClearLocalQueue}
+                    >
+                      清空队列
+                    </button>
+                  {/if}
+                </div>
+
+                <div class="qd-filter-bar">
+                  <div class="qd-filter-pills" role="tablist" aria-label="按音视频类型筛选播放队列">
+                    <button
+                      type="button"
+                      class="qd-pill"
+                      class:active={localQueueState.filterKind === 'all'}
+                      aria-label="显示队列全部音视频"
+                      onclick={() => handleSetQueueFilter('all')}
+                    >
+                      全部
+                    </button>
+                    <button
+                      type="button"
+                      class="qd-pill"
+                      class:active={localQueueState.filterKind === 'audio'}
+                      aria-label="仅显示队列中的音频曲目"
+                      onclick={() => handleSetQueueFilter('audio')}
+                    >
+                      仅音频
+                    </button>
+                    <button
+                      type="button"
+                      class="qd-pill"
+                      class:active={localQueueState.filterKind === 'video'}
+                      aria-label="仅显示队列中的视频文件"
+                      onclick={() => handleSetQueueFilter('video')}
+                    >
+                      仅视频
+                    </button>
+                  </div>
+                  <label class="qd-sub-toggle">
+                    <input
+                      type="checkbox"
+                      checked={localQueueState.includeSubfolders}
+                      aria-label="扫描文件夹时包含全部子文件夹"
+                      onchange={(e) =>
+                        void handleToggleIncludeSubfolders((e.currentTarget as HTMLInputElement).checked)}
+                    />
+                    <span>包含子文件夹</span>
+                  </label>
+                </div>
+
+                <input
+                  type="search"
+                  class="qd-search-input"
+                  placeholder="搜索队列曲目、目录或格式…"
+                  aria-label="搜索播放队列中的音视频"
+                  bind:value={queueSearchQuery}
+                />
+
+                {#if activeQueue.length === 0}
+                  <p class="muted-empty">
+                    点击上方「打开文件夹」即可递归载入目录内全部视频与无损音乐，也可直接把文件夹拖入播放舞台。
+                  </p>
+                {:else if visibleFilteredQueue.length === 0}
+                  <p class="muted-empty">当前筛选条件下没有匹配的音视频曲目。</p>
                 {:else}
                   <div class="qd-list">
-                    {#each posterItems as qItem, idx}
-                      <button
-                        type="button"
-                        class="qd-item"
-                        class:active={qItem.id === session?.posterItemId}
-                        aria-label={`播放队列第 ${idx + 1} 项 ${qItem.title}`}
-                        onclick={() => void handleOpenPoster(qItem)}
-                      >
-                        <span class="qd-idx mono">{idx + 1}</span>
-                        <span class="qd-title">{qItem.title}</span>
-                        <span class="qd-ext mono">{qItem.extension.toUpperCase()}</span>
-                      </button>
+                    {#each visibleFilteredQueue as qItem, idx (qItem.id)}
+                      <div class="qd-row" class:active={isQueueItemActive(qItem)}>
+                        <button
+                          type="button"
+                          class="qd-item"
+                          class:active={isQueueItemActive(qItem)}
+                          aria-label={`播放队列第 ${idx + 1} 项 ${qItem.title}`}
+                          onclick={() => void playQueueItem(qItem)}
+                        >
+                          <span class="qd-idx mono">{idx + 1}</span>
+                          <span class="qd-title-col">
+                            <span class="qd-title">{qItem.title}</span>
+                            {#if qItem.folderName}
+                              <span class="qd-folder-sub">{qItem.folderName}</span>
+                            {/if}
+                          </span>
+                          <span class="qd-ext mono">{qItem.extension.toUpperCase()}</span>
+                        </button>
+                        {#if usingLocalQueue}
+                          <button
+                            type="button"
+                            class="qd-remove-btn"
+                            title="从队列移除此项"
+                            aria-label={`从播放队列移除 ${qItem.title}`}
+                            onclick={() => handleRemoveQueueItem(qItem.id)}
+                          >
+                            ×
+                          </button>
+                        {/if}
+                      </div>
                     {/each}
                   </div>
                 {/if}
@@ -4187,15 +4715,22 @@
                 <button
                   type="button"
                   class="t-btn"
-                  title={`循环模式：${formatRepeatModeLabel(playerPrefs.repeatMode)} (R)`}
-                  aria-label="切换播放循环模式"
+                  title={`播放模式：${formatRepeatModeLabel(playerPrefs.repeatMode)} (R)`}
+                  aria-label={`切换播放循环与随机模式（当前：${formatRepeatModeLabel(playerPrefs.repeatMode)}）`}
                   onclick={() => {
                     const nextMode = cycleRepeatMode(playerPrefs.repeatMode);
                     updatePlayerPrefs({ ...playerPrefs, repeatMode: nextMode });
-                    flashHud(`循环模式：${formatRepeatModeLabel(nextMode)}`);
+                    if (nextMode === 'shuffle') {
+                      shuffleDeck = buildShuffledQueueOrder(
+                        playbackPoolQueue.length,
+                        findActiveIndexInQueue(playbackPoolQueue)
+                      );
+                      shuffleCursor = 0;
+                    }
+                    flashHud(`播放模式：${formatRepeatModeLabel(nextMode)}`);
                   }}
                 >
-                  <span>{playerPrefs.repeatMode === 'one' ? '单曲' : playerPrefs.repeatMode === 'shuffle' ? '随机' : playerPrefs.repeatMode === 'list' ? '循环' : '顺序'}</span>
+                  <span>{formatRepeatModeLabel(playerPrefs.repeatMode)}</span>
                 </button>
 
                 {#if sleepRemainingSec > 0 || playerPrefs.sleepTimerMinutes === -1}
@@ -9070,29 +9605,114 @@
     top: 52px;
     right: 14px;
     bottom: 92px;
-    width: 280px;
+    width: 336px;
+    max-width: calc(100% - 28px);
     z-index: 25;
-    background: rgba(15, 23, 42, 0.94);
-    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: rgba(15, 23, 42, 0.95);
+    border: 1px solid rgba(148, 163, 184, 0.26);
     border-radius: 12px;
     padding: 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
     color: #f8fafc;
+    box-shadow: 0 18px 42px rgba(2, 6, 23, 0.45);
   }
 
   .qd-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     font-size: 13px;
+  }
+
+  .qd-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .qd-source-badge {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(59, 130, 246, 0.2);
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    color: #93c5fd;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .qd-ops {
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .qd-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .qd-danger-chip {
+    color: #fca5a5;
+  }
+
+  .qd-filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .qd-filter-pills {
+    display: inline-flex;
+    gap: 3px;
+    padding: 2px;
+    border-radius: 7px;
+    background: rgba(30, 41, 59, 0.8);
+  }
+
+  .qd-pill {
+    border: none;
+    background: transparent;
+    color: #cbd5e1;
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .qd-pill.active {
+    background: var(--brand-primary);
+    color: #fff;
+    font-weight: 600;
+  }
+
+  .qd-sub-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: #cbd5e1;
+    cursor: pointer;
+  }
+
+  .qd-search-input {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.78);
+    color: #f8fafc;
+    font-size: 12px;
   }
 
   .qd-list {
@@ -9103,7 +9723,15 @@
     gap: 4px;
   }
 
+  .qd-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
   .qd-item {
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -9131,10 +9759,26 @@
   .qd-idx {
     opacity: 0.7;
     width: 20px;
+    flex-shrink: 0;
+  }
+
+  .qd-title-col {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
 
   .qd-title {
-    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .qd-folder-sub {
+    font-size: 10px;
+    opacity: 0.68;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -9143,6 +9787,24 @@
   .qd-ext {
     font-size: 10.5px;
     opacity: 0.75;
+    flex-shrink: 0;
+  }
+
+  .qd-remove-btn {
+    width: 24px;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 14px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .qd-remove-btn:hover {
+    background: rgba(239, 68, 68, 0.2);
+    color: #fca5a5;
   }
 
   .jump-popover {

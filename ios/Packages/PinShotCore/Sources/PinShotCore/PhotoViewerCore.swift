@@ -1,10 +1,41 @@
 import Foundation
 
 public enum ViewerBackdropMode: String, CaseIterable, Codable, Sendable {
-    case obsidian, neutral, light, checker
+    case followApp = "follow_app"
+    case obsidian = "obsidian"
+    case neutral = "neutral"
+    case light = "light"
+    case checker = "checker"
+
+    public static let defaultMode: ViewerBackdropMode = .followApp
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = ((try? container.decode(String.self)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch raw.lowercased() {
+        case "follow_app", "followapp", "":
+            self = .followApp
+        case "obsidian":
+            self = .obsidian
+        case "neutral":
+            self = .neutral
+        case "light":
+            self = .light
+        case "checker":
+            self = .checker
+        default:
+            self = .followApp
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     public var label: String {
         switch self {
+        case .followApp: return "随主界面"
         case .obsidian: return "暗夜护眼"
         case .neutral: return "中性影灰"
         case .light: return "纯净亮白"

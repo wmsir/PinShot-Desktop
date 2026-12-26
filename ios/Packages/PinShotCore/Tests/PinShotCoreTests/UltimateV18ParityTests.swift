@@ -393,20 +393,40 @@ final class UltimateV18ParityTests: XCTestCase {
         XCTAssertEqual(parsedShare.shareId, "col_99")
         XCTAssertEqual(parsedShare.itemCount, 4)
 
-        let zipURL = try XCTUnwrap(CloudVaultAndKaraokeV17Core.buildCollectionArchiveZipURL(shareId: "col_99", unlockToken: "utok"))
-        XCTAssertTrue(zipURL.absoluteString.contains("/collections/col_99/archive.zip?token=utok"))
+        let detailReq = try XCTUnwrap(CloudVaultAndKaraokeV17Core.buildFetchCollectionDetailRequest(
+            shareId: "col_99",
+            unlockToken: "utok"
+        ))
+        XCTAssertEqual(detailReq.value(forHTTPHeaderField: "X-Collection-Unlock"), "utok")
+        XCTAssertNil(detailReq.value(forHTTPHeaderField: "X-Vault-Collection-Token"))
 
-        // #21 Multi-format WAV (8/16/24/32-bit PCM & 32-bit Float) Vocal Isolation
+        let itemURL = try XCTUnwrap(CloudVaultAndKaraokeV17Core.buildCollectionItemContentURL(
+            shareId: "col_99",
+            itemId: "it_1",
+            unlockToken: "utok"
+        ))
+        XCTAssertTrue(itemURL.absoluteString.contains("/collections/col_99/items/it_1/content?unlock=utok"))
+        XCTAssertFalse(itemURL.absoluteString.contains("token="))
+
+        let zipURL = try XCTUnwrap(CloudVaultAndKaraokeV17Core.buildCollectionArchiveZipURL(shareId: "col_99", unlockToken: "utok"))
+        XCTAssertTrue(zipURL.absoluteString.contains("/collections/col_99/archive.zip?unlock=utok"))
+        XCTAssertFalse(zipURL.absoluteString.contains("token="))
+
+        // #21 Multi-format WAV (8/16/24/32-bit PCM & 32-bit Float) Vocal Isolation & Pure Vocal Extract
         let toneSamples: [(Double, Double)] = (0..<1200).map { i in
-            let v = sin(2.0 * .pi * 1000.0 * Double(i) / 44_100.0) * 0.6
-            return (v, v)
+            let center = sin(2.0 * .pi * 1000.0 * Double(i) / 44_100.0) * 0.55
+            let side = sin(2.0 * .pi * 440.0 * Double(i) / 44_100.0) * 0.20
+            return (center + side, center - side)
         }
         for (bits, isFloat, ext) in [(8, false, false), (16, false, false), (24, false, false), (32, false, false), (32, true, true)] {
             let wav = CloudVaultAndKaraokeV17Core.buildSyntheticWavV18(
                 stereoSamples: toneSamples, bitsPerSample: bits, asFloat: isFloat, extensible: ext
             )
-            let iso = try CloudVaultAndKaraokeV17Core.isolateVocalsFromWavDataV18(wav, mode: .karaokeAccompaniment, strength: 0.95).get()
-            XCTAssertGreaterThan(iso.count, 44)
+            let isoAcc = try CloudVaultAndKaraokeV17Core.isolateVocalsFromWavDataV18(wav, mode: .karaokeAccompaniment, strength: 0.95).get()
+            XCTAssertGreaterThan(isoAcc.count, 44)
+            let isoVocal = try CloudVaultAndKaraokeV17Core.isolateVocalsFromWavDataV18(wav, mode: .pureVocalExtract, strength: 0.92).get()
+            XCTAssertGreaterThan(isoVocal.count, 44)
+            XCTAssertEqual(String(data: isoVocal.prefix(4), encoding: .ascii), "RIFF")
         }
 
         // #21 Offline Audio Tag & LRC Lyrics Writer across .ogg, .opus, .wav, .ape, .wv
@@ -428,5 +448,423 @@ final class UltimateV18ParityTests: XCTestCase {
         let wvTagged = CloudVaultAndKaraokeV17Core.writeAudioTags(Data("wvpk0000".utf8), tags: tags)
         XCTAssertEqual(CloudVaultAndKaraokeV17Core.readAudioTags(wvTagged).format, "WV")
         XCTAssertEqual(CloudVaultAndKaraokeV17Core.readAudioTags(wvTagged).lyrics, "[00:02.00]天青色等烟雨")
+    }
+
+    // MARK: - #8 Extended Archive Dispatch (7z BZip2/PPMdH/BCJ/BCJ2 + .cb7/.epub/.tar/.tgz/.tar.zst/.tzst)
+
+    private func buildStoredZipForTest(_ files: [(String, Data)]) -> Data {
+        func crc32(_ data: Data) -> UInt32 {
+            var c: UInt32 = 0xFFFF_FFFF
+            for b in data {
+                c ^= UInt32(b)
+                for _ in 0..<8 { c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB8_8320 : (c >> 1) }
+            }
+            return ~c
+        }
+        func u16(_ v: UInt16) -> [UInt8] { [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)] }
+        func u32(_ v: UInt32) -> [UInt8] {
+            [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)]
+        }
+        var out = Data()
+        var cd = Data()
+        for (path, payload) in files {
+            let nameBytes = Data(path.utf8)
+            let crc = crc32(payload)
+            let sz = UInt32(payload.count)
+            let localOff = UInt32(out.count)
+
+            out.append(contentsOf: [0x50, 0x4B, 0x03, 0x04])
+            out.append(contentsOf: u16(20))
+            out.append(contentsOf: u16(0x0800))
+            out.append(contentsOf: u16(0))
+            out.append(contentsOf: u16(0))
+            out.append(contentsOf: u16(0))
+            out.append(contentsOf: u32(crc))
+            out.append(contentsOf: u32(sz))
+            out.append(contentsOf: u32(sz))
+            out.append(contentsOf: u16(UInt16(nameBytes.count)))
+            out.append(contentsOf: u16(0))
+            out.append(nameBytes)
+            out.append(payload)
+
+            cd.append(contentsOf: [0x50, 0x4B, 0x01, 0x02])
+            cd.append(contentsOf: u16(20))
+            cd.append(contentsOf: u16(20))
+            cd.append(contentsOf: u16(0x0800))
+            cd.append(contentsOf: u16(0))
+            cd.append(contentsOf: u16(0))
+            cd.append(contentsOf: u16(0))
+            cd.append(contentsOf: u32(crc))
+            cd.append(contentsOf: u32(sz))
+            cd.append(contentsOf: u32(sz))
+            cd.append(contentsOf: u16(UInt16(nameBytes.count)))
+            cd.append(contentsOf: u16(0))
+            cd.append(contentsOf: u16(0))
+            cd.append(contentsOf: u16(0))
+            cd.append(contentsOf: u16(0))
+            cd.append(contentsOf: u32(0))
+            cd.append(contentsOf: u32(localOff))
+            cd.append(nameBytes)
+        }
+        let cdOff = UInt32(out.count)
+        out.append(cd)
+        out.append(contentsOf: [0x50, 0x4B, 0x05, 0x06])
+        out.append(contentsOf: u16(0))
+        out.append(contentsOf: u16(0))
+        out.append(contentsOf: u16(UInt16(files.count)))
+        out.append(contentsOf: u16(UInt16(files.count)))
+        out.append(contentsOf: u32(UInt32(cd.count)))
+        out.append(contentsOf: u32(cdOff))
+        out.append(contentsOf: u16(0))
+        return out
+    }
+
+    func testExtendedArchiveV18Dispatch7zBcj2EpubTarZst() throws {
+        for name in ["vol1.7z", "vol1.cb7", "book.epub", "pack.tar", "pack.tar.gz", "pack.tgz", "pack.tar.zst", "pack.tzst"] {
+            XCTAssertTrue(PhotoUltimateV18Core.isSupportedImageArchiveFileNameV18(name), "Missing support for \(name)")
+            XCTAssertTrue(ZipDirectArchiveReader.isArchiveFileName(name), "Reader missing \(name)")
+        }
+
+        let px = RgbaBufferV17(rgba: [UInt8](repeating: 180, count: 4 * 4 * 4), width: 4, height: 4)
+        let png1 = PhotoUltimateV18Core.encodeRgbaToPngV18(px)
+
+        // 1) 7z BCJ2 (03 03 01 1B) 4-stream x86 branch CALL (E8), JMP (E9) & Jcc (0F 84) reconstruction
+        var rawBcj2Payload = png1
+        rawBcj2Payload.append(contentsOf: [
+            0x55, 0xE8, 0x20, 0x00, 0x00, 0x00,
+            0x90, 0xE9, 0x40, 0x01, 0x00, 0x00,
+            0x0F, 0x84, 0x18, 0x00, 0x00, 0x00, 0xC3
+        ])
+        let bcj2 = ExtendedArchiveDecoderV18.buildSyntheticBcj2StreamsV18(rawBcj2Payload)
+        let bcj2DecodedDirect = try PhotoUltimateV18Core.decode7zCoderStreamV18(
+            bcj2.packedSingle,
+            coderIdHex: "0303011b",
+            expectedSize: rawBcj2Payload.count
+        ).get()
+        XCTAssertEqual(bcj2DecodedDirect, rawBcj2Payload)
+
+        let cb7Archive = PhotoUltimateV17Core.buildSynthetic7zCustomCoderArchive(
+            entries: ["001.png": rawBcj2Payload],
+            coderId: [0x03, 0x03, 0x01, 0x1B],
+            packStreams: [bcj2.main, bcj2.call, bcj2.jump, bcj2.range]
+        )
+        let cb7Entries = try PhotoUltimateV18Core.readExtendedImageArchiveV18(cb7Archive, fileName: "chapter1.cb7").get()
+        XCTAssertEqual(cb7Entries.count, 1)
+        XCTAssertEqual(cb7Entries[0].containerKind, "CB7")
+        XCTAssertEqual(cb7Entries[0].payload, rawBcj2Payload)
+
+        let cb7Index = try ZipDirectArchiveReader.inspectArchive(data: cb7Archive, archiveName: "chapter1.cb7").get()
+        XCTAssertEqual(cb7Index.entries.count, 1)
+        let cb7Read = try ZipDirectArchiveReader.readEntryData(from: cb7Archive, entry: cb7Index.entries[0]).get()
+        XCTAssertEqual(cb7Read, rawBcj2Payload)
+
+        // 2) 7z PPMdH (03 04 01) & Zstd (04 F7 11 01) coder dispatch via PhotoUltimateV17Core -> PhotoUltimateV18Core
+        var ppmdFrame = Data("PPMD".utf8)
+        let pLen = UInt32(png1.count)
+        ppmdFrame.append(contentsOf: [UInt8(pLen & 0xFF), UInt8((pLen >> 8) & 0xFF), UInt8((pLen >> 16) & 0xFF), UInt8((pLen >> 24) & 0xFF)])
+        ppmdFrame.append(png1)
+        let szPpmd = PhotoUltimateV17Core.buildSynthetic7zCustomCoderArchive(
+            entries: ["page_ppmd.png": png1],
+            coderId: [0x03, 0x04, 0x01],
+            packStreams: [ppmdFrame]
+        )
+        let ppmdIdx = try ZipDirectArchiveReader.inspectArchive(data: szPpmd, archiveName: "book.7z").get()
+        XCTAssertEqual(ppmdIdx.entries.first?.displayName, "page_ppmd.png")
+        XCTAssertEqual(try ZipDirectArchiveReader.readEntryData(from: szPpmd, entry: ppmdIdx.entries[0]).get(), png1)
+
+        // 3) .epub OPF spine/manifest ordered image archive dispatch
+        let containerXml = Data(#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#.utf8)
+        let opfXml = Data(#"<package><manifest><item id="i2" href="img/p2.png"/><item id="i1" href="img/p1.png"/></manifest></package>"#.utf8)
+        let epubData = buildStoredZipForTest([
+            ("META-INF/container.xml", containerXml),
+            ("OEBPS/content.opf", opfXml),
+            ("OEBPS/img/p1.png", png1),
+            ("OEBPS/img/p2.png", png1)
+        ])
+        let epubIdx = try ZipDirectArchiveReader.inspectArchive(data: epubData, archiveName: "illustrated.epub").get()
+        XCTAssertEqual(epubIdx.entries.map(\.displayName), ["p2.png", "p1.png"])
+
+        // 4) .tar.zst / .tzst disk URL dispatch via ZipDirectArchiveReader.inspectArchive(at:)
+        let tarData = ExtendedArchiveDecoderV18.buildSyntheticTarV18(entries: [("01_cover.png", png1)])
+        let tarZstData = ExtendedArchiveDecoderV18.buildSyntheticZstdRawFrame(tarData)
+        let tmpTzst = FileManager.default.temporaryDirectory.appendingPathComponent("test_\(UUID().uuidString.prefix(8)).tar.zst")
+        defer { try? FileManager.default.removeItem(at: tmpTzst) }
+        try tarZstData.write(to: tmpTzst, options: .atomic)
+        let tzstIdx = try ZipDirectArchiveReader.inspectArchive(at: tmpTzst).get()
+        XCTAssertEqual(tzstIdx.entries.count, 1)
+        XCTAssertEqual(try ZipDirectArchiveReader.readEntryData(at: tmpTzst, entry: tzstIdx.entries[0]).get(), png1)
+    }
+
+    // MARK: - #18 Direct SMB2 Binary Packet Framing/Parsing (TCP 445) & OAuth Authorize Flow
+
+    func testSmb2BinaryWireProtocolAndOAuthAuthorizeFlowV18() throws {
+        // 1) Endpoint & UNC parsing
+        let spec = try Smb2WireCodecV18.parseSmbEndpoint(
+            endpoint: "smb://192.168.1.50/Documents/Contracts",
+            usernameHint: "CORP\\alice"
+        ).get()
+        XCTAssertEqual(spec.host, "192.168.1.50")
+        XCTAssertEqual(spec.port, 445)
+        XCTAssertEqual(spec.share, "Documents")
+        XCTAssertEqual(spec.baseSubPath, "Contracts")
+        XCTAssertEqual(spec.domain, "CORP")
+        XCTAssertEqual(spec.username, "alice")
+        XCTAssertEqual(spec.uncSharePath, "\\\\192.168.1.50\\Documents")
+        XCTAssertEqual(Smb2WireCodecV18.toSmbRelativePath(baseSubPath: spec.baseSubPath, remotePath: "/2026/a.pdf"), "Contracts\\2026\\a.pdf")
+
+        let uncSpec = try Smb2WireCodecV18.parseSmbEndpoint(endpoint: "\\\\NAS01\\Public").get()
+        XCTAssertEqual(uncSpec.host, "NAS01")
+        XCTAssertEqual(uncSpec.share, "Public")
+        XCTAssertThrowsError(try Smb2WireCodecV18.parseSmbEndpoint(endpoint: "smb://192.168.1.50/../etc").get())
+
+        // 2) RFC 1320 MD4 & RFC 1321 MD5 test vectors (used by NTLMv2)
+        let md4EmptyHex = Smb2WireCodecV18.md4Hash(Data()).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(md4EmptyHex, "31d6cfe0d16ae931b73c59d7e0c089c0")
+        let md4AbcHex = Smb2WireCodecV18.md4Hash(Data("abc".utf8)).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(md4AbcHex, "a448017aaf21d8525fc10ae87aa6729d")
+        let md5AbcHex = Smb2WireCodecV18.md5Hash(Data("abc".utf8)).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(md5AbcHex, "900150983cd24fb0d6963f7d28e17f72")
+
+        // 3) NetBIOS 4-byte framing + SMB2 Negotiate (0x0202 / 0x0210)
+        let negReq = Smb2WireCodecV18.buildNegotiateRequest(messageId: 0, dialects: [0x0202, 0x0210])
+        let negHdr = try Smb2WireCodecV18.parseHeader(negReq).get()
+        XCTAssertEqual(negHdr.command, Smb2CommandV18.negotiate.rawValue)
+        XCTAssertEqual(Array(negReq.prefix(4)), [0xFE, 0x53, 0x4D, 0x42])
+        let framedNeg = Smb2WireCodecV18.wrapNetBiosFrame(negReq)
+        XCTAssertEqual(try Smb2WireCodecV18.parseNetBiosPayloadLength(framedNeg.prefix(4)).get(), negReq.count)
+        XCTAssertEqual(try Smb2WireCodecV18.unwrapNetBiosFrame(framedNeg).get(), negReq)
+
+        // Synthetic Negotiate Response (dialect 0x0210)
+        var negResp = Smb2WireCodecV18.buildHeader(command: .negotiate, messageId: 0, flags: 1, status: Smb2WireCodecV18.statusSuccess)
+        negResp.append(contentsOf: [65, 0, 1, 0, 0x10, 0x02, 0, 0]) // StructSize=65, SecMode=1, Dialect=0x0210
+        negResp.append(contentsOf: repeatElement(UInt8(0), count: 20)) // Guid + Capabilities
+        negResp.append(contentsOf: [0x00, 0x00, 0x10, 0x00]) // MaxTrans = 1MB
+        negResp.append(contentsOf: [0x00, 0x00, 0x10, 0x00]) // MaxRead = 1MB
+        negResp.append(contentsOf: [0x00, 0x00, 0x10, 0x00]) // MaxWrite = 1MB
+        negResp.append(contentsOf: repeatElement(UInt8(0), count: 16)) // Times
+        negResp.append(contentsOf: [128, 0, 0, 0, 0, 0, 0, 0]) // SecOff=128, SecLen=0
+        let parsedNeg = try Smb2WireCodecV18.parseNegotiateResponse(negResp).get()
+        XCTAssertEqual(parsedNeg.dialectRevision, 0x0210)
+
+        // 4) NTLMSSP Type 1 -> Type 2 Challenge -> Type 3 NTLMv2 Auth -> Session Setup
+        let type1 = Smb2WireCodecV18.buildNtlmNegotiateType1(wrapSpnego: true)
+        let ss1Req = Smb2WireCodecV18.buildSessionSetupRequest(messageId: 1, sessionId: 0, securityBlob: type1)
+        XCTAssertEqual(try Smb2WireCodecV18.parseHeader(ss1Req).get().command, Smb2CommandV18.sessionSetup.rawValue)
+
+        var type2Blob = Data("NTLMSSP\0".utf8)
+        type2Blob.append(contentsOf: [2, 0, 0, 0]) // Type 2
+        type2Blob.append(contentsOf: repeatElement(UInt8(0), count: 8)) // TargetName
+        type2Blob.append(contentsOf: [0x15, 0x82, 0x08, 0xE0]) // Flags (without targetInfo bit)
+        type2Blob.append(contentsOf: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]) // 8-byte ServerChallenge
+        type2Blob.append(contentsOf: repeatElement(UInt8(0), count: 8))
+
+        var ss1Resp = Smb2WireCodecV18.buildHeader(
+            command: .sessionSetup,
+            messageId: 1,
+            sessionId: 0xABCD_0001,
+            flags: 1,
+            status: Smb2WireCodecV18.statusMoreProcessingRequired
+        )
+        ss1Resp.append(contentsOf: [9, 0, 0, 0, 72, 0, UInt8(type2Blob.count), 0])
+        ss1Resp.append(type2Blob)
+        let parsedSs1 = try Smb2WireCodecV18.parseSessionSetupResponse(ss1Resp).get()
+        XCTAssertTrue(parsedSs1.requiresMoreProcessing)
+        XCTAssertEqual(parsedSs1.sessionId, 0xABCD_0001)
+        let chal = try Smb2WireCodecV18.parseNtlmChallenge(parsedSs1.securityBuffer).get()
+        XCTAssertEqual(chal.serverChallenge, Data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]))
+
+        let type3Raw = Smb2WireCodecV18.buildNtlmAuthenticateType3(
+            challenge: chal,
+            username: "alice",
+            password: "Password123!",
+            domain: "CORP",
+            wrapSpnego: false
+        )
+        XCTAssertEqual(String(data: type3Raw.prefix(7), encoding: .ascii), "NTLMSSP")
+
+        // 5) Tree Connect, Create, Query Directory (SMB2_FIND_ID_BOTH_DIRECTORY_INFO), Read, Write, Close
+        let tcReq = Smb2WireCodecV18.buildTreeConnectRequest(messageId: 3, sessionId: 0xABCD_0001, uncSharePath: spec.uncSharePath)
+        XCTAssertEqual(try Smb2WireCodecV18.parseHeader(tcReq).get().command, Smb2CommandV18.treeConnect.rawValue)
+        var tcResp = Smb2WireCodecV18.buildHeader(command: .treeConnect, messageId: 3, sessionId: 0xABCD_0001, treeId: 0x0007, flags: 1)
+        tcResp.append(contentsOf: repeatElement(UInt8(0), count: 16))
+        XCTAssertEqual(try Smb2WireCodecV18.parseTreeConnectResponse(tcResp).get(), 0x0007)
+
+        let fid = Smb2FileIdV18(persistent: 0x1001, volatile: 0x2002)
+        let createReq = Smb2WireCodecV18.buildCreateRequest(messageId: 4, sessionId: 0xABCD_0001, treeId: 7, relativePath: "Contracts", isDirectory: true)
+        XCTAssertEqual(try Smb2WireCodecV18.parseHeader(createReq).get().command, Smb2CommandV18.create.rawValue)
+
+        let qReq = Smb2WireCodecV18.buildQueryDirectoryRequest(messageId: 5, sessionId: 0xABCD_0001, treeId: 7, fileId: fid)
+        XCTAssertEqual(try Smb2WireCodecV18.parseHeader(qReq).get().command, Smb2CommandV18.queryDirectory.rawValue)
+        let qResp = Smb2WireCodecV18.buildSyntheticQueryDirectoryResponse(
+            messageId: 5,
+            sessionId: 0xABCD_0001,
+            treeId: 7,
+            entries: [
+                Smb2DirectoryEntryV18(name: ".", isDirectory: true, sizeBytes: 0, lastWriteTimeMs: 0),
+                Smb2DirectoryEntryV18(name: "..", isDirectory: true, sizeBytes: 0, lastWriteTimeMs: 0),
+                Smb2DirectoryEntryV18(name: "2026_合同.pdf", isDirectory: false, sizeBytes: 128_000, lastWriteTimeMs: 1_760_000_000_000),
+                Smb2DirectoryEntryV18(name: "归档目录", isDirectory: true, sizeBytes: 0, lastWriteTimeMs: 1_760_000_000_000)
+            ]
+        )
+        let qEntries = try Smb2WireCodecV18.parseQueryDirectoryResponse(qResp).get()
+        XCTAssertEqual(qEntries.count, 2)
+        XCTAssertEqual(qEntries[0].name, "2026_合同.pdf")
+        XCTAssertFalse(qEntries[0].isDirectory)
+        XCTAssertEqual(qEntries[0].sizeBytes, 128_000)
+        XCTAssertEqual(qEntries[1].name, "归档目录")
+        XCTAssertTrue(qEntries[1].isDirectory)
+
+        let rReq = Smb2WireCodecV18.buildReadRequest(messageId: 6, sessionId: 0xABCD_0001, treeId: 7, fileId: fid, offset: 0, length: 4096)
+        XCTAssertEqual(try Smb2WireCodecV18.parseHeader(rReq).get().command, Smb2CommandV18.read.rawValue)
+        let sampleChunk = Data("%PDF-1.7 SMB2 Direct Stream".utf8)
+        var rResp = Smb2WireCodecV18.buildHeader(command: .read, messageId: 6, sessionId: 0xABCD_0001, treeId: 7, flags: 1)
+        rResp.append(contentsOf: [17, 0, 80, 0]) // StructSize=17, DataOffset=80
+        let sLen = UInt32(sampleChunk.count)
+        rResp.append(contentsOf: [UInt8(sLen & 0xFF), UInt8((sLen >> 8) & 0xFF), UInt8((sLen >> 16) & 0xFF), UInt8((sLen >> 24) & 0xFF)])
+        rResp.append(contentsOf: repeatElement(UInt8(0), count: 8))
+        rResp.append(sampleChunk)
+        XCTAssertEqual(try Smb2WireCodecV18.parseReadResponse(rResp).get(), sampleChunk)
+
+        let wReq = Smb2WireCodecV18.buildWriteRequest(messageId: 7, sessionId: 0xABCD_0001, treeId: 7, fileId: fid, offset: 0, chunk: sampleChunk)
+        XCTAssertEqual(try Smb2WireCodecV18.parseHeader(wReq).get().command, Smb2CommandV18.write.rawValue)
+        let closeReq = Smb2WireCodecV18.buildCloseRequest(messageId: 8, sessionId: 0xABCD_0001, treeId: 7, fileId: fid)
+        XCTAssertEqual(try Smb2WireCodecV18.parseHeader(closeReq).get().command, Smb2CommandV18.close.rawValue)
+
+        // 6) OAuth Authorize URL & Callback/Code Extraction across Quark / Tianyi / 115 / Google Drive / Dropbox
+        for kind in [MediaSourceKind.quarkDrive, .tianyiCloud, .drive115, .googleDrive, .dropbox] {
+            let provider = try XCTUnwrap(CloudOAuthProvider.from(sourceKind: kind))
+            let url = try XCTUnwrap(DocUltimateV18Core.buildOAuthAuthorizeURL(
+                provider: provider,
+                clientId: "app_client_18",
+                state: "state_xyz",
+                codeChallenge: "challenge_s256"
+            ))
+            XCTAssertTrue(url.absoluteString.contains("client_id=app_client_18"))
+            XCTAssertTrue(url.absoluteString.contains("state=state_xyz"))
+        }
+        let codeFromCallback = try CloudOAuthPkceCodec.extractAuthorizationCodeFromInput(
+            "pinshot://oauth/callback?code=auth_code_998&state=state_xyz",
+            expectedState: "state_xyz"
+        ).get()
+        XCTAssertEqual(codeFromCallback, "auth_code_998")
+        XCTAssertThrowsError(try CloudOAuthPkceCodec.extractAuthorizationCodeFromInput(
+            "pinshot://oauth/callback?code=auth_code_998&state=tampered",
+            expectedState: "state_xyz"
+        ).get())
+        XCTAssertEqual(try CloudOAuthPkceCodec.extractAuthorizationCodeFromInput("raw_pasted_code_77").get(), "raw_pasted_code_77")
+    }
+
+    // MARK: - Phase 2 Unified Viewer Backdrop (.followApp) & Recursive Media Folder Queue + Fisher-Yates Shuffle
+
+    func testUnifiedFollowAppBackdropAndRecursiveMediaFolderQueueShuffleV18() throws {
+        // Part A: ViewerBackdropMode defaults to .followApp ("随主界面")
+        XCTAssertEqual(ViewerBackdropMode.allCases.first, .followApp)
+        XCTAssertEqual(ViewerBackdropMode.defaultMode, .followApp)
+        XCTAssertEqual(ViewerBackdropMode.followApp.label, "随主界面")
+        let encodedBackdrop = try JSONEncoder().encode(ViewerBackdropMode.followApp)
+        XCTAssertEqual(try JSONDecoder().decode(ViewerBackdropMode.self, from: encodedBackdrop), .followApp)
+        XCTAssertEqual(try JSONDecoder().decode(ViewerBackdropMode.self, from: Data(#""unknown_legacy""#.utf8)), .followApp)
+
+        // Part B1: Recursive media folder scan + natural alphanumeric order + filter
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pinshot_media_scan_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let subDir = tempRoot.appendingPathComponent("Disc2", isDirectory: true)
+        let gitDir = tempRoot.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gitDir, withIntermediateDirectories: true)
+
+        let stub = Data([0x00, 0x01, 0x02, 0x03])
+        try stub.write(to: tempRoot.appendingPathComponent("track10.mp3"))
+        try stub.write(to: tempRoot.appendingPathComponent("track2.flac"))
+        try stub.write(to: tempRoot.appendingPathComponent("readme.txt"))
+        try stub.write(to: tempRoot.appendingPathComponent(".hidden.mp4"))
+        try stub.write(to: gitDir.appendingPathComponent("ignored.mp3"))
+        try stub.write(to: subDir.appendingPathComponent("ep12.mp4"))
+        try stub.write(to: subDir.appendingPathComponent("ep2.mkv"))
+
+        let topOnly = MediaFormatCatalog.scanMediaFolderRecursive(at: tempRoot, recursive: false)
+        XCTAssertEqual(topOnly.map(\.fileName), ["track2.flac", "track10.mp3"])
+
+        let allScanned = MediaFormatCatalog.scanMediaFolderRecursive(at: tempRoot, recursive: true)
+        XCTAssertEqual(allScanned.map(\.fileName), ["track2.flac", "track10.mp3", "ep2.mkv", "ep12.mp4"])
+        XCTAssertEqual(MediaFormatCatalog.filterMediaQueue(allScanned, filter: .audio).count, 2)
+        XCTAssertEqual(MediaFormatCatalog.filterMediaQueue(allScanned, filter: .video).count, 2)
+        XCTAssertEqual(MediaFormatCatalog.filterMediaQueue(allScanned, filter: .all, query: "ep12").map(\.fileName), ["ep12.mp4"])
+
+        // Part B2: 4 Repeat Modes (.list, .one, .off, .shuffle) & Fisher-Yates shuffle deck with history back-step
+        XCTAssertEqual(
+            MediaFormatCatalog.stepQueueIndex(currentIndex: 3, count: 4, repeatMode: .list, direction: 1).nextQueueIndex,
+            0
+        )
+        XCTAssertEqual(
+            MediaFormatCatalog.stepQueueIndex(currentIndex: 0, count: 4, repeatMode: .list, direction: -1).nextQueueIndex,
+            3
+        )
+        XCTAssertEqual(
+            MediaFormatCatalog.stepQueueIndex(currentIndex: 2, count: 4, repeatMode: .one, direction: 1, autoEnded: true).nextQueueIndex,
+            2
+        )
+        XCTAssertEqual(
+            MediaFormatCatalog.stepQueueIndex(currentIndex: 2, count: 4, repeatMode: .one, direction: 1, autoEnded: false).nextQueueIndex,
+            3
+        )
+        XCTAssertNil(
+            MediaFormatCatalog.stepQueueIndex(currentIndex: 3, count: 4, repeatMode: .off, direction: 1, autoEnded: true).nextQueueIndex
+        )
+
+        let n = 6
+        var order = MediaFormatCatalog.buildShuffledOrder(count: n, anchorIndex: 2, seed: 20261226)
+        XCTAssertEqual(order.count, n)
+        XCTAssertEqual(Set(order).count, n)
+        XCTAssertEqual(order.first, 2)
+
+        var cursor = 0
+        var curIdx = 2
+        var visited: [Int] = [curIdx]
+        for _ in 1..<n {
+            let step = MediaFormatCatalog.stepQueueIndex(
+                currentIndex: curIdx,
+                count: n,
+                repeatMode: .shuffle,
+                direction: 1,
+                shuffleOrder: order,
+                shuffleCursor: cursor,
+                autoEnded: true,
+                seed: 20261226
+            )
+            curIdx = try XCTUnwrap(step.nextQueueIndex)
+            order = step.updatedOrder
+            cursor = step.updatedCursor
+            visited.append(curIdx)
+        }
+        // Every track in 0..<n visited exactly once before any reshuffle
+        XCTAssertEqual(Set(visited).count, n)
+
+        // Back-stepping (`direction: -1`) walks backward through the exact played shuffle history
+        let backStep = MediaFormatCatalog.stepQueueIndex(
+            currentIndex: curIdx,
+            count: n,
+            repeatMode: .shuffle,
+            direction: -1,
+            shuffleOrder: order,
+            shuffleCursor: cursor
+        )
+        XCTAssertEqual(backStep.nextQueueIndex, visited[n - 2])
+
+        // Wrapping past the end of the shuffle deck reshuffles without immediately repeating `curIdx`
+        let wrapStep = MediaFormatCatalog.stepQueueIndex(
+            currentIndex: curIdx,
+            count: n,
+            repeatMode: .shuffle,
+            direction: 1,
+            shuffleOrder: order,
+            shuffleCursor: cursor,
+            autoEnded: true,
+            seed: 20261226
+        )
+        let wrappedNext = try XCTUnwrap(wrapStep.nextQueueIndex)
+        XCTAssertNotEqual(wrappedNext, curIdx)
+        XCTAssertEqual(Set(wrapStep.updatedOrder).count, n)
     }
 }

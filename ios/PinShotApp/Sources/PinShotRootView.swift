@@ -84,9 +84,19 @@ struct PinShotRootView: View {
     @State private var bannerDismissTask: Task<Void, Never>?
 
     @State private var showMediaImporter = false
+    @State private var showMediaFolderImporter = false
+    @State private var showAppendFolderImporter = false
     @State private var showSubtitleImporter = false
     @State private var showFontImporter = false
     @State private var showClearAllAlert = false
+
+    @State private var folderQueueItems: [MediaFolderQueueItem] = []
+    @State private var activeFolderTitle: String = ""
+    @State private var includeSubfoldersInScan: Bool = true
+    @State private var queueFilter: MediaQueueFilter = .all
+    @State private var queueSearchQuery: String = ""
+    @State private var shuffleOrder: [Int] = []
+    @State private var shuffleCursor: Int = 0
 
     @State private var enhanceMode: IosVideoEnhanceMode = .original
     @State private var subtitleMode: String = "bilingual"
@@ -274,6 +284,33 @@ struct PinShotRootView: View {
                 }
             }
         }
+        .background(
+            ZStack {
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fileImporter(
+                        isPresented: $showMediaFolderImporter,
+                        allowedContentTypes: [.folder],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let folderURL = urls.first {
+                            importLocalMediaFolderURL(folderURL, appendToExisting: false)
+                        }
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fileImporter(
+                        isPresented: $showAppendFolderImporter,
+                        allowedContentTypes: [.folder],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let folderURL = urls.first {
+                            importLocalMediaFolderURL(folderURL, appendToExisting: true)
+                        }
+                    }
+            }
+        )
         .alert("确认清除本机全部数据", isPresented: $showClearAllAlert) {
             Button("取消", role: .cancel) {}
             Button("确认清除", role: .destructive) {
@@ -311,6 +348,16 @@ struct PinShotRootView: View {
                 lyricsOffsetMs: $lyricsOffsetMsV17,
                 hdrMode: $hdrModeV17,
                 toneCurve: $toneCurveV17,
+                activeMediaURL: currentLocalMediaFileURL(),
+                exportsDir: studio.exportsDir,
+                onPlayIsolatedTrack: { isolatedURL, mode in
+                    openLocalMediaURL(isolatedURL)
+                    flashHud("正在试听\(mode.rawValue)")
+                },
+                onNotify: { msg in
+                    bannerMessage = msg
+                    flashHud(msg)
+                },
                 onSaveMetadata: { title, lyrics in
                     if let playPath = player.activeItem?.playURL,
                        !playPath.isEmpty,
@@ -418,7 +465,10 @@ struct PinShotRootView: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    Button("队列(\(posters.count))") { showQueueSheet = true }
+                    Button("队列(\(activePlaybackQueue.count))") { showQueueSheet = true }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    Button("打开文件夹") { showMediaFolderImporter = true }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                     Button("打开文件") { showMediaImporter = true }
@@ -467,8 +517,10 @@ struct PinShotRootView: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 28)
                             HStack(spacing: 10) {
-                                Button("打开本地视频 / 音频") { showMediaImporter = true }
+                                Button("打开文件夹") { showMediaFolderImporter = true }
                                     .buttonStyle(.borderedProminent)
+                                Button("打开本地视频 / 音频") { showMediaImporter = true }
+                                    .buttonStyle(.bordered)
                                 Button("海报墙") { selectedTab = 3; mediaSubTab = 1 }
                                     .buttonStyle(.bordered)
                             }
@@ -767,20 +819,130 @@ struct PinShotRootView: View {
         )
         .sheet(isPresented: $showQueueSheet) {
             NavigationStack {
-                List(posters) { item in
-                    Button {
-                        openPosterItem(item)
-                        showQueueSheet = false
-                    } label: {
-                        HStack {
-                            Text(item.title).lineLimit(1)
+                VStack(spacing: 8) {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            ForEach(MediaRepeatMode.allCases, id: \.rawValue) { mode in
+                                let isActive = prefs.repeatMode.mediaRepeatMode == mode
+                                Button(mode.label) {
+                                    setRepeatMode(PlayerRepeatMode(mode))
+                                }
+                                .font(.caption2.weight(isActive ? .bold : .regular))
+                                .buttonStyle(.bordered)
+                                .tint(isActive ? PinShotTheme.brandPrimary : .secondary)
+                                .controlSize(.mini)
+                            }
                             Spacer()
-                            Text(item.extensionName.uppercased()).font(.caption).foregroundStyle(.secondary)
+                            if prefs.repeatMode == .shuffle && activePlaybackQueue.count > 1 {
+                                Button("重新洗牌") {
+                                    reshuffleActiveQueue()
+                                }
+                                .font(.caption2.bold())
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            ForEach(MediaQueueFilter.allCases, id: \.rawValue) { flt in
+                                let selected = queueFilter == flt
+                                Button(flt.label) {
+                                    queueFilter = flt
+                                }
+                                .font(.caption2.weight(selected ? .bold : .regular))
+                                .buttonStyle(.bordered)
+                                .tint(selected ? PinShotTheme.brandPrimary : .secondary)
+                                .controlSize(.mini)
+                            }
+                            TextField("搜索曲目或文件名…", text: $queueSearchQuery)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("打开文件夹") {
+                                showQueueSheet = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                    showMediaFolderImporter = true
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+
+                            Button("追加文件夹") {
+                                showQueueSheet = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                    showAppendFolderImporter = true
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Toggle("含子目录", isOn: $includeSubfoldersInScan)
+                                .font(.caption2)
+                                .fixedSize()
+
+                            Spacer()
+
+                            if !folderQueueItems.isEmpty {
+                                Button("清空队列", role: .destructive) {
+                                    clearFolderPlaybackQueue()
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+
+                    List {
+                        ForEach(displayedQueueItems) { item in
+                            let isCur = item.id == player.activeItem?.id
+                            Button {
+                                openQueuePosterItem(item)
+                                showQueueSheet = false
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: isCur ? "speaker.wave.2.fill" : (item.assetKind == .audio ? "music.note" : "film"))
+                                        .font(.caption)
+                                        .foregroundStyle(isCur ? PinShotTheme.brandText : .secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.subheadline.weight(isCur ? .bold : .regular))
+                                            .foregroundStyle(isCur ? PinShotTheme.brandText : PinShotTheme.textPrimary)
+                                            .lineLimit(1)
+                                        if !item.overview.isEmpty {
+                                            Text(item.overview)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(item.extensionName.uppercased())
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .onDelete { offsets in
+                            removeDisplayedQueueItems(at: offsets)
                         }
                     }
                 }
-                .navigationTitle("播放队列 (\(posters.count))")
+                .navigationTitle(activeFolderTitle.isEmpty ? "播放队列 (\(displayedQueueItems.count))" : "\(activeFolderTitle) (\(displayedQueueItems.count))")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        HStack(spacing: 8) {
+                            Button { playAdjacent(-1) } label: { Image(systemName: "backward.end.fill") }
+                                .disabled(activePlaybackQueue.isEmpty)
+                            Button { playAdjacent(1) } label: { Image(systemName: "forward.end.fill") }
+                                .disabled(activePlaybackQueue.isEmpty)
+                        }
+                    }
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button("关闭") { showQueueSheet = false }
                     }
@@ -817,9 +979,15 @@ struct PinShotRootView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         Button(prefs.repeatMode.label) {
-                            prefs.repeatMode = prefs.repeatMode.next()
-                            savePrefs()
-                            flashHud("循环：\(prefs.repeatMode.label)")
+                            setRepeatMode(prefs.repeatMode.next())
+                        }
+                        if prefs.repeatMode == .shuffle && activePlaybackQueue.count > 1 {
+                            Button("重新洗牌") {
+                                reshuffleActiveQueue()
+                            }
+                        }
+                        Button("人声分离") {
+                            showMediaKaraokeV17Sheet = true
                         }
                         Button(prefs.aspectMode.label) {
                             prefs.aspectMode = prefs.aspectMode.next()
@@ -939,8 +1107,11 @@ struct PinShotRootView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 10) {
-                                Button("打开本地文件") { showMediaImporter = true }
+                                Button("打开文件夹") { showMediaFolderImporter = true }
                                     .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                Button("打开本地文件") { showMediaImporter = true }
+                                    .buttonStyle(.bordered)
                                     .controlSize(.small)
                                 Button("配置云盘 / NAS") { selectedTab = 3; mediaSubTab = 2 }
                                     .buttonStyle(.bordered)
@@ -993,7 +1164,10 @@ struct PinShotRootView: View {
             .navigationTitle("刮削海报墙 (\(posters.count))")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("打开文件") { showMediaImporter = true }
+                    HStack(spacing: 10) {
+                        Button("打开文件夹") { showMediaFolderImporter = true }
+                        Button("打开文件") { showMediaImporter = true }
+                    }
                 }
             }
         }
@@ -1349,6 +1523,11 @@ struct PinShotRootView: View {
 
     private func handleIncomingURL(_ url: URL) {
         if url.scheme?.lowercased() == "pinshot" {
+            if url.host?.lowercased() == "oauth" || url.absoluteString.contains("code=") {
+                NotificationCenter.default.post(name: Notification.Name("PinShotOAuthCallbackURL"), object: url)
+                bannerMessage = "已接收云盘安全授权回调"
+                return
+            }
             checkAppGroupSharedQueue()
             if pendingSharedURLs.isEmpty {
                 bannerMessage = "已通过系统快捷入口唤起瞬贴 PinShot"
@@ -1358,8 +1537,8 @@ struct PinShotRootView: View {
         let ext = url.pathExtension.lowercased()
         let viewerExts: Set<String> = [
             "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff",
-            "ico", "dng", "raw", "cr2", "cr3", "nef", "arw", "psd", "svg", "avif", "pdf",
-            "zip", "cbz", "7z", "rar", "cbr", "dwg", "dxf"
+            "ico", "cur", "exr", "hdr", "dng", "raw", "cr2", "cr3", "nef", "arw", "psd", "psb", "svg", "avif", "pdf",
+            "zip", "cbz", "7z", "cb7", "rar", "cbr", "epub", "tar", "tgz", "gz", "zst", "tzst", "dwg", "dxf"
         ]
         if viewerExts.contains(ext) {
             let accessed = url.startAccessingSecurityScopedResource()
@@ -1437,24 +1616,217 @@ struct PinShotRootView: View {
         flashHud("已挂载 \(subtitles.count) 条双语字幕")
     }
 
+    private var activePlaybackQueue: [MediaPosterItem] {
+        if !folderQueueItems.isEmpty {
+            let filtered = MediaFormatCatalog.filterMediaQueue(folderQueueItems, filter: queueFilter, query: "")
+            let sourceList = filtered.isEmpty ? folderQueueItems : filtered
+            return sourceList.map(Self.posterItem(fromFolderQueueItem:))
+        }
+        switch queueFilter {
+        case .all:
+            return posters
+        case .audio:
+            return posters.filter { $0.assetKind == .audio }
+        case .video:
+            return posters.filter { $0.assetKind == .video }
+        }
+    }
+
+    private var displayedQueueItems: [MediaPosterItem] {
+        let base = activePlaybackQueue
+        let q = queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.title.lowercased().contains(q)
+                || $0.fileName.lowercased().contains(q)
+                || $0.overview.lowercased().contains(q)
+                || $0.extensionName.lowercased().contains(q)
+        }
+    }
+
+    private static func posterItem(fromFolderQueueItem item: MediaFolderQueueItem) -> MediaPosterItem {
+        let parsed = MediaFormatCatalog.parseMediaFilename(item.fileName)
+        return MediaPosterItem(
+            id: item.id,
+            sourceId: "local_folder",
+            sourceKind: .localFiles,
+            title: item.title,
+            mediaType: parsed.mediaType,
+            assetKind: item.assetKind,
+            year: parsed.year,
+            overview: item.folderName,
+            playURL: item.filePath.isEmpty ? item.fileURLString : item.filePath,
+            fileName: item.fileName,
+            extensionName: item.extensionName.isEmpty ? "mp4" : item.extensionName,
+            resolution: parsed.resolution,
+            hdrTag: parsed.hdrTag
+        )
+    }
+
+    private func currentLocalMediaFileURL() -> URL? {
+        guard let playPath = player.activeItem?.playURL, !playPath.isEmpty else { return nil }
+        if playPath.hasPrefix("/") {
+            return URL(fileURLWithPath: playPath)
+        }
+        if let u = URL(string: playPath), u.isFileURL {
+            return u
+        }
+        return nil
+    }
+
+    private func setRepeatMode(_ nextMode: PlayerRepeatMode) {
+        prefs.repeatMode = nextMode
+        savePrefs()
+        if nextMode == .shuffle {
+            let queue = activePlaybackQueue
+            let curIdx = queue.firstIndex(where: { $0.id == player.activeItem?.id }) ?? 0
+            shuffleOrder = MediaFormatCatalog.buildShuffledOrder(count: queue.count, anchorIndex: queue.isEmpty ? nil : curIdx)
+            shuffleCursor = 0
+        }
+        flashHud("播放模式：\(prefs.repeatMode.label)")
+    }
+
+    private func reshuffleActiveQueue() {
+        let queue = activePlaybackQueue
+        guard queue.count > 1 else { return }
+        let curIdx = queue.firstIndex(where: { $0.id == player.activeItem?.id })
+        shuffleOrder = MediaFormatCatalog.buildShuffledOrder(count: queue.count, anchorIndex: curIdx)
+        shuffleCursor = 0
+        if prefs.repeatMode != .shuffle {
+            prefs.repeatMode = .shuffle
+            savePrefs()
+        }
+        flashHud("已重新洗牌（共 \(queue.count) 首）")
+    }
+
+    private func clearFolderPlaybackQueue() {
+        folderQueueItems = []
+        activeFolderTitle = ""
+        shuffleOrder = []
+        shuffleCursor = 0
+        player.releaseFolderSecurityScope()
+        flashHud("已清空本地文件夹播放队列")
+    }
+
+    private func removeDisplayedQueueItems(at offsets: IndexSet) {
+        let shown = displayedQueueItems
+        let idsToRemove = Set(offsets.compactMap { shown.indices.contains($0) ? shown[$0].id : nil })
+        guard !idsToRemove.isEmpty else { return }
+        if !folderQueueItems.isEmpty {
+            folderQueueItems.removeAll { idsToRemove.contains($0.id) }
+        } else {
+            posters.removeAll { idsToRemove.contains($0.id) }
+        }
+        shuffleOrder = []
+        shuffleCursor = 0
+    }
+
+    private func importLocalMediaFolderURL(_ folderURL: URL, appendToExisting: Bool) {
+        let includeSub = includeSubfoldersInScan
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        let scanned: [MediaFolderQueueItem] = {
+            defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
+            return MediaFormatCatalog.scanMediaFolderRecursive(
+                at: folderURL,
+                recursive: includeSub,
+                maxDepth: 12,
+                maxItems: 5000
+            )
+        }()
+        guard !scanned.isEmpty else {
+            bannerMessage = "所选文件夹中未发现受支持的音频或视频文件"
+            return
+        }
+
+        // Retain parent folder security scope across active folder playback
+        player.retainFolderSecurityScope(folderURL)
+
+        if appendToExisting && !folderQueueItems.isEmpty {
+            let existingPaths = Set(folderQueueItems.map(\.filePath))
+            let newItems = scanned.filter { !existingPaths.contains($0.filePath) }
+            folderQueueItems.append(contentsOf: newItems)
+            activeFolderTitle = "\(activeFolderTitle) + \(folderURL.lastPathComponent)"
+        } else {
+            folderQueueItems = scanned
+            activeFolderTitle = folderURL.lastPathComponent.isEmpty ? "本地文件夹" : folderURL.lastPathComponent
+        }
+
+        let queue = activePlaybackQueue
+        shuffleOrder = MediaFormatCatalog.buildShuffledOrder(count: queue.count, anchorIndex: 0)
+        shuffleCursor = 0
+
+        if !appendToExisting, let first = queue.first {
+            openQueuePosterItem(first)
+        }
+        let msg = "已从文件夹载入 \(scanned.count) 个音视频（当前队列 \(folderQueueItems.count) 项）"
+        bannerMessage = msg
+        flashHud(msg)
+        selectedTab = 3
+        mediaSubTab = 0
+    }
+
+    private func openQueuePosterItem(_ item: MediaPosterItem) {
+        let fileURL: URL? = {
+            if item.sourceId == "local_folder" || item.sourceId == "local" {
+                if item.playURL.hasPrefix("/") { return URL(fileURLWithPath: item.playURL) }
+                return URL(string: item.playURL)
+            }
+            return nil
+        }()
+        openPosterItem(item, securityScopedURL: fileURL)
+    }
+
     private func handleTrackEnded() {
         if let finished = player.activeItem {
             Self.saveResumePosition(for: finished.id, positionMs: 0, durationMs: max(1, player.durationMs))
         }
+        let queue = activePlaybackQueue
         if prefs.repeatMode == .one, let item = player.activeItem {
-            openPosterItem(item)
-        } else if prefs.autoPlayNext && posters.count > 1 {
-            playAdjacent(1)
+            openQueuePosterItem(item)
+            return
+        }
+        guard prefs.autoPlayNext, !queue.isEmpty else {
+            player.pause()
+            return
+        }
+        let cur = queue.firstIndex(where: { $0.id == player.activeItem?.id }) ?? 0
+        let step = MediaFormatCatalog.stepQueueIndex(
+            currentIndex: cur,
+            count: queue.count,
+            repeatMode: prefs.repeatMode.mediaRepeatMode,
+            direction: 1,
+            shuffleOrder: shuffleOrder,
+            shuffleCursor: shuffleCursor,
+            autoEnded: true
+        )
+        shuffleOrder = step.updatedOrder
+        shuffleCursor = step.updatedCursor
+        if let nextIdx = step.nextQueueIndex, queue.indices.contains(nextIdx) {
+            openQueuePosterItem(queue[nextIdx])
         } else {
             player.pause()
         }
     }
 
     private func playAdjacent(_ dir: Int) {
-        guard !posters.isEmpty else { return }
-        let cur = posters.firstIndex(where: { $0.id == player.activeItem?.id }) ?? 0
-        if let next = PlayerPreferences.computeNextQueueIndex(currentIndex: cur, queueCount: posters.count, repeatMode: prefs.repeatMode, direction: dir) {
-            openPosterItem(posters[next])
+        let queue = activePlaybackQueue
+        guard !queue.isEmpty else { return }
+        let cur = queue.firstIndex(where: { $0.id == player.activeItem?.id }) ?? 0
+        let step = MediaFormatCatalog.stepQueueIndex(
+            currentIndex: cur,
+            count: queue.count,
+            repeatMode: prefs.repeatMode.mediaRepeatMode,
+            direction: dir,
+            shuffleOrder: shuffleOrder,
+            shuffleCursor: shuffleCursor,
+            autoEnded: false
+        )
+        shuffleOrder = step.updatedOrder
+        shuffleCursor = step.updatedCursor
+        if let nextIdx = step.nextQueueIndex, queue.indices.contains(nextIdx) {
+            openQueuePosterItem(queue[nextIdx])
+        } else {
+            flashHud("已到达顺序播放队列末尾")
         }
     }
 
@@ -1668,6 +2040,11 @@ struct PinShotRootView: View {
         sleepDeadline = nil
         sources = []
         posters = []
+        folderQueueItems = []
+        activeFolderTitle = ""
+        shuffleOrder = []
+        shuffleCursor = 0
+        player.releaseFolderSecurityScope()
         vocabCards = []
         subtitles = []
         bannerMessage = "已安全清除本机全部缓存、钥匙串凭据与学习数据"

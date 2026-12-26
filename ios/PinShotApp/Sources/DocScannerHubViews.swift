@@ -3457,7 +3457,11 @@ private struct CloudDocsTabView: View {
     @State private var busyMessage: String = ""
     @State private var showUploadLocalPickerSheet: Bool = false
     @State private var quickPresetSheetTarget: MediaSourcePreset?
+    @State private var oauthReauthSourceTarget: MediaSourceConfig? = nil
     @State private var showSmbFilesImporter: Bool = false
+    @State private var smbDirectEndpointInput: String = ""
+    @State private var smbDirectUsernameInput: String = ""
+    @State private var smbDirectPasswordInput: String = ""
     @State private var lastVaultSyncSummary: String = ""
 
     private var selectedSource: MediaSourceConfig? {
@@ -3493,10 +3497,9 @@ private struct CloudDocsTabView: View {
                 if let src = selectedSource {
                     if src.kind == .smb {
                         smbFilesQuickCard(source: src)
-                    } else {
-                        docVaultBidirectionalSyncCard(source: src)
-                        cloudBrowserCard
                     }
+                    docVaultBidirectionalSyncCard(source: src)
+                    cloudBrowserCard
                 }
 
                 localScannedVaultCard
@@ -3509,6 +3512,7 @@ private struct CloudDocsTabView: View {
                 selectedSourceId = def.id
                 currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(def.rootPath)
                 folderIdByPath = ["/": "root"]
+                syncSmbDirectInputs(from: def)
                 if def.kind.supportsDocCloudBrowse {
                     refreshCloudDirectory()
                 }
@@ -3544,9 +3548,27 @@ private struct CloudDocsTabView: View {
                 onCancel: { quickPresetSheetTarget = nil }
             )
         }
+        .sheet(item: $oauthReauthSourceTarget) { existingSrc in
+            if let preset = MediaSourceScraper.preset(for: existingSrc.kind) {
+                QuickCloudSourceSheet(
+                    initialPreset: preset,
+                    existingSource: existingSrc,
+                    onSave: { updatedSrc in
+                        oauthReauthSourceTarget = nil
+                        docLocalSources.removeAll { $0.id == updatedSrc.id }
+                        docLocalSources.insert(updatedSrc, at: 0)
+                        DocScannerNativeEngine.saveDocCloudSources(docLocalSources)
+                        selectedSourceId = updatedSrc.id
+                        onNotify("已完成「\(updatedSrc.name)」授权更新")
+                        refreshCloudDirectory(sourceOverride: updatedSrc)
+                    },
+                    onCancel: { oauthReauthSourceTarget = nil }
+                )
+            }
+        }
         .fileImporter(
             isPresented: $showSmbFilesImporter,
-            allowedContentTypes: [.pdf, .image],
+            allowedContentTypes: [.pdf, .image, .data, .item],
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
@@ -3637,6 +3659,7 @@ private struct CloudDocsTabView: View {
                                 currentRemoteDir = DocScannerAlgorithms.normalizeRemoteDir(src.rootPath)
                                 folderIdByPath = ["/": "root"]
                                 remoteItems = []
+                                syncSmbDirectInputs(from: src)
                                 if src.kind.supportsDocCloudBrowse {
                                     refreshCloudDirectory(sourceOverride: src)
                                 }
@@ -3668,6 +3691,16 @@ private struct CloudDocsTabView: View {
                                 .lineLimit(2)
                         }
                         Spacer()
+                        if CloudOAuthProvider.from(sourceKind: active.kind) != nil {
+                            Button {
+                                oauthReauthSourceTarget = active
+                            } label: {
+                                Label("网页授权", systemImage: "person.badge.key.fill")
+                                    .font(.caption2.bold())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
                         if docLocalSources.contains(where: { $0.id == active.id }) {
                             Button(role: .destructive) {
                                 DocScannerNativeEngine.deleteDocCloudSource(id: active.id)
@@ -3692,38 +3725,98 @@ private struct CloudDocsTabView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
+    private func syncSmbDirectInputs(from src: MediaSourceConfig) {
+        guard src.kind == .smb else { return }
+        smbDirectEndpointInput = src.endpoint
+        smbDirectUsernameInput = src.username
+        smbDirectPasswordInput = src.secret
+    }
+
+    private func connectAndRefreshDirectSmb2(baseSource: MediaSourceConfig) {
+        let rawEp = smbDirectEndpointInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateEp = rawEp.isEmpty ? baseSource.endpoint : rawEp
+        switch Smb2WireCodecV18.parseSmbEndpoint(
+            endpoint: candidateEp,
+            usernameHint: smbDirectUsernameInput,
+            rootPathHint: baseSource.rootPath
+        ) {
+        case .failure(let err):
+            onNotify(err.localizedDescription)
+        case .success(let spec):
+            let normalizedEp = spec.port == 445
+                ? "smb://\(spec.host)/\(spec.share)/"
+                : "smb://\(spec.host):\(spec.port)/\(spec.share)/"
+            var updated = baseSource
+            updated.endpoint = normalizedEp
+            updated.username = smbDirectUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !smbDirectPasswordInput.isEmpty {
+                updated.secret = smbDirectPasswordInput
+            }
+            docLocalSources.removeAll { $0.id == updated.id }
+            docLocalSources.insert(updated, at: 0)
+            DocScannerNativeEngine.saveDocCloudSources(docLocalSources)
+            selectedSourceId = updated.id
+            refreshCloudDirectory(sourceOverride: updated)
+        }
+    }
+
     private func smbFilesQuickCard(source: MediaSourceConfig) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "externaldrive.connected.to.line.below")
+                Image(systemName: "network")
                     .foregroundStyle(StudioTheme.brandText)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("SMB 局域网共享：\(source.name)")
+                    Text("SMB2 局域网直连 (TCP 445)：\(source.name)")
                         .font(.caption.bold())
                         .foregroundStyle(StudioTheme.textPrimary)
-                    Text(source.endpoint.isEmpty ? "smb://局域网地址/共享目录" : source.endpoint)
+                    Text(source.endpoint.isEmpty ? "smb://192.168.1.10/Documents" : source.endpoint)
                         .font(.caption2.monospaced())
                         .foregroundStyle(StudioTheme.textMuted)
                         .lineLimit(1)
                 }
             }
-            Text("在系统「文件」App 中连接此 SMB 共享后，点击下方按钮即可直接挑选局域网 PDF 或图片进行识字、转 Word / 可编辑 PPT；如需应用内一键双向直传，也可添加同台 NAS 的 WebDAV 预设。")
+
+            VStack(spacing: 6) {
+                TextField("主机与共享名（如 smb://192.168.1.10/Documents 或 \\\\NAS\\Share）", text: $smbDirectEndpointInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+
+                HStack(spacing: 6) {
+                    TextField("用户名（支持 DOMAIN\\user，访客可留空）", text: $smbDirectUsernameInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    SecureField("访问密码", text: $smbDirectPasswordInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+            }
+
+            Text("填写主机/共享目录与账号密码即可通过 TCP 445 协议直接浏览目录、拉取局域网文档转换或回传成品；同时保留系统「文件」本地挂载目录作为可选备用通道。")
                 .font(.caption2)
                 .foregroundStyle(StudioTheme.textMuted)
+
             HStack(spacing: 8) {
                 Button {
-                    showSmbFilesImporter = true
+                    connectAndRefreshDirectSmb2(baseSource: source)
                 } label: {
-                    Label("从系统「文件」打开 SMB 文档", systemImage: "folder.badge.gearshape")
+                    Label("TCP 445 直连拉取目录", systemImage: "bolt.horizontal.circle.fill")
                         .font(.caption.bold())
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
 
-                Button("新增 WebDAV") {
-                    if let p = MediaSourceScraper.preset(for: .webDav) {
-                        quickPresetSheetTarget = p
-                    }
+                Button {
+                    showSmbFilesImporter = true
+                } label: {
+                    Label("系统「文件」挂载导入", systemImage: "folder.badge.gearshape")
+                        .font(.caption)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -3732,6 +3825,11 @@ private struct CloudDocsTabView: View {
         .padding(12)
         .background(StudioTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .onAppear {
+            if smbDirectEndpointInput.isEmpty {
+                syncSmbDirectInputs(from: source)
+            }
+        }
     }
 
     private func docVaultBidirectionalSyncCard(source: MediaSourceConfig) -> some View {
@@ -4954,6 +5052,7 @@ private struct TextToDocSheet: View {
 
 private struct QuickCloudSourceSheet: View {
     let initialPreset: MediaSourcePreset
+    let existingSource: MediaSourceConfig?
     let onSave: (MediaSourceConfig) -> Void
     let onCancel: () -> Void
 
@@ -4961,10 +5060,13 @@ private struct QuickCloudSourceSheet: View {
     @State private var name: String
     @State private var endpoint: String
     @State private var rootPath: String
-    @State private var account: String = ""
-    @State private var secret: String = ""
-    @State private var oauthClientId: String = ""
+    @State private var account: String
+    @State private var secret: String
+    @State private var oauthClientId: String
     @State private var oauthClientSecret: String = ""
+    @State private var oauthCallbackCodeInput: String = ""
+    @State private var browserOAuthState: String = ""
+    @State private var browserOAuthVerifier: String = ""
     @State private var pendingOAuthBundle: CloudOAuthTokenBundle? = nil
     @State private var authorizingOAuth: Bool = false
     @State private var revealSecret: Bool = false
@@ -4976,16 +5078,23 @@ private struct QuickCloudSourceSheet: View {
 
     init(
         initialPreset: MediaSourcePreset,
+        existingSource: MediaSourceConfig? = nil,
         onSave: @escaping (MediaSourceConfig) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.initialPreset = initialPreset
+        self.existingSource = existingSource
         self.onSave = onSave
         self.onCancel = onCancel
         self._activePreset = State(initialValue: initialPreset)
-        self._name = State(initialValue: initialPreset.kind.shortLabel)
-        self._endpoint = State(initialValue: initialPreset.endpointDefault)
-        self._rootPath = State(initialValue: initialPreset.rootPathDefault)
+        self._name = State(initialValue: existingSource?.name ?? initialPreset.kind.shortLabel)
+        self._endpoint = State(initialValue: existingSource?.endpoint ?? initialPreset.endpointDefault)
+        self._rootPath = State(initialValue: existingSource?.rootPath ?? initialPreset.rootPathDefault)
+        self._account = State(initialValue: existingSource?.username ?? "")
+        self._secret = State(initialValue: existingSource?.secret ?? "")
+        let savedBundle = existingSource.flatMap { DocScannerNativeEngine.loadOAuthTokenBundle(sourceId: $0.id) }
+        self._oauthClientId = State(initialValue: savedBundle?.clientId ?? (existingSource?.username ?? ""))
+        self._pendingOAuthBundle = State(initialValue: savedBundle)
     }
 
     var body: some View {
@@ -5075,7 +5184,7 @@ private struct QuickCloudSourceSheet: View {
                         if !activePreset.secretLabel.isEmpty {
                             if let oauthProvider = CloudOAuthProvider.from(sourceKind: activePreset.kind) {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Text("OAuth 2.0 安全网页授权（自动保存刷新令牌续期）")
+                                    Text("OAuth 2.0 安全网页授权（支持夸克 / 天翼 / 115 / Google Drive / Dropbox 等自动续期）")
                                         .font(.caption2.bold())
                                         .foregroundStyle(StudioTheme.brandText)
                                     TextField("开放平台应用 Client ID（支持 PKCE 授权免填密钥）", text: $oauthClientId)
@@ -5088,22 +5197,58 @@ private struct QuickCloudSourceSheet: View {
                                         .font(.caption)
                                         .autocorrectionDisabled()
                                         .textInputAutocapitalization(.never)
-                                    Button {
-                                        startPkceWebLogin(provider: oauthProvider)
-                                    } label: {
-                                        Label(
-                                            authorizingOAuth ? "正在等待安全授权回调…" : (pendingOAuthBundle != nil ? "已获取授权与刷新令牌（点击重新授权）" : "一键拉起 \(oauthProvider.label) 安全登录授权"),
-                                            systemImage: pendingOAuthBundle != nil ? "checkmark.seal.fill" : "person.badge.key.fill"
-                                        )
-                                        .font(.caption.bold())
-                                        .frame(maxWidth: .infinity)
+                                    HStack(spacing: 6) {
+                                        Button {
+                                            startPkceWebLogin(provider: oauthProvider)
+                                        } label: {
+                                            Label(
+                                                authorizingOAuth ? "等待授权回调…" : (pendingOAuthBundle != nil ? "重新内嵌授权" : "一键安全登录授权"),
+                                                systemImage: pendingOAuthBundle != nil ? "checkmark.seal.fill" : "person.badge.key.fill"
+                                            )
+                                            .font(.caption.bold())
+                                            .frame(maxWidth: .infinity)
+                                        }
+                                        .disabled(authorizingOAuth || oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                        .buttonStyle(.borderedProminent)
+
+                                        Button {
+                                            openBrowserOAuthPage(provider: oauthProvider)
+                                        } label: {
+                                            Label("浏览器授权", systemImage: "safari")
+                                                .font(.caption)
+                                        }
+                                        .disabled(authorizingOAuth || oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                        .buttonStyle(.bordered)
                                     }
-                                    .disabled(authorizingOAuth || oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                    .buttonStyle(.bordered)
+
+                                    HStack(spacing: 6) {
+                                        TextField("粘贴授权码 (code) 或完整回调链接换取令牌", text: $oauthCallbackCodeInput)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.caption2)
+                                            .autocorrectionDisabled()
+                                            .textInputAutocapitalization(.never)
+
+                                        Button("换取令牌") {
+                                            exchangePastedOAuthCode(provider: oauthProvider)
+                                        }
+                                        .font(.caption2.bold())
+                                        .disabled(
+                                            authorizingOAuth
+                                                || oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                || oauthCallbackCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        )
+                                        .buttonStyle(.bordered)
+                                    }
                                 }
                                 .padding(8)
                                 .background(StudioTheme.elevated)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("PinShotOAuthCallbackURL"))) { note in
+                                    if let cbUrl = note.object as? URL {
+                                        oauthCallbackCodeInput = cbUrl.absoluteString
+                                        exchangePastedOAuthCode(provider: oauthProvider)
+                                    }
+                                }
                             }
 
                             VStack(alignment: .leading, spacing: 4) {
@@ -5195,13 +5340,56 @@ private struct QuickCloudSourceSheet: View {
                 provider: provider,
                 clientId: cid,
                 clientSecret: csec,
-                sourceId: ""
+                sourceId: existingSource?.id ?? ""
             )
             authorizingOAuth = false
             switch res {
             case .success(let bundle):
                 pendingOAuthBundle = bundle
                 secret = bundle.accessToken
+            case .failure(let err):
+                validationError = err.localizedDescription
+            }
+        }
+    }
+
+    private func openBrowserOAuthPage(provider: CloudOAuthProvider) {
+        validationError = ""
+        let cid = oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch DocScannerNativeEngine.prepareBrowserOAuthSession(provider: provider, clientId: cid) {
+        case .failure(let err):
+            validationError = err.localizedDescription
+        case .success(let session):
+            browserOAuthState = session.state
+            browserOAuthVerifier = session.codeVerifier
+            UIApplication.shared.open(session.authorizeURL)
+        }
+    }
+
+    private func exchangePastedOAuthCode(provider: CloudOAuthProvider) {
+        validationError = ""
+        let cid = oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let csec = oauthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawInput = oauthCallbackCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let verifier = browserOAuthVerifier.isEmpty ? CloudOAuthPkceCodec.generateCodeVerifier() : browserOAuthVerifier
+        let expectedState = rawInput.contains("state=") ? browserOAuthState : ""
+        authorizingOAuth = true
+        Task {
+            let res = await DocScannerNativeEngine.completeOAuthCodeExchange(
+                provider: provider,
+                clientId: cid,
+                clientSecret: csec,
+                rawCodeOrCallbackUrl: rawInput,
+                expectedState: expectedState,
+                codeVerifier: verifier,
+                sourceId: existingSource?.id ?? ""
+            )
+            authorizingOAuth = false
+            switch res {
+            case .success(let bundle):
+                pendingOAuthBundle = bundle
+                secret = bundle.accessToken
+                oauthCallbackCodeInput = ""
             case .failure(let err):
                 validationError = err.localizedDescription
             }
@@ -5281,19 +5469,25 @@ private struct QuickCloudSourceSheet: View {
                 return
             }
         case .smb:
-            let normSmb = MediaSourceScraper.normalizeSmbURL(resolvedEndpoint)
-            guard !normSmb.isEmpty else {
-                validationError = "请输入有效的 SMB 局域网地址，例如 smb://192.168.1.10/Documents"
-                return
+            if case .success(let spec) = Smb2WireCodecV18.parseSmbEndpoint(endpoint: resolvedEndpoint, usernameHint: trimmedAccount) {
+                resolvedEndpoint = spec.port == 445
+                    ? "smb://\(spec.host)/\(spec.share)/"
+                    : "smb://\(spec.host):\(spec.port)/\(spec.share)/"
+            } else {
+                let normSmb = MediaSourceScraper.normalizeSmbURL(resolvedEndpoint)
+                guard !normSmb.isEmpty else {
+                    validationError = "请输入有效的 SMB 局域网地址，例如 smb://192.168.1.10/Documents 或 \\\\192.168.1.10\\Documents"
+                    return
+                }
+                resolvedEndpoint = normSmb
             }
-            resolvedEndpoint = normSmb
         case .localFiles:
             resolvedEndpoint = ""
         case .emby, .jellyfin:
             break
         }
 
-        let sourceId = "doc_src_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(5))"
+        let sourceId = existingSource?.id ?? "doc_src_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(5))"
         if let bundle = pendingOAuthBundle {
             DocScannerNativeEngine.saveOAuthTokenBundle(bundle, forSourceId: sourceId)
         }

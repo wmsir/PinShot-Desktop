@@ -51,7 +51,7 @@ struct PhotoViewerWorkspaceView: View {
     @State private var lastPanOffset: CGSize = .zero
     @State private var rotationDeg: Double = 0
     @State private var flipH: Bool = false
-    @State private var backdrop: ViewerBackdropMode = .obsidian
+    @State private var backdrop: ViewerBackdropMode = Self.loadViewerBackdrop()
     @State private var showFilmstrip: Bool = true
     @State private var chromeHidden: Bool = false
     @State private var slideshowActive: Bool = false
@@ -86,13 +86,17 @@ struct PhotoViewerWorkspaceView: View {
     @State private var shareFileURL: URL? = nil
 
     private var viewerAllowedContentTypes: [UTType] {
-        var list: [UTType] = [.image, .pdf, .zip, .rawImage]
-        for ext in ["cbz", "psd", "psb", "dwg", "dxf", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2"] {
+        var list: [UTType] = [.image, .pdf, .zip, .archive, .epub, .rawImage]
+        for ext in [
+            "cbz", "7z", "cb7", "rar", "cbr", "epub", "tar", "tgz", "gz", "zst", "tzst",
+            "psd", "psb", "dwg", "dxf", "exr", "hdr", "ico", "cur",
+            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2"
+        ] {
             if let t = UTType(filenameExtension: ext), !list.contains(t) {
                 list.append(t)
             }
         }
-        list.append(.data)
+        list.append(contentsOf: [.data, .item])
         return list
     }
 
@@ -316,6 +320,7 @@ struct PhotoViewerWorkspaceView: View {
 
     private var backdropColor: Color {
         switch backdrop {
+        case .followApp: return StudioTheme.stage
         case .obsidian: return Color(red: 14/255, green: 17/255, blue: 23/255)
         case .neutral: return Color(red: 43/255, green: 48/255, blue: 59/255)
         case .light: return Color(red: 243/255, green: 245/255, blue: 248/255)
@@ -587,10 +592,12 @@ struct PhotoViewerWorkspaceView: View {
                 }
                 dockChip("旋转") { rotationDeg = (rotationDeg + 90).truncatingRemainder(dividingBy: 360) }
                 dockChip("镜像") { flipH.toggle() }
-                dockChip("背景:\(backdrop.label.prefix(2))") {
+                dockChip("背景:\(backdrop == .followApp ? "随主界面" : String(backdrop.label.prefix(2)))") {
                     let all = ViewerBackdropMode.allCases
                     if let idx = all.firstIndex(of: backdrop) {
-                        backdrop = all[(idx + 1) % all.count]
+                        let nextMode = all[(idx + 1) % all.count]
+                        backdrop = nextMode
+                        Self.saveViewerBackdrop(nextMode)
                     }
                 }
                 if let key = activeItem?.sourceKey {
@@ -985,11 +992,19 @@ struct PhotoViewerWorkspaceView: View {
                 onAction: { act in
                     activeModal = nil
                     if act.hasPrefix("archive_unlock:") {
-                        activeModal = .archiveReader
+                        if activeArchiveURL != nil {
+                            activeModal = .archiveReader
+                        } else {
+                            showFileImporter = true
+                        }
                         bannerMessage = "7Z / RAR / 加密 ZIP / Deflate64 / BZip2 / LZMA / Zstd 解锁通道已就绪"
                     } else if act == "extended_archive_probe" {
-                        activeModal = .archiveReader
-                        bannerMessage = "EPUB / TAR / TAR.GZ / TAR.ZST 扩展图像归档直读已就绪"
+                        if activeArchiveURL != nil {
+                            activeModal = .archiveReader
+                        } else {
+                            showFileImporter = true
+                        }
+                        bannerMessage = "7Z / CB7 / EPUB / TAR / TAR.GZ / TAR.ZST 扩展图像归档直读已就绪"
                     } else if act == "pack_multi_ico" {
                         if let img = displayedImage, case .success(let icoData) = PhotoViewerNativeEngine.exportMultiSizeIco(from: img) {
                             let dest = FileManager.default.temporaryDirectory.appendingPathComponent("PinShot_Icon_\(Int(Date().timeIntervalSince1970)).ico")
@@ -1300,6 +1315,18 @@ struct PhotoViewerWorkspaceView: View {
 
     // MARK: - Actions
 
+    private static func loadViewerBackdrop() -> ViewerBackdropMode {
+        guard let raw = UserDefaults.standard.string(forKey: "pinshot_viewer_backdrop_v2"),
+              !raw.isEmpty else {
+            return .followApp
+        }
+        return ViewerBackdropMode(rawValue: raw) ?? .followApp
+    }
+
+    private static func saveViewerBackdrop(_ mode: ViewerBackdropMode) {
+        UserDefaults.standard.set(mode.rawValue, forKey: "pinshot_viewer_backdrop_v2")
+    }
+
     private static func loadViewerRatings() -> [String: Int] {
         guard let data = UserDefaults.standard.data(forKey: "pinshot_viewer_ratings_v1"),
               let dict = try? JSONDecoder().decode([String: Int].self, from: data) else {
@@ -1433,11 +1460,11 @@ struct PhotoViewerWorkspaceView: View {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let ext = url.pathExtension.lowercased()
+        let fname = url.lastPathComponent.isEmpty ? (ext == "pdf" ? "document.pdf" : "image.jpg") : url.lastPathComponent
         let isPdf = ext == "pdf"
-        let isArchive = ZipDirectArchiveReader.isArchiveExtension(ext)
+        let isArchive = PhotoViewerNativeEngine.isSupportedImageArchiveURL(url) || ZipDirectArchiveReader.isArchiveFileName(fname)
         let isCad = CadDwgDxfParser.isCadExtension(ext)
         let isPsd = PsdDocumentDecoder.isPsdExtension(ext)
-        let fname = url.lastPathComponent.isEmpty ? (isPdf ? "document.pdf" : "image.jpg") : url.lastPathComponent
         let dest: URL
         if url.path.hasPrefix(studio.exportsDir.path) && FileManager.default.fileExists(atPath: url.path) {
             dest = url
@@ -1493,11 +1520,16 @@ struct PhotoViewerWorkspaceView: View {
         }()
 
         Task {
-            if !item.isPhotosAsset && ZipDirectArchiveReader.isArchiveExtension(ext) {
+            let isArchiveItem = !item.isPhotosAsset && (
+                ZipDirectArchiveReader.isArchiveFileName(item.sourceKey)
+                || ZipDirectArchiveReader.isArchiveFileName(item.displayName)
+                || ZipDirectArchiveReader.isArchiveExtension(ext)
+            )
+            if isArchiveItem {
                 let archiveURL = URL(fileURLWithPath: item.sourceKey)
                 activeArchiveURL = archiveURL
                 let coverImg: UIImage? = await Task.detached(priority: .userInitiated) {
-                    guard case .success(let idx) = ZipDirectArchiveReader.inspectArchive(at: archiveURL),
+                    guard case .success(let idx) = PhotoViewerNativeEngine.inspectExtendedImageArchive(at: archiveURL),
                           let first = idx.entries.first,
                           case .success(let bytes) = ZipDirectArchiveReader.readEntryData(at: archiveURL, entry: first) else {
                         return nil

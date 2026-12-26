@@ -4546,6 +4546,228 @@ fn extract_origin(url: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMediaQueueEntry {
+    pub id: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub title: String,
+    pub folder_name: String,
+    pub extension: String,
+    pub asset_kind: MediaAssetKind,
+    pub size_bytes: u64,
+}
+
+fn should_skip_media_scan_dir(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "node_modules" | "$recycle.bin" | "system volume information"
+        )
+}
+
+fn fnv1a64_local_media_id(path_str: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path_str.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("local_{hash:016x}")
+}
+
+fn compare_natural_alphanumeric(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut run_a = String::new();
+                while let Some(&c) = ia.peek() {
+                    if c.is_ascii_digit() {
+                        run_a.push(c);
+                        ia.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut run_b = String::new();
+                while let Some(&c) = ib.peek() {
+                    if c.is_ascii_digit() {
+                        run_b.push(c);
+                        ib.next();
+                    } else {
+                        break;
+                    }
+                }
+                let sig_a = run_a.trim_start_matches('0');
+                let sig_b = run_b.trim_start_matches('0');
+                let cmp = sig_a
+                    .len()
+                    .cmp(&sig_b.len())
+                    .then_with(|| sig_a.cmp(sig_b))
+                    .then_with(|| run_a.len().cmp(&run_b.len()));
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+            (Some(_), Some(_)) => {
+                let ca = ia.next().unwrap_or_default();
+                let cb = ib.next().unwrap_or_default();
+                let cmp = ca.to_lowercase().cmp(cb.to_lowercase());
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+        }
+    }
+}
+
+fn scan_local_media_folder_sync(
+    root: &Path,
+    recursive: bool,
+    max_depth: usize,
+    max_items: usize,
+) -> Result<Vec<LocalMediaQueueEntry>, String> {
+    if !root.exists() || !root.is_dir() {
+        return Err("所选文件夹不存在或不是有效目录".to_string());
+    }
+    let root_folder_label = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned());
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    let mut discovered: Vec<(String, String, LocalMediaQueueEntry)> = Vec::new();
+
+    while let Some((dir_path, rel_dir, depth)) = stack.pop() {
+        if discovered.len() >= max_items {
+            break;
+        }
+        let canon = fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+        if !visited_dirs.insert(canon) {
+            continue;
+        }
+        let read_dir = match fs::read_dir(&dir_path) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if depth == 0 {
+                    return Err(format!("读取文件夹失败: {e}"));
+                }
+                continue;
+            }
+        };
+
+        let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
+        let mut child_files: Vec<(String, PathBuf, u64)> = Vec::new();
+
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = fs::metadata(&entry_path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if recursive && depth < max_depth && !should_skip_media_scan_dir(&name) {
+                    child_dirs.push((name, entry_path));
+                }
+            } else if meta.is_file() && is_playable_media_path(&name) {
+                child_files.push((name, entry_path, meta.len()));
+            }
+        }
+
+        child_files.sort_by(|a, b| compare_natural_alphanumeric(&a.0, &b.0));
+        let folder_name = if rel_dir.is_empty() {
+            root_folder_label.clone()
+        } else {
+            dir_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel_dir.clone())
+        };
+
+        for (file_name, file_path_buf, size_bytes) in child_files {
+            if discovered.len() >= max_items {
+                break;
+            }
+            let ext = lowercase_extension(&file_name);
+            let asset_kind = classify_media_asset_kind(&ext);
+            let title = file_path_buf
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| file_name.clone());
+            let full_path_str = file_path_buf.to_string_lossy().into_owned();
+            let id = fnv1a64_local_media_id(&full_path_str);
+            discovered.push((
+                rel_dir.clone(),
+                file_name.clone(),
+                LocalMediaQueueEntry {
+                    id,
+                    file_path: full_path_str,
+                    file_name,
+                    title,
+                    folder_name: folder_name.clone(),
+                    extension: ext,
+                    asset_kind,
+                    size_bytes,
+                },
+            ));
+        }
+
+        // Push child directories in reverse natural order so `stack.pop()` visits them in natural order
+        child_dirs.sort_by(|a, b| compare_natural_alphanumeric(&b.0, &a.0));
+        for (sub_name, sub_path) in child_dirs {
+            let next_rel = if rel_dir.is_empty() {
+                sub_name
+            } else {
+                format!("{rel_dir}/{sub_name}")
+            };
+            stack.push((sub_path, next_rel, depth + 1));
+        }
+    }
+
+    discovered.sort_by(|a, b| {
+        compare_natural_alphanumeric(&a.0, &b.0)
+            .then_with(|| compare_natural_alphanumeric(&a.1, &b.1))
+    });
+    discovered.truncate(max_items);
+    Ok(discovered.into_iter().map(|(_, _, item)| item).collect())
+}
+
+#[tauri::command]
+pub async fn scan_local_media_folder(
+    folder_path: String,
+    recursive: Option<bool>,
+) -> Result<Vec<LocalMediaQueueEntry>, String> {
+    let trimmed = folder_path.trim().trim_matches('"').to_string();
+    if trimmed.is_empty() {
+        return Err("请选择有效的本地音视频文件夹".to_string());
+    }
+    let allow_recursive = recursive.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        scan_local_media_folder_sync(Path::new(&trimmed), allow_recursive, 12, 5_000)
+    })
+    .await
+    .map_err(|e| format!("扫描本地媒体文件夹任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn broadcast_media_queue_updated(app: AppHandle) -> Result<(), String> {
+    let _ = app.emit("media-queue-updated", true);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn check_media_pro_feature(
     app: AppHandle,
@@ -4593,5 +4815,47 @@ mod tests {
             join_webdav_url("https://nas.example/dav", "/dav/Movies/A"),
             "https://nas.example/dav/Movies/A"
         );
+    }
+
+    #[test]
+    fn natural_sort_and_recursive_media_folder_scan_work() {
+        assert_eq!(
+            compare_natural_alphanumeric("02_song.flac", "10_song.flac"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_natural_alphanumeric("第2集.mkv", "第10集.mkv"),
+            std::cmp::Ordering::Less
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pinshot_media_scan_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sub_a = tmp.join("CD2");
+        let sub_b = tmp.join("CD1");
+        let hidden = tmp.join(".git");
+        let _ = fs::create_dir_all(&sub_a);
+        let _ = fs::create_dir_all(&sub_b);
+        let _ = fs::create_dir_all(&hidden);
+        let _ = fs::write(tmp.join("10_finale.mp4"), b"video");
+        let _ = fs::write(tmp.join("2_intro.flac"), b"audio");
+        let _ = fs::write(tmp.join("readme.txt"), b"skip");
+        let _ = fs::write(sub_b.join("01_track.mp3"), b"audio1");
+        let _ = fs::write(sub_a.join("01_bonus.mkv"), b"video2");
+        let _ = fs::write(hidden.join("secret.mp3"), b"hidden");
+
+        let rec = scan_local_media_folder_sync(&tmp, true, 12, 5000).expect("recursive scan");
+        let names: Vec<&str> = rec.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["2_intro.flac", "10_finale.mp4", "01_track.mp3", "01_bonus.mkv"]
+        );
+
+        let flat = scan_local_media_folder_sync(&tmp, false, 12, 5000).expect("flat scan");
+        let flat_names: Vec<&str> = flat.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(flat_names, vec!["2_intro.flac", "10_finale.mp4"]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

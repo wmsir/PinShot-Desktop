@@ -2,6 +2,9 @@ package cn.fwpt.pinshot.mobile.ui
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -29,11 +32,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,21 +56,32 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.fwpt.pinshot.mobile.core.AndroidDocHubBridge
+import cn.fwpt.pinshot.mobile.core.AndroidPhotoViewerBridge
+import cn.fwpt.pinshot.mobile.core.AudioMetadataTags
 import cn.fwpt.pinshot.mobile.core.CloudVaultV17Client
+import cn.fwpt.pinshot.mobile.core.ConvertedFileRecord
 import cn.fwpt.pinshot.mobile.core.DocUltimateV18Engine
 import cn.fwpt.pinshot.mobile.core.HdrTransferMode
 import cn.fwpt.pinshot.mobile.core.KaraokeWordSweepEngine
 import cn.fwpt.pinshot.mobile.core.LongImageAspectPreset
 import cn.fwpt.pinshot.mobile.core.ProofreadSyncLine
 import cn.fwpt.pinshot.mobile.core.PsdBlendModeV17
+import cn.fwpt.pinshot.mobile.core.SealSignatureAlgorithm
+import cn.fwpt.pinshot.mobile.core.SealVerifyV18Result
 import cn.fwpt.pinshot.mobile.core.ToneMapCurvePreset
 import cn.fwpt.pinshot.mobile.core.VaultCollectionPublicView
 import cn.fwpt.pinshot.mobile.core.VaultCollectionShareInfo
 import cn.fwpt.pinshot.mobile.core.VocalIsolationMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class SharedQuickRouteAction(val title: String, val subtitle: String) {
     OCR_EXTRACT("识字提取", "端侧离线文字识别、表格提取与脱敏"),
@@ -163,6 +180,7 @@ fun PhotoUltimateV17ToolkitDialog(
     onExportApng: () -> Unit,
     onInspectCr3OrPsd: () -> Unit,
     onInspectDwgCad: () -> Unit,
+    onOpenMultiFrameUnpack: () -> Unit = {},
     onExportMultiSizeIco: (sizes: List<Int>) -> Unit = {},
     onSliceCustomGrid: (rows: Int, cols: Int, cornerRadiusPx: Int) -> Unit = { _, _, _ -> },
     onSliceSmartLongImage: (LongImageAspectPreset) -> Unit = {},
@@ -201,7 +219,10 @@ fun PhotoUltimateV17ToolkitDialog(
                     Text("打开 / 解锁扩展压缩包归档")
                 }
 
-                Text("多帧 / 图标与无损方向·拍摄时间编辑（JPEG / WebP / PNG / TIFF / HEIC / AVIF）", fontSize = 11.5.sp, color = Color(0xFFCBD5E1))
+                Text("多帧 / 图标拆解打包与无损方向·拍摄时间编辑（TIFF / ICO·CUR / HEIC / AVIF / JPEG / WebP / PNG）", fontSize = 11.5.sp, color = Color(0xFFCBD5E1))
+                OutlinedButton(onClick = onOpenMultiFrameUnpack, modifier = Modifier.fillMaxWidth()) {
+                    Text("多页 TIFF · 多尺寸 ICO/CUR · 动态 HEIC/AVIF 拆帧导出", fontSize = 11.5.sp)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(onClick = onExportApng, modifier = Modifier.weight(1f)) {
                         Text("合成透明 APNG", fontSize = 11.5.sp)
@@ -250,7 +271,7 @@ fun PhotoUltimateV17ToolkitDialog(
                 }
 
                 OutlinedButton(onClick = onInspectCr3OrPsd, modifier = Modifier.fillMaxWidth()) {
-                    Text("解析 32 位 HDR PSD/PSB · OpenEXR(PXR24/B44/DWAA) · CR3", fontSize = 11.5.sp)
+                    Text("解析 32 位高动态 PSD/PSB · EXR · CR3 原片", fontSize = 11.5.sp)
                 }
                 OutlinedButton(onClick = onInspectDwgCad, modifier = Modifier.fillMaxWidth()) {
                     Text("CAD 图层管理 · 多布局切换 · 矢量 SVG / PDF 导出", fontSize = 11.5.sp)
@@ -288,33 +309,132 @@ fun MediaKaraokeAndHdrV17Dialog(
     initialLyricsOffsetMs: Long,
     initialHdrMode: HdrTransferMode,
     initialToneCurve: ToneMapCurvePreset,
+    activeAudioUri: Uri? = null,
+    activeAudioName: String = "",
+    onNotify: (String) -> Unit = {},
     onApply: (VocalIsolationMode, Long, HdrTransferMode, ToneMapCurvePreset, String, String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
+    val scope = rememberCoroutineScope()
+
     var vocalMode by remember { mutableStateOf(initialVocalMode) }
+    var vocalStrength by remember { mutableFloatStateOf(0.92f) }
     var lyricsOffsetMs by remember { mutableLongStateOf(initialLyricsOffsetMs) }
     var hdrMode by remember { mutableStateOf(initialHdrMode) }
     var toneCurve by remember { mutableStateOf(initialToneCurve) }
+
+    var targetAudioUri by remember(activeAudioUri) { mutableStateOf(activeAudioUri) }
+    var targetAudioName by remember(activeAudioName) { mutableStateOf(activeAudioName) }
+    var detectedFormat by remember { mutableStateOf("") }
     var tagTitle by remember { mutableStateOf("") }
+    var tagArtist by remember { mutableStateOf("") }
+    var tagAlbum by remember { mutableStateOf("") }
+    var tagYear by remember { mutableStateOf("") }
     var tagLyrics by remember { mutableStateOf("") }
-    var pgCountHint by remember { mutableIntStateOf(0) }
+    var audioStatusMsg by remember { mutableStateOf("") }
+    var processingAudio by remember { mutableStateOf(false) }
+
+    val audioFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { picked ->
+        if (picked != null) {
+            val resolvedName = runCatching {
+                appContext.contentResolver.query(picked, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: (picked.lastPathSegment?.substringAfterLast('/') ?: "track.wav")
+            targetAudioUri = picked
+            targetAudioName = resolvedName
+        }
+    }
+
+    LaunchedEffect(targetAudioUri) {
+        val u = targetAudioUri ?: return@LaunchedEffect
+        if (u.scheme != "content" && u.scheme != "file") return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            AndroidPhotoViewerBridge.readAudioTagsFromUriV18(appContext, u, targetAudioName)
+        }
+        loaded.onSuccess { tags ->
+            detectedFormat = tags.format
+            tagTitle = tags.title
+            tagArtist = tags.artist
+            tagAlbum = tags.album
+            tagYear = tags.year
+            tagLyrics = tags.lyrics
+            audioStatusMsg = "已读取 ${tags.format} 标签：${targetAudioName.ifBlank { "当前曲目" }}"
+        }
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!processingAudio) onDismiss() },
         title = { Text("人声分离 · 逐字卡拉OK · 音频标签 · HDR 影院", fontWeight = FontWeight.Bold, fontSize = 15.5.sp) },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 440.dp)
+                    .heightIn(max = 460.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                Text("实时人声分离 / 伴奏模式", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        enabled = !processingAudio,
+                        onClick = { audioFilePicker.launch(arrayOf("audio/*", "*/*")) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (targetAudioUri == null) "选择音频 (.wav/.mp3/.flac/.m4a/.ogg/.opus/.ape/.wv)" else "已选：${targetAudioName.ifBlank { "当前音频" }}",
+                            fontSize = 11.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (audioStatusMsg.isNotBlank()) {
+                    Text(audioStatusMsg, fontSize = 11.sp, color = Color(0xFF34D399))
+                }
+
+                Text("实时与离线人声分离 / 伴奏模式（支持 8/16/24/32位浮点 WAV 与全格式压缩音频）", fontSize = 11.5.sp, color = Color(0xFF94A3B8))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     VocalIsolationMode.entries.forEach { m ->
                         FilterChip(selected = vocalMode == m, onClick = { vocalMode = m }, label = { Text(m.label, fontSize = 11.sp) })
                     }
+                }
+                Text("分离强度：${(vocalStrength * 100).toInt()}%", fontSize = 11.sp, color = Color(0xFFCBD5E1))
+                Slider(value = vocalStrength, onValueChange = { vocalStrength = it }, valueRange = 0.35f..1.0f)
+
+                OutlinedButton(
+                    enabled = !processingAudio && targetAudioUri != null,
+                    onClick = {
+                        val u = targetAudioUri ?: return@OutlinedButton
+                        val effectiveMode = if (vocalMode == VocalIsolationMode.ORIGINAL) {
+                            VocalIsolationMode.KARAOKE_ACCOMPANIMENT
+                        } else vocalMode
+                        processingAudio = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.isolateAudioUriToWavDownloadsV18(
+                                    context = appContext,
+                                    uri = u,
+                                    fileNameHint = targetAudioName.ifBlank { "track.wav" },
+                                    mode = effectiveMode,
+                                    strength = vocalStrength
+                                )
+                            }
+                            processingAudio = false
+                            res.onSuccess { (fname, detail) ->
+                                val msg = "已导出${effectiveMode.label}音频：$fname · $detail"
+                                audioStatusMsg = msg
+                                onNotify(msg)
+                            }.onFailure { err ->
+                                val msg = "人声分离失败：${err.message}"
+                                audioStatusMsg = msg
+                                onNotify(msg)
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (processingAudio) "正在离线分离音轨并编码 WAV…" else "离线提取伴奏 / 人声并导出 WAV 至下载目录", fontSize = 11.5.sp)
                 }
 
                 Text(
@@ -342,11 +462,34 @@ fun MediaKaraokeAndHdrV17Dialog(
                     }
                 }
 
-                Text("全格式音频标签与内嵌 LRC 歌词（MP3 / FLAC / M4A / OGG / OPUS / WAV / APE / WV · 支持 8/16/24/32位浮点 WAV 与压缩音频人声分离）", fontSize = 11.5.sp, color = Color(0xFF94A3B8))
+                Text("全格式音频标签与内嵌 LRC 歌词读写（MP3 / FLAC / M4A / OGG / OPUS / WAV / APE / WV）", fontSize = 11.5.sp, color = Color(0xFF94A3B8))
                 OutlinedTextField(
                     value = tagTitle,
                     onValueChange = { tagTitle = it },
-                    label = { Text("曲目标题（留空保持原标签）", fontSize = 12.sp) },
+                    label = { Text("曲目标题", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = tagArtist,
+                        onValueChange = { tagArtist = it },
+                        label = { Text("歌手/艺术家", fontSize = 11.5.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = tagAlbum,
+                        onValueChange = { tagAlbum = it },
+                        label = { Text("专辑", fontSize = 11.5.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                OutlinedTextField(
+                    value = tagYear,
+                    onValueChange = { tagYear = it },
+                    label = { Text("发行年份", fontSize = 11.5.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -357,18 +500,290 @@ fun MediaKaraokeAndHdrV17Dialog(
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (pgCountHint > 0) {
-                    Text("已就绪 $pgCountHint 帧图形字幕", fontSize = 11.sp, color = Color(0xFF34D399))
+                OutlinedButton(
+                    enabled = !processingAudio && targetAudioUri != null,
+                    onClick = {
+                        val u = targetAudioUri ?: return@OutlinedButton
+                        processingAudio = true
+                        scope.launch {
+                            val fmt = detectedFormat.ifBlank {
+                                targetAudioName.substringAfterLast('.', "MP3").uppercase()
+                            }
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.writeAudioTagsToDownloadsV18(
+                                    context = appContext,
+                                    uri = u,
+                                    fileNameHint = targetAudioName.ifBlank { "track.${fmt.lowercase()}" },
+                                    tags = AudioMetadataTags(
+                                        format = fmt,
+                                        title = tagTitle.trim(),
+                                        artist = tagArtist.trim(),
+                                        album = tagAlbum.trim(),
+                                        year = tagYear.trim(),
+                                        lyrics = tagLyrics.trim()
+                                    )
+                                )
+                            }
+                            processingAudio = false
+                            res.onSuccess { savedName ->
+                                val msg = "已写入音频标签与内嵌 LRC 歌词：$savedName"
+                                audioStatusMsg = msg
+                                onNotify(msg)
+                            }.onFailure { err ->
+                                val msg = "写入音频标签失败：${err.message}"
+                                audioStatusMsg = msg
+                                onNotify(msg)
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("写入标签与内嵌 LRC 歌词并保存至下载目录", fontSize = 11.5.sp)
                 }
             }
         },
         confirmButton = {
-            Button(onClick = {
-                pgCountHint++
-                onApply(vocalMode, lyricsOffsetMs, hdrMode, toneCurve, tagTitle, tagLyrics)
-            }) { Text("应用设置") }
+            Button(
+                enabled = !processingAudio,
+                onClick = {
+                    onApply(vocalMode, lyricsOffsetMs, hdrMode, toneCurve, tagTitle, tagLyrics)
+                }
+            ) { Text("应用设置") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !processingAudio) { Text("取消") } }
+    )
+}
+
+/**
+ * PDF Digital Seal Sign / Verify & Legacy .p12 PBES1 Unlock Dialog (#14):
+ * Supports `RSA-SHA256`, `ECDSA P-256`, `ECDSA P-384`, `国密 SM2+SM3`, plus `.p12` / `.pfx` password unlock.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PdfDigitalSealV18Dialog(
+    onSaveSignedPdf: suspend (ByteArray, String, String) -> Result<ConvertedFileRecord>,
+    onShareFile: (File, String) -> Unit,
+    onNotify: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
+    val scope = rememberCoroutineScope()
+
+    var pdfUri by remember { mutableStateOf<Uri?>(null) }
+    var pdfTitle by remember { mutableStateOf("") }
+    var pdfBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var verifyResult by remember { mutableStateOf<SealVerifyV18Result?>(null) }
+
+    var algorithm by remember { mutableStateOf(SealSignatureAlgorithm.SM2_SM3) }
+    var signerName by remember { mutableStateOf("瞬贴数字签章核验") }
+
+    var p12Name by remember { mutableStateOf("") }
+    var p12Bytes by remember { mutableStateOf<ByteArray?>(null) }
+    var p12Password by remember { mutableStateOf("") }
+    var p12UnlockInfo by remember { mutableStateOf("") }
+    var running by remember { mutableStateOf(false) }
+
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) {
+            pdfUri = u
+            val display = runCatching {
+                appContext.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()?.substringBeforeLast('.') ?: "签署文档"
+            pdfTitle = display
+            scope.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openInputStream(u)?.use { it.readBytes() }
+                }
+                pdfBytes = loaded
+                verifyResult = loaded?.let { AndroidDocHubBridge.verifyPdfSealV18(it) }
+            }
+        }
+    }
+
+    val p12Picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) {
+            val display = runCatching {
+                appContext.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull() ?: "certificate.p12"
+            p12Name = display
+            p12UnlockInfo = ""
+            scope.launch {
+                p12Bytes = withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openInputStream(u)?.use { it.readBytes() }
+                }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!running) onDismiss() },
+        title = { Text("PDF 数字签章 · 国密 SM2+SM3 · 证书验签", fontWeight = FontWeight.Bold, fontSize = 15.5.sp) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                OutlinedButton(
+                    enabled = !running,
+                    onClick = { pdfPicker.launch(arrayOf("application/pdf")) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (pdfUri == null) "选择待签章或待验签的 PDF 文档" else "已选：$pdfTitle.pdf")
+                }
+
+                verifyResult?.let { vr ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (vr.valid) Color(0x2210B981) else Color(0xFF1B2436),
+                        border = BorderStroke(1.dp, if (vr.valid) Color(0xFF34D399) else Color(0xFF33435E)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(vr.summary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = if (vr.valid) Color(0xFF34D399) else Color(0xFFCBD5E1))
+                            if (vr.digestHex.isNotEmpty()) {
+                                Text("算法：${vr.algorithm.label} · 摘要：${vr.digestHex.take(24)}…", fontSize = 10.5.sp, color = Color(0xFF94A3B8))
+                            }
+                        }
+                    }
+                }
+
+                Text("选择数字签章密码学算法", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SealSignatureAlgorithm.entries.forEach { alg ->
+                        FilterChip(
+                            selected = algorithm == alg,
+                            onClick = { algorithm = alg },
+                            label = { Text(alg.label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = signerName,
+                    onValueChange = { signerName = it },
+                    singleLine = true,
+                    label = { Text("签署人 / 签章主体名称", fontSize = 12.sp) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("可选导入 .p12 / .pfx 数字证书（兼容传统 PBES1 3DES / RC2 加密证书）", fontSize = 11.5.sp, color = Color(0xFF94A3B8))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        enabled = !running,
+                        onClick = { p12Picker.launch(arrayOf("application/x-pkcs12", "*/*")) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (p12Bytes == null) "导入 .p12 证书（可选）" else "证书：$p12Name", fontSize = 11.sp, maxLines = 1)
+                    }
+                    if (p12Bytes != null) {
+                        TextButton(onClick = { p12Bytes = null; p12Name = ""; p12UnlockInfo = "" }) {
+                            Text("清除", fontSize = 11.sp)
+                        }
+                    }
+                }
+
+                if (p12Bytes != null) {
+                    OutlinedTextField(
+                        value = p12Password,
+                        onValueChange = { p12Password = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text(".p12 证书解锁密码", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        enabled = !running,
+                        onClick = {
+                            val rawP12 = p12Bytes ?: return@OutlinedButton
+                            scope.launch {
+                                val res = withContext(Dispatchers.Default) {
+                                    AndroidDocHubBridge.unlockLegacyOrStandardPkcs12(rawP12, p12Password)
+                                }
+                                res.onSuccess { unlocked ->
+                                    if (signerName.isBlank() || signerName == "瞬贴数字签章核验") {
+                                        signerName = unlocked.aliasOrCommonName
+                                    }
+                                    val modeTag = if (unlocked.usedLegacyPbes1) "传统 PBES1 解锁成功" else "标准 PKCS#12 解锁成功"
+                                    p12UnlockInfo = "$modeTag · 主体：${unlocked.aliasOrCommonName} (${unlocked.keyAlgorithm})"
+                                    onNotify(p12UnlockInfo)
+                                }.onFailure { err ->
+                                    p12UnlockInfo = "证书解锁失败：${err.message}"
+                                    onNotify(p12UnlockInfo)
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("校验并解锁 .p12 证书", fontSize = 11.5.sp)
+                    }
+                    if (p12UnlockInfo.isNotBlank()) {
+                        Text(p12UnlockInfo, fontSize = 11.sp, color = Color(0xFF60A5FA))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !running && pdfBytes != null,
+                onClick = {
+                    val raw = pdfBytes ?: return@Button
+                    running = true
+                    scope.launch {
+                        val res = withContext(Dispatchers.Default) {
+                            AndroidDocHubBridge.signPdfWithSealV18(
+                                originalPdf = raw,
+                                signerName = signerName,
+                                algorithm = algorithm,
+                                p12Bytes = p12Bytes,
+                                p12Password = p12Password
+                            )
+                        }.mapCatching { (signedBytes, verify) ->
+                            val saved = onSaveSignedPdf(
+                                signedBytes,
+                                "${pdfTitle}_已签章_${algorithm.name}.pdf",
+                                "数字签章(${algorithm.label})"
+                            ).getOrThrow()
+                            saved to verify
+                        }
+                        running = false
+                        res.onSuccess { (rec, verify) ->
+                            verifyResult = verify
+                            onNotify(verify.summary)
+                            onShareFile(File(rec.filePath), "application/pdf")
+                            onDismiss()
+                        }.onFailure { err ->
+                            onNotify("PDF 数字签章失败：${err.message}")
+                        }
+                    }
+                }
+            ) {
+                Text(if (running) "正在签章并自检…" else "立即签章并导出")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (pdfBytes != null) {
+                    TextButton(
+                        enabled = !running,
+                        onClick = {
+                            val raw = pdfBytes ?: return@TextButton
+                            val vr = AndroidDocHubBridge.verifyPdfSealV18(raw)
+                            verifyResult = vr
+                            onNotify(vr.summary)
+                        }
+                    ) { Text("仅验签") }
+                }
+                TextButton(onClick = onDismiss, enabled = !running) { Text("关闭") }
+            }
+        }
     )
 }
 

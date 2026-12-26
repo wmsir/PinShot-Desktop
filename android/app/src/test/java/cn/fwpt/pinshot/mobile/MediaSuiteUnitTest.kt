@@ -4,6 +4,8 @@ import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
 import cn.fwpt.pinshot.mobile.core.FwptTelemetryService
 import cn.fwpt.pinshot.mobile.core.MediaAssetKind
 import cn.fwpt.pinshot.mobile.core.MediaFormatCatalog
+import cn.fwpt.pinshot.mobile.core.MediaQueueKindFilter
+import cn.fwpt.pinshot.mobile.core.MediaRepeatMode
 import cn.fwpt.pinshot.mobile.core.MediaSourceClient
 import cn.fwpt.pinshot.mobile.core.MediaSourceConfig
 import cn.fwpt.pinshot.mobile.core.MediaSourceKind
@@ -15,9 +17,14 @@ import cn.fwpt.pinshot.mobile.core.VocabCardItem
 import cn.fwpt.pinshot.mobile.core.WhisperAndEntitlementCore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import kotlin.random.Random
 
 class MediaSuiteUnitTest {
 
@@ -242,5 +249,137 @@ class MediaSuiteUnitTest {
         assertEquals(anonId, obj.getString("deviceId"))
         assertEquals("1.16.0", obj.getString("appVersion"))
         assertEquals("zh-CN", obj.getString("locale"))
+    }
+
+    @Test
+    fun recursiveFolderScanSortsNaturallySkipsHiddenAndFiltersAudioVideo() {
+        val root = Files.createTempDirectory("pinshot_media_folder_test").toFile()
+        try {
+            File(root, "TopClip.mp4").writeBytes(ByteArray(32))
+            val seriesDir = File(root, "Series").apply { mkdirs() }
+            File(seriesDir, "第10集.mkv").writeBytes(ByteArray(64))
+            File(seriesDir, "第2集.mkv").writeBytes(ByteArray(64))
+            File(seriesDir, "第1集.mkv").writeBytes(ByteArray(64))
+            val musicDir = File(root, "Album").apply { mkdirs() }
+            File(musicDir, "10_Finale.flac").writeBytes(ByteArray(48))
+            File(musicDir, "02_Intro.mp3").writeBytes(ByteArray(48))
+            val hiddenDir = File(root, ".trashed").apply { mkdirs() }
+            File(hiddenDir, "secret.mp3").writeBytes(ByteArray(16))
+            File(root, "readme.txt").writeText("ignore non-media")
+            File(root, "poster.jpg").writeBytes(ByteArray(16))
+
+            val recursiveItems = MediaFormatCatalog.scanMediaFolderRecursive(root, recursive = true)
+            assertEquals(6, recursiveItems.size)
+            assertEquals(
+                listOf(
+                    "Album/02_Intro.mp3",
+                    "Album/10_Finale.flac",
+                    "Series/第1集.mkv",
+                    "Series/第2集.mkv",
+                    "Series/第10集.mkv",
+                    "TopClip.mp4"
+                ),
+                recursiveItems.map { it.relativePath }
+            )
+
+            val topOnlyItems = MediaFormatCatalog.scanMediaFolderRecursive(root, recursive = false)
+            assertEquals(listOf("TopClip.mp4"), topOnlyItems.map { it.fileName })
+
+            val onlyAudio = MediaFormatCatalog.filterMediaQueueItems(recursiveItems, MediaQueueKindFilter.AUDIO)
+            assertEquals(2, onlyAudio.size)
+            assertTrue(onlyAudio.all { it.assetKind == MediaAssetKind.AUDIO })
+
+            val onlyVideo = MediaFormatCatalog.filterMediaQueueItems(recursiveItems, MediaQueueKindFilter.VIDEO)
+            assertEquals(4, onlyVideo.size)
+            assertTrue(onlyVideo.all { it.assetKind == MediaAssetKind.VIDEO })
+
+            val queried = MediaFormatCatalog.filterMediaQueueItems(recursiveItems, MediaQueueKindFilter.ALL, "第2集")
+            assertEquals(1, queried.size)
+            assertEquals("第2集.mkv", queried.first().fileName)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fisherYatesShuffleDeckAndFourRepeatModesBehaveDeterministically() {
+        // 1) LIST wraps at both ends
+        assertEquals(0, MediaFormatCatalog.stepQueueIndex(4, 5, MediaRepeatMode.LIST, direction = 1).nextIndex)
+        assertEquals(4, MediaFormatCatalog.stepQueueIndex(0, 5, MediaRepeatMode.LIST, direction = -1).nextIndex)
+
+        // 2) ONE repeats current track on natural end, advances on manual skip
+        assertEquals(
+            2,
+            MediaFormatCatalog.stepQueueIndex(2, 5, MediaRepeatMode.ONE, direction = 1, manualSkip = false).nextIndex
+        )
+        assertEquals(
+            3,
+            MediaFormatCatalog.stepQueueIndex(2, 5, MediaRepeatMode.ONE, direction = 1, manualSkip = true).nextIndex
+        )
+
+        // 3) OFF stops cleanly at end of queue
+        assertEquals(3, MediaFormatCatalog.stepQueueIndex(2, 4, MediaRepeatMode.OFF, direction = 1).nextIndex)
+        assertNull(MediaFormatCatalog.stepQueueIndex(3, 4, MediaRepeatMode.OFF, direction = 1).nextIndex)
+        assertNull(MediaFormatCatalog.stepQueueIndex(0, 4, MediaRepeatMode.OFF, direction = -1).nextIndex)
+
+        // 4) SHUFFLE uses Fisher-Yates deck without premature repeats + preserves exact backward history
+        val rng = Random(20261226)
+        val n = 6
+        var cur = 2
+        var deck = MediaFormatCatalog.buildShuffledOrder(n, anchorIndex = cur, random = rng)
+        var cursor = 0
+        assertEquals(cur, deck[0])
+        assertEquals((0 until n).toSet(), deck.toSet())
+
+        val playedCycle = mutableListOf(cur)
+        repeat(n - 1) {
+            val step = MediaFormatCatalog.stepQueueIndex(
+                currentIndex = cur,
+                queueSize = n,
+                repeatMode = MediaRepeatMode.SHUFFLE,
+                direction = 1,
+                shuffleDeck = deck,
+                shuffleCursor = cursor,
+                manualSkip = true,
+                random = rng
+            )
+            cur = step.nextIndex!!
+            deck = step.shuffleDeck
+            cursor = step.shuffleCursor
+            playedCycle.add(cur)
+        }
+        // Every track in [0, 6) played once before any repeat
+        assertEquals(n, playedCycle.size)
+        assertEquals((0 until n).toSet(), playedCycle.toSet())
+
+        // Stepping backwards 3 times retraces exact played history
+        for (backStep in 1..3) {
+            val prev = MediaFormatCatalog.stepQueueIndex(
+                currentIndex = cur,
+                queueSize = n,
+                repeatMode = MediaRepeatMode.SHUFFLE,
+                direction = -1,
+                shuffleDeck = deck,
+                shuffleCursor = cursor,
+                manualSkip = true,
+                random = rng
+            )
+            cur = prev.nextIndex!!
+            deck = prev.shuffleDeck
+            cursor = prev.shuffleCursor
+            assertEquals(playedCycle[n - 1 - backStep], cur)
+        }
+
+        // Fast-forward back to end of cycle, then advance one more step to trigger reshuffle
+        while (cursor < n - 1) {
+            val fwd = MediaFormatCatalog.stepQueueIndex(cur, n, MediaRepeatMode.SHUFFLE, 1, deck, cursor, true, rng)
+            cur = fwd.nextIndex!!; deck = fwd.shuffleDeck; cursor = fwd.shuffleCursor
+        }
+        val lastOfFirstCycle = cur
+        val nextCycleStart = MediaFormatCatalog.stepQueueIndex(cur, n, MediaRepeatMode.SHUFFLE, 1, deck, cursor, true, rng)
+        assertNotNull(nextCycleStart.nextIndex)
+        assertEquals(0, nextCycleStart.shuffleCursor)
+        assertEquals((0 until n).toSet(), nextCycleStart.shuffleDeck.toSet())
+        assertNotEquals("Reshuffled deck must not repeat last track back-to-back", lastOfFirstCycle, nextCycleStart.nextIndex)
     }
 }

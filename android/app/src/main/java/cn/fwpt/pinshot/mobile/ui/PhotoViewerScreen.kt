@@ -147,6 +147,7 @@ private enum class MobileViewerSheet {
     MULTI_COMPARE,
     SLIDESHOW_SETTINGS,
     CAD_PSD_RAW,
+    MULTI_FRAME_UNPACK,
     ULTIMATE_V17_TOOLKIT
 }
 
@@ -195,13 +196,24 @@ fun PhotoViewerScreen(
     var pdfPageCount by remember { mutableIntStateOf(0) }
     var pdfPageIdx by remember { mutableIntStateOf(0) }
 
-    // Zoom, Pan, Rotation, Flip, Backdrop, Slideshow, Eyedropper
+    // Zoom, Pan, Rotation, Flip, Backdrop (defaults to FOLLOW_APP unified studio theme), Slideshow, Eyedropper
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
     var rotationDeg by remember { mutableIntStateOf(0) }
     var flipH by remember { mutableStateOf(false) }
-    var backdrop by remember { mutableStateOf(ViewerBackdropMode.OBSIDIAN) }
+    var backdrop by remember {
+        mutableStateOf(
+            ViewerBackdropMode.fromPersistedName(
+                prefs.getString(ViewerBackdropMode.PREF_KEY_V2, null)
+            )
+        )
+    }
+
+    fun updateBackdropMode(next: ViewerBackdropMode) {
+        backdrop = next
+        prefs.edit().putString(ViewerBackdropMode.PREF_KEY_V2, next.name).apply()
+    }
     var showFilmstrip by remember { mutableStateOf(true) }
     var fullscreenChromeHidden by remember { mutableStateOf(false) }
     var slideshowActive by remember { mutableStateOf(false) }
@@ -361,20 +373,28 @@ fun PhotoViewerScreen(
                 if (firstPage == null) onNotify("无法渲染该 PDF 页面")
             } else {
                 val loaded = withContext(Dispatchers.IO) {
-                    val bmp = StudioBitmapEngine.loadBitmapFromUri(appContext, uri, 2400)
-                    val exif = AndroidPhotoViewerBridge.readExifFromUri(appContext, uri)
-                    val anim = if (item.formatLabel.equals("GIF", ignoreCase = true) ||
-                        item.formatLabel.equals("WEBP", ignoreCase = true)
-                    ) {
+                    val fmtUpper = item.formatLabel.uppercase()
+                    val anim = if (fmtUpper in setOf("GIF", "WEBP", "TIF", "TIFF", "ICO", "CUR", "HEIC", "HEIF", "AVIF", "PNG", "APNG")) {
                         AndroidPhotoViewerBridge.decodeAnimatedImageFrames(appContext, uri)
                     } else null
-                    val hist = bmp?.let {
+                    val rawBmp = StudioBitmapEngine.loadBitmapFromUri(appContext, uri, 2400)
+                        ?: anim?.frames?.firstOrNull()
+                        ?: runCatching {
+                            val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            if (bytes != null) {
+                                AndroidPhotoViewerBridge.decodeHdrPsdOrOpenExrBitmapV18(bytes, item.displayName, 0f).getOrNull()?.first
+                                    ?: AndroidPhotoViewerBridge.unpackMultiFrameContainerBytes(bytes, item.displayName).getOrNull()
+                                        ?.frames?.firstOrNull()?.let { f -> StudioBitmapEngine.rgbaBytesToBitmap(f.rgba, f.width, f.height) }
+                            } else null
+                        }.getOrNull()
+                    val exif = AndroidPhotoViewerBridge.readExifFromUri(appContext, uri)
+                    val hist = rawBmp?.let {
                         val rgba = StudioBitmapEngine.bitmapToRgbaBytes(
                             if (max(it.width, it.height) > 480) Bitmap.createScaledBitmap(it, 320, max(1, (it.height * 320f / max(1, it.width)).toInt()), true) else it
                         )
                         PhotoViewerAlgorithms.computeHistogramFromRgba(rgba, if (max(it.width, it.height) > 480) 320 else it.width, if (max(it.width, it.height) > 480) max(1, (it.height * 320f / max(1, it.width)).toInt()) else it.height)
                     }
-                    Triple(bmp, exif, Pair(anim, hist))
+                    Triple(rawBmp, exif, Pair(anim, hist))
                 }
                 activeBitmap = loaded.first
                 activeExif = loaded.second
@@ -424,10 +444,14 @@ fun PhotoViewerScreen(
                     pendingProFormatMode = 0
                     activeSheet = MobileViewerSheet.CAD_PSD_RAW
                 }
-                lower.endsWith(".psd") -> {
+                lower.endsWith(".psd") || lower.endsWith(".psb") || lower.endsWith(".exr") -> {
                     pendingSpecialUri = uri
                     pendingProFormatMode = 1
                     activeSheet = MobileViewerSheet.CAD_PSD_RAW
+                }
+                lower.endsWith(".ico") || lower.endsWith(".cur") -> {
+                    pendingSpecialUri = uri
+                    activeSheet = MobileViewerSheet.MULTI_FRAME_UNPACK
                 }
                 lower.endsWith(".dng") -> {
                     pendingSpecialUri = uri
@@ -536,14 +560,22 @@ fun PhotoViewerScreen(
         }
     }
 
+    val resolvedStageBackdropColor = when (backdrop) {
+        ViewerBackdropMode.FOLLOW_APP -> StudioPalette.Stage
+        ViewerBackdropMode.OBSIDIAN -> Color(ViewerBackdropMode.OBSIDIAN.bgHex)
+        ViewerBackdropMode.NEUTRAL -> Color(ViewerBackdropMode.NEUTRAL.bgHex)
+        ViewerBackdropMode.LIGHT -> Color(ViewerBackdropMode.LIGHT.bgHex)
+        ViewerBackdropMode.CHECKER -> Color(ViewerBackdropMode.CHECKER.bgHex)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0B0E14))
+            .background(StudioPalette.Canvas)
     ) {
         // Top Header Bar
         if (!fullscreenChromeHidden) {
-            Surface(color = Color(0xFF141A26), tonalElevation = 0.dp) {
+            Surface(color = StudioPalette.Card, tonalElevation = 0.dp) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
@@ -1083,7 +1115,7 @@ fun PhotoViewerScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(Color(backdrop.bgHex))
+                    .background(resolvedStageBackdropColor)
                     .clipToBounds()
                     .onSizeChanged { stageSize = it }
                     .pointerInput(displayedBitmap, eyedropperMode) {
@@ -1433,7 +1465,7 @@ fun PhotoViewerScreen(
 
             // Bottom Floating Action Dock
             if (!fullscreenChromeHidden && displayedBitmap != null) {
-                Surface(color = Color(0xFF141A26)) {
+                Surface(color = StudioPalette.Card) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1448,9 +1480,15 @@ fun PhotoViewerScreen(
                         }
                         ViewerDockChip("旋转") { rotationDeg = (rotationDeg + 90) % 360 }
                         ViewerDockChip("镜像") { flipH = !flipH }
-                        ViewerDockChip("背景:${backdrop.label.take(2)}") {
+                        ViewerDockChip("背景:${backdrop.label}") {
                             val list = ViewerBackdropMode.entries
-                            backdrop = list[(list.indexOf(backdrop) + 1) % list.size]
+                            val next = list[(list.indexOf(backdrop) + 1) % list.size]
+                            updateBackdropMode(next)
+                            onNotify("画布背景：${next.label}")
+                        }
+                        ViewerDockChip("多帧/ICO拆解") {
+                            pendingSpecialUri = activeItem?.uriString?.let { Uri.parse(it) }
+                            activeSheet = MobileViewerSheet.MULTI_FRAME_UNPACK
                         }
                         activeItem?.uriString?.let { u ->
                             ViewerDockChip(if (u in favoriteUris) "★已藏" else "☆收藏", active = u in favoriteUris) { toggleFavorite(u) }
@@ -1973,12 +2011,33 @@ fun PhotoViewerScreen(
             )
         }
 
+        MobileViewerSheet.MULTI_FRAME_UNPACK -> {
+            MobileMultiFrameContainerUnpackDialog(
+                initialUri = pendingSpecialUri ?: activeItem?.uriString?.let { Uri.parse(it) },
+                activeBitmapForIcoPack = displayedBitmap,
+                onSendFrameToViewer = { bmp, label ->
+                    activeBitmap = bmp
+                    gifSeq = null
+                    pdfPageCount = 0
+                    resetTransform()
+                    activeSheet = MobileViewerSheet.NONE
+                    onNotify("已载入拆解图层：$label (${bmp.width}×${bmp.height})")
+                },
+                onNotify = onNotify,
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
+            )
+        }
+
         MobileViewerSheet.ULTIMATE_V17_TOOLKIT -> {
             PhotoUltimateV17ToolkitDialog(
                 onOpenArchiveUnlock = { pass ->
                     activeSheet = MobileViewerSheet.ARCHIVE_READER
                     val hint = if (pass.isBlank()) "已打开 7Z/RAR/ZIP/EPUB/TAR 归档浏览器" else "已带密码解锁就绪，请选择加密压缩包"
                     onNotify(hint)
+                },
+                onOpenMultiFrameUnpack = {
+                    pendingSpecialUri = activeItem?.uriString?.let { Uri.parse(it) }
+                    activeSheet = MobileViewerSheet.MULTI_FRAME_UNPACK
                 },
                 onExportApng = {
                     activeSheet = MobileViewerSheet.NONE

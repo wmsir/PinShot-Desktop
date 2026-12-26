@@ -29,6 +29,13 @@
     clampCurtainPercent,
     computeCompareFitScale,
     computeRgbaPixelDiff,
+    createDefaultGifPlaybackState,
+    parseSplitCompareMediaSlot,
+    replayGifPlaybackState,
+    resolveGifDisplaySrc,
+    syncCompareGifStates,
+    toggleGifPlaybackState,
+    type GifPlaybackControlState,
   } from '../lib/splitCompare';
   import {
     previewFilenameTemplate,
@@ -80,7 +87,7 @@
   let imgALoaded = $state(false);
   let imgBLoaded = $state(false);
 
-  // Video slot interactive frame-scrubber state (Slot A & Slot B)
+  // Video & Animated GIF slot interactive state (Slot A & Slot B)
   interface CompareVideoSlotInfo {
     mediaId: string;
     filePath: string;
@@ -96,46 +103,62 @@
   let videoBDuration = $state(0);
   let videoBPlaying = $state(false);
   let videoBFrameUrl = $state('');
+  let gifAState = $state<GifPlaybackControlState>(createDefaultGifPlaybackState());
+  let gifBState = $state<GifPlaybackControlState>(createDefaultGifPlaybackState());
   let videoPlaybackRaf = 0;
 
   function parseCompareVideoSlot(
     slot: { sourceKind?: string; label?: string } | null | undefined
   ): CompareVideoSlotInfo | null {
-    if (!slot) return null;
-    const sk = (slot.sourceKind || '').trim();
-    if (sk.startsWith('video:')) {
-      const rest = sk.slice('video:'.length);
-      const sep = rest.indexOf(':');
-      if (sep > 0) {
-        const mediaId = rest.slice(0, sep).trim();
-        const filePath = rest.slice(sep + 1).trim();
-        if (mediaId) {
-          return { mediaId, filePath, src: mediaUrl(mediaId) };
-        }
-      }
-    }
-    if (/\.(mp4|webm|mov)$/i.test(sk)) {
-      return { mediaId: '', filePath: sk, src: sk };
-    }
-    return null;
+    const parsed = parseSplitCompareMediaSlot(slot);
+    if (!parsed || parsed.kind !== 'video') return null;
+    return {
+      mediaId: parsed.mediaId,
+      filePath: parsed.filePath,
+      src: parsed.mediaId ? mediaUrl(parsed.mediaId) : parsed.filePath,
+    };
+  }
+
+  function parseCompareGifSlot(
+    slot: { sourceKind?: string; label?: string } | null | undefined
+  ): CompareVideoSlotInfo | null {
+    const parsed = parseSplitCompareMediaSlot(slot);
+    if (!parsed || parsed.kind !== 'gif') return null;
+    return {
+      mediaId: parsed.mediaId,
+      filePath: parsed.filePath,
+      src: parsed.mediaId ? mediaUrl(parsed.mediaId) : parsed.filePath,
+    };
   }
 
   const videoSlotA = $derived<CompareVideoSlotInfo | null>(parseCompareVideoSlot(session.left));
   const videoSlotB = $derived<CompareVideoSlotInfo | null>(parseCompareVideoSlot(session.right));
+  const gifSlotA = $derived<CompareVideoSlotInfo | null>(parseCompareGifSlot(session.left));
+  const gifSlotB = $derived<CompareVideoSlotInfo | null>(parseCompareGifSlot(session.right));
   const slotAVisualSrc = $derived(
     videoSlotA && videoAFrameUrl
       ? videoAFrameUrl
-      : session.left
-        ? frameUrl(session.left.frameId)
-        : ''
+      : gifSlotA && session.left
+        ? resolveGifDisplaySrc(gifSlotA.src, frameUrl(session.left.frameId), gifAState)
+        : session.left
+          ? frameUrl(session.left.frameId)
+          : ''
   );
   const slotBVisualSrc = $derived(
     videoSlotB && videoBFrameUrl
       ? videoBFrameUrl
-      : session.right
-        ? frameUrl(session.right.frameId)
-        : ''
+      : gifSlotB && session.right
+        ? resolveGifDisplaySrc(gifSlotB.src, frameUrl(session.right.frameId), gifBState)
+        : session.right
+          ? frameUrl(session.right.frameId)
+          : ''
   );
+
+  function handleSyncGifAction(action: 'toggle' | 'replay'): void {
+    const synced = syncCompareGifStates(gifAState, gifBState, action);
+    if (gifSlotA) gifAState = synced.left;
+    if (gifSlotB) gifBState = synced.right;
+  }
 
   function formatScrubTime(sec: number): string {
     if (!Number.isFinite(sec) || sec < 0) return '00:00.00';
@@ -291,6 +314,7 @@
       videoATime = 0;
       videoADuration = 0;
       videoAPlaying = false;
+      gifAState = createDefaultGifPlaybackState();
     }
     if (nextRightId !== prevRightId) {
       imgBLoaded = false;
@@ -298,6 +322,7 @@
       videoBTime = 0;
       videoBDuration = 0;
       videoBPlaying = false;
+      gifBState = createDefaultGifPlaybackState();
     }
     void tick().then(() => {
       if (next.left && imgAEl?.complete && imgAEl.naturalWidth > 0) {
@@ -1223,8 +1248,70 @@
     </div>
   </section>
 
-  {#if videoSlotA || videoSlotB}
-    <section class="video-scrubber-bar" aria-label="视频帧时间戳精准对比控制栏">
+  {#if videoSlotA || videoSlotB || gifSlotA || gifSlotB}
+    <section class="video-scrubber-bar" aria-label="视频与 GIF 动图同步对比控制栏">
+      {#if gifSlotA}
+        <div class="video-scrub-item">
+          <span class="slot-tag a">GIF 动图 A</span>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label={gifAState.playing ? '暂停动图 A' : '播放动图 A'}
+            onclick={() => (gifAState = toggleGifPlaybackState(gifAState))}
+          >
+            {gifAState.playing ? '⏸ 暂停' : '▶ 播放'}
+          </button>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="从头重播动图 A"
+            onclick={() => (gifAState = replayGifPlaybackState(gifAState))}
+          >
+            ↺ 重播
+          </button>
+        </div>
+      {/if}
+      {#if gifSlotB}
+        <div class="video-scrub-item">
+          <span class="slot-tag b">GIF 动图 B</span>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label={gifBState.playing ? '暂停动图 B' : '播放动图 B'}
+            onclick={() => (gifBState = toggleGifPlaybackState(gifBState))}
+          >
+            {gifBState.playing ? '⏸ 暂停' : '▶ 播放'}
+          </button>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="从头重播动图 B"
+            onclick={() => (gifBState = replayGifPlaybackState(gifBState))}
+          >
+            ↺ 重播
+          </button>
+        </div>
+      {/if}
+      {#if gifSlotA && gifSlotB}
+        <div class="video-scrub-item">
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label={gifAState.playing && gifBState.playing ? '同步暂停双槽 GIF 动图' : '同步播放双槽 GIF 动图'}
+            onclick={() => handleSyncGifAction('toggle')}
+          >
+            {gifAState.playing && gifBState.playing ? '⏸ 同步暂停' : '▶ 同步播放'}
+          </button>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="同步从头重播双槽 GIF 动图"
+            onclick={() => handleSyncGifAction('replay')}
+          >
+            ↺ 同步重播
+          </button>
+        </div>
+      {/if}
       {#if videoSlotA}
         <div class="video-scrub-item">
           <span class="slot-tag a">视频 A 帧</span>
@@ -1352,11 +1439,11 @@
           <button
             type="button"
             class="picker-item"
-            aria-label={`选择历史${h.kind === 'recording' ? '录屏' : '截图'} ${h.title}`}
+            aria-label={`选择历史${h.kind === 'recording' ? '录屏' : h.kind === 'gif' ? '动图' : '截图'} ${h.title}`}
             onclick={() => pickerSlot && handlePickExisting(pickerSlot, 'history', h.id)}
           >
             <img src={thumbUrl(h.frameId)} alt={h.title} loading="lazy" decoding="async" />
-            <span>{h.kind === 'recording' ? '🎬 ' : ''}{h.title || '历史记录'}</span>
+            <span>{h.kind === 'recording' ? '🎬 ' : h.kind === 'gif' ? '🎞️ ' : ''}{h.title || '历史记录'}</span>
           </button>
         {/each}
       </div>

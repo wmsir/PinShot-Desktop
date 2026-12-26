@@ -3,7 +3,9 @@ import { applySmartEraseToRgba } from '../annotationEngine';
 import { applySmartCutoutToRgba, createDefaultCutoutStyle } from '../photoEditor';
 import {
   COLLAGE_TEMPLATE_OPTIONS,
+  DEFAULT_PHOTO_VIEWER_PREFS,
   PRINT_LAYOUT_OPTIONS,
+  VIEWER_BACKDROP_OPTIONS,
   clampPanOffset,
   clampViewerZoom,
   compareNaturalNames,
@@ -11,11 +13,13 @@ import {
   computeImageHistogram,
   computeMinimapViewportRect,
   formatExifSummaryText,
+  loadPhotoViewerPrefs,
   minimapNormToPan,
   previewBatchRename,
   removeViewerTab,
   rgbToHex,
   rgbToHslText,
+  savePhotoViewerPrefs,
   sortAndFilterSiblings,
   toggleFavoritePath,
   upsertViewerTab,
@@ -23,6 +27,54 @@ import {
 import type { PhotoEditorSession, PhotoSiblingEntry } from '../types';
 
 describe('photoViewer engine', () => {
+  it('defaults viewer backdrop to follow_app and migrates v1 prefs to v2 while resetting backdrop to follow_app', () => {
+    expect(DEFAULT_PHOTO_VIEWER_PREFS.backdrop).toBe('follow_app');
+    expect(VIEWER_BACKDROP_OPTIONS[0].id).toBe('follow_app');
+    expect(VIEWER_BACKDROP_OPTIONS[0].label).toBe('随主界面');
+
+    const store = new Map<string, string>();
+    const prevStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    try {
+      // Simulate legacy v1 user with obsidian backdrop + custom wheelMode & slideshowIntervalSec
+      store.set(
+        'pinshot.photoViewer.prefs.v1',
+        JSON.stringify({
+          backdrop: 'obsidian',
+          wheelMode: 'navigate',
+          loopNavigation: false,
+          slideshowIntervalSec: 8,
+        })
+      );
+      const migrated = loadPhotoViewerPrefs();
+      expect(migrated.backdrop).toBe('follow_app');
+      expect(migrated.wheelMode).toBe('navigate');
+      expect(migrated.loopNavigation).toBe(false);
+      expect(migrated.slideshowIntervalSec).toBe(8);
+
+      // Saving persists to v2 and respects explicit v2 backdrop choices
+      savePhotoViewerPrefs({ ...migrated, backdrop: 'checker' });
+      expect(store.has('pinshot.photoViewer.prefs.v2')).toBe(true);
+      expect(loadPhotoViewerPrefs().backdrop).toBe('checker');
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: prevStorage,
+      });
+    }
+  });
+
   it('clamps zoom within 5%..1600% and keeps cursor-anchored point stationary on zoom', () => {
     expect(clampViewerZoom(0.001)).toBe(0.05);
     expect(clampViewerZoom(99)).toBe(16);

@@ -3244,6 +3244,1081 @@ public enum DocUltimateV18Core {
         }
     }
 
+    public static func buildOAuthAuthorizeURL(
+        provider: CloudOAuthProvider,
+        clientId: String,
+        redirectUri: String = CloudOAuthPkceCodec.defaultRedirectUri,
+        state: String,
+        codeChallenge: String
+    ) -> URL? {
+        CloudOAuthPkceCodec.buildAuthorizationURL(
+            provider: provider,
+            clientId: clientId,
+            redirectUri: redirectUri,
+            state: state,
+            codeChallenge: codeChallenge
+        )
+    }
+}
+
+// ============================================================================
+// #18 Pure-Swift Direct SMB2 (0xFE 'S' 'M' 'B' over NetBIOS TCP Port 445) Codec
+// Covers:
+//   - NetBIOS Session Service 4-Byte TCP Framing
+//   - SMB2 64-Byte Packet Header Builder & Parser
+//   - Negotiate (0x0202 / 0x0210)
+//   - NTLMSSP v2 (Type 1 Negotiate, Type 2 Challenge Parser, Pure-Swift MD4 + HMAC-MD5 Type 3 NTLMv2 Auth + SPNEGO)
+//   - Session Setup, Tree Connect (\\host\share), Create, Query Directory (SMB2_FIND_ID_BOTH_DIRECTORY_INFO), Read, Write, Close
+// ============================================================================
+
+public struct SmbEndpointSpecV18: Equatable, Sendable {
+    public let host: String
+    public let port: UInt16
+    public let share: String
+    public let baseSubPath: String
+    public let domain: String
+    public let username: String
+
+    public init(
+        host: String,
+        port: UInt16 = 445,
+        share: String,
+        baseSubPath: String = "",
+        domain: String = "",
+        username: String = ""
+    ) {
+        self.host = host
+        self.port = port
+        self.share = share
+        self.baseSubPath = baseSubPath
+        self.domain = domain
+        self.username = username
+    }
+
+    public var uncSharePath: String {
+        "\\\\\(host)\\\(share)"
+    }
+}
+
+public enum Smb2CommandV18: UInt16, Codable, Equatable, Sendable {
+    case negotiate = 0x0000
+    case sessionSetup = 0x0001
+    case logoff = 0x0002
+    case treeConnect = 0x0003
+    case treeDisconnect = 0x0004
+    case create = 0x0005
+    case close = 0x0006
+    case flush = 0x0007
+    case read = 0x0008
+    case write = 0x0009
+    case queryDirectory = 0x000E
+}
+
+public struct Smb2HeaderV18: Equatable, Sendable {
+    public let creditCharge: UInt16
+    public let status: UInt32
+    public let command: UInt16
+    public let creditRequestOrResponse: UInt16
+    public let flags: UInt32
+    public let nextCommand: UInt32
+    public let messageId: UInt64
+    public let treeId: UInt32
+    public let sessionId: UInt64
+
+    public var isResponse: Bool { (flags & 0x0000_0001) != 0 }
+    public var isAsyncPending: Bool { status == Smb2WireCodecV18.statusPending && (flags & 0x0000_0002) != 0 }
+}
+
+public struct Smb2FileIdV18: Equatable, Sendable {
+    public let persistent: UInt64
+    public let volatile: UInt64
+
+    public init(persistent: UInt64, volatile: UInt64) {
+        self.persistent = persistent
+        self.volatile = volatile
+    }
+}
+
+public struct Smb2NegotiateResultV18: Equatable, Sendable {
+    public let dialectRevision: UInt16
+    public let securityMode: UInt16
+    public let maxTransactSize: UInt32
+    public let maxReadSize: UInt32
+    public let maxWriteSize: UInt32
+    public let securityBuffer: Data
+}
+
+public struct Smb2NtlmChallengeV18: Equatable, Sendable {
+    public let serverChallenge: Data
+    public let negotiateFlags: UInt32
+    public let targetInfo: Data
+
+    public init(serverChallenge: Data, negotiateFlags: UInt32, targetInfo: Data = Data()) {
+        self.serverChallenge = serverChallenge
+        self.negotiateFlags = negotiateFlags
+        self.targetInfo = targetInfo
+    }
+}
+
+public struct Smb2SessionSetupResultV18: Equatable, Sendable {
+    public let sessionId: UInt64
+    public let requiresMoreProcessing: Bool
+    public let sessionFlags: UInt16
+    public let securityBuffer: Data
+}
+
+public struct Smb2CreateResultV18: Equatable, Sendable {
+    public let fileId: Smb2FileIdV18
+    public let endOfFile: Int64
+    public let fileAttributes: UInt32
+    public var isDirectory: Bool { (fileAttributes & 0x0000_0010) != 0 }
+}
+
+public struct Smb2DirectoryEntryV18: Equatable, Sendable {
+    public let name: String
+    public let isDirectory: Bool
+    public let sizeBytes: Int64
+    public let lastWriteTimeMs: Int64
+    public let fileAttributes: UInt32
+
+    public init(name: String, isDirectory: Bool, sizeBytes: Int64, lastWriteTimeMs: Int64, fileAttributes: UInt32 = 0) {
+        self.name = name
+        self.isDirectory = isDirectory
+        self.sizeBytes = sizeBytes
+        self.lastWriteTimeMs = lastWriteTimeMs
+        self.fileAttributes = fileAttributes
+    }
+}
+
+public enum Smb2WireCodecV18 {
+    public static let protocolMagic: [UInt8] = [0xFE, 0x53, 0x4D, 0x42] // 0xFE 'S' 'M' 'B'
+    public static let defaultPort: UInt16 = 445
+    public static let statusSuccess: UInt32 = 0x0000_0000
+    public static let statusPending: UInt32 = 0x0000_0103
+    public static let statusMoreProcessingRequired: UInt32 = 0xC000_0016
+    public static let statusNoMoreFiles: UInt32 = 0x8000_0006
+    public static let statusEndOfFile: UInt32 = 0xC000_0011
+
+    // MARK: 1. Endpoint & Relative Path Normalization
+
+    public static func parseSmbEndpoint(
+        endpoint: String,
+        usernameHint: String = "",
+        rootPathHint: String = ""
+    ) -> Result<SmbEndpointSpecV18, Error> {
+        let raw = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !MediaSourceScraper.containsPathTraversal(raw) else {
+            return .failure(smbError(901, "SMB 共享地址无效或包含越界路径"))
+        }
+        var working = raw.replacingOccurrences(of: "\\", with: "/")
+        if working.lowercased().hasPrefix("smb://") {
+            working = String(working.dropFirst(6))
+        }
+        working = working.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        var inlineUser = ""
+        if let atIdx = working.firstIndex(of: "@") {
+            let userPart = String(working[..<atIdx])
+            if !userPart.contains("/") {
+                inlineUser = userPart.split(separator: ":").first.map(String.init) ?? ""
+                working = String(working[working.index(after: atIdx)...])
+            }
+        }
+
+        let segs = working.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        guard segs.count >= 2 else {
+            return .failure(smbError(902, "SMB 地址须包含主机与共享名（如 smb://192.168.1.10/Documents）"))
+        }
+        let hostPort = segs[0]
+        var host = hostPort
+        var port: UInt16 = defaultPort
+        if let colon = hostPort.lastIndex(of: ":"), !hostPort.hasSuffix("]") {
+            let h = String(hostPort[..<colon])
+            let pStr = String(hostPort[hostPort.index(after: colon)...])
+            if let p = UInt16(pStr), p > 0, !h.isEmpty {
+                host = h
+                port = p
+            }
+        }
+        let share = segs[1]
+        var subParts = Array(segs.dropFirst(2))
+        if !rootPathHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !MediaSourceScraper.containsPathTraversal(rootPathHint) {
+            let extra = rootPathHint
+                .replacingOccurrences(of: "\\", with: "/")
+                .split(separator: "/")
+                .map(String.init)
+                .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+            if subParts.isEmpty {
+                subParts = extra
+            }
+        }
+
+        let effectiveAccount = usernameHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? inlineUser : usernameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        var domain = ""
+        var user = effectiveAccount
+        if let bs = effectiveAccount.firstIndex(of: "\\") {
+            domain = String(effectiveAccount[..<bs])
+            user = String(effectiveAccount[effectiveAccount.index(after: bs)...])
+        } else if let sl = effectiveAccount.firstIndex(of: "/") {
+            domain = String(effectiveAccount[..<sl])
+            user = String(effectiveAccount[effectiveAccount.index(after: sl)...])
+        }
+
+        return .success(SmbEndpointSpecV18(
+            host: host,
+            port: port,
+            share: share,
+            baseSubPath: subParts.joined(separator: "\\"),
+            domain: domain,
+            username: user
+        ))
+    }
+
+    public static func toSmbRelativePath(baseSubPath: String, remotePath: String) -> String {
+        var parts: [String] = []
+        for seg in baseSubPath.replacingOccurrences(of: "/", with: "\\").split(separator: "\\") {
+            let s = String(seg).trimmingCharacters(in: .whitespaces)
+            if !s.isEmpty && s != "." && s != ".." { parts.append(s) }
+        }
+        for seg in remotePath.replacingOccurrences(of: "/", with: "\\").split(separator: "\\") {
+            let s = String(seg).trimmingCharacters(in: .whitespaces)
+            if !s.isEmpty && s != "." && s != ".." {
+                if parts.last?.caseInsensitiveCompare(s) == .orderedSame && parts.count == 1 {
+                    continue
+                }
+                parts.append(s)
+            }
+        }
+        return parts.joined(separator: "\\")
+    }
+
+    // MARK: 2. NetBIOS Session Service 4-Byte Framing (TCP 445)
+
+    public static func wrapNetBiosFrame(_ smb2Packet: Data) -> Data {
+        let len = smb2Packet.count
+        var out = Data(capacity: 4 + len)
+        out.append(0x00)
+        out.append(UInt8((len >> 16) & 0xFF))
+        out.append(UInt8((len >> 8) & 0xFF))
+        out.append(UInt8(len & 0xFF))
+        out.append(smb2Packet)
+        return out
+    }
+
+    public static func parseNetBiosPayloadLength(_ header4: Data) -> Result<Int, Error> {
+        let b = [UInt8](header4)
+        guard b.count >= 4 else {
+            return .failure(smbError(903, "NetBIOS 会话头不足 4 字节"))
+        }
+        guard b[0] == 0x00 else {
+            return .failure(smbError(904, "NetBIOS 会话消息类型异常 (0x\(String(format: "%02X", b[0])))"))
+        }
+        let len = (Int(b[1]) << 16) | (Int(b[2]) << 8) | Int(b[3])
+        guard len >= 64, len <= 16 * 1024 * 1024 else {
+            return .failure(smbError(905, "SMB2 帧长度超出安全范围 (\(len) B)"))
+        }
+        return .success(len)
+    }
+
+    public static func unwrapNetBiosFrame(_ frame: Data) -> Result<Data, Error> {
+        switch parseNetBiosPayloadLength(frame.prefix(4)) {
+        case .failure(let err): return .failure(err)
+        case .success(let len):
+            guard frame.count >= 4 + len else {
+                return .failure(smbError(906, "NetBIOS 帧负载截断（期望 \(len) B，实际 \(frame.count - 4) B）"))
+            }
+            return .success(frame.subdata(in: 4..<(4 + len)))
+        }
+    }
+
+    // MARK: 3. SMB2 64-Byte Header Builder & Parser
+
+    public static func buildHeader(
+        command: Smb2CommandV18,
+        messageId: UInt64,
+        sessionId: UInt64 = 0,
+        treeId: UInt32 = 0,
+        creditCharge: UInt16 = 1,
+        creditRequest: UInt16 = 32,
+        flags: UInt32 = 0,
+        status: UInt32 = 0
+    ) -> Data {
+        var h = Data(capacity: 64)
+        h.append(contentsOf: protocolMagic)
+        appendLE16(&h, 64)
+        appendLE16(&h, command == .negotiate ? 0 : creditCharge)
+        appendLE32(&h, status)
+        appendLE16(&h, command.rawValue)
+        appendLE16(&h, creditRequest)
+        appendLE32(&h, flags)
+        appendLE32(&h, 0) // NextCommand
+        appendLE64(&h, messageId)
+        appendLE32(&h, 0x0000_FEFF) // Sync ProcessId
+        appendLE32(&h, treeId)
+        appendLE64(&h, sessionId)
+        h.append(contentsOf: repeatElement(UInt8(0), count: 16)) // Signature
+        return h
+    }
+
+    public static func parseHeader(_ packet: Data) -> Result<Smb2HeaderV18, Error> {
+        let b = [UInt8](packet)
+        guard b.count >= 64 else {
+            return .failure(smbError(907, "SMB2 数据包长度不足 64 字节"))
+        }
+        guard Array(b[0..<4]) == protocolMagic else {
+            return .failure(smbError(908, "无效的 SMB2 协议魔数（非 0xFE 'S' 'M' 'B'）"))
+        }
+        guard rLE16(b, 4) == 64 else {
+            return .failure(smbError(909, "SMB2 头结构大小无效"))
+        }
+        return .success(Smb2HeaderV18(
+            creditCharge: rLE16(b, 6),
+            status: rLE32(b, 8),
+            command: rLE16(b, 12),
+            creditRequestOrResponse: rLE16(b, 14),
+            flags: rLE32(b, 16),
+            nextCommand: rLE32(b, 20),
+            messageId: rLE64(b, 24),
+            treeId: rLE32(b, 36),
+            sessionId: rLE64(b, 40)
+        ))
+    }
+
+    // MARK: 4. SMB2 NEGOTIATE (0x0202 / 0x0210)
+
+    public static func buildNegotiateRequest(
+        messageId: UInt64 = 0,
+        dialects: [UInt16] = [0x0202, 0x0210],
+        clientGuid: Data = Data((0..<16).map { UInt8(($0 * 17 + 0x5A) & 0xFF) })
+    ) -> Data {
+        let safeDialects = dialects.isEmpty ? [UInt16(0x0202), UInt16(0x0210)] : dialects
+        var pkt = buildHeader(command: .negotiate, messageId: messageId, creditCharge: 0, creditRequest: 32)
+        appendLE16(&pkt, 36) // StructureSize
+        appendLE16(&pkt, UInt16(safeDialects.count))
+        appendLE16(&pkt, 0x0001) // SMB2_NEGOTIATE_SIGNING_ENABLED
+        appendLE16(&pkt, 0)
+        appendLE32(&pkt, 0) // Capabilities
+        let guid = clientGuid.count >= 16 ? clientGuid.prefix(16) : (clientGuid + Data(repeating: 0, count: 16 - clientGuid.count))
+        pkt.append(guid)
+        appendLE64(&pkt, 0) // ClientStartTime
+        for d in safeDialects {
+            appendLE16(&pkt, d)
+        }
+        return pkt
+    }
+
+    public static func parseNegotiateResponse(_ packet: Data) -> Result<Smb2NegotiateResultV18, Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            guard hdr.status == statusSuccess else {
+                return .failure(smbError(910, "SMB2 协议协商失败 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))"))
+            }
+            let b = [UInt8](packet)
+            guard b.count >= 128, rLE16(b, 64) == 65 else {
+                return .failure(smbError(911, "SMB2 Negotiate 响应体格式无效"))
+            }
+            let secMode = rLE16(b, 66)
+            let dialect = rLE16(b, 68)
+            let maxTrans = rLE32(b, 92)
+            let maxRead = rLE32(b, 96)
+            let maxWrite = rLE32(b, 100)
+            let secOff = Int(rLE16(b, 120))
+            let secLen = Int(rLE16(b, 122))
+            var secBuf = Data()
+            if secLen > 0 && secOff >= 64 && secOff + secLen <= b.count {
+                secBuf = Data(b[secOff..<(secOff + secLen)])
+            }
+            return .success(Smb2NegotiateResultV18(
+                dialectRevision: dialect,
+                securityMode: secMode,
+                maxTransactSize: max(65536, maxTrans),
+                maxReadSize: max(65536, maxRead),
+                maxWriteSize: max(65536, maxWrite),
+                securityBuffer: secBuf
+            ))
+        }
+    }
+
+    // MARK: 5. NTLMSSP v2 + SPNEGO & SMB2 SESSION_SETUP
+
+    public static func buildNtlmNegotiateType1(wrapSpnego: Bool = true) -> Data {
+        var ntlm = Data("NTLMSSP\0".utf8)
+        appendLE32(&ntlm, 1) // Type 1 Negotiate
+        // UNICODE | OEM | REQUEST_TARGET | NTLM | ALWAYS_SIGN | EXTENDED_SESSIONSECURITY | 128 | 56
+        appendLE32(&ntlm, 0xE208_8297)
+        appendLE16(&ntlm, 0); appendLE16(&ntlm, 0); appendLE32(&ntlm, 0) // Domain fields
+        appendLE16(&ntlm, 0); appendLE16(&ntlm, 0); appendLE32(&ntlm, 0) // Workstation fields
+        guard wrapSpnego else { return ntlm }
+
+        // Wrap in RFC 4178 GSS-API / SPNEGO NegTokenInit with NTLMSSP OID (1.3.6.1.4.1.311.2.2.10)
+        let spnegoOid: [UInt8] = [0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02]
+        let ntlmOid: [UInt8] = [0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A]
+        let mechTypes = asn1Wrap(0xA0, asn1Wrap(0x30, ntlmOid))
+        let mechToken = asn1Wrap(0xA2, asn1Wrap(0x04, [UInt8](ntlm)))
+        let negTokenInit = asn1Wrap(0xA0, asn1Wrap(0x30, mechTypes + mechToken))
+        return Data(asn1Wrap(0x60, spnegoOid + negTokenInit))
+    }
+
+    public static func parseNtlmChallenge(_ securityBuffer: Data) -> Result<Smb2NtlmChallengeV18, Error> {
+        let b = [UInt8](securityBuffer)
+        let sig: [UInt8] = [0x4E, 0x54, 0x4C, 0x4D, 0x53, 0x53, 0x50, 0x00] // "NTLMSSP\0"
+        var ntlmStart: Int? = nil
+        if b.count >= 32 {
+            for i in 0...(b.count - 32) {
+                if Array(b[i..<(i + 8)]) == sig && rLE32(b, i + 8) == 2 {
+                    ntlmStart = i
+                    break
+                }
+            }
+        }
+        guard let base = ntlmStart, base + 32 <= b.count else {
+            return .failure(smbError(912, "未在 Session Setup 响应中找到有效的 NTLMSSP Type 2 质询"))
+        }
+        let flags = rLE32(b, base + 20)
+        let challenge = Data(b[(base + 24)..<(base + 32)])
+        var targetInfo = Data()
+        if (flags & 0x0080_0000) != 0 && base + 48 <= b.count {
+            let tiLen = Int(rLE16(b, base + 40))
+            let tiOff = Int(rLE32(b, base + 44))
+            if tiLen > 0 && base + tiOff + tiLen <= b.count {
+                targetInfo = Data(b[(base + tiOff)..<(base + tiOff + tiLen)])
+            }
+        }
+        return .success(Smb2NtlmChallengeV18(serverChallenge: challenge, negotiateFlags: flags, targetInfo: targetInfo))
+    }
+
+    public static func buildNtlmAuthenticateType3(
+        challenge: Smb2NtlmChallengeV18,
+        username: String,
+        password: String,
+        domain: String = "",
+        workstation: String = "PINSHOT",
+        clientNonce: Data = Data([0x21, 0x43, 0x65, 0x87, 0xA9, 0xCB, 0xED, 0x0F]),
+        timestampFiletime: UInt64? = nil,
+        wrapSpnego: Bool = true
+    ) -> Data {
+        let domainBytes = utf16LE(domain)
+        let userBytes = utf16LE(username)
+        let wsBytes = utf16LE(workstation)
+
+        let lmResp: Data
+        let ntResp: Data
+        if username.isEmpty && password.isEmpty {
+            // Anonymous / Guest session
+            lmResp = Data([0x00])
+            ntResp = Data()
+        } else {
+            let ntHash = md4Hash(utf16LE(password))
+            let identityUtf16 = utf16LE(username.uppercased() + domain)
+            let ntlmv2Key = hmacMd5(key: ntHash, data: identityUtf16)
+
+            let ft: UInt64 = timestampFiletime ?? (UInt64(Date().timeIntervalSince1970 * 10_000_000) + 116_444_736_000_000_000)
+            let nonce8 = clientNonce.count >= 8 ? clientNonce.prefix(8) : (clientNonce + Data(repeating: 0x33, count: 8 - clientNonce.count))
+            let tInfo = challenge.targetInfo.isEmpty ? Data([0x00, 0x00, 0x00, 0x00]) : challenge.targetInfo
+
+            var blob = Data()
+            blob.append(contentsOf: [0x01, 0x01, 0x00, 0x00]) // Blob Signature
+            appendLE32(&blob, 0) // Reserved
+            appendLE64(&blob, ft)
+            blob.append(nonce8)
+            appendLE32(&blob, 0)
+            blob.append(tInfo)
+            appendLE32(&blob, 0)
+
+            let ntProofStr = hmacMd5(key: ntlmv2Key, data: challenge.serverChallenge + blob)
+            ntResp = ntProofStr + blob
+
+            let lmProof = hmacMd5(key: ntlmv2Key, data: challenge.serverChallenge + nonce8)
+            lmResp = lmProof + nonce8
+        }
+
+        // Type 3 header is 72 bytes fixed (without OS version)
+        var payload = Data()
+        func addSecBuf(_ d: Data) -> (len: UInt16, off: UInt32) {
+            let off = UInt32(72 + payload.count)
+            payload.append(d)
+            return (UInt16(d.count), off)
+        }
+        let dRef = addSecBuf(domainBytes)
+        let uRef = addSecBuf(userBytes)
+        let wRef = addSecBuf(wsBytes)
+        let lmRef = addSecBuf(lmResp)
+        let ntRef = addSecBuf(ntResp)
+        let sessRef = addSecBuf(Data())
+
+        var type3 = Data("NTLMSSP\0".utf8)
+        appendLE32(&type3, 3) // Type 3 Authenticate
+        appendLE16(&type3, lmRef.len); appendLE16(&type3, lmRef.len); appendLE32(&type3, lmRef.off)
+        appendLE16(&type3, ntRef.len); appendLE16(&type3, ntRef.len); appendLE32(&type3, ntRef.off)
+        appendLE16(&type3, dRef.len); appendLE16(&type3, dRef.len); appendLE32(&type3, dRef.off)
+        appendLE16(&type3, uRef.len); appendLE16(&type3, uRef.len); appendLE32(&type3, uRef.off)
+        appendLE16(&type3, wRef.len); appendLE16(&type3, wRef.len); appendLE32(&type3, wRef.off)
+        appendLE16(&type3, sessRef.len); appendLE16(&type3, sessRef.len); appendLE32(&type3, sessRef.off)
+        appendLE32(&type3, 0xE288_8215) // NegotiateFlags
+        appendLE64(&type3, 0) // Version placeholder (72-byte base alignment)
+        type3.append(payload)
+
+        guard wrapSpnego else { return type3 }
+        // SPNEGO NegTokenResp ([1] SEQUENCE { responseToken [2] OCTET STRING })
+        let respToken = asn1Wrap(0xA2, asn1Wrap(0x04, [UInt8](type3)))
+        let negTokenResp = asn1Wrap(0xA1, asn1Wrap(0x30, respToken))
+        return Data(negTokenResp)
+    }
+
+    public static func buildSessionSetupRequest(
+        messageId: UInt64,
+        sessionId: UInt64 = 0,
+        securityBlob: Data
+    ) -> Data {
+        var pkt = buildHeader(command: .sessionSetup, messageId: messageId, sessionId: sessionId)
+        appendLE16(&pkt, 25) // StructureSize
+        pkt.append(0x00) // Flags
+        pkt.append(0x01) // SecurityMode (Signing Enabled)
+        appendLE32(&pkt, 0) // Capabilities
+        appendLE32(&pkt, 0) // Channel
+        appendLE16(&pkt, 88) // SecurityBufferOffset (64 + 24)
+        appendLE16(&pkt, UInt16(securityBlob.count))
+        appendLE64(&pkt, 0) // PreviousSessionId
+        pkt.append(securityBlob)
+        return pkt
+    }
+
+    public static func parseSessionSetupResponse(_ packet: Data) -> Result<Smb2SessionSetupResultV18, Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            guard hdr.status == statusSuccess || hdr.status == statusMoreProcessingRequired else {
+                return .failure(smbError(913, "SMB2 账号认证未通过 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))，请检查用户名与密码"))
+            }
+            let b = [UInt8](packet)
+            guard b.count >= 72 else {
+                return .failure(smbError(914, "SMB2 Session Setup 响应截断"))
+            }
+            let flags = rLE16(b, 66)
+            let secOff = Int(rLE16(b, 68))
+            let secLen = Int(rLE16(b, 70))
+            var secBuf = Data()
+            if secLen > 0 && secOff >= 64 && secOff + secLen <= b.count {
+                secBuf = Data(b[secOff..<(secOff + secLen)])
+            }
+            return .success(Smb2SessionSetupResultV18(
+                sessionId: hdr.sessionId,
+                requiresMoreProcessing: hdr.status == statusMoreProcessingRequired,
+                sessionFlags: flags,
+                securityBuffer: secBuf
+            ))
+        }
+    }
+
+    // MARK: 6. SMB2 TREE_CONNECT (\\host\share)
+
+    public static func buildTreeConnectRequest(
+        messageId: UInt64,
+        sessionId: UInt64,
+        uncSharePath: String
+    ) -> Data {
+        let uncBytes = utf16LE(uncSharePath)
+        var pkt = buildHeader(command: .treeConnect, messageId: messageId, sessionId: sessionId)
+        appendLE16(&pkt, 9) // StructureSize
+        appendLE16(&pkt, 0) // Flags
+        appendLE16(&pkt, 72) // PathOffset (64 + 8)
+        appendLE16(&pkt, UInt16(uncBytes.count))
+        pkt.append(uncBytes.isEmpty ? Data([0, 0]) : uncBytes)
+        return pkt
+    }
+
+    public static func parseTreeConnectResponse(_ packet: Data) -> Result<UInt32, Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            guard hdr.status == statusSuccess else {
+                return .failure(smbError(915, "SMB2 挂载共享目录失败 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))，请确认共享名称与访问权限"))
+            }
+            guard packet.count >= 80 else {
+                return .failure(smbError(916, "SMB2 Tree Connect 响应截断"))
+            }
+            return .success(hdr.treeId)
+        }
+    }
+
+    // MARK: 7. SMB2 CREATE, QUERY_DIRECTORY (SMB2_FIND_ID_BOTH_DIRECTORY_INFO), READ, WRITE, CLOSE
+
+    public static func buildCreateRequest(
+        messageId: UInt64,
+        sessionId: UInt64,
+        treeId: UInt32,
+        relativePath: String,
+        isDirectory: Bool,
+        forWrite: Bool = false
+    ) -> Data {
+        let cleanRel = relativePath
+            .replacingOccurrences(of: "/", with: "\\")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\\ "))
+        let nameUtf16 = utf16LE(cleanRel)
+
+        var pkt = buildHeader(command: .create, messageId: messageId, sessionId: sessionId, treeId: treeId)
+        appendLE16(&pkt, 57) // StructureSize
+        pkt.append(0x00) // SecurityFlags
+        pkt.append(0x00) // RequestedOplockLevel = NONE
+        appendLE32(&pkt, 2) // ImpersonationLevel = Impersonation
+        appendLE64(&pkt, 0) // SmbCreateFlags
+        appendLE64(&pkt, 0) // Reserved
+
+        let desiredAccess: UInt32
+        let fileAttrs: UInt32
+        let disposition: UInt32
+        let createOpts: UInt32
+        if isDirectory {
+            desiredAccess = 0x0010_0081 // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            fileAttrs = 0x0000_0010
+            disposition = 1 // FILE_OPEN
+            createOpts = 0x0000_0001 // FILE_DIRECTORY_FILE
+        } else if forWrite {
+            desiredAccess = 0x0012_0116 // GENERIC_WRITE | SYNCHRONIZE
+            fileAttrs = 0x0000_0080 // FILE_ATTRIBUTE_NORMAL
+            disposition = 5 // FILE_OVERWRITE_IF
+            createOpts = 0x0000_0040 // FILE_NON_DIRECTORY_FILE
+        } else {
+            desiredAccess = 0x0012_0089 // GENERIC_READ | SYNCHRONIZE
+            fileAttrs = 0x0000_0080
+            disposition = 1 // FILE_OPEN
+            createOpts = 0x0000_0040 // FILE_NON_DIRECTORY_FILE
+        }
+
+        appendLE32(&pkt, desiredAccess)
+        appendLE32(&pkt, fileAttrs)
+        appendLE32(&pkt, 0x0000_0007) // ShareAccess READ | WRITE | DELETE
+        appendLE32(&pkt, disposition)
+        appendLE32(&pkt, createOpts)
+        appendLE16(&pkt, 120) // NameOffset (64 + 56)
+        appendLE16(&pkt, UInt16(nameUtf16.count))
+        appendLE32(&pkt, 0) // CreateContextsOffset
+        appendLE32(&pkt, 0) // CreateContextsLength
+        pkt.append(nameUtf16.isEmpty ? Data([0x00, 0x00]) : nameUtf16)
+        return pkt
+    }
+
+    public static func parseCreateResponse(_ packet: Data) -> Result<Smb2CreateResultV18, Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            guard hdr.status == statusSuccess else {
+                return .failure(smbError(917, "SMB2 打开路径失败 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))"))
+            }
+            let b = [UInt8](packet)
+            guard b.count >= 144, rLE16(b, 64) == 89 else {
+                return .failure(smbError(918, "SMB2 Create 响应体格式无效"))
+            }
+            let eof = Int64(bitPattern: rLE64(b, 112))
+            let attrs = rLE32(b, 120)
+            let fid = Smb2FileIdV18(persistent: rLE64(b, 128), volatile: rLE64(b, 136))
+            return .success(Smb2CreateResultV18(fileId: fid, endOfFile: max(0, eof), fileAttributes: attrs))
+        }
+    }
+
+    public static func buildQueryDirectoryRequest(
+        messageId: UInt64,
+        sessionId: UInt64,
+        treeId: UInt32,
+        fileId: Smb2FileIdV18,
+        pattern: String = "*",
+        restartScan: Bool = true,
+        outputBufferLength: UInt32 = 65536
+    ) -> Data {
+        let patBytes = utf16LE(pattern.isEmpty ? "*" : pattern)
+        var pkt = buildHeader(command: .queryDirectory, messageId: messageId, sessionId: sessionId, treeId: treeId)
+        appendLE16(&pkt, 33) // StructureSize
+        pkt.append(0x25) // SMB2_FIND_ID_BOTH_DIRECTORY_INFO
+        pkt.append(restartScan ? 0x01 : 0x00) // SMB2_RESTART_SCANS
+        appendLE32(&pkt, 0) // FileIndex
+        appendLE64(&pkt, fileId.persistent)
+        appendLE64(&pkt, fileId.volatile)
+        appendLE16(&pkt, 96) // FileNameOffset (64 + 32)
+        appendLE16(&pkt, UInt16(patBytes.count))
+        appendLE32(&pkt, outputBufferLength)
+        pkt.append(patBytes)
+        return pkt
+    }
+
+    public static func parseQueryDirectoryResponse(_ packet: Data) -> Result<[Smb2DirectoryEntryV18], Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            if hdr.status == statusNoMoreFiles {
+                return .success([])
+            }
+            guard hdr.status == statusSuccess else {
+                return .failure(smbError(919, "SMB2 读取目录列表失败 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))"))
+            }
+            let b = [UInt8](packet)
+            guard b.count >= 72 else {
+                return .failure(smbError(920, "SMB2 Query Directory 响应截断"))
+            }
+            let outOff = Int(rLE16(b, 66))
+            let outLen = Int(rLE32(b, 68))
+            guard outLen > 0, outOff >= 64, outOff + outLen <= b.count else {
+                return .success([])
+            }
+
+            var entries: [Smb2DirectoryEntryV18] = []
+            var cursor = outOff
+            let limit = outOff + outLen
+            var safety = 0
+            while cursor + 104 <= limit && safety < 10_000 {
+                safety += 1
+                let nextOff = Int(rLE32(b, cursor))
+                let writeFt = rLE64(b, cursor + 24)
+                let eof = Int64(bitPattern: rLE64(b, cursor + 40))
+                let attrs = rLE32(b, cursor + 56)
+                let nameLen = Int(rLE32(b, cursor + 60))
+                let nameStart = cursor + 104
+                if nameLen > 0 && nameStart + nameLen <= limit {
+                    let nameData = Data(b[nameStart..<(nameStart + nameLen)])
+                    let name = (String(data: nameData, encoding: .utf16LittleEndian) ?? "")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
+                    if !name.isEmpty && name != "." && name != ".." {
+                        let isDir = (attrs & 0x0000_0010) != 0
+                        let unixMs: Int64 = writeFt > 116_444_736_000_000_000
+                            ? Int64((writeFt - 116_444_736_000_000_000) / 10_000)
+                            : 0
+                        entries.append(Smb2DirectoryEntryV18(
+                            name: name,
+                            isDirectory: isDir,
+                            sizeBytes: isDir ? 0 : max(0, eof),
+                            lastWriteTimeMs: unixMs,
+                            fileAttributes: attrs
+                        ))
+                    }
+                }
+                if nextOff <= 0 { break }
+                cursor += nextOff
+            }
+            return .success(entries)
+        }
+    }
+
+    public static func buildReadRequest(
+        messageId: UInt64,
+        sessionId: UInt64,
+        treeId: UInt32,
+        fileId: Smb2FileIdV18,
+        offset: UInt64,
+        length: UInt32
+    ) -> Data {
+        var pkt = buildHeader(command: .read, messageId: messageId, sessionId: sessionId, treeId: treeId)
+        appendLE16(&pkt, 49) // StructureSize
+        pkt.append(0x50) // Padding
+        pkt.append(0x00) // Flags
+        appendLE32(&pkt, length)
+        appendLE64(&pkt, offset)
+        appendLE64(&pkt, fileId.persistent)
+        appendLE64(&pkt, fileId.volatile)
+        appendLE32(&pkt, 0) // MinimumCount
+        appendLE32(&pkt, 0) // Channel
+        appendLE32(&pkt, 0) // RemainingBytes
+        appendLE16(&pkt, 0) // ReadChannelInfoOffset
+        appendLE16(&pkt, 0) // ReadChannelInfoLength
+        pkt.append(0x00) // 1-byte Buffer
+        return pkt
+    }
+
+    public static func parseReadResponse(_ packet: Data) -> Result<Data, Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            if hdr.status == statusEndOfFile {
+                return .success(Data())
+            }
+            guard hdr.status == statusSuccess else {
+                return .failure(smbError(921, "SMB2 读取文件块失败 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))"))
+            }
+            let b = [UInt8](packet)
+            guard b.count >= 80, rLE16(b, 64) == 17 else {
+                return .failure(smbError(922, "SMB2 Read 响应体格式无效"))
+            }
+            let dataOff = Int(b[66])
+            let dataLen = Int(rLE32(b, 68))
+            if dataLen == 0 { return .success(Data()) }
+            guard dataOff >= 64, dataOff + dataLen <= b.count else {
+                return .failure(smbError(923, "SMB2 Read 数据区间越界"))
+            }
+            return .success(Data(b[dataOff..<(dataOff + dataLen)]))
+        }
+    }
+
+    public static func buildWriteRequest(
+        messageId: UInt64,
+        sessionId: UInt64,
+        treeId: UInt32,
+        fileId: Smb2FileIdV18,
+        offset: UInt64,
+        chunk: Data
+    ) -> Data {
+        var pkt = buildHeader(command: .write, messageId: messageId, sessionId: sessionId, treeId: treeId)
+        appendLE16(&pkt, 49) // StructureSize
+        appendLE16(&pkt, 112) // DataOffset (64 + 48)
+        appendLE32(&pkt, UInt32(chunk.count))
+        appendLE64(&pkt, offset)
+        appendLE64(&pkt, fileId.persistent)
+        appendLE64(&pkt, fileId.volatile)
+        appendLE32(&pkt, 0) // Channel
+        appendLE32(&pkt, 0) // RemainingBytes
+        appendLE16(&pkt, 0) // WriteChannelInfoOffset
+        appendLE16(&pkt, 0) // WriteChannelInfoLength
+        appendLE32(&pkt, 0) // Flags
+        pkt.append(chunk)
+        return pkt
+    }
+
+    public static func parseWriteResponse(_ packet: Data) -> Result<Int, Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            guard hdr.status == statusSuccess else {
+                return .failure(smbError(924, "SMB2 写入文件块失败 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))"))
+            }
+            let b = [UInt8](packet)
+            guard b.count >= 76, rLE16(b, 64) == 17 else {
+                return .failure(smbError(925, "SMB2 Write 响应体格式无效"))
+            }
+            return .success(Int(rLE32(b, 68)))
+        }
+    }
+
+    public static func buildCloseRequest(
+        messageId: UInt64,
+        sessionId: UInt64,
+        treeId: UInt32,
+        fileId: Smb2FileIdV18
+    ) -> Data {
+        var pkt = buildHeader(command: .close, messageId: messageId, sessionId: sessionId, treeId: treeId)
+        appendLE16(&pkt, 24) // StructureSize
+        appendLE16(&pkt, 0) // Flags
+        appendLE32(&pkt, 0) // Reserved
+        appendLE64(&pkt, fileId.persistent)
+        appendLE64(&pkt, fileId.volatile)
+        return pkt
+    }
+
+    public static func parseCloseResponse(_ packet: Data) -> Result<Void, Error> {
+        switch parseHeader(packet) {
+        case .failure(let err): return .failure(err)
+        case .success(let hdr):
+            guard hdr.status == statusSuccess else {
+                return .failure(smbError(926, "SMB2 关闭句柄失败 (NTSTATUS 0x\(String(format: "%08X", hdr.status)))"))
+            }
+            return .success(())
+        }
+    }
+
+    // MARK: 8. Synthetic SMB2 Response Builders (Deterministic Unit Testing)
+
+    public static func buildSyntheticQueryDirectoryResponse(
+        messageId: UInt64,
+        sessionId: UInt64,
+        treeId: UInt32,
+        entries: [Smb2DirectoryEntryV18]
+    ) -> Data {
+        var buf = Data()
+        for (idx, item) in entries.enumerated() {
+            let nameUtf16 = utf16LE(item.name)
+            let rawLen = 104 + nameUtf16.count
+            let alignedLen = (idx == entries.count - 1) ? rawLen : ((rawLen + 7) / 8) * 8
+            let nextOff: UInt32 = (idx == entries.count - 1) ? 0 : UInt32(alignedLen)
+            var rec = Data()
+            appendLE32(&rec, nextOff)
+            appendLE32(&rec, UInt32(idx))
+            let ft: UInt64 = item.lastWriteTimeMs > 0
+                ? (UInt64(item.lastWriteTimeMs) * 10_000 + 116_444_736_000_000_000)
+                : 0
+            appendLE64(&rec, ft) // Creation
+            appendLE64(&rec, ft) // LastAccess
+            appendLE64(&rec, ft) // LastWrite
+            appendLE64(&rec, ft) // Change
+            appendLE64(&rec, UInt64(max(0, item.sizeBytes))) // EndOfFile
+            appendLE64(&rec, UInt64(max(0, item.sizeBytes))) // AllocationSize
+            let attrs: UInt32 = item.isDirectory ? 0x0000_0010 : 0x0000_0080
+            appendLE32(&rec, attrs)
+            appendLE32(&rec, UInt32(nameUtf16.count))
+            rec.append(contentsOf: repeatElement(UInt8(0), count: 40)) // EaSize..FileId
+            rec.append(nameUtf16)
+            if alignedLen > rawLen {
+                rec.append(contentsOf: repeatElement(UInt8(0), count: alignedLen - rawLen))
+            }
+            buf.append(rec)
+        }
+        var pkt = buildHeader(command: .queryDirectory, messageId: messageId, sessionId: sessionId, treeId: treeId, flags: 1, status: entries.isEmpty ? statusNoMoreFiles : statusSuccess)
+        appendLE16(&pkt, 9) // StructureSize
+        appendLE16(&pkt, 72) // OutputBufferOffset
+        appendLE32(&pkt, UInt32(buf.count))
+        pkt.append(buf.isEmpty ? Data([0]) : buf)
+        return pkt
+    }
+
+    // MARK: 9. Pure-Swift MD4, MD5 & HMAC-MD5 for NTLMv2
+
+    public static func md4Hash(_ data: Data) -> Data {
+        var msg = [UInt8](data)
+        let bitLen = UInt64(msg.count) * 8
+        msg.append(0x80)
+        while (msg.count % 64) != 56 { msg.append(0) }
+        for s in stride(from: 0, through: 56, by: 8) {
+            msg.append(UInt8((bitLen >> UInt64(s)) & 0xFF))
+        }
+        var a0: UInt32 = 0x6745_2301
+        var b0: UInt32 = 0xEFCD_AB89
+        var c0: UInt32 = 0x98BA_DCFE
+        var d0: UInt32 = 0x1032_5476
+        @inline(__always) func rotl(_ x: UInt32, _ s: UInt32) -> UInt32 { (x << s) | (x >> (32 - s)) }
+
+        for off in stride(from: 0, to: msg.count, by: 64) {
+            var x = [UInt32](repeating: 0, count: 16)
+            for i in 0..<16 { x[i] = rLE32(msg, off + i * 4) }
+            var a = a0, b = b0, c = c0, d = d0
+
+            let s1: [UInt32] = [3, 7, 11, 19]
+            for i in 0..<16 {
+                let f = (b & c) | ((~b) & d)
+                let t = rotl(a &+ f &+ x[i], s1[i & 3])
+                a = d; d = c; c = b; b = t
+            }
+            let idx2 = [0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15]
+            let s2: [UInt32] = [3, 5, 9, 13]
+            for i in 0..<16 {
+                let g = (b & c) | (b & d) | (c & d)
+                let t = rotl(a &+ g &+ x[idx2[i]] &+ 0x5A82_7999, s2[i & 3])
+                a = d; d = c; c = b; b = t
+            }
+            let idx3 = [0,8,4,12, 2,10,6,14, 1,9,5,13, 3,11,7,15]
+            let s3: [UInt32] = [3, 9, 11, 15]
+            for i in 0..<16 {
+                let h = b ^ c ^ d
+                let t = rotl(a &+ h &+ x[idx3[i]] &+ 0x6ED9_EBA1, s3[i & 3])
+                a = d; d = c; c = b; b = t
+            }
+            a0 &+= a; b0 &+= b; c0 &+= c; d0 &+= d
+        }
+        var out = Data(capacity: 16)
+        appendLE32(&out, a0); appendLE32(&out, b0); appendLE32(&out, c0); appendLE32(&out, d0)
+        return out
+    }
+
+    public static func md5Hash(_ data: Data) -> Data {
+        let s: [UInt32] = [
+            7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+            5, 9,14,20, 5, 9,14,20, 5, 9,14,20, 5, 9,14,20,
+            4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+            6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21
+        ]
+        let k: [UInt32] = [
+            0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+            0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+            0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+            0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+            0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+            0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+            0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+            0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
+        ]
+        var msg = [UInt8](data)
+        let bitLen = UInt64(msg.count) * 8
+        msg.append(0x80)
+        while (msg.count % 64) != 56 { msg.append(0) }
+        for sh in stride(from: 0, through: 56, by: 8) {
+            msg.append(UInt8((bitLen >> UInt64(sh)) & 0xFF))
+        }
+        var a0: UInt32 = 0x6745_2301
+        var b0: UInt32 = 0xEFCD_AB89
+        var c0: UInt32 = 0x98BA_DCFE
+        var d0: UInt32 = 0x1032_5476
+        @inline(__always) func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 { (x << n) | (x >> (32 - n)) }
+
+        for off in stride(from: 0, to: msg.count, by: 64) {
+            var m = [UInt32](repeating: 0, count: 16)
+            for i in 0..<16 { m[i] = rLE32(msg, off + i * 4) }
+            var a = a0, b = b0, c = c0, d = d0
+            for i in 0..<64 {
+                let f: UInt32
+                let g: Int
+                if i < 16 { f = (b & c) | ((~b) & d); g = i }
+                else if i < 32 { f = (d & b) | ((~d) & c); g = (5 * i + 1) % 16 }
+                else if i < 48 { f = b ^ c ^ d; g = (3 * i + 5) % 16 }
+                else { f = c ^ (b | (~d)); g = (7 * i) % 16 }
+                let tmp = d
+                d = c
+                c = b
+                b = b &+ rotl(a &+ f &+ k[i] &+ m[g], s[i])
+                a = tmp
+            }
+            a0 &+= a; b0 &+= b; c0 &+= c; d0 &+= d
+        }
+        var out = Data(capacity: 16)
+        appendLE32(&out, a0); appendLE32(&out, b0); appendLE32(&out, c0); appendLE32(&out, d0)
+        return out
+    }
+
+    public static func hmacMd5(key: Data, data: Data) -> Data {
+        var kBytes = [UInt8](key)
+        if kBytes.count > 64 { kBytes = [UInt8](md5Hash(key)) }
+        if kBytes.count < 64 { kBytes.append(contentsOf: repeatElement(0, count: 64 - kBytes.count)) }
+        let ipad = Data(kBytes.map { $0 ^ 0x36 })
+        let opad = Data(kBytes.map { $0 ^ 0x5C })
+        return md5Hash(opad + md5Hash(ipad + data))
+    }
+
+    // MARK: Private Byte Helpers
+
+    private static func utf16LE(_ s: String) -> Data {
+        s.data(using: .utf16LittleEndian) ?? Data()
+    }
+
+    private static func asn1Len(_ n: Int) -> [UInt8] {
+        if n < 0x80 { return [UInt8(n)] }
+        if n < 0x100 { return [0x81, UInt8(n)] }
+        return [0x82, UInt8((n >> 8) & 0xFF), UInt8(n & 0xFF)]
+    }
+
+    private static func asn1Wrap(_ tag: UInt8, _ body: [UInt8]) -> [UInt8] {
+        [tag] + asn1Len(body.count) + body
+    }
+
+    private static func smbError(_ code: Int, _ msg: String) -> NSError {
+        NSError(domain: "PinShotSMB2", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+
+    private static func rLE16(_ b: [UInt8], _ o: Int) -> UInt16 {
+        UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
+    }
+
+    private static func rLE32(_ b: [UInt8], _ o: Int) -> UInt32 {
+        UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+    }
+
+    private static func rLE64(_ b: [UInt8], _ o: Int) -> UInt64 {
+        let lo = UInt64(rLE32(b, o))
+        let hi = UInt64(rLE32(b, o + 4))
+        return lo | (hi << 32)
+    }
+
+    private static func appendLE16(_ d: inout Data, _ v: UInt16) {
+        d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+    }
+
+    private static func appendLE32(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF)); d.append(UInt8((v >> 24) & 0xFF))
+    }
+
+    private static func appendLE64(_ d: inout Data, _ v: UInt64) {
+        appendLE32(&d, UInt32(v & 0xFFFF_FFFF))
+        appendLE32(&d, UInt32((v >> 32) & 0xFFFF_FFFF))
+    }
+}
+
+extension DocUltimateV18Core {
+
     // ------------------------------------------------------------------------
     // Private Utilities
     // ------------------------------------------------------------------------

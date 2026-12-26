@@ -122,9 +122,10 @@ data class Sm2Signature(
 }
 
 enum class SealSignatureAlgorithm(val label: String) {
-    ECDSA_P256("ECDSA P-256 (SHA-256)"),
-    ECDSA_P384("ECDSA P-384 (SHA-384)"),
-    SM2_SM3("国密 SM2 + SM3")
+    RSA_SHA256("RSA-SHA256"),
+    ECDSA_P256("ECDSA P-256"),
+    ECDSA_P384("ECDSA P-384"),
+    SM2_SM3("国密 SM2+SM3")
 }
 
 data class SealVerifyV18Result(
@@ -2156,12 +2157,28 @@ object DocUltimateV18Engine {
         return PdfDigitalSignerIdentity(commonName, organization, "电子签章已核验", "CN", kp, certDer)
     }
 
+    /**
+     * RSA-2048/3072 keypair & self-signed X.509 RSA-SHA256 certificate for PDF seal signing.
+     */
+    fun createRsaSignerIdentity(
+        commonName: String,
+        keyBits: Int = 2048,
+        organization: String = "PinShot Trust"
+    ): PdfDigitalSignerIdentity {
+        val kpg = KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(keyBits.coerceIn(2048, 4096))
+        val kp = kpg.generateKeyPair()
+        val certDer = buildSelfSignedRsaCert(kp, commonName, organization)
+        return PdfDigitalSignerIdentity(commonName, organization, "电子签章已核验", "CN", kp, certDer)
+    }
+
     fun signPdfWithAlgorithmV18(
         originalPdf: ByteArray,
         signerName: String,
         algorithm: SealSignatureAlgorithm,
         ecdsaIdentity: PdfDigitalSignerIdentity? = null,
-        sm2KeyPair: Sm2KeyPair? = null
+        sm2KeyPair: Sm2KeyPair? = null,
+        rsaIdentity: PdfDigitalSignerIdentity? = null
     ): Result<ByteArray> = runCatching {
         if (algorithm == SealSignatureAlgorithm.ECDSA_P256) {
             val id = ecdsaIdentity ?: createEcdsaSignerIdentity(signerName, useP384 = false)
@@ -2174,7 +2191,7 @@ object DocUltimateV18Engine {
         val rootObjNum = Regex("""/Root\s+(\d+)\s+0\s+R""").findAll(ascii).lastOrNull()?.groupValues?.get(1)?.toIntOrNull() ?: 1
         val maxObj = Regex("""(\d+)\s+0\s+obj\b""").findAll(ascii).mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull() ?: 1
         val sigObjNum = maxObj + 1
-        val out = ByteArrayOutputStream(originalPdf.size + 4096)
+        val out = ByteArrayOutputStream(originalPdf.size + 6144)
         out.write(originalPdf)
         if (originalPdf.last() != '\n'.code.toByte()) out.write('\n'.code)
         fun w(s: String) = out.write(s.toByteArray(StandardCharsets.ISO_8859_1))
@@ -2182,9 +2199,10 @@ object DocUltimateV18Engine {
         val subFilter = when (algorithm) {
             SealSignatureAlgorithm.SM2_SM3 -> "/gm.sm2.sm3.detached"
             SealSignatureAlgorithm.ECDSA_P384 -> "/adbe.pkcs7.detached.p384"
+            SealSignatureAlgorithm.RSA_SHA256 -> "/adbe.pkcs7.detached.rsa256"
             SealSignatureAlgorithm.ECDSA_P256 -> "/adbe.pkcs7.detached"
         }
-        val hexCap = 4096
+        val hexCap = 6144
         val brPlaceholder = "[0 0000000000 0000000000 0000000000]"
         val sigOff = out.size()
         w("$sigObjNum 0 obj\n<< /Type /Sig /Filter /PinShot.SealV18 /SubFilter $subFilter /Name (${escapePdfLiteral(signerName)}) /ByteRange ")
@@ -2227,6 +2245,16 @@ object DocUltimateV18Engine {
                     initSign(id.keyPair.private); update(covered)
                 }.sign()
                 // Pack: certLen(2 BE) + certDer + sigLen(2 BE) + sigDer
+                ByteArrayOutputStream().apply {
+                    write((id.x509Der.size ushr 8) and 0xFF); write(id.x509Der.size and 0xFF); write(id.x509Der)
+                    write((sig.size ushr 8) and 0xFF); write(sig.size and 0xFF); write(sig)
+                }.toByteArray()
+            }
+            SealSignatureAlgorithm.RSA_SHA256 -> {
+                val id = rsaIdentity ?: createRsaSignerIdentity(signerName)
+                val sig = Signature.getInstance("SHA256withRSA").apply {
+                    initSign(id.keyPair.private); update(covered)
+                }.sign()
                 ByteArrayOutputStream().apply {
                     write((id.x509Der.size ushr 8) and 0xFF); write(id.x509Der.size and 0xFF); write(id.x509Der)
                     write((sig.size ushr 8) and 0xFF); write(sig.size and 0xFF); write(sig)
@@ -2285,6 +2313,19 @@ object DocUltimateV18Engine {
                 }.getOrDefault(false)
                 val shaHex = toHexLower(sha384(covered))
                 SealVerifyV18Result(ok, SealSignatureAlgorithm.ECDSA_P384, signerName, shaHex, if (ok) "ECDSA P-384 签章校验通过（$signerName）" else "ECDSA P-384 验签失败")
+            }
+            ascii.contains("/adbe.pkcs7.detached.rsa256") -> {
+                val ok = payload.size > 8 && runCatching {
+                    val cLen = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                    val certDer = payload.copyOfRange(2, 2 + cLen)
+                    val sOff = 2 + cLen
+                    val sLen = ((payload[sOff].toInt() and 0xFF) shl 8) or (payload[sOff + 1].toInt() and 0xFF)
+                    val sigBytes = payload.copyOfRange(sOff + 2, sOff + 2 + sLen)
+                    val cert = CertificateFactory.getInstance("X.509").generateCertificate(certDer.inputStream()) as X509Certificate
+                    Signature.getInstance("SHA256withRSA").apply { initVerify(cert.publicKey); update(covered) }.verify(sigBytes)
+                }.getOrDefault(false)
+                val shaHex = toHexLower(sha256(covered))
+                SealVerifyV18Result(ok, SealSignatureAlgorithm.RSA_SHA256, signerName, shaHex, if (ok) "RSA-SHA256 签章校验通过（$signerName）" else "RSA-SHA256 验签失败")
             }
             else -> {
                 val v17 = DocUltimateV17Engine.verifyPdfDigitalSignature(pdfBytes)
@@ -3146,6 +3187,44 @@ object DocUltimateV18Engine {
             }
         }
         return out
+    }
+
+    private fun buildSelfSignedRsaCert(kp: KeyPair, cn: String, org: String): ByteArray {
+        fun derLen(n: Int): ByteArray = when {
+            n < 0x80 -> byteArrayOf(n.toByte())
+            n < 0x100 -> byteArrayOf(0x81.toByte(), n.toByte())
+            else -> byteArrayOf(0x82.toByte(), ((n ushr 8) and 0xFF).toByte(), (n and 0xFF).toByte())
+        }
+        fun wrap(tag: Int, b: ByteArray): ByteArray = byteArrayOf(tag.toByte()) + derLen(b.size) + b
+        fun seq(vararg items: ByteArray): ByteArray = wrap(0x30, ByteArrayOutputStream().apply { items.forEach { write(it) } }.toByteArray())
+        fun set(vararg items: ByteArray): ByteArray = wrap(0x31, ByteArrayOutputStream().apply { items.forEach { write(it) } }.toByteArray())
+        fun oid(vararg arcs: Int): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(arcs[0] * 40 + arcs[1])
+            for (i in 2 until arcs.size) {
+                var v = arcs[i]; val st = IntArray(8); var sp = 0
+                st[sp++] = v and 0x7F; v = v ushr 7
+                while (v > 0) { st[sp++] = (v and 0x7F) or 0x80; v = v ushr 7 }
+                for (k in sp - 1 downTo 0) out.write(st[k])
+            }
+            return wrap(0x06, out.toByteArray())
+        }
+        val ver = wrap(0xA0, wrap(0x02, BigInteger.valueOf(2).toByteArray()))
+        val serial = wrap(0x02, BigInteger.valueOf(System.currentTimeMillis() and 0x7FFFFFFFL).toByteArray())
+        // sha256WithRSAEncryption: 1.2.840.113549.1.1.11 + NULL
+        val sigAlg = seq(oid(1, 2, 840, 113549, 1, 1, 11), wrap(0x05, ByteArray(0)))
+        val dn = seq(
+            set(seq(oid(2, 5, 4, 10), wrap(0x0C, org.toByteArray(StandardCharsets.UTF_8)))),
+            set(seq(oid(2, 5, 4, 3), wrap(0x0C, cn.toByteArray(StandardCharsets.UTF_8))))
+        )
+        val utc = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val validity = seq(
+            wrap(0x17, utc.format(Date(System.currentTimeMillis() - 60_000L)).toByteArray(StandardCharsets.US_ASCII)),
+            wrap(0x17, utc.format(Date(System.currentTimeMillis() + 365L * 86_400_000L)).toByteArray(StandardCharsets.US_ASCII))
+        )
+        val tbs = seq(ver, serial, sigAlg, dn, validity, dn, kp.public.encoded)
+        val sig = Signature.getInstance("SHA256withRSA").apply { initSign(kp.private); update(tbs) }.sign()
+        return seq(tbs, sigAlg, wrap(0x03, byteArrayOf(0) + sig))
     }
 
     private fun buildSelfSignedEcdsaCert(kp: KeyPair, cn: String, org: String, useP384: Boolean, sigAlgName: String): ByteArray {

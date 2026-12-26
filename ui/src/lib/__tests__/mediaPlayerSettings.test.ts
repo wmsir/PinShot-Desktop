@@ -7,22 +7,29 @@ import {
   PLAYER_SHORTCUT_CATALOG,
   SUBTITLE_TARGET_LANG_OPTIONS,
   buildDefaultKeybindings,
+  buildShuffledQueueOrder,
   classifyDroppedMediaPath,
   computeClampedPopoverPosition,
   computeNextQueueIndex,
   createDefaultMediaPlayerPreferences,
   cycleAspectMode,
   cycleRepeatMode,
+  filterMediaQueueItems,
   findAdjacentCueStartMs,
+  formatRepeatModeLabel,
   getEqGainsForPreferences,
   getMediaBgThemeDef,
   isValidChineseScriptMode,
   isValidMediaBgTheme,
   isValidSubtitleTargetLang,
+  localEntryToMediaQueueItem,
+  mergeMediaQueueItems,
   normalizeKeyboardEventCombo,
   parseJumpTimestampToMs,
   resolveShortcutAction,
   sanitizeMediaPlayerPreferences,
+  sortMediaQueueItemsNaturally,
+  stepShuffleDeck,
 } from '../mediaPlayerSettings';
 
 describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Navigation)', () => {
@@ -62,9 +69,95 @@ describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Nav
     expect(computeNextQueueIndex(0, 3, 'list', -1)).toBe(2);
     expect(computeNextQueueIndex(1, 3, 'one', 1)).toBe(1);
     expect(computeNextQueueIndex(2, 3, 'off', 1)).toBeNull();
+    expect(computeNextQueueIndex(0, 3, 'off', -1)).toBeNull();
     expect(computeNextQueueIndex(1, 4, 'shuffle', 1, 0.25)).toBe(2); // avoids same index
     expect(cycleRepeatMode('list')).toBe('one');
+    expect(cycleRepeatMode('one')).toBe('shuffle');
+    expect(cycleRepeatMode('shuffle')).toBe('off');
+    expect(cycleRepeatMode('off')).toBe('list');
+    expect(formatRepeatModeLabel('list')).toBe('列表循环');
+    expect(formatRepeatModeLabel('one')).toBe('单曲循环');
+    expect(formatRepeatModeLabel('shuffle')).toBe('随机播放');
+    expect(formatRepeatModeLabel('off')).toBe('顺序播放');
     expect(cycleAspectMode('auto')).toBe('16:9');
+  });
+
+  it('sorts MediaQueueItem naturally, filters by audio/video/search, and steps Fisher-Yates shuffle deck with true history back-step', () => {
+    const rawItems = [
+      localEntryToMediaQueueItem({
+        filePath: 'D:/Music/CD2/10_Bonus.mp4',
+        title: '10_Bonus',
+        folderName: 'CD2',
+        extension: 'mp4',
+        assetKind: 'video',
+      }),
+      localEntryToMediaQueueItem({
+        filePath: 'D:/Music/CD1/10_Finale.flac',
+        title: '10_Finale',
+        folderName: 'CD1',
+        extension: 'flac',
+        assetKind: 'audio',
+      }),
+      localEntryToMediaQueueItem({
+        filePath: 'D:/Music/CD1/2_Intro.flac',
+        title: '2_Intro',
+        folderName: 'CD1',
+        extension: 'flac',
+        assetKind: 'audio',
+      }),
+    ];
+    const sorted = sortMediaQueueItemsNaturally(rawItems);
+    expect(sorted.map((i) => i.title)).toEqual(['2_Intro', '10_Finale', '10_Bonus']);
+
+    // Deduplication merge
+    const merged = mergeMediaQueueItems(sorted, [sorted[0]]);
+    expect(merged).toHaveLength(3);
+
+    // Filter by all | audio | video + search query
+    expect(filterMediaQueueItems(sorted, 'all')).toHaveLength(3);
+    expect(filterMediaQueueItems(sorted, 'audio').map((i) => i.title)).toEqual([
+      '2_Intro',
+      '10_Finale',
+    ]);
+    expect(filterMediaQueueItems(sorted, 'video').map((i) => i.title)).toEqual(['10_Bonus']);
+    expect(filterMediaQueueItems(sorted, 'all', 'finale')).toHaveLength(1);
+
+    // Deterministic RNG for Fisher-Yates shuffle deck verification
+    let seed = 42;
+    const rng = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    const n = 5;
+    const initialDeck = buildShuffledQueueOrder(n, 2, rng);
+    expect(initialDeck[0]).toBe(2); // Anchored at currently playing index 2
+    expect([...initialDeck].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4]);
+
+    // Step forward through all remaining 4 tracks -> visits every track once before reshuffling!
+    const visited = [initialDeck[0]];
+    let deck = initialDeck;
+    let cursor = 0;
+    for (let step = 0; step < 4; step++) {
+      const res = stepShuffleDeck(deck, cursor, 1, n, rng, visited[visited.length - 1]);
+      expect(res.nextIndex).not.toBeNull();
+      visited.push(res.nextIndex!);
+      deck = res.deck;
+      cursor = res.cursor;
+    }
+    expect([...visited].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4]);
+
+    // Stepping backward (-1) returns to the exact previously played track in history!
+    const back1 = stepShuffleDeck(deck, cursor, -1, n, rng);
+    expect(back1.nextIndex).toBe(visited[3]);
+    const back2 = stepShuffleDeck(back1.deck, back1.cursor, -1, n, rng);
+    expect(back2.nextIndex).toBe(visited[2]);
+
+    // Stepping forward past the end of the 5-track deck builds a fresh full permutation without repeating boundary track!
+    const nextCycle = stepShuffleDeck(deck, 4, 1, n, rng);
+    expect(nextCycle.cursor).toBe(0);
+    expect(nextCycle.nextIndex).not.toBe(deck[4]);
+    expect([...nextCycle.deck].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4]);
   });
 
   it('parses jump timestamps and navigates previous/next subtitle sentences', () => {

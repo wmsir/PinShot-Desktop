@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if canImport(Network)
+import Network
+#endif
 import PDFKit
 import PinShotCore
 import UIKit
@@ -2349,7 +2352,7 @@ enum DocScannerNativeEngine {
         normDir: String
     ) async -> Result<[CloudDriveDocItem], Error> {
         let ep = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 1) If user pointed SMB source to a mounted FileProvider / local path, list directly
+        // 1) Local mounted FileProvider / Apple Files fallback
         if ep.hasPrefix("/") || ep.hasPrefix("file://") {
             let baseURL = ep.hasPrefix("file://") ? (URL(string: ep) ?? URL(fileURLWithPath: ep)) : URL(fileURLWithPath: ep)
             let target = normDir == "/" ? baseURL : baseURL.appendingPathComponent(String(normDir.dropFirst()), isDirectory: true)
@@ -2377,13 +2380,42 @@ enum DocScannerNativeEngine {
                 return .success(items)
             }
         }
-        // 2) HTTP / WebDAV NAS bridge
+        // 2) Explicit HTTP / WebDAV endpoint configured on SMB source
+        if ep.lowercased().hasPrefix("http://") || ep.lowercased().hasPrefix("https://") {
+            return await listWebDavDirectory(source: source, normDir: normDir)
+        }
+        // 3) Direct SMB2 over TCP port 445 via Network.framework NWConnection
+        #if canImport(Network)
+        if case .success(let spec) = Smb2WireCodecV18.parseSmbEndpoint(
+            endpoint: ep,
+            usernameHint: source.username,
+            rootPathHint: ""
+        ) {
+            let directRes = await IosSmb2NetworkClient.listDirectory(
+                spec: spec,
+                password: source.secret,
+                sourceId: source.id,
+                normDir: normDir
+            )
+            if case .success = directRes {
+                return directRes
+            }
+            // Optional NAS WebDAV port 5005 fallback if TCP 445 is blocked on current network
+            if let bridge = resolveSmbHttpBridgeEndpoint(source) {
+                var bridgedSource = source
+                bridgedSource.endpoint = bridge
+                let fallback = await listWebDavDirectory(source: bridgedSource, normDir: normDir)
+                if case .success = fallback { return fallback }
+            }
+            return directRes
+        }
+        #endif
         if let bridge = resolveSmbHttpBridgeEndpoint(source) {
             var bridgedSource = source
             bridgedSource.endpoint = bridge
             return await listWebDavDirectory(source: bridgedSource, normDir: normDir)
         }
-        return .failure(makeError(248, "请先在系统「文件」挂载该 SMB 共享目录或为 NAS 开启 HTTP/WebDAV 桥接"))
+        return .failure(makeError(248, "请输入有效的 SMB 局域网地址（如 smb://192.168.1.10/Documents）或从系统「文件」打开挂载目录"))
     }
 
     private static func uploadSmbBridgeFile(
@@ -2406,12 +2438,39 @@ enum DocScannerNativeEngine {
                 return .failure(makeError(249, "写入 SMB 挂载目录失败：\(error.localizedDescription)"))
             }
         }
+        if ep.lowercased().hasPrefix("http://") || ep.lowercased().hasPrefix("https://") {
+            return await uploadWebDavFile(source: source, remotePath: remotePath, data: data, mimeType: mimeType)
+        }
+        #if canImport(Network)
+        if case .success(let spec) = Smb2WireCodecV18.parseSmbEndpoint(
+            endpoint: ep,
+            usernameHint: source.username,
+            rootPathHint: ""
+        ) {
+            let directRes = await IosSmb2NetworkClient.writeFile(
+                spec: spec,
+                password: source.secret,
+                remotePath: remotePath,
+                data: data
+            )
+            if case .success = directRes {
+                return directRes
+            }
+            if let bridge = resolveSmbHttpBridgeEndpoint(source) {
+                var bridgedSource = source
+                bridgedSource.endpoint = bridge
+                let fallback = await uploadWebDavFile(source: bridgedSource, remotePath: remotePath, data: data, mimeType: mimeType)
+                if case .success = fallback { return fallback }
+            }
+            return directRes
+        }
+        #endif
         if let bridge = resolveSmbHttpBridgeEndpoint(source) {
             var bridgedSource = source
             bridgedSource.endpoint = bridge
             return await uploadWebDavFile(source: bridgedSource, remotePath: remotePath, data: data, mimeType: mimeType)
         }
-        return .failure(makeError(250, "SMB 写入需要已挂载系统共享目录或 NAS WebDAV 桥接服务"))
+        return .failure(makeError(250, "SMB 写入失败，请确认主机/共享名/账号密码及 TCP 445 局域网访问权限"))
     }
 
     private static func downloadSmbBridgeFile(
@@ -2419,8 +2478,8 @@ enum DocScannerNativeEngine {
         item: CloudDriveDocItem,
         dest: URL
     ) async -> Result<URL, Error> {
-        // 1) Direct FileProvider / mounted local file path
-        if !item.remoteFileId.isEmpty && FileManager.default.fileExists(atPath: item.remoteFileId) {
+        // 1) Direct FileProvider / mounted local file path fallback
+        if !item.remoteFileId.isEmpty && item.remoteFileId.hasPrefix("/") && FileManager.default.fileExists(atPath: item.remoteFileId) {
             let srcURL = URL(fileURLWithPath: item.remoteFileId)
             let scoped = srcURL.startAccessingSecurityScopedResource()
             defer { if scoped { srcURL.stopAccessingSecurityScopedResource() } }
@@ -2432,13 +2491,43 @@ enum DocScannerNativeEngine {
                 return .failure(makeError(251, "读取 SMB 共享文件失败：\(error.localizedDescription)"))
             }
         }
-        // 2) HTTP / WebDAV NAS bridge download
+        let ep = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ep.lowercased().hasPrefix("http://") || ep.lowercased().hasPrefix("https://") {
+            return await downloadWebDavFile(source: source, item: item, dest: dest)
+        }
+        // 2) Direct SMB2 over TCP port 445 via Network.framework NWConnection
+        #if canImport(Network)
+        if case .success(let spec) = Smb2WireCodecV18.parseSmbEndpoint(
+            endpoint: ep,
+            usernameHint: source.username,
+            rootPathHint: ""
+        ) {
+            let directRes = await IosSmb2NetworkClient.downloadFile(
+                spec: spec,
+                password: source.secret,
+                remotePath: item.remotePath,
+                dest: dest,
+                maxBytes: maxCloudDownloadBytes
+            )
+            if case .success = directRes {
+                return directRes
+            }
+            if let bridge = resolveSmbHttpBridgeEndpoint(source) {
+                var bridgedSource = source
+                bridgedSource.endpoint = bridge
+                let fallback = await downloadWebDavFile(source: bridgedSource, item: item, dest: dest)
+                if case .success = fallback { return fallback }
+            }
+            return directRes
+        }
+        #endif
+        // 3) HTTP / WebDAV NAS bridge download
         if let bridge = resolveSmbHttpBridgeEndpoint(source) {
             var bridgedSource = source
             bridgedSource.endpoint = bridge
             return await downloadWebDavFile(source: bridgedSource, item: item, dest: dest)
         }
-        return .failure(makeError(252, "无法下载该 SMB 文件，请确认系统「文件」共享已挂载或 NAS WebDAV 桥接可用"))
+        return .failure(makeError(252, "无法通过 SMB2 (TCP 445) 拉取该文档，请检查主机地址与共享权限"))
     }
 
     // --- Quark Drive Native REST ---
@@ -2898,3 +2987,393 @@ enum DocScannerNativeEngine {
         return DocUltimateV18Core.convertPdfToRichDocV18(pdfData: raw, targetFormat: target, title: title)
     }
 }
+
+#if canImport(Network)
+private final class IosSmb2ConnectionSession: @unchecked Sendable {
+    private let connection: NWConnection
+    private let queue = DispatchQueue(label: "cn.fwpt.pinshot.smb2.tcp")
+    private var messageId: UInt64 = 0
+    private(set) var sessionId: UInt64 = 0
+    private(set) var treeId: UInt32 = 0
+    private(set) var maxReadSize: Int = 65536
+    private(set) var maxWriteSize: Int = 65536
+
+    init(host: String, port: UInt16) {
+        let nwHost = NWEndpoint.Host(host)
+        let nwPort = NWEndpoint.Port(rawValue: port) ?? .init(integerLiteral: 445)
+        self.connection = NWConnection(host: nwHost, port: nwPort, using: .tcp)
+    }
+
+    func close() {
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+    }
+
+    func nextMessageId() -> UInt64 {
+        defer { messageId &+= 1 }
+        return messageId
+    }
+
+    func connect(timeoutSec: Double = 8.0) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var finished = false
+            func finish(_ res: Result<Void, Error>) {
+                lock.lock()
+                let shouldResume = !finished
+                finished = true
+                lock.unlock()
+                guard shouldResume else { return }
+                switch res {
+                case .success: cont.resume()
+                case .failure(let err): cont.resume(throwing: err)
+                }
+            }
+
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    finish(.success(()))
+                case .failed(let err):
+                    finish(.failure(DocScannerNativeEngine.makeError(930, "SMB2 TCP 445 连接失败：\(err.localizedDescription)")))
+                case .cancelled:
+                    finish(.failure(DocScannerNativeEngine.makeError(931, "SMB2 连接已取消")))
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
+                lock.lock()
+                let timedOut = !finished
+                lock.unlock()
+                if timedOut {
+                    self?.connection.cancel()
+                    finish(.failure(DocScannerNativeEngine.makeError(932, "连接局域网 SMB2 服务器超时（TCP 445），请确认设备处于同一局域网并允许本地网络权限")))
+                }
+            }
+        }
+    }
+
+    private func sendBytes(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var finished = false
+            connection.send(content: data, completion: .contentProcessed { err in
+                lock.lock()
+                let shouldResume = !finished
+                finished = true
+                lock.unlock()
+                guard shouldResume else { return }
+                if let err {
+                    cont.resume(throwing: DocScannerNativeEngine.makeError(933, "发送 SMB2 请求失败：\(err.localizedDescription)"))
+                } else {
+                    cont.resume()
+                }
+            })
+        }
+    }
+
+    private func receiveExactBytes(_ length: Int) async throws -> Data {
+        var accumulated = Data()
+        accumulated.reserveCapacity(length)
+        while accumulated.count < length {
+            let remaining = length - accumulated.count
+            let chunk: Data = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                let lock = NSLock()
+                var finished = false
+                connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { content, _, isComplete, err in
+                    lock.lock()
+                    let shouldResume = !finished
+                    finished = true
+                    lock.unlock()
+                    guard shouldResume else { return }
+                    if let err {
+                        cont.resume(throwing: DocScannerNativeEngine.makeError(934, "接收 SMB2 响应中断：\(err.localizedDescription)"))
+                    } else if let content, !content.isEmpty {
+                        cont.resume(returning: content)
+                    } else if isComplete {
+                        cont.resume(throwing: DocScannerNativeEngine.makeError(935, "SMB2 服务器已关闭连接"))
+                    } else {
+                        cont.resume(throwing: DocScannerNativeEngine.makeError(936, "SMB2 空数据响应"))
+                    }
+                }
+            }
+            accumulated.append(chunk)
+        }
+        return accumulated
+    }
+
+    func transact(_ smb2Request: Data) async throws -> Data {
+        let framed = Smb2WireCodecV18.wrapNetBiosFrame(smb2Request)
+        try await sendBytes(framed)
+        for _ in 0..<8 {
+            let hdr4 = try await receiveExactBytes(4)
+            let payloadLen = try Smb2WireCodecV18.parseNetBiosPayloadLength(hdr4).get()
+            let packet = try await receiveExactBytes(payloadLen)
+            if case .success(let parsedHdr) = Smb2WireCodecV18.parseHeader(packet), parsedHdr.isAsyncPending {
+                continue
+            }
+            return packet
+        }
+        throw DocScannerNativeEngine.makeError(937, "SMB2 异步等待超过最大重试次数")
+    }
+
+    func handshakeAndConnectShare(spec: SmbEndpointSpecV18, password: String) async throws {
+        try await connect()
+
+        // 1. Negotiate (0x0202 / 0x0210)
+        let negReq = Smb2WireCodecV18.buildNegotiateRequest(messageId: nextMessageId(), dialects: [0x0202, 0x0210])
+        let negResp = try await transact(negReq)
+        let negInfo = try Smb2WireCodecV18.parseNegotiateResponse(negResp).get()
+        self.maxReadSize = max(16384, min(1024 * 1024, Int(negInfo.maxReadSize)))
+        self.maxWriteSize = max(16384, min(1024 * 1024, Int(negInfo.maxWriteSize)))
+
+        // 2. NTLMSSP Session Setup Step 1
+        let type1 = Smb2WireCodecV18.buildNtlmNegotiateType1(wrapSpnego: true)
+        let ss1Req = Smb2WireCodecV18.buildSessionSetupRequest(messageId: nextMessageId(), sessionId: 0, securityBlob: type1)
+        let ss1Resp = try await transact(ss1Req)
+        let ss1 = try Smb2WireCodecV18.parseSessionSetupResponse(ss1Resp).get()
+        self.sessionId = ss1.sessionId
+
+        if ss1.requiresMoreProcessing {
+            let challenge = try Smb2WireCodecV18.parseNtlmChallenge(ss1.securityBuffer).get()
+            let type3 = Smb2WireCodecV18.buildNtlmAuthenticateType3(
+                challenge: challenge,
+                username: spec.username,
+                password: password,
+                domain: spec.domain,
+                wrapSpnego: true
+            )
+            let ss2Req = Smb2WireCodecV18.buildSessionSetupRequest(
+                messageId: nextMessageId(),
+                sessionId: self.sessionId,
+                securityBlob: type3
+            )
+            let ss2Resp = try await transact(ss2Req)
+            let ss2 = try Smb2WireCodecV18.parseSessionSetupResponse(ss2Resp).get()
+            if ss2.requiresMoreProcessing {
+                throw DocScannerNativeEngine.makeError(938, "SMB2 会话认证未完成，请核对账号与密码")
+            }
+            if ss2.sessionId != 0 {
+                self.sessionId = ss2.sessionId
+            }
+        }
+
+        // 3. Tree Connect (\\host\share)
+        let tcReq = Smb2WireCodecV18.buildTreeConnectRequest(
+            messageId: nextMessageId(),
+            sessionId: self.sessionId,
+            uncSharePath: spec.uncSharePath
+        )
+        let tcResp = try await transact(tcReq)
+        self.treeId = try Smb2WireCodecV18.parseTreeConnectResponse(tcResp).get()
+    }
+}
+
+enum IosSmb2NetworkClient {
+    static func listDirectory(
+        spec: SmbEndpointSpecV18,
+        password: String,
+        sourceId: String,
+        normDir: String
+    ) async -> Result<[CloudDriveDocItem], Error> {
+        let session = IosSmb2ConnectionSession(host: spec.host, port: spec.port)
+        defer { session.close() }
+        do {
+            try await session.handshakeAndConnectShare(spec: spec, password: password)
+            let relDir = Smb2WireCodecV18.toSmbRelativePath(baseSubPath: spec.baseSubPath, remotePath: normDir == "/" ? "" : normDir)
+            let createReq = Smb2WireCodecV18.buildCreateRequest(
+                messageId: session.nextMessageId(),
+                sessionId: session.sessionId,
+                treeId: session.treeId,
+                relativePath: relDir,
+                isDirectory: true
+            )
+            let createResp = try await session.transact(createReq)
+            let opened = try Smb2WireCodecV18.parseCreateResponse(createResp).get()
+
+            var allEntries: [Smb2DirectoryEntryV18] = []
+            var firstQuery = true
+            for _ in 0..<64 {
+                let qReq = Smb2WireCodecV18.buildQueryDirectoryRequest(
+                    messageId: session.nextMessageId(),
+                    sessionId: session.sessionId,
+                    treeId: session.treeId,
+                    fileId: opened.fileId,
+                    pattern: "*",
+                    restartScan: firstQuery
+                )
+                firstQuery = false
+                let qResp = try await session.transact(qReq)
+                let batch = try Smb2WireCodecV18.parseQueryDirectoryResponse(qResp).get()
+                if batch.isEmpty { break }
+                allEntries.append(contentsOf: batch)
+                if allEntries.count >= 2000 { break }
+            }
+
+            let closeReq = Smb2WireCodecV18.buildCloseRequest(
+                messageId: session.nextMessageId(),
+                sessionId: session.sessionId,
+                treeId: session.treeId,
+                fileId: opened.fileId
+            )
+            _ = try? await session.transact(closeReq)
+
+            let cleanNorm = DocScannerAlgorithms.normalizeRemoteDir(normDir)
+            let items: [CloudDriveDocItem] = allEntries.enumerated().map { idx, entry in
+                let ext = entry.isDirectory ? "" : (entry.name as NSString).pathExtension.lowercased()
+                let rPath = cleanNorm == "/" ? "/\(entry.name)" : "\(cleanNorm)/\(entry.name)"
+                return CloudDriveDocItem(
+                    id: "\(sourceId)_smb2_\(idx)_\(entry.name)",
+                    sourceId: sourceId,
+                    name: entry.name,
+                    remotePath: rPath,
+                    isDirectory: entry.isDirectory,
+                    sizeBytes: entry.sizeBytes,
+                    modifiedMs: entry.lastWriteTimeMs,
+                    mimeType: entry.isDirectory ? "inode/directory" : CloudVaultAndKaraokeV17Core.mimeTypeForVaultFileV18(entry.name),
+                    ext: ext,
+                    remoteFileId: rPath
+                )
+            }
+            return .success(items)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func downloadFile(
+        spec: SmbEndpointSpecV18,
+        password: String,
+        remotePath: String,
+        dest: URL,
+        maxBytes: Int
+    ) async -> Result<URL, Error> {
+        let session = IosSmb2ConnectionSession(host: spec.host, port: spec.port)
+        defer { session.close() }
+        do {
+            try await session.handshakeAndConnectShare(spec: spec, password: password)
+            let relPath = Smb2WireCodecV18.toSmbRelativePath(baseSubPath: spec.baseSubPath, remotePath: remotePath)
+            let createReq = Smb2WireCodecV18.buildCreateRequest(
+                messageId: session.nextMessageId(),
+                sessionId: session.sessionId,
+                treeId: session.treeId,
+                relativePath: relPath,
+                isDirectory: false
+            )
+            let createResp = try await session.transact(createReq)
+            let opened = try Smb2WireCodecV18.parseCreateResponse(createResp).get()
+            guard opened.endOfFile <= Int64(maxBytes) else {
+                let cReq = Smb2WireCodecV18.buildCloseRequest(messageId: session.nextMessageId(), sessionId: session.sessionId, treeId: session.treeId, fileId: opened.fileId)
+                _ = try? await session.transact(cReq)
+                return .failure(DocScannerNativeEngine.makeError(939, "SMB2 文件体积超过 80MB 移动端处理上限"))
+            }
+
+            let totalExpected = Int(max(0, opened.endOfFile))
+            let chunkLen = max(16384, min(65536, session.maxReadSize))
+            var buffer = Data(capacity: max(1024, totalExpected))
+            var offset: UInt64 = 0
+            while buffer.count < totalExpected || (totalExpected == 0 && offset == 0) {
+                let toRead = totalExpected > 0 ? min(chunkLen, totalExpected - buffer.count) : chunkLen
+                if toRead <= 0 { break }
+                let rReq = Smb2WireCodecV18.buildReadRequest(
+                    messageId: session.nextMessageId(),
+                    sessionId: session.sessionId,
+                    treeId: session.treeId,
+                    fileId: opened.fileId,
+                    offset: offset,
+                    length: UInt32(toRead)
+                )
+                let rResp = try await session.transact(rReq)
+                let chunk = try Smb2WireCodecV18.parseReadResponse(rResp).get()
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                offset &+= UInt64(chunk.count)
+                if buffer.count > maxBytes {
+                    throw DocScannerNativeEngine.makeError(940, "SMB2 下载流超出 80MB 安全上限")
+                }
+                if totalExpected == 0 && chunk.count < toRead { break }
+            }
+
+            let closeReq = Smb2WireCodecV18.buildCloseRequest(
+                messageId: session.nextMessageId(),
+                sessionId: session.sessionId,
+                treeId: session.treeId,
+                fileId: opened.fileId
+            )
+            _ = try? await session.transact(closeReq)
+
+            try buffer.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func writeFile(
+        spec: SmbEndpointSpecV18,
+        password: String,
+        remotePath: String,
+        data: Data
+    ) async -> Result<String, Error> {
+        let session = IosSmb2ConnectionSession(host: spec.host, port: spec.port)
+        defer { session.close() }
+        do {
+            try await session.handshakeAndConnectShare(spec: spec, password: password)
+            let relPath = Smb2WireCodecV18.toSmbRelativePath(baseSubPath: spec.baseSubPath, remotePath: remotePath)
+            let createReq = Smb2WireCodecV18.buildCreateRequest(
+                messageId: session.nextMessageId(),
+                sessionId: session.sessionId,
+                treeId: session.treeId,
+                relativePath: relPath,
+                isDirectory: false,
+                forWrite: true
+            )
+            let createResp = try await session.transact(createReq)
+            let opened = try Smb2WireCodecV18.parseCreateResponse(createResp).get()
+
+            let chunkLen = max(16384, min(65536, session.maxWriteSize))
+            var offset = 0
+            if data.isEmpty {
+                let wReq = Smb2WireCodecV18.buildWriteRequest(
+                    messageId: session.nextMessageId(),
+                    sessionId: session.sessionId,
+                    treeId: session.treeId,
+                    fileId: opened.fileId,
+                    offset: 0,
+                    chunk: Data()
+                )
+                _ = try await session.transact(wReq)
+            } else {
+                while offset < data.count {
+                    let end = min(data.count, offset + chunkLen)
+                    let slice = data.subdata(in: offset..<end)
+                    let wReq = Smb2WireCodecV18.buildWriteRequest(
+                        messageId: session.nextMessageId(),
+                        sessionId: session.sessionId,
+                        treeId: session.treeId,
+                        fileId: opened.fileId,
+                        offset: UInt64(offset),
+                        chunk: slice
+                    )
+                    let wResp = try await session.transact(wReq)
+                    let written = try Smb2WireCodecV18.parseWriteResponse(wResp).get()
+                    offset += max(1, written)
+                }
+            }
+
+            let closeReq = Smb2WireCodecV18.buildCloseRequest(
+                messageId: session.nextMessageId(),
+                sessionId: session.sessionId,
+                treeId: session.treeId,
+                fileId: opened.fileId
+            )
+            _ = try? await session.transact(closeReq)
+            return .success(remotePath)
+        } catch {
+            return .failure(error)
+        }
+    }
+}
+#endif

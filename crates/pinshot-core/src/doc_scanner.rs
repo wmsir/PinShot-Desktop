@@ -7474,7 +7474,7 @@ pub fn dewarp_curved_book_page_v18(
     }
     let thr = otsu_threshold_v18(&gray).min(170);
 
-    // 2. Per column band: first / last text row (ink density between 1.5% and 55%)
+    // 2. Per column band: first / last text row (ink density between 1.5% and 85%)
     let bands = 22usize;
     let x_lo = aw * 4 / 100;
     let x_hi = aw - aw * 4 / 100;
@@ -7498,7 +7498,7 @@ pub fn dewarp_curved_book_page_v18(
             let lo = ay.saturating_sub(1);
             let hi = (ay + 2).min(ah);
             let avg = dens[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
-            avg > 0.015 && avg < 0.55
+            avg > 0.015 && avg < 0.85
         };
         let margin = ah * 3 / 100;
         let top = (margin..ah - margin).find(|&ay| is_text(ay));

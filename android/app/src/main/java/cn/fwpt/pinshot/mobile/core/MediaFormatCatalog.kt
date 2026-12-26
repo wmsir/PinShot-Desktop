@@ -1,6 +1,76 @@
 package cn.fwpt.pinshot.mobile.core
 
+import java.io.File
 import java.util.Locale
+import kotlin.random.Random
+
+enum class MediaRepeatMode(val label: String) {
+    LIST("列表循环"),
+    ONE("单曲循环"),
+    SHUFFLE("随机播放"),
+    OFF("顺序播放");
+
+    fun next(): MediaRepeatMode = entries[(ordinal + 1) % entries.size]
+
+    fun toMobileRepeatMode(): MobileRepeatMode = when (this) {
+        LIST -> MobileRepeatMode.LIST
+        ONE -> MobileRepeatMode.ONE
+        SHUFFLE -> MobileRepeatMode.SHUFFLE
+        OFF -> MobileRepeatMode.OFF
+    }
+
+    companion object {
+        fun fromMobileRepeatMode(mode: MobileRepeatMode): MediaRepeatMode = when (mode) {
+            MobileRepeatMode.LIST -> LIST
+            MobileRepeatMode.ONE -> ONE
+            MobileRepeatMode.SHUFFLE -> SHUFFLE
+            MobileRepeatMode.OFF -> OFF
+        }
+    }
+}
+
+enum class MediaQueueKindFilter(val label: String) {
+    ALL("全部"),
+    AUDIO("音频"),
+    VIDEO("视频")
+}
+
+data class MediaFolderQueueItem(
+    val id: String,
+    val title: String,
+    val fileName: String,
+    val relativePath: String,
+    val folderName: String,
+    val playUri: String,
+    val extension: String,
+    val assetKind: MediaAssetKind,
+    val sizeBytes: Long = 0L
+) {
+    fun toMediaPosterItem(): MediaPosterItem {
+        val parsed = MediaFormatCatalog.parseMediaFilename(fileName)
+        return MediaPosterItem(
+            id = id,
+            sourceId = "folder_local",
+            sourceKind = MediaSourceKind.LOCAL_DEVICE,
+            title = parsed.cleanTitle.ifBlank { title },
+            mediaType = parsed.mediaType,
+            assetKind = assetKind,
+            playUri = playUri,
+            fileName = fileName,
+            extension = extension,
+            resolution = parsed.resolution,
+            hdrTag = parsed.hdrTag,
+            audioTag = parsed.audioTag,
+            overview = if (folderName.isNotBlank()) "目录：$folderName" else ""
+        )
+    }
+}
+
+data class MediaQueueStepResult(
+    val nextIndex: Int?,
+    val shuffleDeck: List<Int>,
+    val shuffleCursor: Int
+)
 
 enum class MediaAssetKind {
     VIDEO,
@@ -334,5 +404,274 @@ object MediaFormatCatalog {
             }
         }
         return SidecarAssetBundle(subs, fonts, posterPath, nfoPath)
+    }
+
+    // =========================================================================
+    // Recursive Folder Media Scanner, Natural Alphanumeric Sorter, Filters &
+    // True Fisher-Yates Shuffle Deck with History Back-Step
+    // =========================================================================
+
+    private val SKIPPED_SCAN_DIRS = setOf(".git", "node_modules", "\$recycle.bin", ".trash", "__macosx")
+
+    fun compareNaturalMediaNames(a: String, b: String): Int {
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val ca = a[i]
+            val cb = b[j]
+            if (ca.isDigit() && cb.isDigit()) {
+                var ai = i
+                while (ai < a.length && a[ai] == '0') ai++
+                var aj = j
+                while (aj < b.length && b[aj] == '0') aj++
+                var ae = ai
+                while (ae < a.length && a[ae].isDigit()) ae++
+                var be = aj
+                while (be < b.length && b[be].isDigit()) be++
+                val alen = ae - ai
+                val blen = be - aj
+                if (alen != blen) return alen.compareTo(blen)
+                for (k in 0 until alen) {
+                    val cmp = a[ai + k].compareTo(b[aj + k])
+                    if (cmp != 0) return cmp
+                }
+                val rawLenCmp = (ae - i).compareTo(be - j)
+                if (rawLenCmp != 0) return rawLenCmp
+                i = ae
+                j = be
+            } else {
+                val la = ca.lowercaseChar()
+                val lb = cb.lowercaseChar()
+                if (la != lb) return la.compareTo(lb)
+                i++
+                j++
+            }
+        }
+        return a.length.compareTo(b.length)
+    }
+
+    /**
+     * Recursively scans a local directory for playable audio & video files with depth limit (`<= 12`),
+     * item cap (`<= 5000`), hidden/system folder skipping, canonical symlink cycle guard, and natural sorting.
+     */
+    fun scanMediaFolderRecursive(
+        rootDir: File,
+        recursive: Boolean = true,
+        maxItems: Int = 5000,
+        maxDepth: Int = 12
+    ): List<MediaFolderQueueItem> {
+        if (!rootDir.exists() || !rootDir.isDirectory) return emptyList()
+        val safeMax = maxItems.coerceIn(1, 20_000)
+        val safeDepth = maxDepth.coerceIn(0, 24)
+        val visitedCanonical = HashSet<String>()
+        val collected = ArrayList<MediaFolderQueueItem>()
+        val rootPathNorm = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath).replace('\\', '/').trimEnd('/')
+        val rootFolderLabel = rootDir.name.ifBlank { "本地文件夹" }
+
+        fun walk(dir: File, depth: Int) {
+            if (collected.size >= safeMax || depth > safeDepth) return
+            val canonical = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            if (!visitedCanonical.add(canonical)) return
+            val children = dir.listFiles() ?: return
+            val sortedChildren = children.sortedWith { f1, f2 -> compareNaturalMediaNames(f1.name, f2.name) }
+            for (child in sortedChildren) {
+                if (collected.size >= safeMax) break
+                val name = child.name
+                if (name.isEmpty() || name.startsWith(".")) continue
+                if (child.isDirectory) {
+                    if (recursive && depth < safeDepth && name.lowercase(Locale.ROOT) !in SKIPPED_SCAN_DIRS) {
+                        walk(child, depth + 1)
+                    }
+                } else if (child.isFile && isPlayableMedia(name)) {
+                    val kind = classifyAssetKind(name)
+                    if (kind != MediaAssetKind.AUDIO && kind != MediaAssetKind.VIDEO) continue
+                    val ext = extractExtension(name)
+                    val childNorm = runCatching { child.canonicalPath }.getOrDefault(child.absolutePath).replace('\\', '/')
+                    val rel = if (childNorm.startsWith("$rootPathNorm/")) {
+                        childNorm.removePrefix("$rootPathNorm/")
+                    } else {
+                        name
+                    }
+                    val parentFolder = child.parentFile?.name?.ifBlank { rootFolderLabel } ?: rootFolderLabel
+                    val parsed = parseMediaFilename(name)
+                    collected.add(
+                        MediaFolderQueueItem(
+                            id = "fld_${rel.hashCode()}_${child.length()}",
+                            title = parsed.cleanTitle.ifBlank { name.substringBeforeLast('.') },
+                            fileName = name,
+                            relativePath = rel,
+                            folderName = parentFolder,
+                            playUri = child.toURI().toString(),
+                            extension = ext,
+                            assetKind = kind,
+                            sizeBytes = child.length().coerceAtLeast(0L)
+                        )
+                    )
+                }
+            }
+        }
+
+        walk(rootDir, 0)
+        return collected.sortedWith { a, b -> compareNaturalMediaNames(a.relativePath, b.relativePath) }
+    }
+
+    fun filterMediaQueueItems(
+        items: List<MediaFolderQueueItem>,
+        kindFilter: MediaQueueKindFilter = MediaQueueKindFilter.ALL,
+        searchQuery: String = ""
+    ): List<MediaFolderQueueItem> {
+        val q = searchQuery.trim().lowercase(Locale.ROOT)
+        return items.filter { item ->
+            val kindOk = when (kindFilter) {
+                MediaQueueKindFilter.ALL -> true
+                MediaQueueKindFilter.AUDIO -> item.assetKind == MediaAssetKind.AUDIO
+                MediaQueueKindFilter.VIDEO -> item.assetKind == MediaAssetKind.VIDEO
+            }
+            val queryOk = q.isEmpty() ||
+                item.title.lowercase(Locale.ROOT).contains(q) ||
+                item.fileName.lowercase(Locale.ROOT).contains(q) ||
+                item.folderName.lowercase(Locale.ROOT).contains(q) ||
+                item.extension.lowercase(Locale.ROOT).contains(q)
+            kindOk && queryOk
+        }
+    }
+
+    fun filterPosterQueueItems(
+        items: List<MediaPosterItem>,
+        kindFilter: MediaQueueKindFilter = MediaQueueKindFilter.ALL,
+        searchQuery: String = ""
+    ): List<MediaPosterItem> {
+        val q = searchQuery.trim().lowercase(Locale.ROOT)
+        return items.filter { item ->
+            val kindOk = when (kindFilter) {
+                MediaQueueKindFilter.ALL -> true
+                MediaQueueKindFilter.AUDIO -> item.assetKind == MediaAssetKind.AUDIO
+                MediaQueueKindFilter.VIDEO -> item.assetKind == MediaAssetKind.VIDEO
+            }
+            val queryOk = q.isEmpty() ||
+                item.title.lowercase(Locale.ROOT).contains(q) ||
+                item.fileName.lowercase(Locale.ROOT).contains(q) ||
+                item.overview.lowercase(Locale.ROOT).contains(q) ||
+                item.extension.lowercase(Locale.ROOT).contains(q)
+            kindOk && queryOk
+        }
+    }
+
+    /**
+     * Builds a true Fisher-Yates shuffled permutation of `[0, queueSize)`.
+     * When `anchorIndex` is in `[0, queueSize)`, it is pinned at position `0` so the current track
+     * starts the deck and all remaining tracks play once before any track repeats.
+     */
+    fun buildShuffledOrder(
+        queueSize: Int,
+        anchorIndex: Int = -1,
+        random: Random = Random.Default
+    ): List<Int> {
+        if (queueSize <= 0) return emptyList()
+        if (queueSize == 1) return listOf(0)
+        return if (anchorIndex in 0 until queueSize) {
+            val rest = IntArray(queueSize - 1)
+            var w = 0
+            for (i in 0 until queueSize) {
+                if (i != anchorIndex) rest[w++] = i
+            }
+            for (i in rest.lastIndex downTo 1) {
+                val j = random.nextInt(i + 1)
+                val tmp = rest[i]
+                rest[i] = rest[j]
+                rest[j] = tmp
+            }
+            buildList(queueSize) {
+                add(anchorIndex)
+                for (v in rest) add(v)
+            }
+        } else {
+            val arr = IntArray(queueSize) { it }
+            for (i in arr.lastIndex downTo 1) {
+                val j = random.nextInt(i + 1)
+                val tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+            }
+            arr.toList()
+        }
+    }
+
+    /**
+     * Steps the active queue index according to `MediaRepeatMode` (`LIST`, `ONE`, `SHUFFLE`, `OFF`),
+     * maintaining a Fisher-Yates shuffle deck so forward steps visit every item once before reshuffling,
+     * and backward steps (`direction < 0`) strictly retrace the actual played shuffle history.
+     */
+    fun stepQueueIndex(
+        currentIndex: Int,
+        queueSize: Int,
+        repeatMode: MediaRepeatMode,
+        direction: Int,
+        shuffleDeck: List<Int> = emptyList(),
+        shuffleCursor: Int = -1,
+        manualSkip: Boolean = false,
+        random: Random = Random.Default
+    ): MediaQueueStepResult {
+        if (queueSize <= 0) return MediaQueueStepResult(null, emptyList(), -1)
+        val cur = currentIndex.coerceIn(0, queueSize - 1)
+
+        return when (repeatMode) {
+            MediaRepeatMode.ONE -> {
+                if (!manualSkip) {
+                    MediaQueueStepResult(cur, shuffleDeck, shuffleCursor)
+                } else {
+                    val next = ((cur + direction) % queueSize + queueSize) % queueSize
+                    MediaQueueStepResult(next, shuffleDeck, shuffleCursor)
+                }
+            }
+            MediaRepeatMode.LIST -> {
+                val next = ((cur + direction) % queueSize + queueSize) % queueSize
+                MediaQueueStepResult(next, shuffleDeck, shuffleCursor)
+            }
+            MediaRepeatMode.OFF -> {
+                val next = cur + direction
+                val resolved = if (next in 0 until queueSize) next else null
+                MediaQueueStepResult(resolved, shuffleDeck, shuffleCursor)
+            }
+            MediaRepeatMode.SHUFFLE -> {
+                if (queueSize == 1) return MediaQueueStepResult(0, listOf(0), 0)
+                val validDeck = shuffleDeck.size == queueSize &&
+                    shuffleDeck.toSet().size == queueSize &&
+                    shuffleDeck.all { it in 0 until queueSize }
+                val deck = if (validDeck) shuffleDeck else buildShuffledOrder(queueSize, anchorIndex = cur, random = random)
+                val cursor = if (validDeck && shuffleCursor in deck.indices && deck[shuffleCursor] == cur) {
+                    shuffleCursor
+                } else {
+                    deck.indexOf(cur).coerceAtLeast(0)
+                }
+
+                if (direction < 0) {
+                    if (cursor > 0) {
+                        val prevCursor = cursor - 1
+                        MediaQueueStepResult(deck[prevCursor], deck, prevCursor)
+                    } else {
+                        MediaQueueStepResult(deck[0], deck, 0)
+                    }
+                } else if (direction > 0) {
+                    if (cursor + 1 < deck.size) {
+                        val nextCursor = cursor + 1
+                        MediaQueueStepResult(deck[nextCursor], deck, nextCursor)
+                    } else {
+                        // Full deck exhausted: reshuffle a fresh cycle and avoid immediate back-to-back repeat
+                        var nextDeck = buildShuffledOrder(queueSize, anchorIndex = -1, random = random)
+                        if (nextDeck.size > 1 && nextDeck.first() == cur) {
+                            val swapped = nextDeck.toMutableList()
+                            val tmp = swapped[0]
+                            swapped[0] = swapped[swapped.lastIndex]
+                            swapped[swapped.lastIndex] = tmp
+                            nextDeck = swapped
+                        }
+                        MediaQueueStepResult(nextDeck[0], nextDeck, 0)
+                    }
+                } else {
+                    MediaQueueStepResult(deck[cursor], deck, cursor)
+                }
+            }
+        }
     }
 }

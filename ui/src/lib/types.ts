@@ -2662,6 +2662,17 @@ export interface RemoteDirEntry {
   lastModified: string;
 }
 
+export interface LocalMediaQueueEntry {
+  id: string;
+  filePath: string;
+  fileName: string;
+  title: string;
+  folderName: string;
+  extension: string;
+  assetKind: MediaAssetKind;
+  sizeBytes: number;
+}
+
 export interface MediaPosterItem {
   id: string;
   sourceId: string;

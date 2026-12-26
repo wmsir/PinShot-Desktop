@@ -252,8 +252,351 @@ object AndroidPhotoViewerBridge {
                     frames.forEach { it.recycle() }
                 }
             }
+
+            // v1.18 Multi-Frame Container Unpack: Multi-Page TIFF, Multi-Size .ico/.cur, Animated HEIC/AVIF & APNG (#5)
+            val unpacked = PhotoUltimateV18Engine.unpackMultiFrameContainer(bytes).getOrNull()
+            if (unpacked != null && unpacked.frames.size > 1) {
+                val capped = unpacked.frames.take(maxFrames)
+                val frames = ArrayList<Bitmap>(capped.size)
+                val delays = ArrayList<Int>(capped.size)
+                for (layer in capped) {
+                    frames.add(StudioBitmapEngine.rgbaBytesToBitmap(layer.rgba, layer.width, layer.height))
+                    delays.add(layer.delayMs.coerceIn(30, 10_000))
+                }
+                return@runCatching AnimatedGifSequence(frames, delays)
+            }
             null
         }.getOrNull()
+    }
+
+    // =========================================================================
+    // v1.18 Multi-Frame Unpack (#5), 32-Bit HDR PSD/PSB & OpenEXR (#7),
+    // CAD Layer/Layout & Vector SVG/PDF (#10), and Universal Audio Studio (#21)
+    // =========================================================================
+
+    fun unpackMultiFrameContainerBytes(
+        bytes: ByteArray,
+        fileNameHint: String = ""
+    ): Result<MultiFrameUnpackResult> {
+        val ext = fileNameHint.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+        return when {
+            ext == "tif" || ext == "tiff" -> PhotoUltimateV18Engine.unpackMultiPageTiff(bytes)
+                .recoverCatching { PhotoUltimateV18Engine.unpackMultiFrameContainer(bytes).getOrThrow() }
+            ext == "ico" || ext == "cur" -> PhotoUltimateV18Engine.unpackIcoOrCur(bytes)
+                .recoverCatching { PhotoUltimateV18Engine.unpackMultiFrameContainer(bytes).getOrThrow() }
+            ext in setOf("heic", "heif", "heics", "avif", "avifs") -> PhotoUltimateV18Engine.unpackAnimatedIsoBmff(bytes)
+                .recoverCatching { PhotoUltimateV18Engine.unpackMultiFrameContainer(bytes).getOrThrow() }
+            else -> PhotoUltimateV18Engine.unpackMultiFrameContainer(bytes)
+        }
+    }
+
+    fun unpackMultiFrameFromUri(
+        context: Context,
+        uri: Uri,
+        fileNameHint: String = ""
+    ): Result<Pair<MultiFrameUnpackResult, List<Bitmap>>> = runCatching {
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("无法读取多帧图像文件")
+        val unpack = unpackMultiFrameContainerBytes(raw, fileNameHint).getOrThrow()
+        val bitmaps = unpack.frames.map { layer ->
+            StudioBitmapEngine.rgbaBytesToBitmap(layer.rgba, layer.width, layer.height)
+        }
+        unpack to bitmaps
+    }
+
+    fun exportSingleUnpackedFrameToGallery(
+        context: Context,
+        layer: MultiFrameLayer,
+        prefix: String = "PinShot_Layer"
+    ): Result<String> = runCatching {
+        val pngBytes = PhotoViewerUltimateEngine.encodeRgbaToPngBytes(layer.rgba, layer.width, layer.height)
+        val fname = "${prefix}_F${(layer.index + 1).toString().padStart(2, '0')}_${layer.width}x${layer.height}_${System.currentTimeMillis() / 1000L}.png"
+        StudioBitmapEngine.saveImageToGallery(context, pngBytes, fname, "image/png").getOrThrow()
+        fname
+    }
+
+    fun exportAllUnpackedFramesToGallery(
+        context: Context,
+        unpack: MultiFrameUnpackResult,
+        prefix: String = "PinShot_Unpack"
+    ): AndroidBatchResult {
+        if (unpack.frames.isEmpty()) return AndroidBatchResult(0, 0, "没有可导出的图层或帧")
+        val stamp = System.currentTimeMillis() / 1000L
+        var ok = 0
+        var fail = 0
+        for (layer in unpack.frames) {
+            val pngBytes = PhotoViewerUltimateEngine.encodeRgbaToPngBytes(layer.rgba, layer.width, layer.height)
+            val fname = "${prefix}_${stamp}_${(layer.index + 1).toString().padStart(2, '0')}_${layer.width}x${layer.height}.png"
+            if (StudioBitmapEngine.saveImageToGallery(context, pngBytes, fname, "image/png").isSuccess) ok++ else fail++
+        }
+        return AndroidBatchResult(ok, fail, "${unpack.containerLabel} 拆解完成：已导出 $ok 张高清 PNG 至相册")
+    }
+
+    fun isOpenExrBytes(bytes: ByteArray): Boolean =
+        bytes.size >= 4 &&
+            bytes[0] == 0x76.toByte() &&
+            bytes[1] == 0x2F.toByte() &&
+            bytes[2] == 0x31.toByte() &&
+            bytes[3] == 0x01.toByte()
+
+    fun isPsdOrPsbBytes(bytes: ByteArray): Boolean =
+        bytes.size >= 26 &&
+            bytes[0] == '8'.code.toByte() &&
+            bytes[1] == 'B'.code.toByte() &&
+            bytes[2] == 'P'.code.toByte() &&
+            bytes[3] == 'S'.code.toByte()
+
+    fun isPsdOrPsb32BitHdr(bytes: ByteArray): Boolean {
+        if (!isPsdOrPsbBytes(bytes)) return false
+        val bitDepth = ((bytes[22].toInt() and 0xFF) shl 8) or (bytes[23].toInt() and 0xFF)
+        return bitDepth == 32
+    }
+
+    /**
+     * Primary 32-bit Float HDR PSD/PSB (ACES Filmic) & compressed EXR decoder (#7),
+     * falling back to v1.16 standard 8/16-bit PSD layer compositor only when bitDepth != 32.
+     */
+    fun decodeHdrPsdOrOpenExrRgbaV18(
+        bytes: ByteArray,
+        fileNameHint: String = "",
+        exposureEv: Float = 0f
+    ): Result<Pair<RgbaImageBuffer, String>> = runCatching {
+        val ext = fileNameHint.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+        when {
+            isOpenExrBytes(bytes) || ext == "exr" -> {
+                val buf = PhotoUltimateV18Engine.decodeOpenExrV18(bytes, exposureEv).getOrThrow()
+                buf to "高动态 EXR 浮点影像 (${buf.width}×${buf.height} · ACES 色调映射)"
+            }
+            isPsdOrPsb32BitHdr(bytes) -> {
+                val isPsb = (((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)) == 2 || ext == "psb"
+                val buf = PhotoUltimateV18Engine.decodePsdOrPsb32FloatHdr(bytes, exposureEv).getOrThrow()
+                buf to "32 位高动态 ${if (isPsb) "PSB" else "PSD"} (${buf.width}×${buf.height} · ACES 色调映射)"
+            }
+            isPsdOrPsbBytes(bytes) || ext == "psd" || ext == "psb" -> {
+                val psd = PhotoViewerUltimateEngine.parsePsdDocument(bytes)
+                    ?: error("无法解析该 PSD/PSB 设计稿")
+                val vis = psd.layers.filter { it.visibleByDefault }.map { it.index }.toSet()
+                    .ifEmpty { psd.layers.map { it.index }.toSet() }
+                val comp = PhotoViewerUltimateEngine.compositePsdLayersRgba(psd, vis, checkerboardBackdrop = false)
+                comp to "${psd.bitDepth} 位标准 PSD 图层合成 (${comp.width}×${comp.height})"
+            }
+            else -> error("不支持的高动态或分层影像格式")
+        }
+    }
+
+    fun decodeHdrPsdOrOpenExrBitmapV18(
+        bytes: ByteArray,
+        fileNameHint: String = "",
+        exposureEv: Float = 0f
+    ): Result<Pair<Bitmap, String>> =
+        decodeHdrPsdOrOpenExrRgbaV18(bytes, fileNameHint, exposureEv).mapCatching { (buf, label) ->
+            StudioBitmapEngine.rgbaBytesToBitmap(buf.rgba, buf.width, buf.height) to label
+        }
+
+    fun parseCadDocumentV18(bytes: ByteArray): Result<CadDocumentV18> =
+        PhotoUltimateV18Engine.parseCadDocumentV18(bytes)
+
+    fun buildCadSceneForLayoutV18(
+        doc: CadDocumentV18,
+        activeLayout: String = doc.layouts.firstOrNull() ?: "Model",
+        visibleLayers: Set<String> = doc.layers.filter { it.visible }.map { it.name }.toSet()
+    ): CadVectorScene {
+        val layoutEntities = doc.entities.filter { it.layoutName == activeLayout }
+        val filtered = layoutEntities.filter { it.layer in visibleLayers }
+        val mapped = filtered.map { e ->
+            CadVectorEntity(
+                id = e.id,
+                kind = e.kind,
+                layer = e.layer,
+                colorRgb = e.colorRgb,
+                x1 = e.x1,
+                y1 = e.y1,
+                x2 = e.x2,
+                y2 = e.y2,
+                cx = e.cx,
+                cy = e.cy,
+                radius = e.radius,
+                startDeg = e.startDeg,
+                endDeg = e.endDeg,
+                points = e.points,
+                closed = e.closed
+            )
+        }
+        var minX = Double.POSITIVE_INFINITY
+        var minY = Double.POSITIVE_INFINITY
+        var maxX = Double.NEGATIVE_INFINITY
+        var maxY = Double.NEGATIVE_INFINITY
+        fun expand(x: Double, y: Double) {
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+        }
+        val boundSource = mapped.ifEmpty {
+            layoutEntities.map { e ->
+                CadVectorEntity(e.id, e.kind, e.layer, e.colorRgb, e.x1, e.y1, e.x2, e.y2, e.cx, e.cy, e.radius, e.startDeg, e.endDeg, e.points, e.closed)
+            }
+        }
+        for (e in boundSource) {
+            when (e.kind) {
+                CadEntityKind.LINE -> { expand(e.x1, e.y1); expand(e.x2, e.y2) }
+                CadEntityKind.CIRCLE, CadEntityKind.ARC -> {
+                    expand(e.cx - e.radius, e.cy - e.radius)
+                    expand(e.cx + e.radius, e.cy + e.radius)
+                }
+                CadEntityKind.LWPOLYLINE -> e.points.forEach { expand(it.x, it.y) }
+            }
+        }
+        if (!minX.isFinite()) {
+            minX = doc.minX; minY = doc.minY; maxX = doc.maxX; maxY = doc.maxY
+        }
+        val summaries = doc.layers.map { info ->
+            val countInLayout = layoutEntities.count { it.layer == info.name }
+            val hexClean = info.colorHex.removePrefix("#")
+            val rgb = if (hexClean.length == 6) {
+                runCatching {
+                    intArrayOf(
+                        hexClean.substring(0, 2).toInt(16),
+                        hexClean.substring(2, 4).toInt(16),
+                        hexClean.substring(4, 6).toInt(16)
+                    )
+                }.getOrDefault(intArrayOf(226, 238, 255))
+            } else intArrayOf(226, 238, 255)
+            CadLayerSummary(info.name, countInLayout, rgb)
+        }
+        return CadVectorScene(
+            formatVersion = doc.formatVersion,
+            layers = summaries,
+            entities = mapped,
+            minX = minX,
+            minY = minY,
+            maxX = max(minX + 1.0, maxX),
+            maxY = max(minY + 1.0, maxY)
+        )
+    }
+
+    fun exportCadToVectorSvgTextV18(
+        doc: CadDocumentV18,
+        activeLayout: String,
+        visibleLayers: Set<String>,
+        canvasWidth: Int = 1200
+    ): String = PhotoUltimateV18Engine.exportCadToVectorSvgV18(doc, activeLayout, visibleLayers, canvasWidth)
+
+    fun exportCadToVectorPdfBytesV18(
+        doc: CadDocumentV18,
+        activeLayout: String,
+        visibleLayers: Set<String>
+    ): ByteArray = PhotoUltimateV18Engine.exportCadToVectorPdfV18(doc, activeLayout, visibleLayers)
+
+    fun exportCadVectorSvgToDownloadsV18(
+        context: Context,
+        doc: CadDocumentV18,
+        activeLayout: String,
+        visibleLayers: Set<String>,
+        baseName: String = "PinShot_CAD"
+    ): Result<String> = runCatching {
+        val svgText = exportCadToVectorSvgTextV18(doc, activeLayout, visibleLayers)
+        val safeBase = baseName.substringBeforeLast('.').replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "PinShot_CAD" }
+        val safeLayout = activeLayout.replace(Regex("""[\\/:*?"<>|\s]"""), "_").ifBlank { "Model" }
+        val fname = "${safeBase}_${safeLayout}_${System.currentTimeMillis() / 1000L}.svg"
+        StudioBitmapEngine.saveFileToDownloads(
+            context,
+            svgText.toByteArray(java.nio.charset.StandardCharsets.UTF_8),
+            fname,
+            "image/svg+xml"
+        ).getOrThrow()
+        fname
+    }
+
+    fun exportCadVectorPdfToDownloadsV18(
+        context: Context,
+        doc: CadDocumentV18,
+        activeLayout: String,
+        visibleLayers: Set<String>,
+        baseName: String = "PinShot_CAD"
+    ): Result<String> = runCatching {
+        val pdfBytes = exportCadToVectorPdfBytesV18(doc, activeLayout, visibleLayers)
+        val safeBase = baseName.substringBeforeLast('.').replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "PinShot_CAD" }
+        val safeLayout = activeLayout.replace(Regex("""[\\/:*?"<>|\s]"""), "_").ifBlank { "Model" }
+        val fname = "${safeBase}_${safeLayout}_${System.currentTimeMillis() / 1000L}.pdf"
+        StudioBitmapEngine.saveFileToDownloads(context, pdfBytes, fname, "application/pdf").getOrThrow()
+        fname
+    }
+
+    fun isolateVocalsFromUniversalWavBytesV18(
+        wavBytes: ByteArray,
+        mode: VocalIsolationMode,
+        strength: Float = 0.92f
+    ): Result<Pair<DecodedWavAudio, ByteArray>> = runCatching {
+        val decoded = CloudVaultAndKaraokeV17Engine.decodeUniversalWav(wavBytes).getOrThrow()
+        val isolated = CloudVaultAndKaraokeV17Engine.isolateVocalsFromWavBytes(wavBytes, mode, strength).getOrThrow()
+        decoded to isolated
+    }
+
+    fun readAudioMetadataTagsV18(
+        bytes: ByteArray,
+        fileNameHint: String = ""
+    ): Result<AudioMetadataTags> = AudioTagAndLyricsV17.readTags(bytes, fileNameHint)
+
+    fun writeAudioMetadataTagsV18(
+        bytes: ByteArray,
+        tags: AudioMetadataTags,
+        fileNameHint: String = ""
+    ): Result<ByteArray> = AudioTagAndLyricsV17.writeTags(bytes, tags, fileNameHint)
+
+    fun isolateAudioUriToWavDownloadsV18(
+        context: Context,
+        uri: Uri,
+        fileNameHint: String,
+        mode: VocalIsolationMode,
+        strength: Float = 0.92f
+    ): Result<Pair<String, String>> = runCatching {
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("无法读取所选音频文件")
+        val isWav = raw.size >= 12 &&
+            String(raw, 0, 4, java.nio.charset.StandardCharsets.US_ASCII) == "RIFF" &&
+            String(raw, 8, 4, java.nio.charset.StandardCharsets.US_ASCII) == "WAVE"
+        val wavInput = if (isWav) {
+            raw
+        } else {
+            decodeCompressedAudioToStereoWav16(context, uri).getOrThrow()
+        }
+        val (decodedInfo, outWav) = isolateVocalsFromUniversalWavBytesV18(wavInput, mode, strength).getOrThrow()
+        val stem = fileNameHint.substringBeforeLast('.').replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "PinShot_Audio" }
+        val modeSuffix = when (mode) {
+            VocalIsolationMode.KARAOKE_ACCOMPANIMENT -> "伴奏"
+            VocalIsolationMode.VOCAL_SOLO -> "人声"
+            VocalIsolationMode.ORIGINAL -> "原声"
+        }
+        val fname = "${stem}_${modeSuffix}_${System.currentTimeMillis() / 1000L}.wav"
+        val savedPath = StudioBitmapEngine.saveFileToDownloads(context, outWav, fname, "audio/wav").getOrThrow()
+        val detail = "${decodedInfo.sampleRateHz}Hz · ${decodedInfo.bitsPerSample}bit${if (decodedInfo.isFloat) " 浮点" else ""}"
+        fname to "$savedPath ($detail)"
+    }
+
+    fun readAudioTagsFromUriV18(
+        context: Context,
+        uri: Uri,
+        fileNameHint: String
+    ): Result<AudioMetadataTags> = runCatching {
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("无法读取音频文件标签")
+        readAudioMetadataTagsV18(raw, fileNameHint).getOrThrow()
+    }
+
+    fun writeAudioTagsToDownloadsV18(
+        context: Context,
+        uri: Uri,
+        fileNameHint: String,
+        tags: AudioMetadataTags
+    ): Result<String> = runCatching {
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("无法读取待写入标签的音频文件")
+        val updated = writeAudioMetadataTagsV18(raw, tags, fileNameHint).getOrThrow()
+        val ext = fileNameHint.substringAfterLast('.', tags.format.lowercase(java.util.Locale.ROOT)).ifBlank { "mp3" }
+        val stem = fileNameHint.substringBeforeLast('.').replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "PinShot_Tagged" }
+        val fname = "${stem}_已写标签.${ext.lowercase(java.util.Locale.ROOT)}"
+        val mime = CloudVaultAndKaraokeV17Engine.guessVaultMimeType(fname)
+        StudioBitmapEngine.saveFileToDownloads(context, updated, fname, mime).getOrThrow()
+        fname
     }
 
     /** Backward-compatible alias for animated GIF / WebP frame decoding. */

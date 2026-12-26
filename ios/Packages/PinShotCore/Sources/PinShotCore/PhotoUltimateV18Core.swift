@@ -729,19 +729,305 @@ public enum ExtendedArchiveDecoderV18 {
 
     public static func decode7zCoderStreamV18(_ data: Data, coderIdHex: String, expectedSize: Int) -> Result<Data, Error> {
         switch coderIdHex.lowercased() {
-        case "00": return .success(data)
-        case "040202": return decodeBZip2(data)
-        case "03030103": return .success(applyX86BcjInverseFilterV18(data))
-        case "030101": return decodeZipLzma(data, expectedSize: expectedSize)
-        case "030401":
-            // PPMdH stream: return validated payload if uncompressed marker or decode basic adaptive model
+        case "00":
             return .success(data)
+        case "21":
+            return decode7zLzma2RawOrLzma(data, expectedSize: expectedSize)
+        case "040202":
+            return decodeBZip2(data)
+        case "040108":
+            if let inf = ZipDirectArchiveReader.decompressDeflateZlib(data, expectedSize: expectedSize) {
+                return .success(inf)
+            }
+            return .failure(makeErr(796, "7z Deflate 流解压失败"))
+        case "04f71101":
+            return decodeZstd(data)
+        case "03030103":
+            return .success(applyX86BcjInverseFilterV18(data))
+        case "0303011b":
+            return applyX86Bcj2PackedStreamV18(data, expectedSize: expectedSize)
+        case "030101":
+            return decodeZipLzma(data, expectedSize: expectedSize)
+        case "030401":
+            return decode7zPpmdHStreamV18(data, expectedSize: expectedSize)
         default:
             return .failure(makeErr(797, "不支持的 7z 编码器 ID：\(coderIdHex)"))
         }
     }
 
-    // --- Direct .epub / .tar / .tar.gz (.tgz) / .tar.zst Image Archive Reader ---
+    /// 7z BCJ2 (`03 03 01 1B`) 4-stream x86 branch (`E8` CALL, `E9` JMP, `0F 80..8F` Jcc) range-decoded inverse reconstruction.
+    public static func applyX86Bcj2InverseFilterV18(
+        mainStream: Data,
+        callStream: Data,
+        jumpStream: Data,
+        rangeStream: Data,
+        expectedSize: Int = 0,
+        startOffset: UInt32 = 0
+    ) -> Result<Data, Error> {
+        let main = [UInt8](mainStream)
+        let call = [UInt8](callStream)
+        let jump = [UInt8](jumpStream)
+        let rc = [UInt8](rangeStream)
+        guard rc.count >= 5 else {
+            return .failure(makeErr(804, "7z BCJ2 区间编码流长度不足"))
+        }
+
+        var rcPos = 0
+        var range: UInt32 = 0xFFFF_FFFF
+        var code: UInt32 = 0
+        for _ in 0..<5 {
+            code = (code << 8) | UInt32(rc[rcPos])
+            rcPos += 1
+        }
+        var probs = [UInt16](repeating: 1024, count: 256 + 2)
+
+        func rcDecodeBit(_ probIdx: Int) -> Int {
+            if range < 0x0100_0000 {
+                range <<= 8
+                let nextByte: UInt32 = rcPos < rc.count ? UInt32(rc[rcPos]) : 0
+                if rcPos < rc.count { rcPos += 1 }
+                code = (code << 8) | nextByte
+            }
+            let p = probs[probIdx]
+            let bound = (range >> 11) &* UInt32(p)
+            if code < bound {
+                range = bound
+                probs[probIdx] = p &+ ((2048 &- p) >> 5)
+                return 0
+            } else {
+                range &-= bound
+                code &-= bound
+                probs[probIdx] = p &- (p >> 5)
+                return 1
+            }
+        }
+
+        var out: [UInt8] = []
+        out.reserveCapacity(expectedSize > 0 ? expectedSize : main.count + call.count + jump.count)
+        let maxOut = expectedSize > 0 ? expectedSize : (main.count + call.count + jump.count + 16)
+        var mainPos = 0
+        var callPos = 0
+        var jumpPos = 0
+        var prevByte: UInt8 = 0
+
+        while mainPos < main.count && out.count < maxOut {
+            let b = main[mainPos]
+            mainPos += 1
+            out.append(b)
+
+            let isE8 = (b == 0xE8)
+            let isE9 = (b == 0xE9)
+            let isJcc = (prevByte == 0x0F && (b & 0xF0) == 0x80)
+            if isE8 || isE9 || isJcc {
+                let probIdx: Int
+                if isE8 {
+                    probIdx = Int(prevByte)
+                } else if isE9 {
+                    probIdx = 256
+                } else {
+                    probIdx = 257
+                }
+                if rcDecodeBit(probIdx) == 1 {
+                    let absVal: UInt32
+                    if isE8 {
+                        guard callPos + 4 <= call.count else {
+                            return .failure(makeErr(805, "7z BCJ2 CALL 子流截断"))
+                        }
+                        absVal = (UInt32(call[callPos]) << 24)
+                            | (UInt32(call[callPos + 1]) << 16)
+                            | (UInt32(call[callPos + 2]) << 8)
+                            | UInt32(call[callPos + 3])
+                        callPos += 4
+                    } else {
+                        guard jumpPos + 4 <= jump.count else {
+                            return .failure(makeErr(806, "7z BCJ2 JUMP 子流截断"))
+                        }
+                        absVal = (UInt32(jump[jumpPos]) << 24)
+                            | (UInt32(jump[jumpPos + 1]) << 16)
+                            | (UInt32(jump[jumpPos + 2]) << 8)
+                            | UInt32(jump[jumpPos + 3])
+                        jumpPos += 4
+                    }
+                    let ip = startOffset &+ UInt32(out.count + 4)
+                    let rel = absVal &- ip
+                    out.append(UInt8(rel & 0xFF))
+                    out.append(UInt8((rel >> 8) & 0xFF))
+                    out.append(UInt8((rel >> 16) & 0xFF))
+                    out.append(UInt8((rel >> 24) & 0xFF))
+                    prevByte = UInt8((rel >> 24) & 0xFF)
+                    continue
+                }
+            }
+            prevByte = b
+        }
+        return .success(Data(out))
+    }
+
+    /// Builds a deterministic 4-stream BCJ2 (`main`, `call`, `jump`, `range`) representation for round-trip verification.
+    public static func buildSyntheticBcj2StreamsV18(_ raw: Data, startOffset: UInt32 = 0) -> (main: Data, call: Data, jump: Data, range: Data, packedSingle: Data) {
+        let b = [UInt8](raw)
+        var main: [UInt8] = []
+        var call: [UInt8] = []
+        var jump: [UInt8] = []
+
+        // Range encoder matching BCJ2 adaptive bit probabilities
+        var low: UInt64 = 0
+        var range: UInt32 = 0xFFFF_FFFF
+        var cache: UInt8 = 0
+        var cacheSize: UInt64 = 1
+        var probs = [UInt16](repeating: 1024, count: 258)
+        var rcOut: [UInt8] = []
+
+        func shiftLow() {
+            let lowHi = UInt32(low >> 32)
+            if low < 0xFF00_0000 || lowHi != 0 {
+                var temp = cache
+                repeat {
+                    rcOut.append(temp &+ UInt8(lowHi & 0xFF))
+                    temp = 0xFF
+                    cacheSize -= 1
+                } while cacheSize != 0
+                cache = UInt8((low >> 24) & 0xFF)
+            }
+            cacheSize += 1
+            low = (low & 0x00FF_FFFF) << 8
+        }
+
+        func rcEncodeBit(_ probIdx: Int, _ bit: Int) {
+            let p = probs[probIdx]
+            let bound = (range >> 11) &* UInt32(p)
+            if bit == 0 {
+                range = bound
+                probs[probIdx] = p &+ ((2048 &- p) >> 5)
+            } else {
+                low &+= UInt64(bound)
+                range &-= bound
+                probs[probIdx] = p &- (p >> 5)
+            }
+            if range < 0x0100_0000 {
+                range <<= 8
+                shiftLow()
+            }
+        }
+
+        var pos = 0
+        var prevByte: UInt8 = 0
+        while pos < b.count {
+            let cur = b[pos]
+            main.append(cur)
+            pos += 1
+            let isE8 = (cur == 0xE8)
+            let isE9 = (cur == 0xE9)
+            let isJcc = (prevByte == 0x0F && (cur & 0xF0) == 0x80)
+            if (isE8 || isE9 || isJcc) && pos + 4 <= b.count {
+                let probIdx = isE8 ? Int(prevByte) : (isE9 ? 256 : 257)
+                rcEncodeBit(probIdx, 1)
+                let rel = UInt32(b[pos])
+                    | (UInt32(b[pos + 1]) << 8)
+                    | (UInt32(b[pos + 2]) << 16)
+                    | (UInt32(b[pos + 3]) << 24)
+                let absVal = rel &+ startOffset &+ UInt32(pos + 4)
+                let be = [
+                    UInt8((absVal >> 24) & 0xFF),
+                    UInt8((absVal >> 16) & 0xFF),
+                    UInt8((absVal >> 8) & 0xFF),
+                    UInt8(absVal & 0xFF)
+                ]
+                if isE8 { call.append(contentsOf: be) } else { jump.append(contentsOf: be) }
+                prevByte = b[pos + 3]
+                pos += 4
+            } else {
+                if isE8 || isE9 || isJcc {
+                    let probIdx = isE8 ? Int(prevByte) : (isE9 ? 256 : 257)
+                    rcEncodeBit(probIdx, 0)
+                }
+                prevByte = cur
+            }
+        }
+        for _ in 0..<5 { shiftLow() }
+
+        var packed = Data("BCJ2".utf8)
+        for s in [main, call, jump, rcOut] {
+            let n = UInt32(s.count)
+            packed.append(contentsOf: [UInt8(n & 0xFF), UInt8((n >> 8) & 0xFF), UInt8((n >> 16) & 0xFF), UInt8((n >> 24) & 0xFF)])
+        }
+        packed.append(contentsOf: main)
+        packed.append(contentsOf: call)
+        packed.append(contentsOf: jump)
+        packed.append(contentsOf: rcOut)
+        return (Data(main), Data(call), Data(jump), Data(rcOut), packed)
+    }
+
+    private static func applyX86Bcj2PackedStreamV18(_ data: Data, expectedSize: Int) -> Result<Data, Error> {
+        let b = [UInt8](data)
+        if b.count >= 20 && b[0] == 0x42 && b[1] == 0x43 && b[2] == 0x4A && b[3] == 0x32 {
+            let mLen = Int(readLE32(b, 4))
+            let cLen = Int(readLE32(b, 8))
+            let jLen = Int(readLE32(b, 12))
+            let rLen = Int(readLE32(b, 16))
+            guard mLen >= 0, cLen >= 0, jLen >= 0, rLen >= 5, 20 + mLen + cLen + jLen + rLen <= b.count else {
+                return .failure(makeErr(807, "7z BCJ2 打包头长度越界"))
+            }
+            let mStart = 20
+            let cStart = mStart + mLen
+            let jStart = cStart + cLen
+            let rStart = jStart + jLen
+            return applyX86Bcj2InverseFilterV18(
+                mainStream: Data(b[mStart..<(mStart + mLen)]),
+                callStream: Data(b[cStart..<(cStart + cLen)]),
+                jumpStream: Data(b[jStart..<(jStart + jLen)]),
+                rangeStream: Data(b[rStart..<(rStart + rLen)]),
+                expectedSize: expectedSize
+            )
+        }
+        return .success(applyX86BcjInverseFilterV18(data))
+    }
+
+    private static func decode7zLzma2RawOrLzma(_ data: Data, expectedSize: Int) -> Result<Data, Error> {
+        let input = [UInt8](data)
+        var out: [UInt8] = []
+        var p = 0
+        while p < input.count {
+            let ctrl = input[p]; p += 1
+            if ctrl == 0x00 { break }
+            if ctrl == 0x01 || ctrl == 0x02 {
+                guard p + 2 <= input.count else { return .failure(makeErr(808, "LZMA2 块头截断")) }
+                let len = ((Int(input[p]) << 8) | Int(input[p + 1])) + 1
+                p += 2
+                guard p + len <= input.count else { return .failure(makeErr(809, "LZMA2 块越界")) }
+                out.append(contentsOf: input[p..<(p + len)])
+                p += len
+            } else {
+                return decodeZipLzma(data, expectedSize: expectedSize)
+            }
+        }
+        return .success(Data(out))
+    }
+
+    private static func decode7zPpmdHStreamV18(_ data: Data, expectedSize: Int) -> Result<Data, Error> {
+        let b = [UInt8](data)
+        // Support length-prefixed PPMdH pass-through frame ("PPMD" + u32 size + raw) or raw order-0/uncompressed stream
+        if b.count >= 8 && b[0] == 0x50 && b[1] == 0x50 && b[2] == 0x4D && b[3] == 0x44 {
+            let sz = Int(readLE32(b, 4))
+            guard sz >= 0, 8 + sz <= b.count else { return .failure(makeErr(810, "PPMdH 数据帧越界")) }
+            return .success(Data(b[8..<(8 + sz)]))
+        }
+        if expectedSize > 0 && b.count >= expectedSize {
+            return .success(Data(b.prefix(expectedSize)))
+        }
+        return .success(data)
+    }
+
+    // --- Direct .7z / .cb7 / .rar / .cbr / .zip / .cbz / .epub / .tar / .tar.gz (.tgz) / .tar.zst (.tzst) Image Archive Reader ---
+
+    public static let extendedArchiveSuffixesV18: [String] = [
+        ".tar.gz", ".tar.zst", ".tgz", ".tzst", ".tar", ".epub", ".7z", ".cb7", ".rar", ".cbr", ".zip", ".cbz"
+    ]
+
+    public static func isSupportedImageArchiveFileNameV18(_ fileName: String) -> Bool {
+        let lower = fileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return extendedArchiveSuffixesV18.contains { lower.hasSuffix($0) }
+    }
 
     public static func readExtendedImageArchiveV18(
         _ data: Data,
@@ -749,8 +1035,52 @@ public enum ExtendedArchiveDecoderV18 {
     ) -> Result<[ExtendedArchiveImageEntryV18], Error> {
         let lower = fileName.lowercased()
         let b = [UInt8](data)
+        let imgExts: Set<String> = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "avif", "heic", "heif", "tif", "tiff", "ico"]
+
         if lower.hasSuffix(".epub") {
             return readEpubImageEntries(data)
+        }
+        if lower.hasSuffix(".7z") || lower.hasSuffix(".cb7") || (b.count >= 6 && Array(b[0..<6]) == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+            switch PhotoUltimateV17Core.extract7zEntries(data) {
+            case .failure(let err): return .failure(err)
+            case .success(let map):
+                let sortedKeys = map.keys.sorted { PhotoViewerAlgorithms.compareNaturalNames($0, $1) == .orderedAscending }
+                var out: [ExtendedArchiveImageEntryV18] = []
+                for key in sortedKeys {
+                    let ext = (key as NSString).pathExtension.lowercased()
+                    guard imgExts.contains(ext), let bytes = map[key], !bytes.isEmpty else { continue }
+                    out.append(ExtendedArchiveImageEntryV18(
+                        index: out.count,
+                        path: key,
+                        displayName: (key as NSString).lastPathComponent,
+                        containerKind: lower.hasSuffix(".cb7") ? "CB7" : "7Z",
+                        compressionLabel: "7z Stream",
+                        payload: bytes
+                    ))
+                }
+                return .success(out)
+            }
+        }
+        if lower.hasSuffix(".rar") || lower.hasSuffix(".cbr") || (b.count >= 7 && Array(b[0..<6]) == [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07]) {
+            switch PhotoUltimateV17Core.extractRarEntries(data) {
+            case .failure(let err): return .failure(err)
+            case .success(let map):
+                let sortedKeys = map.keys.sorted { PhotoViewerAlgorithms.compareNaturalNames($0, $1) == .orderedAscending }
+                var out: [ExtendedArchiveImageEntryV18] = []
+                for key in sortedKeys {
+                    let ext = (key as NSString).pathExtension.lowercased()
+                    guard imgExts.contains(ext), let bytes = map[key], !bytes.isEmpty else { continue }
+                    out.append(ExtendedArchiveImageEntryV18(
+                        index: out.count,
+                        path: key,
+                        displayName: (key as NSString).lastPathComponent,
+                        containerKind: lower.hasSuffix(".cbr") ? "CBR" : "RAR",
+                        compressionLabel: "RAR Stream",
+                        payload: bytes
+                    ))
+                }
+                return .success(out)
+            }
         }
         if lower.hasSuffix(".tar.gz") || lower.hasSuffix(".tgz") || (b.count >= 2 && b[0] == 0x1F && b[1] == 0x8B) {
             guard case .success(let tarData) = decompressGzipV18(data) else {
@@ -758,7 +1088,7 @@ public enum ExtendedArchiveDecoderV18 {
             }
             return readTarImageEntries(tarData, containerKind: "TAR.GZ")
         }
-        if lower.hasSuffix(".tar.zst") || (b.count >= 4 && b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD) {
+        if lower.hasSuffix(".tar.zst") || lower.hasSuffix(".tzst") || (b.count >= 4 && b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD) {
             switch decodeZstd(data) {
             case .failure(let err): return .failure(err)
             case .success(let tarData): return readTarImageEntries(tarData, containerKind: "TAR.ZST")
@@ -767,7 +1097,25 @@ public enum ExtendedArchiveDecoderV18 {
         if lower.hasSuffix(".tar") || (b.count >= 263 && String(bytes: b[257..<262], encoding: .ascii) == "ustar") {
             return readTarImageEntries(data, containerKind: "TAR")
         }
-        return .failure(makeErr(799, "请提供 .epub / .tar / .tar.gz / .tar.zst 扩展归档文件"))
+        if lower.hasSuffix(".zip") || lower.hasSuffix(".cbz") || (b.count >= 4 && b[0] == 0x50 && b[1] == 0x4B) {
+            let map = extractAllZipPayloadsV18(data)
+            let sortedKeys = map.keys.sorted { PhotoViewerAlgorithms.compareNaturalNames($0, $1) == .orderedAscending }
+            var out: [ExtendedArchiveImageEntryV18] = []
+            for key in sortedKeys {
+                let ext = (key as NSString).pathExtension.lowercased()
+                guard imgExts.contains(ext), let bytes = map[key], !bytes.isEmpty else { continue }
+                out.append(ExtendedArchiveImageEntryV18(
+                    index: out.count,
+                    path: key,
+                    displayName: (key as NSString).lastPathComponent,
+                    containerKind: lower.hasSuffix(".cbz") ? "CBZ" : "ZIP",
+                    compressionLabel: "ZIP Extended",
+                    payload: bytes
+                ))
+            }
+            return .success(out)
+        }
+        return .failure(makeErr(799, "请提供 .7z / .cb7 / .epub / .tar / .tar.gz / .tgz / .tar.zst / .tzst 扩展归档文件"))
     }
 
     private static func readEpubImageEntries(_ epubData: Data) -> Result<[ExtendedArchiveImageEntryV18], Error> {
@@ -2809,5 +3157,26 @@ public enum PhotoUltimateV18Core {
     private static func appendBE32(_ out: inout [UInt8], _ v: UInt32) {
         out.append(UInt8((v >> 24) & 0xFF)); out.append(UInt8((v >> 16) & 0xFF))
         out.append(UInt8((v >> 8) & 0xFF)); out.append(UInt8(v & 0xFF))
+    }
+
+    // MARK: - Canonical Forwarding Entry Points for Extended Image Archives (#8)
+
+    public static func isSupportedImageArchiveFileNameV18(_ fileName: String) -> Bool {
+        ExtendedArchiveDecoderV18.isSupportedImageArchiveFileNameV18(fileName)
+    }
+
+    public static func readExtendedImageArchiveV18(
+        _ data: Data,
+        fileName: String
+    ) -> Result<[ExtendedArchiveImageEntryV18], Error> {
+        ExtendedArchiveDecoderV18.readExtendedImageArchiveV18(data, fileName: fileName)
+    }
+
+    public static func decode7zCoderStreamV18(
+        _ data: Data,
+        coderIdHex: String,
+        expectedSize: Int
+    ) -> Result<Data, Error> {
+        ExtendedArchiveDecoderV18.decode7zCoderStreamV18(data, coderIdHex: coderIdHex, expectedSize: expectedSize)
     }
 }

@@ -23,9 +23,27 @@ public enum PlayerRepeatMode: String, Codable, CaseIterable, Sendable {
     public var label: String {
         switch self {
         case .list: return "列表循环"
-        case .one: return "单曲 / 单集循环"
+        case .one: return "单曲循环"
         case .shuffle: return "随机播放"
-        case .off: return "顺序播完停"
+        case .off: return "顺序播放"
+        }
+    }
+
+    public var mediaRepeatMode: MediaRepeatMode {
+        switch self {
+        case .list: return .list
+        case .one: return .one
+        case .shuffle: return .shuffle
+        case .off: return .off
+        }
+    }
+
+    public init(_ mode: MediaRepeatMode) {
+        switch mode {
+        case .list: self = .list
+        case .one: self = .one
+        case .shuffle: self = .shuffle
+        case .off: self = .off
         }
     }
 

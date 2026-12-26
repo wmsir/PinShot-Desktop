@@ -36,13 +36,15 @@
     view === 'sop' ||
     view === 'teleprompter' ||
     view === 'camera-bubble' ||
-    view === 'toast' ||
-    view === 'photo-editor'
+    view === 'toast'
   ) {
     root.classList.add('ps-boot-dark');
     root.setAttribute('data-theme', 'dark');
   } else {
     root.classList.add('ps-boot-surface');
+    if (view === 'main') {
+      root.classList.add('ps-boot-main');
+    }
     root.setAttribute('data-theme', effectiveTheme);
   }
 

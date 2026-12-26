@@ -28,6 +28,7 @@
     createPhotoViewerShortcut,
     frameUrl,
     getActivePhotoEditorSession,
+    getAppSettings,
     isPhotoViewerStandalone,
     isTauriRuntime,
     openLocalImageForAnnotation,
@@ -56,6 +57,7 @@
     pinEditedPhotoBinary,
     runOcrOnBinary,
     runSmartAutoRedactBinary,
+    saveAppSettings,
     saveEditedPhotoBinary,
     scanQrOnBinary,
     subscribeEvent,
@@ -142,10 +144,16 @@
   } from '../lib/apiPhotoV17';
   import {
     formatFileSize,
+    type AppSettings,
     type PhotoEditorSession,
     type PhotoExifMetadata,
     type PhotoExportFormat,
   } from '../lib/types';
+  import {
+    applyThemePreference,
+    getSavedThemePreference,
+    type ThemePreference,
+  } from '../lib/theme';
   import {
     SLIDESHOW_ULTIMATE_TRANSITIONS,
     dataUrlToObjectUrl,
@@ -329,6 +337,7 @@
   let batchInitialPaths = $state<string[]>([]);
   let showShortcutModal = $state(false);
   let showBackdropPopover = $state(false);
+  let appThemeMode = $state<ThemePreference>(getSavedThemePreference() ?? 'system');
   let renameModalOpen = $state(false);
   let renameDraft = $state('');
   let renameInputEl = $state<HTMLInputElement | null>(null);
@@ -3048,6 +3057,26 @@
     }
   }
 
+  async function handleSwitchAppTheme(mode: ThemePreference): Promise<void> {
+    appThemeMode = mode;
+    applyThemePreference(mode);
+    try {
+      const current = await getAppSettings();
+      if (current.themeMode !== mode) {
+        await saveAppSettings({ ...current, themeMode: mode });
+      }
+    } catch {
+      // Keep local theme applied even outside Tauri runtime
+    }
+    flashToast(
+      mode === 'light'
+        ? '已切换晴空浅色外观'
+        : mode === 'dark'
+          ? '已切换静谧深色外观'
+          : '外观已跟随系统'
+    );
+  }
+
   let pdfRenderReqSeq = 0;
 
   async function renderNativePdfPage(targetPageIdx: number): Promise<void> {
@@ -3203,8 +3232,24 @@
     const dismissFloating = () => {
       contextMenu = null;
     };
+    const onStorageSync = (ev: StorageEvent) => {
+      if (ev.key === 'pinshot.theme.v1') {
+        const saved = getSavedThemePreference();
+        if (saved) appThemeMode = saved;
+      }
+    };
     window.addEventListener('click', dismissFloating);
+    window.addEventListener('storage', onStorageSync);
     unlisteners.push(() => window.removeEventListener('click', dismissFloating));
+    unlisteners.push(() => window.removeEventListener('storage', onStorageSync));
+
+    void getAppSettings()
+      .then((st) => {
+        if (!disposed && st?.themeMode) {
+          appThemeMode = st.themeMode;
+        }
+      })
+      .catch(() => {});
 
     void (async () => {
       const initial = await getActivePhotoEditorSession().catch(() => null);
@@ -3221,6 +3266,24 @@
       );
       if (disposed) unUpdate();
       else unlisteners.push(unUpdate);
+
+      const unSettings = await subscribeEvent<AppSettings | boolean>(
+        'settings-updated',
+        (payload) => {
+          if (disposed) return;
+          if (payload && typeof payload === 'object' && 'themeMode' in payload) {
+            appThemeMode = payload.themeMode;
+          } else {
+            void getAppSettings()
+              .then((st) => {
+                if (!disposed && st?.themeMode) appThemeMode = st.themeMode;
+              })
+              .catch(() => {});
+          }
+        }
+      );
+      if (disposed) unSettings();
+      else unlisteners.push(unSettings);
 
       if (isTauriRuntime() && !disposed) {
         try {
@@ -3450,8 +3513,8 @@
           <button
             type="button"
             class="btn btn-sm btn-secondary"
-            title="切换看图画布背景（深黑 / 灰 / 纯白 / 棋盘格）"
-            aria-label="切换看图画布背景配色"
+            title="切换全局外观与看图画布背景（随主界面 / 暗夜 / 灰 / 亮白 / 棋盘格）"
+            aria-label="切换全局外观与看图画布背景配色"
             onclick={(e) => {
               e.stopPropagation();
               showBackdropPopover = !showBackdropPopover;
@@ -3464,13 +3527,44 @@
             <div
               class="pe-backdrop-pop card"
               role="menu"
-              aria-label="选择看图背景与滚轮习惯"
+              aria-label="选择全局外观、看图背景与滚轮习惯"
               onclick={(e) => e.stopPropagation()}
               onkeydown={(e) => {
                 if (e.key === 'Escape') showBackdropPopover = false;
               }}
               tabindex="-1"
             >
+              <div class="pe-pop-label">全局外观</div>
+              <div class="pe-theme-grid" role="radiogroup" aria-label="切换软件全局明暗外观">
+                <button
+                  type="button"
+                  class="pe-chip-btn"
+                  class:active={appThemeMode === 'system'}
+                  aria-label="全局外观跟随系统"
+                  onclick={() => void handleSwitchAppTheme('system')}
+                >
+                  跟随系统
+                </button>
+                <button
+                  type="button"
+                  class="pe-chip-btn"
+                  class:active={appThemeMode === 'light'}
+                  aria-label="切换全局晴空浅色外观"
+                  onclick={() => void handleSwitchAppTheme('light')}
+                >
+                  晴空浅色
+                </button>
+                <button
+                  type="button"
+                  class="pe-chip-btn"
+                  class:active={appThemeMode === 'dark'}
+                  aria-label="切换全局静谧深色外观"
+                  onclick={() => void handleSwitchAppTheme('dark')}
+                >
+                  静谧深色
+                </button>
+              </div>
+
               <div class="pe-pop-label">画布背景</div>
               <div class="pe-bd-grid">
                 {#each VIEWER_BACKDROP_OPTIONS as opt (opt.id)}
@@ -4264,7 +4358,12 @@
               class:slide-zoom={slideshowActive && slideshowUltPrefs.transition === 'zoom'}
               class:slide-blinds={slideshowActive && slideshowUltPrefs.transition === 'blinds'}
               class:slide-flip3d={slideshowActive && slideshowUltPrefs.transition === 'flip3d'}
-              class:no-checker={workspaceMode === 'viewer' && prefs.backdrop !== 'checker'}
+              class:no-checker={prefs.backdrop !== 'checker' &&
+                !(
+                  workspaceMode === 'editor' &&
+                  editState.cutout?.enabled &&
+                  editState.cutout?.backdropMode === 'transparent'
+                )}
               style:width={`${displayCssW}px`}
               style:height={`${displayCssH}px`}
               style:transform={`translate3d(${Math.round(panX)}px, ${Math.round(panY)}px, 0)`}
@@ -6634,13 +6733,19 @@
     position: fixed;
     top: 52px;
     right: 16px;
-    width: 244px;
+    width: 268px;
     padding: 12px;
     display: flex;
     flex-direction: column;
     gap: 10px;
     z-index: 95;
     box-shadow: var(--shadow-lg);
+  }
+
+  .pe-theme-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
   }
 
   .pe-pop-label {

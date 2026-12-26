@@ -87,9 +87,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import cn.fwpt.pinshot.mobile.core.AndroidPhotoViewerBridge
 import cn.fwpt.pinshot.mobile.core.ArchiveImageEntry
 import cn.fwpt.pinshot.mobile.core.ArchiveInspectionResult
 import cn.fwpt.pinshot.mobile.core.BayerCfaPattern
+import cn.fwpt.pinshot.mobile.core.CadDocumentV18
 import cn.fwpt.pinshot.mobile.core.CadMeasurementResult
 import cn.fwpt.pinshot.mobile.core.CadVectorScene
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
@@ -97,7 +99,10 @@ import cn.fwpt.pinshot.mobile.core.GifLoopPlaybackMode
 import cn.fwpt.pinshot.mobile.core.GifSynthesisConfig
 import cn.fwpt.pinshot.mobile.core.MagazineCollageTemplate
 import cn.fwpt.pinshot.mobile.core.MultiCompareLayout
+import cn.fwpt.pinshot.mobile.core.MultiFrameLayer
+import cn.fwpt.pinshot.mobile.core.MultiFrameUnpackResult
 import cn.fwpt.pinshot.mobile.core.PhotoColorTag
+import cn.fwpt.pinshot.mobile.core.PhotoUltimateV18Engine
 import cn.fwpt.pinshot.mobile.core.PhotoViewerAlbumItem
 import cn.fwpt.pinshot.mobile.core.PhotoViewerUltimateEngine
 import cn.fwpt.pinshot.mobile.core.PsdDocument
@@ -129,7 +134,10 @@ private fun queryUriFileName(context: Context, uri: Uri, fallback: String): Stri
 
 private fun decodeBytesToBitmapSmart(bytes: ByteArray, fileName: String, maxDim: Int = 2048): Bitmap? {
     val lower = fileName.lowercase(Locale.ROOT)
-    if (lower.endsWith(".psd") || (bytes.size >= 4 && bytes[0] == '8'.code.toByte() && bytes[1] == 'B'.code.toByte())) {
+    if (AndroidPhotoViewerBridge.isOpenExrBytes(bytes) || lower.endsWith(".exr") || AndroidPhotoViewerBridge.isPsdOrPsb32BitHdr(bytes)) {
+        AndroidPhotoViewerBridge.decodeHdrPsdOrOpenExrBitmapV18(bytes, fileName, 0f).getOrNull()?.let { return it.first }
+    }
+    if (lower.endsWith(".psd") || lower.endsWith(".psb") || AndroidPhotoViewerBridge.isPsdOrPsbBytes(bytes)) {
         val psd = PhotoViewerUltimateEngine.parsePsdDocument(bytes)
         if (psd != null) {
             val defaultVis = psd.layers.filter { it.visibleByDefault }.map { it.index }.toSet()
@@ -139,6 +147,14 @@ private fun decodeBytesToBitmapSmart(bytes: ByteArray, fileName: String, maxDim:
         }
     }
     if (lower.endsWith(".dwg") || lower.endsWith(".dxf")) {
+        AndroidPhotoViewerBridge.parseCadDocumentV18(bytes).getOrNull()?.let { cadDoc ->
+            val layout = cadDoc.layouts.firstOrNull() ?: "Model"
+            val sceneV18 = AndroidPhotoViewerBridge.buildCadSceneForLayoutV18(cadDoc, layout)
+            if (sceneV18.entities.isNotEmpty()) {
+                val rendered = PhotoViewerUltimateEngine.renderCadSceneRgba(sceneV18, null, min(1400, maxDim))
+                return StudioBitmapEngine.rgbaBytesToBitmap(rendered.rgba, rendered.width, rendered.height)
+            }
+        }
         val scene = PhotoViewerUltimateEngine.parseCadVectorScene(bytes)
         if (scene != null) {
             if (scene.entities.isNotEmpty()) {
@@ -148,6 +164,11 @@ private fun decodeBytesToBitmapSmart(bytes: ByteArray, fileName: String, maxDim:
             scene.embeddedPreviewBytes?.let { emb ->
                 BitmapFactory.decodeByteArray(emb, 0, emb.size)?.let { return it }
             }
+        }
+    }
+    if (lower.endsWith(".tif") || lower.endsWith(".tiff") || lower.endsWith(".ico") || lower.endsWith(".cur")) {
+        AndroidPhotoViewerBridge.unpackMultiFrameContainerBytes(bytes, fileName).getOrNull()?.frames?.firstOrNull()?.let { f ->
+            return StudioBitmapEngine.rgbaBytesToBitmap(f.rgba, f.width, f.height)
         }
     }
     if (lower.endsWith(".dng")) {
@@ -1360,7 +1381,9 @@ fun MobileCadPsdRawProDialog(
     var rawBytes by remember { mutableStateOf<ByteArray?>(null) }
     var loading by remember { mutableStateOf(false) }
 
-    // CAD state
+    // CAD v1.18 state (Multi-Layout Model/Paper-Space Tabs + Layer Visibility + Vector SVG/PDF)
+    var cadDocV18 by remember { mutableStateOf<CadDocumentV18?>(null) }
+    var cadActiveLayout by remember { mutableStateOf("Model") }
     var cadScene by remember { mutableStateOf<CadVectorScene?>(null) }
     var cadVisibleLayers by remember { mutableStateOf<Set<String>>(emptySet()) }
     var cadBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -1370,7 +1393,10 @@ fun MobileCadPsdRawProDialog(
     var cadMeasurement by remember { mutableStateOf<CadMeasurementResult?>(null) }
     var cadStageSize by remember { mutableStateOf(IntSize(1, 1)) }
 
-    // PSD state
+    // PSD/PSB & 32-bit Float HDR / EXR state (#7)
+    var isHdr32OrExr by remember { mutableStateOf(false) }
+    var hdrSummaryLabel by remember { mutableStateOf("") }
+    var hdrExposureEv by remember { mutableFloatStateOf(0f) }
     var psdDoc by remember { mutableStateOf<PsdDocument?>(null) }
     var psdVisibleIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var psdCompositeBmp by remember { mutableStateOf<Bitmap?>(null) }
@@ -1404,26 +1430,55 @@ fun MobileCadPsdRawProDialog(
         if (bytes != null) {
             val lower = fileName.lowercase(Locale.ROOT)
             when {
-                lower.endsWith(".psd") || (bytes.size >= 4 && String(bytes, 0, 4, Charsets.US_ASCII) == "8BPS") -> {
+                AndroidPhotoViewerBridge.isOpenExrBytes(bytes) || lower.endsWith(".exr") ||
+                    AndroidPhotoViewerBridge.isPsdOrPsb32BitHdr(bytes) -> {
                     mode = 1
+                    isHdr32OrExr = true
+                    psdDoc = null
+                    hdrExposureEv = 0f
+                    val hdrRes = withContext(Dispatchers.Default) {
+                        AndroidPhotoViewerBridge.decodeHdrPsdOrOpenExrBitmapV18(bytes, fileName, 0f)
+                    }
+                    hdrRes.onSuccess { (bmp, summary) ->
+                        psdCompositeBmp = bmp
+                        hdrSummaryLabel = summary
+                    }.onFailure { err ->
+                        onNotify("解析高动态影像失败：${err.message}")
+                    }
+                }
+                lower.endsWith(".psd") || lower.endsWith(".psb") || AndroidPhotoViewerBridge.isPsdOrPsbBytes(bytes) -> {
+                    mode = 1
+                    isHdr32OrExr = false
+                    hdrSummaryLabel = ""
                     val parsed = withContext(Dispatchers.Default) { PhotoViewerUltimateEngine.parsePsdDocument(bytes) }
                     psdDoc = parsed
                     if (parsed != null) {
                         psdVisibleIndices = parsed.layers.filter { it.visibleByDefault }.map { it.index }.toSet()
                             .ifEmpty { parsed.layers.map { it.index }.toSet() }
                     } else {
-                        onNotify("未能解析该 PSD 图层文件")
+                        onNotify("未能解析该 PSD/PSB 图层文件")
                     }
                 }
                 lower.endsWith(".dwg") || lower.endsWith(".dxf") || (bytes.size >= 6 && String(bytes, 0, 4, Charsets.US_ASCII) == "AC10") -> {
                     mode = 0
-                    val parsed = withContext(Dispatchers.Default) { PhotoViewerUltimateEngine.parseCadVectorScene(bytes) }
-                    cadScene = parsed
+                    val docRes = withContext(Dispatchers.Default) { AndroidPhotoViewerBridge.parseCadDocumentV18(bytes) }
+                    val v18Doc = docRes.getOrNull()
+                    cadDocV18 = v18Doc
                     cadPt1 = null; cadPt2 = null; cadMeasurement = null
-                    if (parsed != null) {
-                        cadVisibleLayers = parsed.layers.map { it.name }.toSet()
+                    if (v18Doc != null && (v18Doc.entities.isNotEmpty() || v18Doc.layers.isNotEmpty())) {
+                        val firstLayout = v18Doc.layouts.firstOrNull() ?: "Model"
+                        cadActiveLayout = firstLayout
+                        val allLayers = v18Doc.layers.map { it.name }.toSet()
+                        cadVisibleLayers = allLayers
+                        cadScene = AndroidPhotoViewerBridge.buildCadSceneForLayoutV18(v18Doc, firstLayout, allLayers)
                     } else {
-                        onNotify("未能解析 CAD 几何实体或预览")
+                        val parsed = withContext(Dispatchers.Default) { PhotoViewerUltimateEngine.parseCadVectorScene(bytes) }
+                        cadScene = parsed
+                        if (parsed != null) {
+                            cadVisibleLayers = parsed.layers.map { it.name }.toSet()
+                        } else {
+                            onNotify("未能解析 CAD 几何实体或预览")
+                        }
                     }
                 }
                 else -> {
@@ -1434,22 +1489,51 @@ fun MobileCadPsdRawProDialog(
         loading = false
     }
 
-    // Re-render CAD scene when visible layers change
-    LaunchedEffect(cadScene, cadVisibleLayers) {
-        val sc = cadScene ?: return@LaunchedEffect
-        val bmp = withContext(Dispatchers.Default) {
-            if (sc.entities.isNotEmpty()) {
-                val buf = PhotoViewerUltimateEngine.renderCadSceneRgba(sc, cadVisibleLayers, 1280)
-                StudioBitmapEngine.rgbaBytesToBitmap(buf.rgba, buf.width, buf.height)
-            } else {
-                sc.embeddedPreviewBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+    // Re-render CAD scene when active layout or visible layers change (#10)
+    LaunchedEffect(cadDocV18, cadActiveLayout, cadVisibleLayers) {
+        val doc = cadDocV18
+        if (doc != null) {
+            val sceneForLayout = withContext(Dispatchers.Default) {
+                AndroidPhotoViewerBridge.buildCadSceneForLayoutV18(doc, cadActiveLayout, cadVisibleLayers)
             }
+            cadScene = sceneForLayout
+            val bmp = withContext(Dispatchers.Default) {
+                if (sceneForLayout.entities.isNotEmpty()) {
+                    val buf = PhotoViewerUltimateEngine.renderCadSceneRgba(sceneForLayout, cadVisibleLayers, 1280)
+                    StudioBitmapEngine.rgbaBytesToBitmap(buf.rgba, buf.width, buf.height)
+                } else null
+            }
+            cadBitmap = bmp
+        } else {
+            val sc = cadScene ?: return@LaunchedEffect
+            val bmp = withContext(Dispatchers.Default) {
+                if (sc.entities.isNotEmpty()) {
+                    val buf = PhotoViewerUltimateEngine.renderCadSceneRgba(sc, cadVisibleLayers, 1280)
+                    StudioBitmapEngine.rgbaBytesToBitmap(buf.rgba, buf.width, buf.height)
+                } else {
+                    sc.embeddedPreviewBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                }
+            }
+            cadBitmap = bmp
         }
-        cadBitmap = bmp
     }
 
-    // Re-composite PSD when layer visibility toggles change
-    LaunchedEffect(psdDoc, psdVisibleIndices) {
+    // Re-decode 32-bit Float HDR PSD/PSB or EXR when exposure EV slider moves (#7)
+    LaunchedEffect(isHdr32OrExr, rawBytes, hdrExposureEv) {
+        if (!isHdr32OrExr) return@LaunchedEffect
+        val bytes = rawBytes ?: return@LaunchedEffect
+        val decoded = withContext(Dispatchers.Default) {
+            AndroidPhotoViewerBridge.decodeHdrPsdOrOpenExrBitmapV18(bytes, fileName, hdrExposureEv).getOrNull()
+        }
+        if (decoded != null) {
+            psdCompositeBmp = decoded.first
+            hdrSummaryLabel = decoded.second
+        }
+    }
+
+    // Re-composite standard 8/16-bit PSD when layer visibility toggles change
+    LaunchedEffect(isHdr32OrExr, psdDoc, psdVisibleIndices) {
+        if (isHdr32OrExr) return@LaunchedEffect
         val doc = psdDoc ?: return@LaunchedEffect
         val bmp = withContext(Dispatchers.Default) {
             val comp = PhotoViewerUltimateEngine.compositePsdLayersRgba(doc, psdVisibleIndices, checkerboardBackdrop = true)
@@ -1519,8 +1603,8 @@ fun MobileCadPsdRawProDialog(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(selected = mode == 0, onClick = { mode = 0 }, label = { Text("CAD 图纸 (.dwg/.dxf)", fontSize = 11.sp) })
-                    FilterChip(selected = mode == 1, onClick = { mode = 1 }, label = { Text("PSD 图层与单层导出", fontSize = 11.sp) })
+                    FilterChip(selected = mode == 0, onClick = { mode = 0 }, label = { Text("CAD 图纸/布局", fontSize = 11.sp) })
+                    FilterChip(selected = mode == 1, onClick = { mode = 1 }, label = { Text("PSD/PSB · 高动态 EXR", fontSize = 11.sp) })
                     FilterChip(selected = mode == 2, onClick = { mode = 2 }, label = { Text("16位 DNG 显影", fontSize = 11.sp) })
                 }
 
@@ -1605,20 +1689,57 @@ fun MobileCadPsdRawProDialog(
                             }
 
                             val sc = cadScene
+                            val v18Doc = cadDocV18
                             if (sc != null) {
                                 Text(
-                                    text = "版本：${sc.formatVersion} · 矢量图元：${sc.entities.size} 个 · 图层：${sc.layers.size} 层",
+                                    text = "版本：${sc.formatVersion} · 当前布局：$cadActiveLayout · 可见图元：${sc.entities.size} 个 · 图层：${sc.layers.size} 层",
                                     color = Color(0xFF94A3B8),
                                     fontSize = 11.sp
                                 )
+
+                                // Model / Paper-Space Multi-Layout Tabs (#10)
+                                if (v18Doc != null && v18Doc.layouts.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("布局空间：", color = Color(0xFFCBD5E1), fontSize = 11.sp)
+                                        v18Doc.layouts.forEach { layoutName ->
+                                            val countInTab = v18Doc.entities.count { it.layoutName == layoutName }
+                                            val displayTab = if (layoutName.equals("Model", ignoreCase = true)) {
+                                                "模型空间 ($countInTab)"
+                                            } else {
+                                                "图纸布局 $layoutName ($countInTab)"
+                                            }
+                                            FilterChip(
+                                                selected = cadActiveLayout == layoutName,
+                                                onClick = {
+                                                    cadActiveLayout = layoutName
+                                                    cadPt1 = null; cadPt2 = null; cadMeasurement = null
+                                                },
+                                                label = { Text(displayTab, fontSize = 11.sp) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Interactive CAD Layer Visibility Manager (#10)
                                 Row(
                                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     FilterChip(
                                         selected = cadMeasureMode,
                                         onClick = { cadMeasureMode = !cadMeasureMode; cadPt1 = null; cadPt2 = null },
                                         label = { Text(if (cadMeasureMode) "测距中(点两点)" else "两点测距标尺", fontSize = 11.sp) }
+                                    )
+                                    val allLayerNames = sc.layers.map { it.name }.toSet()
+                                    FilterChip(
+                                        selected = cadVisibleLayers.size == allLayerNames.size,
+                                        onClick = { cadVisibleLayers = allLayerNames },
+                                        label = { Text("全部图层", fontSize = 11.sp) }
                                     )
                                     sc.layers.forEach { layer ->
                                         val on = layer.name in cadVisibleLayers
@@ -1631,11 +1752,28 @@ fun MobileCadPsdRawProDialog(
                                                     cadVisibleLayers + layer.name
                                                 }
                                             },
-                                            label = { Text("${layer.name}(${layer.entityCount})", fontSize = 11.sp) }
+                                            label = {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(8.dp)
+                                                            .clip(CircleShape)
+                                                            .background(
+                                                                Color(
+                                                                    layer.colorRgb.getOrElse(0) { 200 },
+                                                                    layer.colorRgb.getOrElse(1) { 220 },
+                                                                    layer.colorRgb.getOrElse(2) { 255 }
+                                                                )
+                                                            )
+                                                    )
+                                                    Text("${layer.name}(${layer.entityCount})", fontSize = 11.sp)
+                                                }
+                                            }
                                         )
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                                     OutlinedButton(
                                         enabled = cadBitmap != null,
                                         onClick = {
@@ -1643,7 +1781,7 @@ fun MobileCadPsdRawProDialog(
                                             onSendToViewer(b.copy(Bitmap.Config.ARGB_8888, false), fileName.ifBlank { "CAD图纸.png" })
                                         },
                                         modifier = Modifier.weight(1f)
-                                    ) { Text("送入看图画布") }
+                                    ) { Text("送入画布", fontSize = 11.5.sp) }
                                     Button(
                                         enabled = cadBitmap != null,
                                         onClick = {
@@ -1656,7 +1794,48 @@ fun MobileCadPsdRawProDialog(
                                             }
                                         },
                                         modifier = Modifier.weight(1f)
-                                    ) { Text("导出高清 PNG") }
+                                    ) { Text("导出 PNG", fontSize = 11.5.sp) }
+                                }
+
+                                if (v18Doc != null) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    val res = withContext(Dispatchers.IO) {
+                                                        AndroidPhotoViewerBridge.exportCadVectorSvgToDownloadsV18(
+                                                            context = appContext,
+                                                            doc = v18Doc,
+                                                            activeLayout = cadActiveLayout,
+                                                            visibleLayers = cadVisibleLayers,
+                                                            baseName = fileName.ifBlank { "PinShot_CAD" }
+                                                        )
+                                                    }
+                                                    res.onSuccess { fn -> onNotify("已导出无损矢量 SVG 至下载目录：$fn") }
+                                                        .onFailure { err -> onNotify("导出矢量 SVG 失败：${err.message}") }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("导出无损矢量 SVG", fontSize = 11.5.sp) }
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    val res = withContext(Dispatchers.IO) {
+                                                        AndroidPhotoViewerBridge.exportCadVectorPdfToDownloadsV18(
+                                                            context = appContext,
+                                                            doc = v18Doc,
+                                                            activeLayout = cadActiveLayout,
+                                                            visibleLayers = cadVisibleLayers,
+                                                            baseName = fileName.ifBlank { "PinShot_CAD" }
+                                                        )
+                                                    }
+                                                    res.onSuccess { fn -> onNotify("已导出无损矢量 PDF 至下载目录：$fn") }
+                                                        .onFailure { err -> onNotify("导出矢量 PDF 失败：${err.message}") }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("导出无损矢量 PDF", fontSize = 11.5.sp) }
+                                    }
                                 }
                             }
                         }
@@ -1675,14 +1854,55 @@ fun MobileCadPsdRawProDialog(
                                 if (bmp != null) {
                                     Image(
                                         bitmap = bmp.asImageBitmap(),
-                                        contentDescription = "PSD 合成预览",
+                                        contentDescription = "PSD / HDR 预览",
                                         contentScale = ContentScale.Fit,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 } else {
                                     Button(onClick = { filePicker.launch(arrayOf("*/*")) }) {
-                                        Text("选择 .psd 分层设计稿")
+                                        Text("选择 .psd / .psb 或 .exr 高动态影像")
                                     }
+                                }
+                            }
+
+                            if (isHdr32OrExr) {
+                                Text(
+                                    text = hdrSummaryLabel.ifBlank { "32 位浮点高动态影像 · ACES 电影级色调映射" },
+                                    color = Color(0xFF38BDF8),
+                                    fontSize = 11.5.sp
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "高动态曝光增益：%+.2f EV", hdrExposureEv),
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 11.5.sp
+                                )
+                                Slider(
+                                    value = hdrExposureEv,
+                                    onValueChange = { hdrExposureEv = it },
+                                    valueRange = -4f..4f
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        enabled = psdCompositeBmp != null,
+                                        onClick = {
+                                            val b = psdCompositeBmp ?: return@OutlinedButton
+                                            onSendToViewer(b.copy(Bitmap.Config.ARGB_8888, false), fileName.ifBlank { "HDR影像.png" })
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("送入看图画布") }
+                                    Button(
+                                        enabled = psdCompositeBmp != null,
+                                        onClick = {
+                                            val b = psdCompositeBmp ?: return@Button
+                                            scope.launch {
+                                                val png = withContext(Dispatchers.IO) { StudioBitmapEngine.encodeBitmapBytes(b, ExportImageFormat.PNG, 100) }
+                                                val fn = "PinShot_HDR_${System.currentTimeMillis() / 1000}.png"
+                                                val res = withContext(Dispatchers.IO) { StudioBitmapEngine.saveImageToGallery(appContext, png, fn, "image/png") }
+                                                onNotify(if (res.isSuccess) "高动态显影成品已保存至相册：$fn" else "保存失败")
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("导出无损 PNG") }
                                 }
                             }
 
@@ -1817,6 +2037,258 @@ fun MobileCadPsdRawProDialog(
                                     ) { Text("导出无损 PNG") }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Multi-Page TIFF, Multi-Size .ico/.cur & Animated HEIC/AVIF Unpacker + ICO Packer (#5)
+// ============================================================================
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MobileMultiFrameContainerUnpackDialog(
+    initialUri: Uri? = null,
+    activeBitmapForIcoPack: Bitmap? = null,
+    onSendFrameToViewer: (Bitmap, String) -> Unit,
+    onNotify: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
+    val scope = rememberCoroutineScope()
+
+    var targetUri by remember(initialUri) { mutableStateOf(initialUri) }
+    var fileName by remember { mutableStateOf("") }
+    var unpackResult by remember { mutableStateOf<MultiFrameUnpackResult?>(null) }
+    var frameBitmaps by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var selectedIdx by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf("") }
+    var icoSelectedSizes by remember { mutableStateOf(setOf(16, 32, 48, 64, 128, 256)) }
+
+    val containerPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            targetUri = uri
+        }
+    }
+
+    LaunchedEffect(targetUri) {
+        val u = targetUri ?: return@LaunchedEffect
+        loading = true
+        errorMsg = ""
+        val loaded = withContext(Dispatchers.IO) {
+            val name = queryUriFileName(appContext, u, "多帧图像")
+            name to AndroidPhotoViewerBridge.unpackMultiFrameFromUri(appContext, u, name)
+        }
+        fileName = loaded.first
+        loading = false
+        loaded.second.onSuccess { (unpack, bitmaps) ->
+            unpackResult = unpack
+            frameBitmaps = bitmaps
+            selectedIdx = 0
+        }.onFailure { err ->
+            unpackResult = null
+            frameBitmaps = emptyList()
+            errorMsg = err.message ?: "无法拆解该多帧/多页文件"
+        }
+    }
+
+    val activeLayer: MultiFrameLayer? = unpackResult?.frames?.getOrNull(selectedIdx)
+    val activeFrameBmp: Bitmap? = frameBitmaps.getOrNull(selectedIdx)
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.fillMaxSize(), color = StudioPalette.Canvas) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = unpackResult?.containerLabel ?: "多页 TIFF · 多尺寸 ICO/CUR · 动态 HEIC/AVIF 拆帧",
+                            color = StudioPalette.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (activeLayer != null) {
+                                "${activeLayer.label} · ${activeLayer.width}×${activeLayer.height} · ${activeLayer.bitDepth}bit" +
+                                    if (activeLayer.hotspotX > 0 || activeLayer.hotspotY > 0) " · 热点(${activeLayer.hotspotX},${activeLayer.hotspotY})" else ""
+                            } else {
+                                "支持拆解多页 .tiff、多尺寸 .ico/.cur 图标光标、动态 .heic/.avif 与 .apng，并支持一键打包多尺寸 .ico"
+                            },
+                            color = StudioPalette.TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            containerPicker.launch(
+                                arrayOf("image/tiff", "image/x-icon", "image/heic", "image/avif", "image/png", "*/*")
+                            )
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("选文件", fontSize = 11.5.sp) }
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(onClick = onDismiss) { Text("关闭") }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(StudioPalette.Stage)
+                        .border(1.dp, StudioPalette.BorderSubtle, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        loading -> CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                        activeFrameBmp != null -> {
+                            Image(
+                                bitmap = activeFrameBmp.asImageBitmap(),
+                                contentDescription = activeLayer?.label ?: "帧预览",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize().padding(12.dp)
+                            )
+                        }
+                        errorMsg.isNotBlank() -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(16.dp)
+                            ) {
+                                Text(errorMsg, color = StudioPalette.Danger, fontSize = 12.5.sp)
+                                Button(onClick = { containerPicker.launch(arrayOf("*/*")) }) {
+                                    Text("选择多页 TIFF / ICO / CUR / 动态 HEIC·AVIF")
+                                }
+                            }
+                        }
+                        else -> {
+                            Button(onClick = { containerPicker.launch(arrayOf("*/*")) }) {
+                                Text("打开多页 TIFF / 多尺寸 ICO·CUR / 动态 HEIC·AVIF")
+                            }
+                        }
+                    }
+                }
+
+                val unpack = unpackResult
+                if (unpack != null && unpack.frames.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        unpack.frames.forEachIndexed { idx, layer ->
+                            FilterChip(
+                                selected = idx == selectedIdx,
+                                onClick = { selectedIdx = idx },
+                                label = { Text("#${idx + 1} ${layer.width}×${layer.height}", fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            enabled = activeFrameBmp != null,
+                            onClick = {
+                                val bmp = activeFrameBmp ?: return@OutlinedButton
+                                onSendFrameToViewer(bmp.copy(Bitmap.Config.ARGB_8888, false), activeLayer?.label ?: fileName)
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("送入画布", fontSize = 11.5.sp) }
+
+                        OutlinedButton(
+                            enabled = activeLayer != null,
+                            onClick = {
+                                val layer = activeLayer ?: return@OutlinedButton
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        AndroidPhotoViewerBridge.exportSingleUnpackedFrameToGallery(
+                                            appContext,
+                                            layer,
+                                            fileName.substringBeforeLast('.').ifBlank { "PinShot_Layer" }
+                                        )
+                                    }
+                                    res.onSuccess { fn -> onNotify("已导出当前帧/图层至相册：$fn") }
+                                        .onFailure { err -> onNotify("导出失败：${err.message}") }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("存当前帧", fontSize = 11.5.sp) }
+
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    val batch = withContext(Dispatchers.IO) {
+                                        AndroidPhotoViewerBridge.exportAllUnpackedFramesToGallery(
+                                            appContext,
+                                            unpack,
+                                            fileName.substringBeforeLast('.').ifBlank { "PinShot_Unpack" }
+                                        )
+                                    }
+                                    onNotify(batch.summaryMessage)
+                                }
+                            },
+                            modifier = Modifier.weight(1.15f)
+                        ) { Text("全部导出(${unpack.frames.size})", fontSize = 11.5.sp) }
+                    }
+                }
+
+                // Companion Multi-Size .ico Packer right alongside Unpacker (#5)
+                val packSourceBmp = activeFrameBmp ?: activeBitmapForIcoPack
+                if (packSourceBmp != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = StudioPalette.Card,
+                        border = BorderStroke(1.dp, StudioPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("由当前画面打包生成标准多尺寸 .ico 图标", color = StudioPalette.TextSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(16, 32, 48, 64, 128, 256).forEach { sz ->
+                                    val on = sz in icoSelectedSizes
+                                    FilterChip(
+                                        selected = on,
+                                        onClick = {
+                                            icoSelectedSizes = if (on && icoSelectedSizes.size > 1) icoSelectedSizes - sz else icoSelectedSizes + sz
+                                        },
+                                        label = { Text("${sz}px", fontSize = 10.5.sp) }
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            AndroidPhotoViewerBridge.exportMultiSizeIcoFromBitmapV18(
+                                                appContext,
+                                                packSourceBmp,
+                                                icoSelectedSizes.sorted()
+                                            )
+                                        }
+                                        res.onSuccess { fn -> onNotify("已生成多尺寸 ICO 图标至下载目录：$fn") }
+                                            .onFailure { err -> onNotify("打包 ICO 失败：${err.message}") }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("打包导出多尺寸 .ico (${icoSelectedSizes.size} 层)", fontSize = 11.5.sp) }
                         }
                     }
                 }

@@ -77,6 +77,9 @@ export const VAULT_ALLOWED_EXT_MIMES = Object.freeze({
   tar: 'application/x-tar',
   gz: 'application/gzip',
   tgz: 'application/gzip',
+  zst: 'application/zstd',
+  cbz: 'application/vnd.comicbook+zip',
+  cbr: 'application/vnd.comicbook-rar',
   // Design / CAD / RAW / Photo
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -93,6 +96,7 @@ export const VAULT_ALLOWED_EXT_MIMES = Object.freeze({
   jxl: 'image/jxl',
   svg: 'image/svg+xml',
   ico: 'image/x-icon',
+  cur: 'image/x-win-bitmap',
   tiff: 'image/tiff',
   tif: 'image/tiff',
   bmp: 'image/bmp',
@@ -132,6 +136,8 @@ export const VAULT_ALLOWED_EXT_MIMES = Object.freeze({
   wav: 'audio/wav',
   ogg: 'audio/ogg',
   opus: 'audio/opus',
+  ape: 'audio/x-ape',
+  wv: 'audio/wavpack',
   mp4: 'video/mp4',
   webm: 'video/webm',
   mov: 'video/quicktime',
@@ -173,6 +179,11 @@ export const ALLOWED_SHARE_MIMES = Object.freeze([
     'audio/x-flac',
     'audio/ogg',
     'audio/opus',
+    'audio/ape',
+    'audio/x-wavpack',
+    'application/x-zstd',
+    'application/x-cbz',
+    'application/x-cbr',
   ]),
 ]);
 const ALLOWED_SHARE_MIME_SET = new Set(ALLOWED_SHARE_MIMES);
@@ -5057,13 +5068,21 @@ export function createLicenseServer(options = {}) {
     const cookies = parseCookies(req.headers.cookie);
     const cookieTok = cookies.get(`ps_col_${record.shareId}`) || '';
     if (cookieTok && verifyCollectionUnlockToken(record, cookieTok, nowMs)) return true;
-    const headerTok = String(
-      req.headers['x-collection-unlock'] ||
-        req.headers['x-share-unlock'] ||
-        parsedUrl.searchParams.get('unlock') ||
-        ''
-    ).trim();
-    if (headerTok && verifyCollectionUnlockToken(record, headerTok, nowMs)) return true;
+    const rawAuth = String(req.headers.authorization || '').trim();
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(rawAuth);
+    const candidates = [
+      req.headers['x-collection-unlock'],
+      req.headers['x-collection-token'],
+      req.headers['x-vault-collection-token'],
+      req.headers['x-share-unlock'],
+      bearerMatch ? bearerMatch[1] : '',
+      parsedUrl.searchParams.get('unlock'),
+      parsedUrl.searchParams.get('token'),
+    ];
+    for (const candidate of candidates) {
+      const tok = String(candidate || '').trim();
+      if (tok && verifyCollectionUnlockToken(record, tok, nowMs)) return true;
+    }
     return false;
   }
 
@@ -5688,7 +5707,7 @@ export function createLicenseServer(options = {}) {
       headers['Vary'] = 'Origin';
       headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
       headers['Access-Control-Allow-Headers'] =
-        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id, X-Manage-Token, X-Share-Unlock, X-Collection-Unlock, X-Share-Password, X-Share-Title, X-Share-Mime, X-Share-Expires-Hours, X-Share-Allow-Download, X-Share-Folder, X-Vault-Filename, X-Vault-Folder, X-Vault-Mime, X-Vault-Source-Device, X-Chunk-Sha256, X-Vault-Chunk-Sha256';
+        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id, X-Manage-Token, X-Share-Unlock, X-Collection-Unlock, X-Collection-Token, X-Vault-Collection-Token, X-Share-Password, X-Share-Title, X-Share-Mime, X-Share-Expires-Hours, X-Share-Allow-Download, X-Share-Folder, X-Vault-Filename, X-Vault-Folder, X-Vault-Mime, X-Vault-Source-Device, X-Chunk-Sha256, X-Vault-Chunk-Sha256';
       headers['Access-Control-Expose-Headers'] = 'Content-Disposition, X-Vault-Sha256';
       headers['Access-Control-Max-Age'] = '600';
     }

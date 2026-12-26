@@ -16,13 +16,15 @@
     type PdfFormFillItem,
   } from '../lib/apiScannerVaultUltimate';
   import {
+    PDF_SIGNING_ALGORITHMS_V18,
     docPdfFillFormsLossless,
-    docPdfGenerateSigningCert,
+    docPdfGenerateSigningCertV18,
     docPdfSignDigital,
     docPdfVerifySignatures,
     type DigitalSignIdentityMode,
     type GeneratedSigningIdentity,
     type PdfSignatureVerifyReport,
+    type PdfSigningAlgorithmId,
   } from '../lib/apiDocV17';
 
   export type PdfStampShape = 'circle' | 'oval' | 'rect';
@@ -158,6 +160,7 @@
 
   // Item 12: Cryptographic X.509 / PKCS#7 Digital Sign & Verify State
   let signMode = $state<DigitalSignIdentityMode>('self_issued');
+  let signAlgorithm = $state<PdfSigningAlgorithmId>('ecdsa_p256');
   let signCommonName = $state('合同签章人');
   let signOrganization = $state('个人电子签章身份');
   let signEmail = $state('');
@@ -1106,16 +1109,21 @@
     loadingMsg = '正在生成本地自签发 X.509 数字证书与私钥…';
     localError = '';
     try {
-      const ident = await docPdfGenerateSigningCert({
+      const ident = await docPdfGenerateSigningCertV18({
         commonName: signCommonName.trim() || '本地签章人',
         organization: signOrganization.trim() || '个人签章身份',
         email: signEmail.trim() || null,
         validityDays: 365,
+        algorithm: signAlgorithm,
       });
       generatedCertInfo = ident;
       signCertPem = ident.certPem;
       signKeyPem = ident.privateKeyPem;
-      onNotify?.(`已生成数字签章身份（指纹 ${ident.sha256Fingerprint.slice(0, 16)}…）`);
+      const algoLabel =
+        PDF_SIGNING_ALGORITHMS_V18.find((a) => a.id === signAlgorithm)?.label ?? signAlgorithm;
+      onNotify?.(
+        `已生成 ${algoLabel} 数字签章身份（指纹 ${ident.sha256Fingerprint.slice(0, 16)}…）`
+      );
     } catch (e) {
       localError = `生成本地签章证书失败：${String(e)}`;
     } finally {
@@ -1149,6 +1157,7 @@
         signerName: signCommonName.trim() || '本地签章人',
         organization: signOrganization.trim() || null,
         email: signEmail.trim() || null,
+        algorithm: signMode === 'self_issued' ? signAlgorithm : null,
         certPem: signMode === 'pem' ? signCertPem : null,
         keyPem: signMode === 'pem' ? signKeyPem : null,
         pkcs12Path: signMode === 'pkcs12' ? signPkcs12Path : null,
@@ -2016,6 +2025,16 @@
 
                 {#if signMode === 'self_issued'}
                   <div class="form-field-item">
+                    <span class="opt-hint">签章密码算法</span>
+                    <select
+                      class="mini-select form-full-input"
+                      aria-label="选择数字签章密码算法"
+                      bind:value={signAlgorithm}
+                    >
+                      {#each PDF_SIGNING_ALGORITHMS_V18 as alg (alg.id)}
+                        <option value={alg.id}>{alg.label}</option>
+                      {/each}
+                    </select>
                     <input
                       type="text"
                       class="mini-input form-full-input"
@@ -2055,6 +2074,7 @@
                   </div>
                 {:else if signMode === 'pkcs12'}
                   <div class="form-field-item">
+                    <span class="opt-hint">支持标准与传统加密 (.p12 / .pfx · 含 RSA / ECDSA / 国密 SM2)</span>
                     <button
                       type="button"
                       class="btn btn-secondary btn-sm"

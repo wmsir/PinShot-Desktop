@@ -12,10 +12,21 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 enum class ViewerBackdropMode(val label: String, val bgHex: Long) {
+    FOLLOW_APP("随主界面", 0xFF080C13L),
     OBSIDIAN("暗夜护眼", 0xFF0E1117L),
     NEUTRAL("中性影灰", 0xFF2B303BL),
     LIGHT("纯净亮白", 0xFFF3F5F8L),
-    CHECKER("透明棋盘", 0xFF1F2937L)
+    CHECKER("透明棋盘", 0xFF1F2937L);
+
+    companion object {
+        const val PREF_KEY_V2 = "viewer_backdrop_v2"
+        val DEFAULT: ViewerBackdropMode = FOLLOW_APP
+
+        fun fromPersistedName(raw: String?): ViewerBackdropMode {
+            val clean = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.name.equals(clean, ignoreCase = true) } ?: FOLLOW_APP
+        }
+    }
 }
 
 enum class ViewerSortField(val label: String) {

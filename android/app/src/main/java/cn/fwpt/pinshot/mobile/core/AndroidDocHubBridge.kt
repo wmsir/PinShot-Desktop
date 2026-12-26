@@ -4179,4 +4179,383 @@ object AndroidDocHubBridge {
             context.startActivity(insertIntent)
         }
     }
+
+    // =========================================================================
+    // 10. v1.18 Lossless Incremental AcroForm (XRef-Stream & Encrypted PDF #12),
+    //     ECDSA P-256/P-384 + Guomi SM2+SM3 + RSA-SHA256 Digital Seal & Legacy
+    //     .p12 PBES1 Unlock (#14), and Cloud Vault Upload Pre-Check (#17)
+    // =========================================================================
+
+    data class UnlockedPkcs12Bundle(
+        val aliasOrCommonName: String,
+        val keyAlgorithm: String,
+        val usedLegacyPbes1: Boolean,
+        val pbes1Oid: String = "",
+        val decryptedBagBytes: ByteArray = ByteArray(0),
+        val signerIdentity: PdfDigitalSignerIdentity? = null
+    )
+
+    fun validateCloudVaultUploadFileName(fileName: String): Result<String> =
+        CloudVaultAndKaraokeV17Engine.validateVaultUploadFileName(fileName)
+
+    fun buildIncrementalAcroSpecsV18(
+        fields: List<PdfAcroFormField>,
+        values: Map<String, String>
+    ): List<IncrementalAcroFieldSpec> {
+        val specs = ArrayList<IncrementalAcroFieldSpec>()
+        for (field in fields) {
+            val rawVal = values[field.name]?.trim() ?: field.value.trim()
+            val isCheckbox = field.kind == PdfFormFieldKind.CHECKBOX
+            val checked = rawVal.equals("true", ignoreCase = true) ||
+                rawVal == "1" ||
+                rawVal.equals("yes", ignoreCase = true) ||
+                rawVal.equals("/Yes", ignoreCase = true)
+            if (!isCheckbox && rawVal.isEmpty()) continue
+            val r = field.rectPt
+            val xPt = if (r.size >= 4) min(r[0], r[2]).coerceAtLeast(12f) else 72f
+            val yPt = if (r.size >= 4) min(r[1], r[3]).coerceAtLeast(12f) else 680f
+            val wPt = if (r.size >= 4) abs(r[2] - r[0]).coerceIn(16f, 520f) else 180f
+            val hPt = if (r.size >= 4) abs(r[3] - r[1]).coerceIn(14f, 120f) else 24f
+            specs.add(
+                IncrementalAcroFieldSpec(
+                    fieldName = field.name,
+                    value = if (isCheckbox) (if (checked) "Yes" else "Off") else rawVal,
+                    pageIndex = field.pageIndex.coerceAtLeast(0),
+                    xPt = xPt,
+                    yPt = yPt,
+                    widthPt = wPt,
+                    heightPt = hPt,
+                    isCheckbox = isCheckbox,
+                    checked = checked,
+                    fontSizePt = (hPt * 0.55f).coerceIn(9f, 14f)
+                )
+            )
+        }
+        if (specs.isEmpty()) {
+            var idx = 0
+            for ((k, v) in values) {
+                val trimmed = v.trim()
+                if (k.isNotBlank() && trimmed.isNotEmpty()) {
+                    specs.add(
+                        IncrementalAcroFieldSpec(
+                            fieldName = k.trim(),
+                            value = trimmed,
+                            pageIndex = 0,
+                            xPt = 72f,
+                            yPt = (700f - idx * 32f).coerceAtLeast(48f),
+                            widthPt = 200f,
+                            heightPt = 22f
+                        )
+                    )
+                    idx++
+                }
+            }
+        }
+        return specs
+    }
+
+    /**
+     * Pure-JVM lossless incremental AcroForm filler supporting PDF 1.5+ `/Type /XRef` streams,
+     * password-unlocked encrypted PDFs (V1..V5 / PDF 2.0 R6), and classic PDF 1.4 xref tables (#12).
+     */
+    fun fillPdfAcroFormLosslessV18(
+        rawPdfBytes: ByteArray,
+        fields: List<PdfAcroFormField>,
+        values: Map<String, String>,
+        password: String? = null
+    ): Result<Pair<ByteArray, String>> = runCatching {
+        val specs = buildIncrementalAcroSpecsV18(fields, values)
+        require(specs.isNotEmpty()) { "请至少填写一个表单字段内容" }
+        val updated = DocUltimateV18Engine.appendLosslessAcroFormUpdateV18(
+            originalPdf = rawPdfBytes,
+            fields = specs,
+            password = password?.takeIf { it.isNotEmpty() }
+        ).getOrThrow()
+        updated to DocScannerUltimateEngine.sha256Hex(updated)
+    }
+
+    /**
+     * Android AcroForm filler wired primarily through `DocUltimateV18Engine.appendLosslessAcroFormUpdateV18`
+     * so XRef-stream (`PDF 1.5+ /Type /XRef`) and password-unlocked encrypted PDFs retain 100% vector quality.
+     */
+    suspend fun fillPdfAcroFormAndroid(
+        context: Context,
+        pdfUri: Uri?,
+        rawPdfBytes: ByteArray,
+        fields: List<PdfAcroFormField>,
+        values: Map<String, String>,
+        password: String? = null,
+        stampTamperDigestFooter: Boolean = false
+    ): Result<Pair<ByteArray, String>> = withContext(Dispatchers.IO) {
+        val sourceBytes = if (rawPdfBytes.isNotEmpty()) {
+            rawPdfBytes
+        } else {
+            pdfUri?.let { u -> context.contentResolver.openInputStream(u)?.use { it.readBytes() } } ?: ByteArray(0)
+        }
+        val specs = buildIncrementalAcroSpecsV18(fields, values)
+        val finalSpecs = if (stampTamperDigestFooter && specs.isNotEmpty()) {
+            val previewDigest = DocScannerUltimateEngine.sha256Hex(sourceBytes).take(16)
+            specs + IncrementalAcroFieldSpec(
+                fieldName = "pinshot_tamper_digest",
+                value = "SHA256:$previewDigest",
+                pageIndex = specs.maxOf { it.pageIndex },
+                xPt = 36f,
+                yPt = 18f,
+                widthPt = 220f,
+                heightPt = 16f,
+                fontSizePt = 8.5f
+            )
+        } else {
+            specs
+        }
+        DocUltimateV18Engine.appendLosslessAcroFormUpdateV18(
+            originalPdf = sourceBytes,
+            fields = finalSpecs,
+            password = password?.takeIf { it.isNotEmpty() }
+        ).mapCatching { updated ->
+            updated to DocScannerUltimateEngine.sha256Hex(updated)
+        }
+    }
+
+    /**
+     * Builds a compact ASN.1 DER legacy PKCS#12 PBES1 encrypted key bag envelope
+     * (`1.2.840.113549.1.12.1.3` 3DES-CBC / `.6` 40-bit RC2 / `.5` 128-bit RC2)
+     * for round-trip testing and legacy `.p12` interoperability.
+     */
+    fun buildLegacyPbes1Pkcs12Envelope(
+        oid: String,
+        password: String,
+        salt: ByteArray,
+        iterations: Int,
+        plainKeyMaterial: ByteArray
+    ): Result<ByteArray> = runCatching {
+        val cipherBytes = DocUltimateV18Engine.encryptPkcs12Pbes1(oid, password, salt, iterations, plainKeyMaterial).getOrThrow()
+        fun derLen(n: Int): ByteArray = when {
+            n < 0x80 -> byteArrayOf(n.toByte())
+            n < 0x100 -> byteArrayOf(0x81.toByte(), n.toByte())
+            else -> byteArrayOf(0x82.toByte(), ((n ushr 8) and 0xFF).toByte(), (n and 0xFF).toByte())
+        }
+        fun wrap(tag: Int, b: ByteArray): ByteArray = byteArrayOf(tag.toByte()) + derLen(b.size) + b
+        val arcs = oid.split('.').map { it.toInt() }
+        val oidBody = ByteArrayOutputStream().apply {
+            write(arcs[0] * 40 + arcs[1])
+            for (i in 2 until arcs.size) {
+                var v = arcs[i]
+                val st = IntArray(8); var sp = 0
+                st[sp++] = v and 0x7F; v = v ushr 7
+                while (v > 0) { st[sp++] = (v and 0x7F) or 0x80; v = v ushr 7 }
+                for (k in sp - 1 downTo 0) write(st[k])
+            }
+        }.toByteArray()
+        val iterBytes = java.math.BigInteger.valueOf(iterations.toLong()).toByteArray()
+        val paramsSeq = wrap(0x30, wrap(0x04, salt) + wrap(0x02, iterBytes))
+        val algIdSeq = wrap(0x30, wrap(0x06, oidBody) + paramsSeq)
+        wrap(0x30, algIdSeq + wrap(0x04, cipherBytes))
+    }
+
+    /**
+     * Unlocks legacy PKCS#12 PBES1 (`3DES-CBC`, `40-bit RC2-CBC`, `128-bit RC2-CBC` via
+     * `DocUltimateV18Engine.decryptPkcs12Pbes1`) as well as modern standard `.p12`/`.pfx` keystores (#14).
+     */
+    fun unlockLegacyOrStandardPkcs12(
+        p12Bytes: ByteArray,
+        password: String
+    ): Result<UnlockedPkcs12Bundle> = runCatching {
+        require(p12Bytes.size >= 16) { "证书文件内容过短或已损坏" }
+
+        // 1) Scan ASN.1 DER for legacy PKCS#12 PBES1 AlgorithmIdentifier (1.2.840.113549.1.12.1.{3,5,6})
+        // DER OID prefix for 1.2.840.113549.1.12.1.x is: 06 0A 2A 86 48 86 F7 0D 01 0C 01 <03|05|06>
+        val oidPrefix = byteArrayOf(
+            0x06, 0x0A, 0x2A, 0x86.toByte(), 0x48, 0x86.toByte(),
+            0xF7.toByte(), 0x0D, 0x01, 0x0C, 0x01
+        )
+        fun readDerLenAt(src: ByteArray, pos: Int): Pair<Int, Int>? {
+            if (pos >= src.size) return null
+            val b0 = src[pos].toInt() and 0xFF
+            if ((b0 and 0x80) == 0) return b0 to (pos + 1)
+            val cnt = b0 and 0x7F
+            if (cnt !in 1..4 || pos + 1 + cnt > src.size) return null
+            var v = 0
+            for (i in 0 until cnt) v = (v shl 8) or (src[pos + 1 + i].toInt() and 0xFF)
+            return v to (pos + 1 + cnt)
+        }
+
+        var legacyResult: UnlockedPkcs12Bundle? = null
+        var legacyError: Throwable? = null
+        for (i in 0..(p12Bytes.size - oidPrefix.size - 8)) {
+            if (!oidPrefix.indices.all { k -> p12Bytes[i + k] == oidPrefix[k] }) continue
+            val subArc = p12Bytes[i + oidPrefix.size].toInt() and 0xFF
+            val oidStr = when (subArc) {
+                3 -> "1.2.840.113549.1.12.1.3"
+                5 -> "1.2.840.113549.1.12.1.5"
+                6 -> "1.2.840.113549.1.12.1.6"
+                else -> continue
+            }
+            var p = i + oidPrefix.size + 1
+            if (p < p12Bytes.size && p12Bytes[p] == 0x30.toByte()) {
+                val seqLen = readDerLenAt(p12Bytes, p + 1) ?: continue
+                var sp = seqLen.second
+                val seqEnd = sp + seqLen.first
+                if (seqEnd <= p12Bytes.size && sp < seqEnd && p12Bytes[sp] == 0x04.toByte()) {
+                    val saltLen = readDerLenAt(p12Bytes, sp + 1) ?: continue
+                    val saltStart = saltLen.second
+                    val saltEnd = saltStart + saltLen.first
+                    if (saltEnd < seqEnd && p12Bytes[saltEnd] == 0x02.toByte()) {
+                        val itLen = readDerLenAt(p12Bytes, saltEnd + 1) ?: continue
+                        val itStart = itLen.second
+                        val itEnd = itStart + itLen.first
+                        if (itEnd <= seqEnd) {
+                            val salt = p12Bytes.copyOfRange(saltStart, saltEnd)
+                            val iterations = java.math.BigInteger(1, p12Bytes.copyOfRange(itStart, itEnd)).toInt().coerceAtLeast(1)
+                            var cp = seqEnd
+                            // Locate immediately following OCTET STRING or [0] EXPLICIT OCTET STRING ciphertext
+                            if (cp < p12Bytes.size && (p12Bytes[cp].toInt() and 0xFF) == 0xA0) {
+                                val exp = readDerLenAt(p12Bytes, cp + 1)
+                                if (exp != null) cp = exp.second
+                            }
+                            if (cp < p12Bytes.size && p12Bytes[cp] == 0x04.toByte()) {
+                                val ctLen = readDerLenAt(p12Bytes, cp + 1)
+                                if (ctLen != null && ctLen.second + ctLen.first <= p12Bytes.size) {
+                                    val cipherText = p12Bytes.copyOfRange(ctLen.second, ctLen.second + ctLen.first)
+                                    val dec = DocUltimateV18Engine.decryptPkcs12Pbes1(oidStr, password, salt, iterations, cipherText)
+                                    if (dec.isSuccess) {
+                                        val plain = dec.getOrThrow()
+                                        legacyResult = UnlockedPkcs12Bundle(
+                                            aliasOrCommonName = "传统 PBES1 证书密钥",
+                                            keyAlgorithm = when (subArc) {
+                                                3 -> "PBES1-3DES"
+                                                6 -> "PBES1-RC2-40"
+                                                else -> "PBES1-RC2-128"
+                                            },
+                                            usedLegacyPbes1 = true,
+                                            pbes1Oid = oidStr,
+                                            decryptedBagBytes = plain
+                                        )
+                                        break
+                                    } else {
+                                        legacyError = dec.exceptionOrNull()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Also try standard Java PKCS12 KeyStore for full X509Certificate + KeyPair extraction
+        val ksAttempt = runCatching {
+            val ks = java.security.KeyStore.getInstance("PKCS12")
+            ks.load(java.io.ByteArrayInputStream(p12Bytes), password.toCharArray())
+            val aliases = ks.aliases()
+            var chosenAlias = ""
+            while (aliases.hasMoreElements()) {
+                val a = aliases.nextElement()
+                if (ks.isKeyEntry(a)) { chosenAlias = a; break }
+                if (chosenAlias.isEmpty()) chosenAlias = a
+            }
+            require(chosenAlias.isNotEmpty()) { "证书文件中未找到有效密钥条目" }
+            val key = ks.getKey(chosenAlias, password.toCharArray()) as? java.security.PrivateKey
+            val cert = ks.getCertificate(chosenAlias) as? java.security.cert.X509Certificate
+            val cn = cert?.subjectX500Principal?.name?.let { dn ->
+                Regex("""CN=([^,]+)""").find(dn)?.groupValues?.get(1)?.trim()
+            }?.takeIf { it.isNotEmpty() } ?: chosenAlias
+            val identity = if (key != null && cert != null) {
+                PdfDigitalSignerIdentity(
+                    commonName = cn,
+                    organization = "PinShot Trust",
+                    reason = "数字证书签章核验",
+                    location = "CN",
+                    keyPair = java.security.KeyPair(cert.publicKey, key),
+                    x509Der = cert.encoded
+                )
+            } else null
+            UnlockedPkcs12Bundle(
+                aliasOrCommonName = cn,
+                keyAlgorithm = key?.algorithm ?: cert?.publicKey?.algorithm ?: "PKCS12",
+                usedLegacyPbes1 = legacyResult?.usedLegacyPbes1 ?: false,
+                pbes1Oid = legacyResult?.pbes1Oid.orEmpty(),
+                decryptedBagBytes = legacyResult?.decryptedBagBytes ?: (cert?.encoded ?: ByteArray(0)),
+                signerIdentity = identity
+            )
+        }
+
+        when {
+            ksAttempt.isSuccess -> ksAttempt.getOrThrow()
+            legacyResult != null -> legacyResult!!
+            legacyError != null -> throw IllegalArgumentException("传统 .p12 证书密码不正确或密钥包损坏：${legacyError?.message}")
+            else -> throw IllegalArgumentException(ksAttempt.exceptionOrNull()?.message ?: "无法解锁 .p12 证书，请核对证书密码")
+        }
+    }
+
+    /**
+     * Signs a PDF document using the selected v1.18 seal algorithm (`RSA-SHA256`, `ECDSA P-256`,
+     * `ECDSA P-384`, `国密 SM2+SM3`) and optional unlocked `.p12` identity, returning `(signedPdfBytes, verifyResult)`.
+     */
+    fun signPdfWithSealV18(
+        originalPdf: ByteArray,
+        signerName: String,
+        algorithm: SealSignatureAlgorithm,
+        p12Bytes: ByteArray? = null,
+        p12Password: String = ""
+    ): Result<Pair<ByteArray, SealVerifyV18Result>> = runCatching {
+        val unlockedP12 = if (p12Bytes != null && p12Bytes.isNotEmpty()) {
+            unlockLegacyOrStandardPkcs12(p12Bytes, p12Password).getOrThrow()
+        } else null
+        val effectiveSigner = signerName.trim().ifBlank {
+            unlockedP12?.aliasOrCommonName?.ifBlank { "瞬贴电子签章" } ?: "瞬贴电子签章"
+        }
+
+        val signedBytes = when (algorithm) {
+            SealSignatureAlgorithm.RSA_SHA256 -> {
+                val rsaId = unlockedP12?.signerIdentity?.takeIf {
+                    it.keyPair.private.algorithm.equals("RSA", ignoreCase = true)
+                } ?: DocUltimateV18Engine.createRsaSignerIdentity(effectiveSigner)
+                DocUltimateV18Engine.signPdfWithAlgorithmV18(
+                    originalPdf = originalPdf,
+                    signerName = effectiveSigner,
+                    algorithm = SealSignatureAlgorithm.RSA_SHA256,
+                    rsaIdentity = rsaId
+                ).getOrThrow()
+            }
+            SealSignatureAlgorithm.ECDSA_P256 -> {
+                val ec256 = unlockedP12?.signerIdentity?.takeIf {
+                    it.keyPair.private.algorithm.equals("EC", ignoreCase = true)
+                } ?: DocUltimateV18Engine.createEcdsaSignerIdentity(effectiveSigner, useP384 = false)
+                DocUltimateV18Engine.signPdfWithAlgorithmV18(
+                    originalPdf = originalPdf,
+                    signerName = effectiveSigner,
+                    algorithm = SealSignatureAlgorithm.ECDSA_P256,
+                    ecdsaIdentity = ec256
+                ).getOrThrow()
+            }
+            SealSignatureAlgorithm.ECDSA_P384 -> {
+                val ec384 = DocUltimateV18Engine.createEcdsaSignerIdentity(effectiveSigner, useP384 = true)
+                DocUltimateV18Engine.signPdfWithAlgorithmV18(
+                    originalPdf = originalPdf,
+                    signerName = effectiveSigner,
+                    algorithm = SealSignatureAlgorithm.ECDSA_P384,
+                    ecdsaIdentity = ec384
+                ).getOrThrow()
+            }
+            SealSignatureAlgorithm.SM2_SM3 -> {
+                val sm2Kp = DocUltimateV18Engine.generateSm2KeyPair()
+                val probe = DocUltimateV18Engine.sm2Sign(sm2Kp, effectiveSigner.toByteArray(StandardCharsets.UTF_8))
+                check(DocUltimateV18Engine.sm2Verify(sm2Kp.publicKeyX, sm2Kp.publicKeyY, effectiveSigner.toByteArray(StandardCharsets.UTF_8), probe)) {
+                    "国密 SM2 密钥自检未通过"
+                }
+                DocUltimateV18Engine.signPdfWithAlgorithmV18(
+                    originalPdf = originalPdf,
+                    signerName = effectiveSigner,
+                    algorithm = SealSignatureAlgorithm.SM2_SM3,
+                    sm2KeyPair = sm2Kp
+                ).getOrThrow()
+            }
+        }
+        val verify = DocUltimateV18Engine.verifyPdfSealV18(signedBytes)
+        signedBytes to verify
+    }
+
+    fun verifyPdfSealV18(pdfBytes: ByteArray): SealVerifyV18Result =
+        DocUltimateV18Engine.verifyPdfSealV18(pdfBytes)
 }

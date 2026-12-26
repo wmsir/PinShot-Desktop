@@ -42,6 +42,97 @@ public struct SidecarAssetBundle: Equatable, Sendable {
     public let nfoPath: String
 }
 
+public enum MediaRepeatMode: String, Codable, CaseIterable, Sendable {
+    case list = "list"
+    case one = "one"
+    case shuffle = "shuffle"
+    case off = "off"
+
+    public var label: String {
+        switch self {
+        case .list: return "列表循环"
+        case .one: return "单曲循环"
+        case .shuffle: return "随机播放"
+        case .off: return "顺序播放"
+        }
+    }
+
+    public func next() -> MediaRepeatMode {
+        let all = Self.allCases
+        return all[(all.firstIndex(of: self)! + 1) % all.count]
+    }
+}
+
+public enum MediaQueueFilter: String, Codable, CaseIterable, Sendable {
+    case all = "all"
+    case audio = "audio"
+    case video = "video"
+
+    public var label: String {
+        switch self {
+        case .all: return "全部"
+        case .audio: return "音频"
+        case .video: return "视频"
+        }
+    }
+}
+
+public struct MediaFolderQueueItem: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let fileURLString: String
+    public let filePath: String
+    public let relativePath: String
+    public let fileName: String
+    public let title: String
+    public let folderName: String
+    public let extensionName: String
+    public let assetKind: MediaAssetKind
+    public let sizeBytes: Int64
+
+    public init(
+        id: String,
+        fileURLString: String,
+        filePath: String,
+        relativePath: String,
+        fileName: String,
+        title: String,
+        folderName: String,
+        extensionName: String,
+        assetKind: MediaAssetKind,
+        sizeBytes: Int64
+    ) {
+        self.id = id
+        self.fileURLString = fileURLString
+        self.filePath = filePath
+        self.relativePath = relativePath
+        self.fileName = fileName
+        self.title = title
+        self.folderName = folderName
+        self.extensionName = extensionName
+        self.assetKind = assetKind
+        self.sizeBytes = sizeBytes
+    }
+
+    public var fileURL: URL {
+        if !filePath.isEmpty {
+            return URL(fileURLWithPath: filePath)
+        }
+        return URL(string: fileURLString) ?? URL(fileURLWithPath: fileName)
+    }
+}
+
+public struct MediaShuffleStepResult: Equatable, Sendable {
+    public let nextQueueIndex: Int?
+    public let updatedOrder: [Int]
+    public let updatedCursor: Int
+
+    public init(nextQueueIndex: Int?, updatedOrder: [Int], updatedCursor: Int) {
+        self.nextQueueIndex = nextQueueIndex
+        self.updatedOrder = updatedOrder
+        self.updatedCursor = updatedCursor
+    }
+}
+
 public enum MediaFormatCatalog {
     public static let videoExtensions: Set<String> = [
         "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "asf", "flv", "f4v",
@@ -298,6 +389,295 @@ public enum MediaFormatCatalog {
                 }
             }
             return RegexMatch(range: fullRange, groups: groups)
+        }
+    }
+
+    // MARK: - Recursive Folder Media Scanner, Natural Alphanumeric Sort & Fisher-Yates Shuffle Deck
+
+    public static func compareNaturalMediaNames(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        var i = 0
+        var j = 0
+        while i < a.count && j < b.count {
+            let ca = a[i]
+            let cb = b[j]
+            let aDigit = ca >= 48 && ca <= 57
+            let bDigit = cb >= 48 && cb <= 57
+            if aDigit && bDigit {
+                var ai = i
+                while ai < a.count && a[ai] == 48 { ai += 1 }
+                var aj = j
+                while aj < b.count && b[aj] == 48 { aj += 1 }
+                var ae = ai
+                while ae < a.count && a[ae] >= 48 && a[ae] <= 57 { ae += 1 }
+                var be = aj
+                while be < b.count && b[be] >= 48 && b[be] <= 57 { be += 1 }
+                let alen = ae - ai
+                let blen = be - aj
+                if alen != blen {
+                    return alen < blen ? .orderedAscending : .orderedDescending
+                }
+                for k in 0..<alen {
+                    if a[ai + k] != b[aj + k] {
+                        return a[ai + k] < b[aj + k] ? .orderedAscending : .orderedDescending
+                    }
+                }
+                if (ae - i) != (be - j) {
+                    return (ae - i) < (be - j) ? .orderedAscending : .orderedDescending
+                }
+                i = ae
+                j = be
+            } else {
+                let la = (ca >= 65 && ca <= 90) ? ca + 32 : ca
+                let lb = (cb >= 65 && cb <= 90) ? cb + 32 : cb
+                if la != lb {
+                    return la < lb ? .orderedAscending : .orderedDescending
+                }
+                i += 1
+                j += 1
+            }
+        }
+        if a.count == b.count { return .orderedSame }
+        return a.count < b.count ? .orderedAscending : .orderedDescending
+    }
+
+    private static let skippedFolderNames: Set<String> = [
+        ".git", ".svn", ".hg", ".trash", "node_modules", "__macosx", "$recycle.bin", "system volume information"
+    ]
+
+    public static func scanMediaFolderRecursive(
+        at folderURL: URL,
+        recursive: Bool = true,
+        maxDepth: Int = 12,
+        maxItems: Int = 5000
+    ) -> [MediaFolderQueueItem] {
+        let fm = FileManager.default
+        let safeMaxDepth = max(0, min(24, maxDepth))
+        let safeMaxItems = max(1, min(20_000, maxItems))
+        let rootResolved = folderURL.resolvingSymlinksInPath().standardizedFileURL
+        let rootPath = rootResolved.path
+        let rootFolderName = folderURL.lastPathComponent.isEmpty ? "本地文件夹" : folderURL.lastPathComponent
+
+        var visitedCanonicalDirs = Set<String>([rootPath])
+        var collected: [MediaFolderQueueItem] = []
+
+        func walk(dirURL: URL, relPrefix: String, depth: Int) {
+            guard collected.count < safeMaxItems else { return }
+            let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+            guard let children = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles]
+            ) else {
+                return
+            }
+
+            for child in children {
+                guard collected.count < safeMaxItems else { break }
+                let name = child.lastPathComponent
+                if name.isEmpty || name.hasPrefix(".") { continue }
+                if skippedFolderNames.contains(name.lowercased()) { continue }
+
+                let resolved = child.resolvingSymlinksInPath().standardizedFileURL
+                var isDirObj: ObjCBool = false
+                guard fm.fileExists(atPath: resolved.path, isDirectory: &isDirObj) else { continue }
+
+                let relPath = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
+                if isDirObj.boolValue {
+                    guard recursive, depth < safeMaxDepth else { continue }
+                    if visitedCanonicalDirs.insert(resolved.path).inserted {
+                        walk(dirURL: child, relPrefix: relPath, depth: depth + 1)
+                    }
+                } else {
+                    let kind = classifyAssetKind(name)
+                    guard kind == .audio || kind == .video else { continue }
+                    let parsed = parseMediaFilename(name)
+                    let ext = extractExtension(name)
+                    let sizeVal: Int64 = {
+                        if let v = try? child.resourceValues(forKeys: [.fileSizeKey]), let sz = v.fileSize {
+                            return Int64(sz)
+                        }
+                        let attrs = try? fm.attributesOfItem(atPath: resolved.path)
+                        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    }()
+                    let parentFolder = relPrefix.isEmpty
+                        ? rootFolderName
+                        : (relPrefix as NSString).lastPathComponent
+                    collected.append(MediaFolderQueueItem(
+                        id: "fld_\(resolved.path.hashValue)_\(name)",
+                        fileURLString: child.standardizedFileURL.absoluteString,
+                        filePath: child.standardizedFileURL.path,
+                        relativePath: relPath,
+                        fileName: name,
+                        title: parsed.cleanTitle.isEmpty ? name : parsed.cleanTitle,
+                        folderName: parentFolder,
+                        extensionName: ext,
+                        assetKind: kind,
+                        sizeBytes: sizeVal
+                    ))
+                }
+            }
+        }
+
+        walk(dirURL: folderURL, relPrefix: "", depth: 0)
+
+        collected.sort { lhs, rhs in
+            let lhsDir = (lhs.relativePath as NSString).deletingLastPathComponent
+            let rhsDir = (rhs.relativePath as NSString).deletingLastPathComponent
+            if lhsDir != rhsDir {
+                let dirCmp = compareNaturalMediaNames(lhsDir, rhsDir)
+                if dirCmp != .orderedSame { return dirCmp == .orderedAscending }
+            }
+            let fileCmp = compareNaturalMediaNames(lhs.fileName, rhs.fileName)
+            if fileCmp != .orderedSame { return fileCmp == .orderedAscending }
+            return lhs.relativePath < rhs.relativePath
+        }
+        return collected
+    }
+
+    public static func filterMediaQueue(
+        _ items: [MediaFolderQueueItem],
+        filter: MediaQueueFilter = .all,
+        query: String = ""
+    ) -> [MediaFolderQueueItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return items.filter { item in
+            let kindOk: Bool
+            switch filter {
+            case .all: kindOk = true
+            case .audio: kindOk = item.assetKind == .audio
+            case .video: kindOk = item.assetKind == .video
+            }
+            guard kindOk else { return false }
+            if q.isEmpty { return true }
+            return item.title.lowercased().contains(q)
+                || item.fileName.lowercased().contains(q)
+                || item.folderName.lowercased().contains(q)
+                || item.extensionName.lowercased().contains(q)
+        }
+    }
+
+    private struct SplitMix64Rng {
+        var state: UInt64
+        init(seed: UInt64) {
+            self.state = seed == 0 ? 0x9E37_79B9_7F4A_7C15 : seed
+        }
+        mutating func nextInt(upperBound: Int) -> Int {
+            guard upperBound > 1 else { return 0 }
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            z = z ^ (z >> 31)
+            return Int(z % UInt64(upperBound))
+        }
+    }
+
+    /// True Fisher-Yates shuffle deck builder. Places `anchorIndex` at slot 0 when valid so current track
+    /// does not repeat prematurely and every track in `0..<count` plays once before reshuffling.
+    public static func buildShuffledOrder(
+        count: Int,
+        anchorIndex: Int? = nil,
+        seed: UInt64? = nil
+    ) -> [Int] {
+        guard count > 0 else { return [] }
+        if count == 1 { return [0] }
+
+        var rng: SplitMix64Rng? = seed.map(SplitMix64Rng.init)
+        func pick(_ bound: Int) -> Int {
+            if var r = rng {
+                let v = r.nextInt(upperBound: bound)
+                rng = r
+                return v
+            }
+            return Int.random(in: 0..<bound)
+        }
+
+        if let anchor = anchorIndex, anchor >= 0, anchor < count {
+            var rest = (0..<count).filter { $0 != anchor }
+            if rest.count > 1 {
+                for i in stride(from: rest.count - 1, through: 1, by: -1) {
+                    let j = pick(i + 1)
+                    if i != j { rest.swapAt(i, j) }
+                }
+            }
+            return [anchor] + rest
+        }
+
+        var deck = Array(0..<count)
+        for i in stride(from: deck.count - 1, through: 1, by: -1) {
+            let j = pick(i + 1)
+            if i != j { deck.swapAt(i, j) }
+        }
+        return deck
+    }
+
+    /// Steps queue index across all 4 playback modes (`list`, `one`, `shuffle`, `off`) with history back-step in shuffle mode.
+    public static func stepQueueIndex(
+        currentIndex: Int,
+        count: Int,
+        repeatMode: MediaRepeatMode,
+        direction: Int,
+        shuffleOrder: [Int] = [],
+        shuffleCursor: Int = 0,
+        autoEnded: Bool = false,
+        seed: UInt64? = nil
+    ) -> MediaShuffleStepResult {
+        guard count > 0 else {
+            return MediaShuffleStepResult(nextQueueIndex: nil, updatedOrder: [], updatedCursor: 0)
+        }
+        let clampedCurrent = max(0, min(count - 1, currentIndex))
+        let stepDir = direction >= 0 ? 1 : -1
+
+        switch repeatMode {
+        case .one:
+            if autoEnded {
+                return MediaShuffleStepResult(
+                    nextQueueIndex: clampedCurrent,
+                    updatedOrder: shuffleOrder,
+                    updatedCursor: shuffleCursor
+                )
+            }
+            let next = ((clampedCurrent + stepDir) % count + count) % count
+            return MediaShuffleStepResult(nextQueueIndex: next, updatedOrder: shuffleOrder, updatedCursor: shuffleCursor)
+
+        case .list:
+            let next = ((clampedCurrent + stepDir) % count + count) % count
+            return MediaShuffleStepResult(nextQueueIndex: next, updatedOrder: shuffleOrder, updatedCursor: shuffleCursor)
+
+        case .off:
+            let cand = clampedCurrent + stepDir
+            let valid = (cand >= 0 && cand < count) ? cand : nil
+            return MediaShuffleStepResult(nextQueueIndex: valid, updatedOrder: shuffleOrder, updatedCursor: shuffleCursor)
+
+        case .shuffle:
+            let isValidDeck = shuffleOrder.count == count && Set(shuffleOrder).count == count
+            var deck = isValidDeck ? shuffleOrder : buildShuffledOrder(count: count, anchorIndex: clampedCurrent, seed: seed)
+            var cur = isValidDeck ? max(0, min(count - 1, shuffleCursor)) : 0
+            if deck[cur] != clampedCurrent, let found = deck.firstIndex(of: clampedCurrent) {
+                cur = found
+            }
+
+            if stepDir < 0 {
+                if cur > 0 {
+                    let prevCur = cur - 1
+                    return MediaShuffleStepResult(nextQueueIndex: deck[prevCur], updatedOrder: deck, updatedCursor: prevCur)
+                }
+                return MediaShuffleStepResult(nextQueueIndex: deck[0], updatedOrder: deck, updatedCursor: 0)
+            } else {
+                if cur + 1 < count {
+                    let nextCur = cur + 1
+                    return MediaShuffleStepResult(nextQueueIndex: deck[nextCur], updatedOrder: deck, updatedCursor: nextCur)
+                }
+                // Completed full pass of all items -> reshuffle for next round without immediate repeat of last played track
+                let nextSeed = seed.map { $0 &+ 0x9E37_79B9 }
+                deck = buildShuffledOrder(count: count, anchorIndex: nil, seed: nextSeed)
+                if count > 1 && deck.first == clampedCurrent {
+                    deck.swapAt(0, count - 1)
+                }
+                return MediaShuffleStepResult(nextQueueIndex: deck[0], updatedOrder: deck, updatedCursor: 0)
+            }
         }
     }
 }

@@ -3127,6 +3127,37 @@ public enum CloudOAuthPkceCodec {
         }
     }
 
+    public static func buildOAuthAuthorizeURL(
+        provider: CloudOAuthProvider,
+        clientId: String,
+        redirectUri: String = defaultRedirectUri,
+        state: String,
+        codeChallenge: String
+    ) -> URL? {
+        buildAuthorizationURL(
+            provider: provider,
+            clientId: clientId,
+            redirectUri: redirectUri,
+            state: state,
+            codeChallenge: codeChallenge
+        )
+    }
+
+    public static func extractAuthorizationCodeFromInput(
+        _ rawInput: String,
+        expectedState: String = ""
+    ) -> Result<String, CloudDriveApiError> {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(CloudDriveApiError(code: "EMPTY_INPUT", message: "请输入授权码或完整回调链接"))
+        }
+        if trimmed.contains("://") || trimmed.contains("code="),
+           let cbURL = URL(string: trimmed.contains("://") ? trimmed : "pinshot://oauth/callback?\(trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "?")))") {
+            return extractAuthorizationCode(from: cbURL, expectedState: expectedState)
+        }
+        return .success(trimmed)
+    }
+
     public static func extractAuthorizationCode(
         from callbackURL: URL,
         expectedState: String

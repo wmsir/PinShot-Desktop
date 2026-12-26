@@ -1,9 +1,12 @@
 package cn.fwpt.pinshot.mobile
 
+import cn.fwpt.pinshot.mobile.core.AndroidDocHubBridge
+import cn.fwpt.pinshot.mobile.core.AndroidPhotoViewerBridge
 import cn.fwpt.pinshot.mobile.core.AudioMetadataTagEditor
 import cn.fwpt.pinshot.mobile.core.AudioMetadataTags
 import cn.fwpt.pinshot.mobile.core.CloudOAuthPkceEngine
 import cn.fwpt.pinshot.mobile.core.CloudOAuthProvider
+import cn.fwpt.pinshot.mobile.core.CloudVaultAndKaraokeV17Engine
 import cn.fwpt.pinshot.mobile.core.CloudVaultV17Client
 import cn.fwpt.pinshot.mobile.core.DocUltimateV18Engine
 import cn.fwpt.pinshot.mobile.core.IncrementalAcroFieldSpec
@@ -13,7 +16,9 @@ import cn.fwpt.pinshot.mobile.core.MediaSourceKind
 import cn.fwpt.pinshot.mobile.core.OcrLineBox
 import cn.fwpt.pinshot.mobile.core.OfficeFormatKind
 import cn.fwpt.pinshot.mobile.core.OfficeReverseDocumentParser
+import cn.fwpt.pinshot.mobile.core.PdfAcroFormField
 import cn.fwpt.pinshot.mobile.core.PdfCipherKind
+import cn.fwpt.pinshot.mobile.core.PdfFormFieldKind
 import cn.fwpt.pinshot.mobile.core.PdfPageInput
 import cn.fwpt.pinshot.mobile.core.PdfSecurityEngine
 import cn.fwpt.pinshot.mobile.core.PhotoUltimateV17Engine
@@ -24,6 +29,7 @@ import cn.fwpt.pinshot.mobile.core.RgbaImageBuffer
 import cn.fwpt.pinshot.mobile.core.RichDocExportFormat
 import cn.fwpt.pinshot.mobile.core.SealSignatureAlgorithm
 import cn.fwpt.pinshot.mobile.core.VAULT_ALLOWED_EXT_MIMES_V18
+import cn.fwpt.pinshot.mobile.core.ViewerBackdropMode
 import cn.fwpt.pinshot.mobile.core.VocalIsolationDspEngine
 import cn.fwpt.pinshot.mobile.core.VocalIsolationMode
 import cn.fwpt.pinshot.mobile.core.XlsxTableMergeMode
@@ -517,5 +523,290 @@ class UltimateV18ParityTest {
         val readWv = AudioMetadataTagEditor.readTags(taggedWv, "master.wv").getOrThrow()
         assertEquals("WV", readWv.format)
         assertEquals("夜曲", readWv.title)
+    }
+
+    // ========================================================================
+    // Bridge & UI State Integration Tests (#5, #7, #10, #12, #14, #17, #21 + Backdrop)
+    // ========================================================================
+
+    private fun buildSyntheticAnimatedIsoBmff(brand: String, pngFrames: List<ByteArray>, delayMs: Int = 120): ByteArray {
+        fun be32(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(v).array()
+        fun box(type: String, body: ByteArray): ByteArray =
+            be32(8 + body.size) + type.toByteArray(StandardCharsets.US_ASCII) + body
+
+        val ftyp = box("ftyp", brand.padEnd(4, ' ').take(4).toByteArray(StandardCharsets.US_ASCII) + ByteArray(4))
+        val mdatPayloadOffset = ftyp.size + 8
+        val mdatPayload = ByteArrayOutputStream().apply { pngFrames.forEach { write(it) } }.toByteArray()
+        val mdat = box("mdat", mdatPayload)
+
+        val tkhdBody = ByteBuffer.allocate(84).order(ByteOrder.BIG_ENDIAN).apply {
+            position(76)
+            putInt(8 shl 16) // width = 8 (16.16 fixed)
+            putInt(8 shl 16) // height = 8 (16.16 fixed)
+        }.array()
+        val mdhdBody = ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN).apply {
+            position(12)
+            putInt(1000) // timescale = 1000 Hz
+        }.array()
+        val sttsBody = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+            .putInt(0).putInt(1).putInt(pngFrames.size).putInt(delayMs).array()
+        val stszBody = ByteBuffer.allocate(12 + pngFrames.size * 4).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(0); putInt(0); putInt(pngFrames.size)
+            pngFrames.forEach { putInt(it.size) }
+        }.array()
+        val stcoBody = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
+            .putInt(0).putInt(1).putInt(mdatPayloadOffset).array()
+
+        val stbl = box("stbl", box("stts", sttsBody) + box("stsz", stszBody) + box("stco", stcoBody))
+        val mdia = box("mdia", box("mdhd", mdhdBody) + box("minf", stbl))
+        val trak = box("trak", box("tkhd", tkhdBody) + mdia)
+        val moov = box("moov", trak)
+        return ftyp + mdat + moov
+    }
+
+    @Test
+    fun testViewerBackdropModeDefaultsToFollowAppTheme() {
+        assertEquals(ViewerBackdropMode.FOLLOW_APP, ViewerBackdropMode.entries.first())
+        assertEquals("随主界面", ViewerBackdropMode.FOLLOW_APP.label)
+        assertEquals(ViewerBackdropMode.FOLLOW_APP, ViewerBackdropMode.DEFAULT)
+        assertEquals(ViewerBackdropMode.FOLLOW_APP, ViewerBackdropMode.fromPersistedName(null))
+        assertEquals(ViewerBackdropMode.FOLLOW_APP, ViewerBackdropMode.fromPersistedName(""))
+        assertEquals(ViewerBackdropMode.FOLLOW_APP, ViewerBackdropMode.fromPersistedName("UNKNOWN_LEGACY"))
+        assertEquals(ViewerBackdropMode.LIGHT, ViewerBackdropMode.fromPersistedName("LIGHT"))
+        assertEquals(ViewerBackdropMode.CHECKER, ViewerBackdropMode.fromPersistedName("checker"))
+    }
+
+    @Test
+    fun testAndroidBridgeWiringForPhotoDocSealVaultAndAudioV18() {
+        val red8 = RgbaImageBuffer(ByteArray(8 * 8 * 4) { i -> when (i % 4) { 0 -> 240.toByte(); 3 -> 255.toByte(); else -> 16.toByte() } }, 8, 8)
+        val green8 = RgbaImageBuffer(ByteArray(8 * 8 * 4) { i -> when (i % 4) { 1 -> 225.toByte(); 3 -> 255.toByte(); else -> 18.toByte() } }, 8, 8)
+
+        // #5 Bridge Multi-Frame Unpack: Multi-Page TIFF, Multi-Size ICO, CUR hotspot & Animated AVIF/HEIC
+        val tiffBytes = PhotoUltimateV18Engine.buildSyntheticMultiPageTiff(listOf(red8, green8))
+        val bridgeTiff = AndroidPhotoViewerBridge.unpackMultiFrameContainerBytes(tiffBytes, "archive.tiff").getOrThrow()
+        assertEquals(2, bridgeTiff.frames.size)
+        assertEquals(240, bridgeTiff.frames[0].rgba[0].toInt() and 0xFF)
+        assertEquals(225, bridgeTiff.frames[1].rgba[1].toInt() and 0xFF)
+
+        val icoBytes = PhotoUltimateV18Engine.packMultiSizeIco(red8, listOf(16, 32, 64)).getOrThrow()
+        val bridgeIco = AndroidPhotoViewerBridge.unpackMultiFrameContainerBytes(icoBytes, "app.ico").getOrThrow()
+        assertEquals(3, bridgeIco.frames.size)
+        assertEquals(64, bridgeIco.frames[2].width)
+
+        // Build a .cur variant from the packed ICO header (type = 2, hotspot = 5, 7)
+        val curBytes = icoBytes.copyOf().also { b ->
+            b[2] = 2; b[3] = 0
+            b[10] = 5; b[11] = 0 // hotspotX
+            b[12] = 7; b[13] = 0 // hotspotY
+        }
+        val bridgeCur = AndroidPhotoViewerBridge.unpackMultiFrameContainerBytes(curBytes, "cursor.cur").getOrThrow()
+        assertTrue(bridgeCur.containerLabel.contains("CUR"))
+        assertEquals(5, bridgeCur.frames[0].hotspotX)
+        assertEquals(7, bridgeCur.frames[0].hotspotY)
+
+        val png0 = PhotoViewerUltimateEngine.encodeRgbaToPngBytes(red8.rgba, 8, 8)
+        val png1 = PhotoViewerUltimateEngine.encodeRgbaToPngBytes(green8.rgba, 8, 8)
+        val animAvif = buildSyntheticAnimatedIsoBmff("avis", listOf(png0, png1), delayMs = 140)
+        val bridgeAvif = AndroidPhotoViewerBridge.unpackMultiFrameContainerBytes(animAvif, "motion.avif").getOrThrow()
+        assertEquals(2, bridgeAvif.frames.size)
+        assertEquals(140, bridgeAvif.frames[0].delayMs)
+        assertEquals(240, bridgeAvif.frames[0].rgba[0].toInt() and 0xFF)
+        assertEquals(225, bridgeAvif.frames[1].rgba[1].toInt() and 0xFF)
+
+        val animHeic = buildSyntheticAnimatedIsoBmff("hevc", listOf(png0, png1), delayMs = 90)
+        val bridgeHeic = AndroidPhotoViewerBridge.unpackMultiFrameContainerBytes(animHeic, "burst.heic").getOrThrow()
+        assertEquals(2, bridgeHeic.frames.size)
+        assertTrue(bridgeHeic.containerLabel.contains("HEIC"))
+
+        // #7 Bridge Primary 32-Bit Float HDR PSD/PSB & Compressed OpenEXR Decoder + EV Exposure
+        val psb32 = PhotoUltimateV18Engine.buildSyntheticPsd32Float(6, 6, 1.4f, 0.5f, 0.2f, isPsb = true, compression = 3)
+        assertTrue(AndroidPhotoViewerBridge.isPsdOrPsb32BitHdr(psb32))
+        val (psbDark, psbLabel) = AndroidPhotoViewerBridge.decodeHdrPsdOrOpenExrRgbaV18(psb32, "master.psb", exposureEv = -1.5f).getOrThrow()
+        val (psbBright, _) = AndroidPhotoViewerBridge.decodeHdrPsdOrOpenExrRgbaV18(psb32, "master.psb", exposureEv = 1.5f).getOrThrow()
+        assertTrue(psbLabel.contains("32 位高动态 PSB"))
+        assertTrue((psbBright.rgba[0].toInt() and 0xFF) > (psbDark.rgba[0].toInt() and 0xFF))
+
+        val exrDwaa = PhotoUltimateV18Engine.buildSyntheticOpenExr(6, 6, 8, 1.6f, 0.35f, 0.12f)
+        assertTrue(AndroidPhotoViewerBridge.isOpenExrBytes(exrDwaa))
+        val (exrBuf, exrLabel) = AndroidPhotoViewerBridge.decodeHdrPsdOrOpenExrRgbaV18(exrDwaa, "render.exr", exposureEv = 0.25f).getOrThrow()
+        assertEquals(6, exrBuf.width)
+        assertTrue(exrLabel.contains("EXR"))
+
+        // #10 Bridge CAD Layout Switcher, Layer Visibility Filter & Lossless Vector SVG/PDF Export
+        val dxfBytes = """
+            0
+            LAYER
+            2
+            AXIS
+            62
+            1
+            0
+            LAYER
+            2
+            DIM
+            62
+            5
+            0
+            LINE
+            8
+            AXIS
+            410
+            Model
+            10
+            0.0
+            20
+            0.0
+            11
+            120.0
+            21
+            40.0
+            0
+            CIRCLE
+            8
+            DIM
+            67
+            1
+            410
+            Layout1
+            10
+            30.0
+            20
+            30.0
+            40
+            15.0
+            0
+            EOF
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val cadDoc = AndroidPhotoViewerBridge.parseCadDocumentV18(dxfBytes).getOrThrow()
+        val modelAllScene = AndroidPhotoViewerBridge.buildCadSceneForLayoutV18(cadDoc, "Model", setOf("AXIS", "DIM"))
+        assertEquals(1, modelAllScene.entities.size)
+        val modelHiddenScene = AndroidPhotoViewerBridge.buildCadSceneForLayoutV18(cadDoc, "Model", setOf("DIM"))
+        assertEquals(0, modelHiddenScene.entities.size)
+        val paperScene = AndroidPhotoViewerBridge.buildCadSceneForLayoutV18(cadDoc, "Layout1", setOf("DIM"))
+        assertEquals(1, paperScene.entities.size)
+        val cadSvg = AndroidPhotoViewerBridge.exportCadToVectorSvgTextV18(cadDoc, "Model", setOf("AXIS"))
+        assertTrue(cadSvg.contains("<svg") && cadSvg.contains("<line"))
+        val cadPdf = AndroidPhotoViewerBridge.exportCadToVectorPdfBytesV18(cadDoc, "Layout1", setOf("DIM"))
+        assertTrue(String(cadPdf, StandardCharsets.ISO_8859_1).startsWith("%PDF-1.4"))
+
+        // #12 Bridge Lossless Incremental AcroForm Fill for XRef-Stream & Password-Encrypted PDFs
+        val xrefPdf = DocUltimateV18Engine.buildSyntheticXrefStreamPdf("Contract Body")
+        val formFields = listOf(
+            PdfAcroFormField(10, "party_a", "甲方星海科技", PdfFormFieldKind.TEXT, pageIndex = 0, rectPt = floatArrayOf(72f, 660f, 240f, 684f)),
+            PdfAcroFormField(11, "agree_terms", "true", PdfFormFieldKind.CHECKBOX, pageIndex = 0, rectPt = floatArrayOf(72f, 620f, 90f, 638f))
+        )
+        val (filledXref, shaXref) = AndroidDocHubBridge.fillPdfAcroFormLosslessV18(
+            rawPdfBytes = xrefPdf,
+            fields = formFields,
+            values = mapOf("party_a" to "甲方瞬贴工作室", "agree_terms" to "true")
+        ).getOrThrow()
+        assertArrayEquals(xrefPdf, filledXref.copyOfRange(0, xrefPdf.size))
+        assertEquals(64, shaXref.length)
+
+        val encPdf20 = DocUltimateV18Engine.buildModernEncryptedPdfFromJpegs(
+            pages = listOf(PdfPageInput(64, 64, makeTinyJpegStub())),
+            userPassword = "UnlockForm#18",
+            usePdf20Aes256R6 = true,
+            inlineEncryptDict = false
+        ).getOrThrow()
+        assertTrue(
+            AndroidDocHubBridge.fillPdfAcroFormLosslessV18(
+                encPdf20, formFields, mapOf("party_a" to "Fail"), password = "bad"
+            ).isFailure
+        )
+        val (filledEnc, _) = AndroidDocHubBridge.fillPdfAcroFormLosslessV18(
+            encPdf20, formFields, mapOf("party_a" to "已解锁无损回写"), password = "UnlockForm#18"
+        ).getOrThrow()
+        assertArrayEquals(encPdf20, filledEnc.copyOfRange(0, encPdf20.size))
+
+        // #14 Bridge 4-Way Seal Algorithms (RSA-SHA256, ECDSA P-256, ECDSA P-384, Guomi SM2+SM3) & Legacy .p12 PBES1
+        val basePdf = DocUltimateV18Engine.buildSimpleVectorTextPdf("Seal Test", listOf("Official Sealed Document"))
+        for (alg in SealSignatureAlgorithm.entries) {
+            val (signedBytes, verifyRes) = AndroidDocHubBridge.signPdfWithSealV18(
+                originalPdf = basePdf,
+                signerName = "瞬贴印章-${alg.name}",
+                algorithm = alg
+            ).getOrThrow()
+            assertTrue("Expected valid seal for ${alg.label}: ${verifyRes.detail}", verifyRes.valid)
+            assertEquals(alg, verifyRes.algorithm)
+            assertTrue(AndroidDocHubBridge.verifyPdfSealV18(signedBytes).valid)
+        }
+
+        val legacyBagPayload = "LEGACY-PKCS12-KEYBAG-V18".toByteArray(StandardCharsets.UTF_8)
+        val legacyP12 = AndroidDocHubBridge.buildLegacyPbes1Pkcs12Envelope(
+            oid = "1.2.840.113549.1.12.1.3",
+            password = "OldCert#2012",
+            salt = byteArrayOf(9, 8, 7, 6, 5, 4, 3, 2),
+            iterations = 2048,
+            plainKeyMaterial = legacyBagPayload
+        ).getOrThrow()
+        val unlockedLegacy = AndroidDocHubBridge.unlockLegacyOrStandardPkcs12(legacyP12, "OldCert#2012").getOrThrow()
+        assertTrue(unlockedLegacy.usedLegacyPbes1)
+        assertArrayEquals(legacyBagPayload, unlockedLegacy.decryptedBagBytes)
+        assertTrue(AndroidDocHubBridge.unlockLegacyOrStandardPkcs12(legacyP12, "WrongPass").isFailure)
+
+        val (_, p12Verify) = AndroidDocHubBridge.signPdfWithSealV18(
+            originalPdf = basePdf,
+            signerName = "",
+            algorithm = SealSignatureAlgorithm.ECDSA_P256,
+            p12Bytes = legacyP12,
+            p12Password = "OldCert#2012"
+        ).getOrThrow()
+        assertTrue(p12Verify.valid)
+        assertTrue(
+            AndroidDocHubBridge.signPdfWithSealV18(
+                originalPdf = basePdf,
+                signerName = "Test",
+                algorithm = SealSignatureAlgorithm.RSA_SHA256,
+                p12Bytes = legacyP12,
+                p12Password = "WrongPass"
+            ).isFailure
+        )
+
+        // #17 Bridge Cloud Vault Upload Extension Pre-Check
+        for (okName in listOf("poster.psb", "drawing.dxf", "backup.zst", "manga.cbz", "pointer.cur", "studio.wv")) {
+            assertTrue(CloudVaultAndKaraokeV17Engine.isVaultFileExtensionAllowed(okName))
+            assertTrue(AndroidDocHubBridge.validateCloudVaultUploadFileName(okName).isSuccess)
+        }
+        for (badName in listOf("trojan.exe", "autorun.bat", "script.cmd", "README_NO_EXT")) {
+            assertFalse(CloudVaultAndKaraokeV17Engine.isVaultFileExtensionAllowed(badName))
+            assertTrue(AndroidDocHubBridge.validateCloudVaultUploadFileName(badName).isFailure)
+        }
+
+        // #21 Bridge Universal Float WAV Vocal Isolation & Multi-Format Audio Tag + LRC Roundtrip
+        val sampleCount = 512
+        val floatStereoWav = ByteArrayOutputStream().apply {
+            val dataBytes = sampleCount * 2 * 4
+            write("RIFF".toByteArray()); write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(36 + dataBytes).array())
+            write("WAVE".toByteArray()); write("fmt ".toByteArray())
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(16).array())
+            write(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(3).array())
+            write(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(2).array())
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(48000).array())
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(48000 * 8).array())
+            write(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(8).array())
+            write(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(32).array())
+            write("data".toByteArray()); write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(dataBytes).array())
+            val pcm = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until sampleCount) {
+                val center = (sin(2.0 * Math.PI * 880.0 * i / 48000.0) * 0.5).toFloat()
+                pcm.putFloat(center); pcm.putFloat(center)
+            }
+            write(pcm.array())
+        }.toByteArray()
+        val (wavInfo, accWav) = AndroidPhotoViewerBridge.isolateVocalsFromUniversalWavBytesV18(
+            floatStereoWav, VocalIsolationMode.KARAOKE_ACCOMPANIMENT, 0.95f
+        ).getOrThrow()
+        assertEquals(48000, wavInfo.sampleRateHz)
+        assertTrue(wavInfo.isFloat)
+        val writtenWav = AndroidPhotoViewerBridge.writeAudioMetadataTagsV18(
+            accWav,
+            AudioMetadataTags("WAV", "星河伴奏", "瞬贴音频室", "精选集", "2026", "[00:00.50]伴奏纯享"),
+            "accompaniment.wav"
+        ).getOrThrow()
+        val parsedTags = AndroidPhotoViewerBridge.readAudioMetadataTagsV18(writtenWav, "accompaniment.wav").getOrThrow()
+        assertEquals("星河伴奏", parsedTags.title)
+        assertEquals("瞬贴音频室", parsedTags.artist)
+        assertEquals("[00:00.50]伴奏纯享", parsedTags.lyrics)
     }
 }

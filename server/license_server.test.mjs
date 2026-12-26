@@ -4311,6 +4311,47 @@ test('v1.18 (#17 & #19): Expanded Vault & Share Whitelists, Sandboxed XSS Header
     assert.equal(unlockedMeta.json.unlocked, true);
     assert.equal(unlockedMeta.json.items.length, 2);
 
+    // 7b. Unlock token header & query aliases (x-collection-token, x-vault-collection-token, x-share-unlock, Authorization: Bearer, ?unlock=, ?token=) + CORS preflight
+    for (const aliasHeaders of [
+      { 'X-Collection-Token': unlockTok },
+      { 'X-Vault-Collection-Token': unlockTok },
+      { 'X-Share-Unlock': unlockTok },
+      { Authorization: `Bearer ${unlockTok}` },
+    ]) {
+      const aliasMeta = await srv.requestJson('GET', `/api/v1/vault/collections/${colId}`, undefined, aliasHeaders);
+      assert.equal(aliasMeta.status, 200);
+      assert.equal(aliasMeta.json.unlocked, true);
+    }
+    for (const qs of [`unlock=${encodeURIComponent(unlockTok)}`, `token=${encodeURIComponent(unlockTok)}`]) {
+      const qsMeta = await srv.requestJson('GET', `/api/v1/vault/collections/${colId}?${qs}`);
+      assert.equal(qsMeta.status, 200);
+      assert.equal(qsMeta.json.unlocked, true);
+      const qsContent = await fetch(
+        `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${dxfId}/content?${qs}`
+      );
+      assert.equal(qsContent.status, 200);
+      assert.equal(qsContent.headers.get('content-security-policy'), 'sandbox');
+      assert.equal(qsContent.headers.get('x-content-type-options'), 'nosniff');
+    }
+    const corsPreflight = await fetch(`${srv.baseUrl}/api/v1/vault/collections/${colId}`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://fwpt.cn',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'X-Collection-Unlock, X-Collection-Token, X-Vault-Collection-Token, X-Share-Unlock, Authorization',
+      },
+    });
+    const allowHdrs = (corsPreflight.headers.get('access-control-allow-headers') || '').toLowerCase();
+    for (const requiredHdr of [
+      'x-collection-unlock',
+      'x-collection-token',
+      'x-vault-collection-token',
+      'x-share-unlock',
+      'authorization',
+    ]) {
+      assert.ok(allowHdrs.includes(requiredHdr), `missing CORS header ${requiredHdr}`);
+    }
+
     const dxfContent = await fetch(
       `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${dxfId}/content`,
       { headers: { 'X-Collection-Unlock': unlockTok } }
@@ -4348,6 +4389,49 @@ test('v1.18 (#17 & #19): Expanded Vault & Share Whitelists, Sandboxed XSS Header
     assert.equal(archiveBuf.readUInt16LE(archiveBuf.length - 12), 2); // 2 files
     assert.ok(archiveBuf.includes(Buffer.from('平面图.dxf', 'utf8')));
     assert.ok(archiveBuf.includes(Buffer.from('素材/品牌图标.svg', 'utf8')));
+
+    // 7c. Newly allowed lossless audio, cursor, zstd & comic archive extensions (.ape, .wv, .cur, .zst, .cbz, .cbr) preserve CSP sandbox + nosniff
+    const newExtSamples = [
+      '无损母带.ape',
+      '母带分轨.wv',
+      '指针图标.cur',
+      '归档备份.zst',
+      '漫画第1卷.cbz',
+      '漫画第2卷.cbr',
+    ];
+    for (let idx = 0; idx < newExtSamples.length; idx++) {
+      const sampleName = newExtSamples[idx];
+      const parsed = sanitizeVaultFileName(sampleName);
+      assert.equal(parsed.fileName, sampleName);
+      assert.ok(parsed.mimeType.length > 0);
+      const payload = Buffer.from(`sample-bytes:${sampleName}`, 'utf8');
+      const up = await srv.requestJson(
+        'POST',
+        '/api/v1/vault/upload',
+        {
+          name: sampleName,
+          folderPath: '/设计交付',
+          dataBase64: payload.toString('base64'),
+        },
+        { Authorization: `Bearer ${aliceJwt()}` }
+      );
+      assert.equal(up.status, 201, `expected 201 for ${sampleName}`);
+      const itemId = up.json.item.id;
+      const unlockVariants = [
+        { url: `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${itemId}/content`, headers: { 'X-Collection-Unlock': unlockTok } },
+        { url: `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${itemId}/content`, headers: { 'X-Collection-Token': unlockTok } },
+        { url: `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${itemId}/content`, headers: { 'X-Vault-Collection-Token': unlockTok } },
+        { url: `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${itemId}/content`, headers: { 'X-Share-Unlock': unlockTok } },
+        { url: `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${itemId}/content`, headers: { Authorization: `Bearer ${unlockTok}` } },
+        { url: `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${itemId}/content?token=${encodeURIComponent(unlockTok)}`, headers: {} },
+      ];
+      const variant = unlockVariants[idx % unlockVariants.length];
+      const dl = await fetch(variant.url, { headers: variant.headers });
+      assert.equal(dl.status, 200, `expected 200 downloading ${sampleName}`);
+      assert.equal(dl.headers.get('content-security-policy'), 'sandbox');
+      assert.equal(dl.headers.get('x-content-type-options'), 'nosniff');
+      assert.deepEqual(Buffer.from(await dl.arrayBuffer()), payload);
+    }
 
     // 8. Bob cannot revoke Alice's collection; Alice revokes -> viewer gets 404
     const bobRevoke = await srv.requestJson('DELETE', `/api/v1/vault/collections/${colId}`, undefined, {

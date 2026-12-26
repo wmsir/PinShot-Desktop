@@ -2486,6 +2486,7 @@ fn resolve_target_video_path(
 }
 
 fn resolve_effective_ffmpeg_download_plan() -> pinshot_media::OfficialFfmpegDownloadPlan {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut plan = current_official_ffmpeg_download_plan();
     #[cfg(target_os = "linux")]
     {

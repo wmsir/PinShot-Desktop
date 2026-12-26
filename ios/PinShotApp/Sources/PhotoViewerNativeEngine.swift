@@ -976,6 +976,25 @@ enum PhotoViewerNativeEngine {
         return (res.cutYs, pageImgs)
     }
 
+    static func isSupportedImageArchiveURL(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        if PhotoUltimateV18Core.isSupportedImageArchiveFileNameV18(name) { return true }
+        return ZipDirectArchiveReader.isArchiveFileName(name)
+    }
+
+    static func readExtendedImageArchiveEntries(
+        data: Data,
+        fileName: String
+    ) -> Result<[ExtendedArchiveImageEntryV18], Error> {
+        PhotoUltimateV18Core.readExtendedImageArchiveV18(data, fileName: fileName)
+    }
+
+    static func inspectExtendedImageArchive(at url: URL) -> Result<ZipDirectArchiveIndex, Error> {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        return ZipDirectArchiveReader.inspectArchive(at: url)
+    }
+
     static func isolateVocalsFromAudioFileURL(
         _ url: URL,
         mode: VocalIsolationModeV17,

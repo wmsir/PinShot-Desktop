@@ -58,6 +58,24 @@ export interface PdfVisibleSigStamp {
 
 export type DigitalSignIdentityMode = 'self_issued' | 'pem' | 'pkcs12';
 
+export type PdfSigningAlgorithmId =
+  | 'ed25519'
+  | 'rsa_sha256'
+  | 'ecdsa_p256'
+  | 'ecdsa_p384'
+  | 'sm2';
+
+export const PDF_SIGNING_ALGORITHMS_V18: ReadonlyArray<{
+  id: PdfSigningAlgorithmId;
+  label: string;
+}> = [
+  { id: 'ed25519', label: 'Ed25519（默认）' },
+  { id: 'rsa_sha256', label: 'RSA-SHA256' },
+  { id: 'ecdsa_p256', label: 'ECDSA P-256' },
+  { id: 'ecdsa_p384', label: 'ECDSA P-384' },
+  { id: 'sm2', label: '国密 SM2+SM3' },
+];
+
 export interface PdfDigitalSignRequest {
   pdfPath: string;
   password?: string | null;
@@ -65,6 +83,7 @@ export interface PdfDigitalSignRequest {
   signerName?: string | null;
   organization?: string | null;
   email?: string | null;
+  algorithm?: PdfSigningAlgorithmId | string | null;
   certPem?: string | null;
   keyPem?: string | null;
   pkcs12Path?: string | null;

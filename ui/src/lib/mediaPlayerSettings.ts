@@ -882,6 +882,425 @@ export function formatRepeatModeLabel(mode: RepeatMode): string {
     case 'shuffle':
       return '随机播放';
     case 'off':
-      return '顺序播完停';
+      return '顺序播放';
   }
+}
+
+// ============================================================================
+// Unified Folder & Poster Playback Queue + True Fisher-Yates Shuffle Deck
+// ============================================================================
+
+export type MediaQueueFilterKind = 'all' | 'audio' | 'video';
+
+export interface MediaQueueItem {
+  id: string;
+  source: 'local' | 'poster';
+  title: string;
+  filePath: string;
+  posterId: string;
+  extension: string;
+  assetKind: 'audio' | 'video';
+  folderName: string;
+  sizeBytes: number;
+}
+
+export interface SavedMediaQueueState {
+  items: MediaQueueItem[];
+  rootFolderPath: string;
+  includeSubfolders: boolean;
+  filterKind: MediaQueueFilterKind;
+  updatedAt: number;
+}
+
+export const MEDIA_PLAY_QUEUE_STORAGE_KEY = 'pinshot_media_play_queue_v1';
+const MAX_SAVED_MEDIA_QUEUE_ITEMS = 5000;
+
+const AUDIO_EXT_SET = new Set([
+  'mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'wma', 'ape', 'alac', 'aiff', 'aif', 'dsf', 'dff', 'wv',
+]);
+
+const queueNaturalCollator =
+  typeof Intl !== 'undefined'
+    ? new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+    : null;
+
+export function compareNaturalQueueNames(a: string, b: string): number {
+  if (queueNaturalCollator) return queueNaturalCollator.compare(a, b);
+  return a.toLowerCase().localeCompare(b.toLowerCase());
+}
+
+export function inferQueueAssetKind(
+  extension: string,
+  rawKind?: string | null
+): 'audio' | 'video' {
+  if (rawKind === 'audio') return 'audio';
+  if (rawKind === 'video') return 'video';
+  return AUDIO_EXT_SET.has(extension.trim().replace(/^\./, '').toLowerCase()) ? 'audio' : 'video';
+}
+
+export function normalizeMediaQueuePathKey(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, '/');
+  return /^[a-zA-Z]:\//.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
+export function extractParentFolderPath(filePath: string): string {
+  const trimmed = filePath.trim();
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (slash <= 0) return '';
+  if (slash === 2 && /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return trimmed.slice(0, 3);
+  }
+  return trimmed.slice(0, slash);
+}
+
+export function extractFolderBaseName(folderPath: string): string {
+  const cleaned = folderPath.trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return '';
+  const slash = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  return slash >= 0 ? cleaned.slice(slash + 1) || cleaned : cleaned;
+}
+
+export function singlePathToMediaQueueItem(
+  filePath: string,
+  titleOverride?: string,
+  rawAssetKind?: string | null,
+  sizeBytes = 0
+): MediaQueueItem {
+  const trimmed = filePath.trim();
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  const fileName = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  const parentPath = slash > 0 ? trimmed.slice(0, slash) : '';
+  const folderName = extractFolderBaseName(parentPath);
+  const dot = fileName.lastIndexOf('.');
+  const extension = dot > 0 && dot < fileName.length - 1 ? fileName.slice(dot + 1).toLowerCase() : '';
+  const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+  const title = (titleOverride ?? '').trim() || stem || fileName || '本地媒体';
+  return {
+    id: `local_${normalizeMediaQueuePathKey(trimmed)}`,
+    source: 'local',
+    title,
+    filePath: trimmed,
+    posterId: '',
+    extension,
+    assetKind: inferQueueAssetKind(extension, rawAssetKind),
+    folderName,
+    sizeBytes: Number.isFinite(sizeBytes) && sizeBytes > 0 ? Math.round(sizeBytes) : 0,
+  };
+}
+
+export function localEntryToMediaQueueItem(entry: {
+  id?: string;
+  filePath: string;
+  fileName?: string;
+  title?: string;
+  folderName?: string;
+  extension?: string;
+  assetKind?: string;
+  sizeBytes?: number;
+}): MediaQueueItem {
+  const base = singlePathToMediaQueueItem(
+    entry.filePath,
+    entry.title || entry.fileName,
+    entry.assetKind,
+    entry.sizeBytes ?? 0
+  );
+  return {
+    ...base,
+    id: entry.id && entry.id.trim() ? entry.id.trim() : base.id,
+    extension: (entry.extension ?? '').trim().toLowerCase() || base.extension,
+    folderName: (entry.folderName ?? '').trim() || base.folderName,
+  };
+}
+
+export function posterToMediaQueueItem(poster: {
+  id: string;
+  title: string;
+  filePathOrUri: string;
+  extension: string;
+  assetKind?: string;
+  sizeBytes?: number;
+}): MediaQueueItem {
+  return {
+    id: `poster_${poster.id}`,
+    source: 'poster',
+    title: poster.title || '海报墙媒体',
+    filePath: poster.filePathOrUri || '',
+    posterId: poster.id,
+    extension: (poster.extension || '').toLowerCase(),
+    assetKind: inferQueueAssetKind(poster.extension || '', poster.assetKind),
+    folderName: extractFolderBaseName(extractParentFolderPath(poster.filePathOrUri || '')),
+    sizeBytes: Number.isFinite(poster.sizeBytes) && (poster.sizeBytes ?? 0) > 0 ? Math.round(poster.sizeBytes!) : 0,
+  };
+}
+
+export function sortMediaQueueItemsNaturally(items: readonly MediaQueueItem[]): MediaQueueItem[] {
+  return [...items].sort((a, b) => {
+    const folderCmp = compareNaturalQueueNames(a.folderName || '', b.folderName || '');
+    if (folderCmp !== 0) return folderCmp;
+    const nameCmp = compareNaturalQueueNames(a.title || a.filePath, b.title || b.filePath);
+    if (nameCmp !== 0) return nameCmp;
+    return compareNaturalQueueNames(a.filePath, b.filePath);
+  });
+}
+
+export function mergeMediaQueueItems(
+  existing: readonly MediaQueueItem[],
+  incoming: readonly MediaQueueItem[]
+): MediaQueueItem[] {
+  const seen = new Set<string>();
+  const out: MediaQueueItem[] = [];
+  for (const item of [...existing, ...incoming]) {
+    const key =
+      item.source === 'poster' && item.posterId
+        ? `poster:${item.posterId}`
+        : `local:${normalizeMediaQueuePathKey(item.filePath)}`;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= MAX_SAVED_MEDIA_QUEUE_ITEMS) break;
+  }
+  return out;
+}
+
+export function filterMediaQueueItems(
+  items: readonly MediaQueueItem[],
+  filterKind: MediaQueueFilterKind = 'all',
+  searchQuery = ''
+): MediaQueueItem[] {
+  const q = searchQuery.trim().toLowerCase();
+  return items.filter((it) => {
+    if (filterKind === 'audio' && it.assetKind !== 'audio') return false;
+    if (filterKind === 'video' && it.assetKind !== 'video') return false;
+    if (!q) return true;
+    return (
+      it.title.toLowerCase().includes(q) ||
+      it.folderName.toLowerCase().includes(q) ||
+      it.extension.toLowerCase().includes(q) ||
+      it.filePath.toLowerCase().includes(q)
+    );
+  });
+}
+
+export function createDefaultSavedMediaQueueState(): SavedMediaQueueState {
+  return {
+    items: [],
+    rootFolderPath: '',
+    includeSubfolders: true,
+    filterKind: 'all',
+    updatedAt: 0,
+  };
+}
+
+function sanitizeMediaQueueItem(raw: unknown): MediaQueueItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<MediaQueueItem>;
+  const source = r.source === 'poster' ? 'poster' : 'local';
+  const filePath = typeof r.filePath === 'string' ? r.filePath.trim() : '';
+  const posterId = typeof r.posterId === 'string' ? r.posterId.trim() : '';
+  if (source === 'local' && !filePath) return null;
+  if (source === 'poster' && !posterId) return null;
+  const extension = typeof r.extension === 'string' ? r.extension.trim().toLowerCase() : '';
+  const title =
+    typeof r.title === 'string' && r.title.trim()
+      ? r.title.trim().slice(0, 260)
+      : extractFolderBaseName(filePath) || '媒体曲目';
+  const folderName =
+    typeof r.folderName === 'string' ? r.folderName.trim().slice(0, 180) : '';
+  const id =
+    typeof r.id === 'string' && r.id.trim()
+      ? r.id.trim().slice(0, 300)
+      : source === 'poster'
+        ? `poster_${posterId}`
+        : `local_${normalizeMediaQueuePathKey(filePath)}`;
+  return {
+    id,
+    source,
+    title,
+    filePath,
+    posterId,
+    extension,
+    assetKind: inferQueueAssetKind(extension, r.assetKind),
+    folderName,
+    sizeBytes:
+      typeof r.sizeBytes === 'number' && Number.isFinite(r.sizeBytes) && r.sizeBytes > 0
+        ? Math.round(r.sizeBytes)
+        : 0,
+  };
+}
+
+export function loadSavedMediaQueue(): SavedMediaQueueState {
+  const defaults = createDefaultSavedMediaQueueState();
+  if (typeof window === 'undefined' || !window.localStorage) return defaults;
+  try {
+    const raw = window.localStorage.getItem(MEDIA_PLAY_QUEUE_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<SavedMediaQueueState>;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    const items: MediaQueueItem[] = [];
+    if (Array.isArray(parsed.items)) {
+      for (const entry of parsed.items) {
+        const clean = sanitizeMediaQueueItem(entry);
+        if (clean) {
+          items.push(clean);
+          if (items.length >= MAX_SAVED_MEDIA_QUEUE_ITEMS) break;
+        }
+      }
+    }
+    const filterKind: MediaQueueFilterKind =
+      parsed.filterKind === 'audio' || parsed.filterKind === 'video' ? parsed.filterKind : 'all';
+    return {
+      items,
+      rootFolderPath:
+        typeof parsed.rootFolderPath === 'string' ? parsed.rootFolderPath.trim() : '',
+      includeSubfolders:
+        typeof parsed.includeSubfolders === 'boolean' ? parsed.includeSubfolders : true,
+      filterKind,
+      updatedAt:
+        typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+          ? parsed.updatedAt
+          : 0,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveMediaQueue(state: SavedMediaQueueState): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const payload: SavedMediaQueueState = {
+      ...state,
+      items: state.items.slice(0, MAX_SAVED_MEDIA_QUEUE_ITEMS),
+    };
+    window.localStorage.setItem(MEDIA_PLAY_QUEUE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/**
+ * Builds a complete Fisher-Yates shuffled index permutation of `0..length-1`.
+ * When `anchorIndex` is valid (`0 <= anchorIndex < length`), `anchorIndex` is placed first (`order[0]`)
+ * and all remaining tracks are uniformly shuffled so every track in the folder plays once before reshuffling.
+ */
+export function buildShuffledQueueOrder(
+  length: number,
+  anchorIndex = -1,
+  rng: () => number = Math.random
+): number[] {
+  const n = Math.max(0, Math.floor(length));
+  if (n === 0) return [];
+  if (n === 1) return [0];
+  const order = Array.from({ length: n }, (_, i) => i);
+  const validAnchor = anchorIndex >= 0 && anchorIndex < n;
+  if (validAnchor && anchorIndex !== 0) {
+    const tmp = order[0];
+    order[0] = order[anchorIndex];
+    order[anchorIndex] = tmp;
+  }
+  const startIdx = validAnchor ? 1 : 0;
+  for (let i = n - 1; i > startIdx; i--) {
+    const r = Math.max(0, Math.min(0.999999999, rng()));
+    const j = startIdx + Math.floor(r * (i - startIdx + 1));
+    const tmp = order[i];
+    order[i] = order[j];
+    order[j] = tmp;
+  }
+  return order;
+}
+
+function isValidShufflePermutation(deck: readonly number[], length: number): boolean {
+  if (deck.length !== length || length <= 0) return false;
+  const seen = new Uint8Array(length);
+  for (let i = 0; i < length; i++) {
+    const v = deck[i];
+    if (!Number.isInteger(v) || v < 0 || v >= length || seen[v] === 1) {
+      return false;
+    }
+    seen[v] = 1;
+  }
+  return true;
+}
+
+export interface ShuffleDeckStepResult {
+  nextIndex: number | null;
+  deck: number[];
+  cursor: number;
+}
+
+/**
+ * Steps forward (`direction = 1`) or backward (`direction = -1`) along a Fisher-Yates shuffle deck:
+ * - Plays every file in the queue once before generating a fresh reshuffled cycle;
+ * - Stepping backward (`-1`) returns to the real previously played track in the deck!
+ */
+export function stepShuffleDeck(
+  deck: readonly number[],
+  cursor: number,
+  direction: 1 | -1,
+  length: number,
+  rng: () => number = Math.random,
+  currentIndex = -1
+): ShuffleDeckStepResult {
+  const n = Math.max(0, Math.floor(length));
+  if (n === 0) return { nextIndex: null, deck: [], cursor: -1 };
+  if (n === 1) return { nextIndex: 0, deck: [0], cursor: 0 };
+
+  let activeDeck: number[];
+  let activeCursor: number;
+
+  if (isValidShufflePermutation(deck, n)) {
+    activeDeck = [...deck];
+    if (cursor >= 0 && cursor < n && (currentIndex < 0 || activeDeck[cursor] === currentIndex)) {
+      activeCursor = cursor;
+    } else if (currentIndex >= 0 && currentIndex < n) {
+      activeCursor = activeDeck.indexOf(currentIndex);
+    } else {
+      activeCursor = Math.max(0, Math.min(n - 1, cursor));
+    }
+  } else {
+    const anchor = currentIndex >= 0 && currentIndex < n ? currentIndex : 0;
+    activeDeck = buildShuffledQueueOrder(n, anchor, rng);
+    activeCursor = 0;
+  }
+
+  if (direction === -1) {
+    if (activeCursor > 0) {
+      const prevCursor = activeCursor - 1;
+      return {
+        nextIndex: activeDeck[prevCursor],
+        deck: activeDeck,
+        cursor: prevCursor,
+      };
+    }
+    const wrapCursor = n - 1;
+    return {
+      nextIndex: activeDeck[wrapCursor],
+      deck: activeDeck,
+      cursor: wrapCursor,
+    };
+  }
+
+  if (activeCursor + 1 < n) {
+    const nextCursor = activeCursor + 1;
+    return {
+      nextIndex: activeDeck[nextCursor],
+      deck: activeDeck,
+      cursor: nextCursor,
+    };
+  }
+
+  // Completed full pass through all `n` tracks -> build a fresh reshuffled deck avoiding boundary repeat
+  const lastPlayed = activeDeck[n - 1];
+  const freshDeck = buildShuffledQueueOrder(n, -1, rng);
+  if (n > 1 && freshDeck[0] === lastPlayed) {
+    const swapWith = 1 + Math.floor(Math.max(0, Math.min(0.999999999, rng())) * (n - 1));
+    const tmp = freshDeck[0];
+    freshDeck[0] = freshDeck[swapWith];
+    freshDeck[swapWith] = tmp;
+  }
+  return {
+    nextIndex: freshDeck[0],
+    deck: freshDeck,
+    cursor: 0,
+  };
 }

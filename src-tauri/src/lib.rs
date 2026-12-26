@@ -2458,6 +2458,8 @@ pub fn run() {
             commands::media_player::browse_media_source_dir,
             commands::media_player::list_poster_wall_items,
             commands::media_player::scrape_media_source_library,
+            commands::media_player::scan_local_media_folder,
+            commands::media_player::broadcast_media_queue_updated,
             commands::media_player::check_media_pro_feature,
             // Tools (Dual-Engine Offline OCR, Smart Redact, Offline QR, Beautify, History & Multi-Stitch)
             commands::tools::run_ocr_on_frame,

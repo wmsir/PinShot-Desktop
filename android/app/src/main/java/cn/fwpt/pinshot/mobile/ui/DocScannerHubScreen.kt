@@ -212,6 +212,7 @@ fun DocScannerHubScreen(
     var selectedSubTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab.coerceIn(0, 4)) }
     var busyMessage by remember { mutableStateOf("") }
     var localBanner by remember { mutableStateOf("") }
+    var showDigitalSealV18Dialog by remember { mutableStateOf(false) }
 
     fun postMessage(msg: String) {
         localBanner = msg
@@ -2155,6 +2156,7 @@ fun DocScannerHubScreen(
                         straddleAndFormInitialTab = 1
                         showStraddleAndFormDialog = true
                     },
+                    onStartPdfDigitalSeal = { showDigitalSealV18Dialog = true },
                     onStartExamMistakeComposer = { showMistakeBankDialog = true },
                     onStartPdfToImages = { showPdfToImagesOptionsDialog = true },
                     onStartPdfToWord = { showPdfToWordOptionsDialog = true },
@@ -2602,16 +2604,30 @@ fun DocScannerHubScreen(
         PdfStraddleSealAndAcroFormDialog(
             initialTab = straddleAndFormInitialTab,
             onSaveExportedPdf = { bytes, fileName, tag ->
-                // Enhance exported PDF with lossless incremental AcroForm + PKCS#7 verification readiness
-                val enhanced = DocUltimateV17Engine.appendLosslessAcroFormUpdate(
-                    bytes,
-                    listOf(IncrementalAcroFieldSpec("pinshot_verified", tag, 0, 36f, 24f, 160f, 18f))
-                ).getOrDefault(bytes)
+                val enhanced = if (tag == "PDF表单填写") {
+                    bytes
+                } else {
+                    DocUltimateV18Engine.appendLosslessAcroFormUpdateV18(
+                        bytes,
+                        listOf(IncrementalAcroFieldSpec("pinshot_verified", tag, 0, 36f, 24f, 160f, 18f))
+                    ).getOrDefault(bytes)
+                }
                 recordExportedFile(enhanced, fileName, "pdf", tag, true, MIME_PDF)
             },
             onShareFile = onShareFile,
             onNotify = { postMessage(it) },
             onDismiss = { showStraddleAndFormDialog = false }
+        )
+    }
+
+    if (showDigitalSealV18Dialog) {
+        PdfDigitalSealV18Dialog(
+            onSaveSignedPdf = { bytes, fileName, tag ->
+                recordExportedFile(bytes, fileName, "pdf", tag, true, MIME_PDF)
+            },
+            onShareFile = onShareFile,
+            onNotify = { postMessage(it) },
+            onDismiss = { showDigitalSealV18Dialog = false }
         )
     }
 
@@ -4382,6 +4398,7 @@ private fun PdfConverterSubTabContent(
     onStartFullPdfTranslate: () -> Unit,
     onStartContractStraddleSeal: () -> Unit,
     onStartPdfAcroFormFill: () -> Unit,
+    onStartPdfDigitalSeal: () -> Unit,
     onStartExamMistakeComposer: () -> Unit,
     onStartPdfToImages: () -> Unit,
     onStartPdfToWord: () -> Unit,
@@ -4422,8 +4439,12 @@ private fun PdfConverterSubTabContent(
                     ConverterActionTile("多页合同骑缝章", "矢量红章按总页数自动纵向均分贴右缘", "骑缝章", Modifier.weight(1f), onStartContractStraddleSeal)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    ConverterActionTile("PDF 表单识别填写", "识别交互表单域与坐标填空 · 防篡改摘要", "填表", Modifier.weight(1f), onStartPdfAcroFormFill)
+                    ConverterActionTile("PDF 表单识别填写", "无损增量填表 · 兼容加密与交叉引用流 PDF", "填表", Modifier.weight(1f), onStartPdfAcroFormFill)
+                    ConverterActionTile("PDF 数字签章与验签", "RSA / ECDSA / 国密 SM2+SM3 · .p12 证书", "签章", Modifier.weight(1f), onStartPdfDigitalSeal)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ConverterActionTile("试卷错题本组卷", "自动切题去手写 · 按学科筛题排 A4 练习卷", "组卷", Modifier.weight(1f), onStartExamMistakeComposer)
+                    Spacer(modifier = Modifier.weight(1f))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ConverterActionTile("PDF 转 Word", "还原段落与表格 (.docx)", "DOCX", Modifier.weight(1f), onStartPdfToWord)

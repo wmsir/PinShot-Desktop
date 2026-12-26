@@ -1080,7 +1080,7 @@ public enum CloudVaultAndKaraokeV17Core {
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if !unlockToken.isEmpty {
-            req.setValue(unlockToken, forHTTPHeaderField: "X-Vault-Collection-Token")
+            req.setValue(unlockToken, forHTTPHeaderField: "X-Collection-Unlock")
             req.setValue("Bearer \(unlockToken)", forHTTPHeaderField: "Authorization")
         }
         return req
@@ -1114,7 +1114,7 @@ public enum CloudVaultAndKaraokeV17Core {
         guard !safeShare.isEmpty, !safeItem.isEmpty else { return nil }
         guard var comps = URLComponents(string: "\(base)/api/v1/vault/collections/\(safeShare)/items/\(safeItem)/content") else { return nil }
         if !unlockToken.isEmpty {
-            comps.queryItems = [URLQueryItem(name: "token", value: unlockToken)]
+            comps.queryItems = [URLQueryItem(name: "unlock", value: unlockToken)]
         }
         return comps.url
     }
@@ -1129,7 +1129,7 @@ public enum CloudVaultAndKaraokeV17Core {
         guard !safeShare.isEmpty else { return nil }
         guard var comps = URLComponents(string: "\(base)/api/v1/vault/collections/\(safeShare)/archive.zip") else { return nil }
         if !unlockToken.isEmpty {
-            comps.queryItems = [URLQueryItem(name: "token", value: unlockToken)]
+            comps.queryItems = [URLQueryItem(name: "unlock", value: unlockToken)]
         }
         return comps.url
     }

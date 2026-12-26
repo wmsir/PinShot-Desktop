@@ -41,7 +41,6 @@
     'teleprompter',
     'camera-bubble',
     'toast',
-    'photo-editor',
     'quick-access',
     'live-assist',
   ]);

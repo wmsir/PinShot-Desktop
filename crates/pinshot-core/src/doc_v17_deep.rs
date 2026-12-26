@@ -5124,7 +5124,7 @@ pub fn generate_self_issued_signing_identity_v18(
     algorithm: &str,
 ) -> Result<GeneratedSigningIdentity, String> {
     let curve = match algorithm.trim().to_ascii_lowercase().as_str() {
-        "" | "ed25519" => {
+        "" | "ed25519" | "rsa_sha256" | "rsa-sha256" | "rsa" => {
             return generate_self_issued_signing_identity(
                 common_name,
                 organization,
