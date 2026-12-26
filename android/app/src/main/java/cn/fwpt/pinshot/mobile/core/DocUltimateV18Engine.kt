@@ -1165,7 +1165,7 @@ object DocUltimateV18Engine {
             val nameUtf16 = (name + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
             val copyLen = min(64, nameUtf16.size)
             System.arraycopy(nameUtf16, 0, dirAll, base, copyLen)
-            val dbb = ByteBuffer.wrap(dirAll, base, 128).order(ByteOrder.LITTLE_ENDIAN)
+            val dbb = ByteBuffer.wrap(dirAll, base, 128).slice().order(ByteOrder.LITTLE_ENDIAN)
             dbb.putShort(64, copyLen.toShort())
             dirAll[base + 66] = objType.toByte()
             dirAll[base + 67] = 1 // black

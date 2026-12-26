@@ -7544,7 +7544,7 @@ fn write_rtf_escaped(out: &mut String, text: &str) {
             c if (c as u32) < 0x20 => {}
             c if (c as u32) <= 0x7E => out.push(c),
             c => {
-                for &u in c.encode_utf16(&mut u16_buf) {
+                for &mut u in c.encode_utf16(&mut u16_buf) {
                     let signed = u as i16;
                     let _ = write!(out, "\\u{signed}?");
                 }
