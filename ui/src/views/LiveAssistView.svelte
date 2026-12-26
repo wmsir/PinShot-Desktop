@@ -4,6 +4,7 @@
   import Icon from '../components/Icon.svelte';
   import {
     clearLiveAssistDrawings,
+    frameUrl,
     isTauriRuntime,
     setLiveAssistDrawMode,
     subscribeEvent,
@@ -56,6 +57,15 @@
     autoFade: boolean;
   }
 
+  type LiveAssistTool = 'pen' | 'arrow' | 'laser' | 'zoom-spotlight';
+
+  interface LaserTrailPoint {
+    x: number;
+    y: number;
+    t: number;
+    color: string;
+  }
+
   interface KeyBadgeItem {
     id: number;
     parts: string[];
@@ -66,18 +76,22 @@
   const KEY_BADGE_TTL_MS = 1800;
   const AUTO_FADE_MS = 3000;
   const AUTO_FADE_OUT_MS = 700;
+  const LASER_TRAIL_TTL_MS = 1500;
+  const SPOTLIGHT_RADIUS_PX = 128;
 
   const COLOR_OPTIONS: ReadonlyArray<{ hex: string; label: string }> = [
     { hex: '#EF4444', label: '红' },
     { hex: '#F59E0B', label: '琥珀' },
-    { hex: '#38BDF8', label: '天蓝' },
+    { hex: '#22D3EE', label: '青光' },
   ];
 
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let drawingMode = $state(false);
-  let activeTool = $state<'pen' | 'arrow'>('pen');
+  let activeTool = $state<LiveAssistTool>('pen');
   let activeColor = $state('#EF4444');
   let autoFadeEnabled = $state(true);
+  let spotlightZoom = $state(2.0);
+  let spotlightPaused = $state(false);
   let keyBadges = $state<KeyBadgeItem[]>([]);
   let strokeCount = $state(0);
   let maskedWindows = $state<LiveMaskedWindowRect[]>([]);
@@ -85,6 +99,11 @@
   let ripples: ClickRipple[] = [];
   let strokes: LiveStroke[] = [];
   let activeStroke: LiveStroke | null = null;
+  let laserTrail: LaserTrailPoint[] = [];
+  let laserPointer: { x: number; y: number; active: boolean } = { x: 0, y: 0, active: false };
+  let spotlightCursor: { x: number; y: number } = { x: 0, y: 0 };
+  let spotlightBackdropImg: HTMLImageElement | null = null;
+  let spotlightBackdropReady = false;
   let rafId: number | null = null;
   let badgeSweepTimer: ReturnType<typeof setInterval> | null = null;
   let nextBadgeId = 1;
@@ -285,6 +304,223 @@
     ctx.restore();
   }
 
+  function drawLaserTrailAndHead(ctx: CanvasRenderingContext2D, now: number): boolean {
+    const alive: LaserTrailPoint[] = [];
+    for (const pt of laserTrail) {
+      if (now - pt.t < LASER_TRAIL_TTL_MS) {
+        alive.push(pt);
+      }
+    }
+    laserTrail = alive;
+
+    if (alive.length >= 2) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (let i = 1; i < alive.length; i++) {
+        const prev = alive[i - 1];
+        const curr = alive[i];
+        if (curr.t - prev.t > 240) continue;
+        const age = Math.max(0, now - curr.t);
+        const life = Math.max(0, 1 - age / LASER_TRAIL_TTL_MS);
+        const eased = Math.pow(life, 1.35);
+
+        // Outer neon laser aura
+        ctx.save();
+        ctx.globalAlpha = eased * 0.42;
+        ctx.strokeStyle = curr.color;
+        ctx.lineWidth = Math.max(3, 13 * eased);
+        ctx.shadowColor = curr.color;
+        ctx.shadowBlur = 16;
+        ctx.beginPath();
+        ctx.moveTo(prev.x, prev.y);
+        ctx.lineTo(curr.x, curr.y);
+        ctx.stroke();
+        ctx.restore();
+
+        // Mid vivid laser beam
+        ctx.save();
+        ctx.globalAlpha = eased * 0.88;
+        ctx.strokeStyle = curr.color;
+        ctx.lineWidth = Math.max(1.5, 5.2 * eased);
+        ctx.beginPath();
+        ctx.moveTo(prev.x, prev.y);
+        ctx.lineTo(curr.x, curr.y);
+        ctx.stroke();
+        ctx.restore();
+
+        // Bright white-hot inner filament
+        ctx.save();
+        ctx.globalAlpha = eased * 0.92;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = Math.max(0.8, 2.0 * eased);
+        ctx.beginPath();
+        ctx.moveTo(prev.x, prev.y);
+        ctx.lineTo(curr.x, curr.y);
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    if (drawingMode && activeTool === 'laser' && laserPointer.active) {
+      const pulse = 1 + 0.16 * Math.sin(now * 0.012);
+      const headColor = activeColor === '#22D3EE' ? '#22D3EE' : '#FF2E54';
+      ctx.save();
+      const grad = ctx.createRadialGradient(
+        laserPointer.x,
+        laserPointer.y,
+        1,
+        laserPointer.x,
+        laserPointer.y,
+        22 * pulse
+      );
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
+      grad.addColorStop(0.28, headColor);
+      grad.addColorStop(1, 'rgba(255, 46, 84, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(laserPointer.x, laserPointer.y, 22 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(laserPointer.x, laserPointer.y, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return true;
+    }
+
+    return alive.length > 0;
+  }
+
+  function drawZoomSpotlight(
+    ctx: CanvasRenderingContext2D,
+    cssW: number,
+    cssH: number
+  ): void {
+    if (!drawingMode || activeTool !== 'zoom-spotlight' || spotlightPaused) return;
+    const cx = spotlightCursor.x || cssW * 0.5;
+    const cy = spotlightCursor.y || cssH * 0.5;
+    const radius = SPOTLIGHT_RADIUS_PX;
+    const zoom = Math.max(1.5, Math.min(4.0, spotlightZoom));
+
+    // Dimmed surround backdrop covering the screen outside the circular spotlight ring
+    ctx.save();
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.62)';
+    ctx.beginPath();
+    ctx.rect(0, 0, cssW, cssH);
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2, true);
+    ctx.fill('evenodd');
+    ctx.restore();
+
+    // Magnified circular live lens when backdrop frame is captured
+    if (spotlightBackdropImg && spotlightBackdropReady && spotlightBackdropImg.naturalWidth > 0) {
+      const scaleX = spotlightBackdropImg.naturalWidth / Math.max(1, cssW);
+      const scaleY = spotlightBackdropImg.naturalHeight / Math.max(1, cssH);
+      const srcW = (radius * 2 * scaleX) / zoom;
+      const srcH = (radius * 2 * scaleY) / zoom;
+      const srcX = Math.max(
+        0,
+        Math.min(spotlightBackdropImg.naturalWidth - srcW, cx * scaleX - srcW * 0.5)
+      );
+      const srcY = Math.max(
+        0,
+        Math.min(spotlightBackdropImg.naturalHeight - srcH, cy * scaleY - srcH * 0.5)
+      );
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        spotlightBackdropImg,
+        srcX,
+        srcY,
+        Math.max(1, srcW),
+        Math.max(1, srcH),
+        cx - radius,
+        cy - radius,
+        radius * 2,
+        radius * 2
+      );
+      ctx.restore();
+    }
+
+    // Crisp luminous spotlight ring + zoom readout pill
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+    ctx.lineWidth = 3;
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.65)';
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius - 3, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const badgeText = `${zoom.toFixed(1)}× 聚光放大`;
+    ctx.font = '700 11.5px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+    const tw = ctx.measureText(badgeText).width;
+    const bw = tw + 18;
+    const bh = 22;
+    const bx = Math.max(8, Math.min(cssW - bw - 8, cx - bw * 0.5));
+    const by = cy + radius + 10 + bh > cssH ? cy - radius - bh - 10 : cy + radius + 10;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 11);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#E0F2FE';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(badgeText, bx + bw * 0.5, by + bh * 0.5);
+    ctx.restore();
+  }
+
+  async function refreshSpotlightBackdrop(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const fid = await invoke<string>('capture_live_assist_backdrop_frame');
+      if (!fid) return;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        spotlightBackdropImg = img;
+        spotlightBackdropReady = true;
+        scheduleRender();
+      };
+      img.src = frameUrl(fid);
+    } catch {
+      spotlightBackdropReady = false;
+    }
+  }
+
+  function selectTool(tool: LiveAssistTool): void {
+    activeTool = tool;
+    activeStroke = null;
+    if (tool === 'zoom-spotlight') {
+      spotlightPaused = false;
+      if (spotlightCursor.x === 0 && spotlightCursor.y === 0) {
+        spotlightCursor = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
+      }
+      void refreshSpotlightBackdrop();
+    }
+    if (isTauriRuntime()) {
+      void invoke('set_live_assist_tool', { tool, zoomFactor: spotlightZoom }).catch(() => {});
+    }
+    scheduleRender();
+  }
+
   function drawFrame(now: number): boolean {
     const canvas = canvasEl;
     if (!canvas) return false;
@@ -292,9 +528,11 @@
     if (!ctx) return false;
 
     const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const cssW = canvas.width / dpr;
+    const cssH = canvas.height / dpr;
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
 
     // 0. Render 30Hz dynamic window-tracking privacy shields underneath presenter drawings
     for (const mw of maskedWindows) {
@@ -302,6 +540,9 @@
         drawPrivacyShieldRect(ctx, mw);
       }
     }
+
+    // 0.5. Render live zoom magnifier spotlight backdrop & circular lens when active
+    drawZoomSpotlight(ctx, cssW, cssH);
 
     let needsMoreFrames = false;
 
@@ -341,6 +582,11 @@
       } else {
         drawFreehand(ctx, activeStroke.points, activeStroke.color, activeStroke.lineWidth);
       }
+    }
+
+    // 1.5. Render 1500ms auto-fading glowing laser pointer trail & head
+    if (drawLaserTrailAndHead(ctx, now)) {
+      needsMoreFrames = true;
     }
 
     // 2. Render expanding click ripples (520ms ease-out)
@@ -438,6 +684,7 @@
   function clearLocalDrawings(): void {
     strokes = [];
     activeStroke = null;
+    laserTrail = [];
     strokeCount = 0;
     scheduleRender();
   }
@@ -453,12 +700,15 @@
 
   async function handleExitDrawMode(): Promise<void> {
     activeStroke = null;
+    laserPointer.active = false;
+    spotlightPaused = false;
     drawingMode = false;
     try {
       await setLiveAssistDrawMode(false);
     } catch {
       // Keep local state consistent
     }
+    scheduleRender();
   }
 
   function handleCanvasPointerDown(e: PointerEvent): void {
@@ -473,6 +723,22 @@
       x: e.clientX - rect.left,
       y: e.clientY - rect.top,
     };
+
+    if (activeTool === 'zoom-spotlight') {
+      spotlightCursor = pt;
+      spotlightPaused = false;
+      scheduleRender();
+      return;
+    }
+
+    if (activeTool === 'laser') {
+      const laserColor = activeColor === '#22D3EE' ? '#22D3EE' : '#FF2E54';
+      laserPointer = { x: pt.x, y: pt.y, active: true };
+      laserTrail.push({ x: pt.x, y: pt.y, t: performance.now(), color: laserColor });
+      scheduleRender();
+      return;
+    }
+
     activeStroke = {
       tool: activeTool,
       color: activeColor,
@@ -490,12 +756,35 @@
   }
 
   function handleCanvasPointerMove(e: PointerEvent): void {
-    if (!drawingMode || !activeStroke) return;
+    if (!drawingMode) return;
     const canvas = canvasEl;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+
+    if (activeTool === 'zoom-spotlight') {
+      spotlightCursor = { x, y };
+      scheduleRender();
+      return;
+    }
+
+    if (activeTool === 'laser') {
+      const laserColor = activeColor === '#22D3EE' ? '#22D3EE' : '#FF2E54';
+      laserPointer = { x, y, active: true };
+      const last = laserTrail[laserTrail.length - 1];
+      const now = performance.now();
+      if (!last || Math.hypot(x - last.x, y - last.y) >= 2.0 || now - last.t >= 28) {
+        laserTrail.push({ x, y, t: now, color: laserColor });
+        if (laserTrail.length > 360) {
+          laserTrail = laserTrail.slice(-360);
+        }
+      }
+      scheduleRender();
+      return;
+    }
+
+    if (!activeStroke) return;
 
     if (activeStroke.tool === 'arrow') {
       if (activeStroke.points.length === 1) {
@@ -530,11 +819,30 @@
     scheduleRender();
   }
 
+  function handleCanvasWheel(e: WheelEvent): void {
+    if (!drawingMode || activeTool !== 'zoom-spotlight') return;
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 0.25 : -0.25;
+    spotlightZoom = Math.max(1.5, Math.min(4.0, Number((spotlightZoom + step).toFixed(2))));
+    scheduleRender();
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (!drawingMode || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       void handleExitDrawMode();
+    } else if (e.code === 'Space' || e.key === ' ') {
+      e.preventDefault();
+      if (activeTool === 'zoom-spotlight') {
+        spotlightPaused = !spotlightPaused;
+        if (!spotlightPaused) {
+          void refreshSpotlightBackdrop();
+        }
+        scheduleRender();
+      } else {
+        selectTool('zoom-spotlight');
+      }
     } else if (e.key.toLowerCase() === 'c') {
       e.preventDefault();
       void handleClearClick();
@@ -545,7 +853,11 @@
     } else if (e.key === '3') {
       activeColor = COLOR_OPTIONS[2].hex;
     } else if (e.key.toLowerCase() === 'a') {
-      activeTool = activeTool === 'arrow' ? 'pen' : 'arrow';
+      selectTool(activeTool === 'arrow' ? 'pen' : 'arrow');
+    } else if (e.key.toLowerCase() === 'l') {
+      selectTool(activeTool === 'laser' ? 'pen' : 'laser');
+    } else if (e.key.toLowerCase() === 'z') {
+      selectTool(activeTool === 'zoom-spotlight' ? 'pen' : 'zoom-spotlight');
     }
   }
 
@@ -570,12 +882,20 @@
       if (isTauriRuntime()) {
         void invoke<{
           drawingMode?: boolean;
+          activeTool?: LiveAssistTool;
+          spotlightZoom?: number;
           maskedWindows?: LiveMaskedWindowRect[];
         }>('get_live_assist_state')
           .then((st) => {
             if (disposed || !st) return;
             if (typeof st.drawingMode === 'boolean') {
               drawingMode = st.drawingMode;
+            }
+            if (st.activeTool) {
+              activeTool = st.activeTool;
+            }
+            if (typeof st.spotlightZoom === 'number' && Number.isFinite(st.spotlightZoom)) {
+              spotlightZoom = Math.max(1.5, Math.min(4.0, st.spotlightZoom));
             }
             if (Array.isArray(st.maskedWindows)) {
               maskedWindows = st.maskedWindows;
@@ -592,9 +912,30 @@
         subscribeEvent<boolean>('live-assist-draw-mode', (enabled) => {
           if (!disposed) {
             drawingMode = Boolean(enabled);
-            if (!drawingMode) activeStroke = null;
+            if (!drawingMode) {
+              activeStroke = null;
+              laserPointer.active = false;
+            }
+            scheduleRender();
           }
         }),
+        subscribeEvent<{ tool?: LiveAssistTool; zoomFactor?: number }>(
+          'live-assist-tool-changed',
+          (payload) => {
+            if (disposed || !payload) return;
+            if (payload.tool) {
+              activeTool = payload.tool;
+              if (payload.tool === 'zoom-spotlight') {
+                spotlightPaused = false;
+                void refreshSpotlightBackdrop();
+              }
+            }
+            if (typeof payload.zoomFactor === 'number' && Number.isFinite(payload.zoomFactor)) {
+              spotlightZoom = Math.max(1.5, Math.min(4.0, payload.zoomFactor));
+            }
+            scheduleRender();
+          }
+        ),
         subscribeEvent('live-assist-clear', () => {
           if (!disposed) clearLocalDrawings();
         }),
@@ -642,6 +983,7 @@
     onpointermove={handleCanvasPointerMove}
     onpointerup={finishActiveStroke}
     onpointercancel={finishActiveStroke}
+    onwheel={handleCanvasWheel}
   ></canvas>
 
   {#if keyBadges.length > 0}
@@ -668,9 +1010,11 @@
           class:active={activeTool === 'pen'}
           aria-label="切换自由画笔"
           aria-pressed={activeTool === 'pen'}
-          onclick={() => {
-            activeTool = 'pen';
+          onmousedown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
           }}
+          onclick={() => selectTool('pen')}
         >
           <Icon name="edit" size={13} />
           <span>画笔</span>
@@ -681,14 +1025,86 @@
           class:active={activeTool === 'arrow'}
           aria-label="切换指引箭头"
           aria-pressed={activeTool === 'arrow'}
-          onclick={() => {
-            activeTool = 'arrow';
+          onmousedown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
           }}
+          onclick={() => selectTool('arrow')}
         >
           <Icon name="external-link" size={13} />
           <span>箭头</span>
         </button>
+        <button
+          type="button"
+          class="dock-btn"
+          class:active={activeTool === 'laser'}
+          title="激光教鞭：发光光点 + 1.5 秒平滑自动消退拖尾 (快捷键 L)"
+          aria-label="切换自动消退激光教鞭"
+          aria-pressed={activeTool === 'laser'}
+          onmousedown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onclick={() => selectTool('laser')}
+        >
+          <Icon name="sparkles" size={13} />
+          <span>激光笔 (L)</span>
+        </button>
+        <button
+          type="button"
+          class="dock-btn"
+          class:active={activeTool === 'zoom-spotlight'}
+          title="聚光放大镜：压暗四周 + 跟随光标 2×/3× 实时放大光环，滚轮调倍，Space 切换 (快捷键 Z)"
+          aria-label="切换实时聚光放大镜模式"
+          aria-pressed={activeTool === 'zoom-spotlight'}
+          onmousedown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onclick={() => selectTool('zoom-spotlight')}
+        >
+          <Icon name="search" size={13} />
+          <span>聚光放大 (Z)</span>
+        </button>
       </div>
+
+      {#if activeTool === 'zoom-spotlight'}
+        <span class="dock-sep" aria-hidden="true"></span>
+        <div class="dock-group" role="group" aria-label="聚光放大倍率">
+          <button
+            type="button"
+            class="dock-btn"
+            class:active={Math.abs(spotlightZoom - 2.0) < 0.05}
+            aria-label="切换聚光放大倍率为 2 倍"
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={() => {
+              spotlightZoom = 2.0;
+              scheduleRender();
+            }}
+          >
+            <span>2×</span>
+          </button>
+          <button
+            type="button"
+            class="dock-btn"
+            class:active={Math.abs(spotlightZoom - 3.0) < 0.05}
+            aria-label="切换聚光放大倍率为 3 倍"
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={() => {
+              spotlightZoom = 3.0;
+              scheduleRender();
+            }}
+          >
+            <span>3×</span>
+          </button>
+        </div>
+      {/if}
 
       <span class="dock-sep" aria-hidden="true"></span>
 

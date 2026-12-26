@@ -986,7 +986,58 @@ struct PhotoViewerWorkspaceView: View {
                     activeModal = nil
                     if act.hasPrefix("archive_unlock:") {
                         activeModal = .archiveReader
-                        bannerMessage = "7Z / RAR / 加密 ZIP 解锁通道已就绪"
+                        bannerMessage = "7Z / RAR / 加密 ZIP / Deflate64 / BZip2 / LZMA / Zstd 解锁通道已就绪"
+                    } else if act == "extended_archive_probe" {
+                        activeModal = .archiveReader
+                        bannerMessage = "EPUB / TAR / TAR.GZ / TAR.ZST 扩展图像归档直读已就绪"
+                    } else if act == "pack_multi_ico" {
+                        if let img = displayedImage, case .success(let icoData) = PhotoViewerNativeEngine.exportMultiSizeIco(from: img) {
+                            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("PinShot_Icon_\(Int(Date().timeIntervalSince1970)).ico")
+                            try? icoData.write(to: dest, options: .atomic)
+                            bannerMessage = "已生成 6 尺寸 .ico 图标包 (16..256，\(max(1, icoData.count / 1024)) KB)"
+                        } else {
+                            bannerMessage = "请先打开一张图片以生成多尺寸 .ico 图标"
+                        }
+                    } else if act == "unpack_multiframe" {
+                        if let raw = activeRawData,
+                           case .success(let unpacked) = PhotoViewerNativeEngine.unpackMultiFrameVisual(data: raw, fileName: activeItem?.displayName ?? "image.tiff") {
+                            bannerMessage = "已拆解 \(unpacked.containerKind) 共 \(unpacked.frames.count) 帧"
+                        } else {
+                            bannerMessage = "多页 TIFF / 多尺寸 ICO·CUR / 动图 HEIC·AVIF 拆帧引擎已就绪"
+                        }
+                    } else if act == "inspect_hdr_exr" {
+                        if let raw = activeRawData,
+                           case .success(let hdr) = PhotoViewerNativeEngine.decodeHdr32PsdOrExrToUIImage(data: raw, fileName: activeItem?.displayName ?? "hdr.exr") {
+                            activeImage = hdr.image
+                            bannerMessage = "已映射 \(hdr.info.formatLabel) (\(hdr.info.compressionLabel), \(hdr.info.width)×\(hdr.info.height))"
+                        } else {
+                            bannerMessage = "32位浮点 HDR PSD/PSB 与 OpenEXR (PXR24/B44/DWAA) 引擎已就绪"
+                        }
+                    } else if act == "lossless_rotate_90" {
+                        if let raw = activeRawData,
+                           case .success(let rotated) = PhotoUltimateV18Core.applyLosslessOrientationV18(raw, rotateClockwiseDegrees: 90) {
+                            activeRawData = rotated
+                            bannerMessage = "已完成无损 90° 旋转（\(PhotoUltimateV18Core.detectLosslessFormatV18(rotated).rawValue)，\(max(1, rotated.count / 1024)) KB）"
+                        } else {
+                            bannerMessage = "请先打开 JPEG/WebP/PNG/TIFF/HEIC/AVIF 图片"
+                        }
+                    } else if act == "lossless_strip_privacy" {
+                        if let raw = activeRawData,
+                           case .success(let clean) = PhotoUltimateV18Core.stripPrivacyMetadataLosslessV18(raw) {
+                            activeRawData = clean
+                            bannerMessage = "已无损擦除 EXIF / GPS / XMP 隐私元数据（剩余 \(max(1, clean.count / 1024)) KB）"
+                        } else {
+                            bannerMessage = "请先打开图片执行无损隐私擦除"
+                        }
+                    } else if act.hasPrefix("lossless_edit_time:") {
+                        let ts = String(act.dropFirst("lossless_edit_time:".count))
+                        if let raw = activeRawData,
+                           case .success(let stamped) = PhotoUltimateV18Core.editCaptureTimestampLosslessV18(raw, exifDateTime: ts) {
+                            activeRawData = stamped
+                            bannerMessage = "已无损写入 EXIF 拍摄时间：\(ts)"
+                        } else {
+                            bannerMessage = "请先打开图片并输入有效时间格式 YYYY:MM:DD HH:MM:SS"
+                        }
                     } else if act == "export_apng" {
                         let sample = ApngFrameSpecV17(width: 4, height: 4, rgba: [UInt8](repeating: 220, count: 64))
                         let ok = (try? PhotoUltimateV17Core.encodeApngRgba(frames: [sample]).get().count) ?? 0

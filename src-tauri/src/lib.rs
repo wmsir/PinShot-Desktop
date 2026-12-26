@@ -2702,6 +2702,20 @@ pub fn run() {
             commands::media::auto_match_companion_lyrics,
             commands::media::parse_bitmap_subtitles_file,
             commands::media::ocr_bitmap_subtitles_to_srt,
+            // v1.18.0 Full 22-Item Deep Parity Suite (13 new async commands)
+            commands::capture::list_frozen_capture_displays,
+            commands::capture::switch_frozen_capture_display,
+            commands::capture::recognize_base64_frame_offline,
+            commands::capture::resolve_quick_access_media_id,
+            commands::live_assist::set_live_assist_tool,
+            commands::live_assist::capture_live_assist_backdrop_frame,
+            commands::photo_pro::export_photo_multi_size_ico,
+            commands::photo_pro::photo_slice_long_image_smart_pages,
+            commands::photo_pro::export_photo_cad_vector,
+            commands::doc_studio::convert_pdf_to_rich_doc_v18,
+            commands::doc_studio::doc_book_dewarp_v18,
+            commands::doc_studio::doc_export_merged_tables_xlsx_v18,
+            commands::doc_v17::doc_pdf_generate_signing_cert_v18,
         ])
         .build(tauri::generate_context!())
         .expect("error while building 瞬贴 PinShot Desktop")

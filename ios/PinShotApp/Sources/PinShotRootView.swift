@@ -67,6 +67,7 @@ struct PinShotRootView: View {
     @State private var pendingSharedURLs: [URL] = []
     @State private var showSharedRouteSheet: Bool = false
     @State private var showMediaKaraokeV17Sheet: Bool = false
+    @State private var showVaultCollectionV18Sheet: Bool = false
     @State private var vocalModeV17: VocalIsolationModeV17 = .original
     @State private var lyricsOffsetMsV17: Int64 = 0
     @State private var hdrModeV17: HdrTransferModeV17 = .hdr10Pq
@@ -311,11 +312,32 @@ struct PinShotRootView: View {
                 hdrMode: $hdrModeV17,
                 toneCurve: $toneCurveV17,
                 onSaveMetadata: { title, lyrics in
-                    let hint = title.isEmpty ? "已应用人声分离/歌词偏移/HDR设置" : "已保存内嵌音频标签「\(title)」与歌词"
-                    let _ = lyrics
-                    flashHud(hint)
+                    if let playPath = player.activeItem?.playURL,
+                       !playPath.isEmpty,
+                       let activeURL = (playPath.hasPrefix("/") ? URL(fileURLWithPath: playPath) : URL(string: playPath)),
+                       activeURL.isFileURL,
+                       let raw = try? Data(contentsOf: activeURL) {
+                        var tags = CloudVaultAndKaraokeV17Core.readAudioTags(raw)
+                        if !title.isEmpty { tags.title = title }
+                        if !lyrics.isEmpty { tags.lyrics = lyrics }
+                        let updated = CloudVaultAndKaraokeV17Core.writeAudioTags(raw, tags: tags)
+                        try? updated.write(to: activeURL, options: .atomic)
+                        flashHud("已写入 \(tags.format) 离线标签与内嵌歌词")
+                    } else {
+                        let hint = title.isEmpty ? "已应用人声分离/歌词偏移/HDR设置" : "已保存内嵌音频标签「\(title)」与歌词"
+                        let _ = lyrics
+                        flashHud(hint)
+                    }
                 },
                 onDismiss: { showMediaKaraokeV17Sheet = false }
+            )
+        }
+        .sheet(isPresented: $showVaultCollectionV18Sheet) {
+            VaultCollectionShareV18Sheet(
+                apiBase: "https://fwpt.cn/pinshot-api",
+                accessToken: KeychainSecretStore.getSecret(forKey: "fwpt_oneid_access_token"),
+                onNotify: { flashHud($0) },
+                onDismiss: { showVaultCollectionV18Sheet = false }
             )
         }
     }
@@ -355,6 +377,10 @@ struct PinShotRootView: View {
                     }
                     .pickerStyle(.segmented)
                     Button("K歌/HDR") { showMediaKaraokeV17Sheet = true }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    Button("云合集") { showVaultCollectionV18Sheet = true }
                         .font(.caption2.bold())
                         .buttonStyle(.bordered)
                         .controlSize(.mini)

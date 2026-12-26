@@ -1,5 +1,6 @@
 use crate::commands::upload::{
-    ensure_cloud_upload_pro, ensure_upload_configured_fast, upload_rgba_with_active_config,
+    ensure_cloud_upload_pro, ensure_upload_configured_fast, upload_media_file_for_share,
+    upload_rgba_with_active_config,
 };
 use crate::state::AppState;
 use crate::windows;
@@ -9,10 +10,10 @@ use pinshot_core::{
     detect_smart_snap_regions, format_export_file_name, render_beautified_rgba, AppSettings,
     BeautifyConfig, CaptureHistoryKind, CaptureMode, CaptureSessionData, ColorSwatchItem,
     CornerToastPayload, DisplayTargetInfo, ImageExportFormat, ImageUploadResult,
-    LastCaptureRegion, OcrEngineMode, PinWindowMeta, PixelColorSample, ProFeatureKey,
-    QuickAccessItem, RectArea, ScrollStitchProgress, ScrollStitchStatus,
-    DEFAULT_MAX_SCROLL_HEIGHT_PX, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
-    SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
+    LastCaptureRegion, OcrEngineMode, OcrResultData, PinWindowMeta, PixelColorSample,
+    ProFeatureKey, QuickAccessItem, RectArea, ScrollStitchProgress, ScrollStitchStatus,
+    SmartSnapCandidate, UploadLinkFormat, WindowSnapRect, DEFAULT_MAX_SCROLL_HEIGHT_PX,
+    SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
 use pinshot_platform::desktop_env::TempCleanWallpaperGuard;
 use pinshot_platform::file_drag::start_native_file_drag;
@@ -94,6 +95,144 @@ impl Drop for CaptureInFlightGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// Public DTO describing a simultaneously frozen monitor snapshot in an active capture session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrozenCaptureDisplayInfo {
+    pub display_id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale_factor: f64,
+    pub is_default: bool,
+    pub is_active: bool,
+    pub frame_id: String,
+    pub captured_at: u64,
+}
+
+struct FrozenDisplaySnapshot {
+    display: DisplayTargetInfo,
+    frame: Arc<RgbaFrame>,
+    frame_id: String,
+    window_rects: Vec<WindowSnapRect>,
+    smart_snap_rects: Vec<SmartSnapCandidate>,
+    captured_at: u64,
+}
+
+static FROZEN_DISPLAY_SNAPSHOTS: OnceLock<Mutex<HashMap<u32, FrozenDisplaySnapshot>>> =
+    OnceLock::new();
+
+fn frozen_display_snapshots_slot() -> &'static Mutex<HashMap<u32, FrozenDisplaySnapshot>> {
+    FROZEN_DISPLAY_SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clear_frozen_display_snapshots(state: &AppState) {
+    let drained: Vec<String> = frozen_display_snapshots_slot()
+        .lock()
+        .map(|mut map| map.drain().map(|(_, snap)| snap.frame_id).collect())
+        .unwrap_or_default();
+    for fid in drained {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
+}
+
+fn sorted_frozen_display_targets(
+    map: &HashMap<u32, FrozenDisplaySnapshot>,
+) -> Vec<DisplayTargetInfo> {
+    let mut displays: Vec<DisplayTargetInfo> =
+        map.values().map(|snap| snap.display.clone()).collect();
+    displays.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.display_id.cmp(&b.display_id))
+    });
+    displays
+}
+
+fn activate_frozen_display_snapshot(
+    app: &AppHandle,
+    state: &AppState,
+    target_display_id: u32,
+) -> Result<Option<CaptureSessionData>, String> {
+    let (display_info, frame_id, window_rects, smart_snap_rects, available_displays) = {
+        let mut map = frozen_display_snapshots_slot()
+            .lock()
+            .map_err(|_| "frozen display cache lock poisoned".to_string())?;
+        let Some(snap) = map.get_mut(&target_display_id) else {
+            return Ok(None);
+        };
+        let has_in_store = state
+            .frames
+            .lock()
+            .is_ok_and(|store| store.get(&snap.frame_id).is_some());
+        if !has_in_store {
+            let (new_fid, entry) = state
+                .frames
+                .lock()
+                .map_err(|_| "frame store lock poisoned".to_string())?
+                .insert_and_get_entry((*snap.frame).clone(), "cap_frz");
+            snap.frame_id = new_fid;
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = entry.encoded_png();
+            });
+        }
+        let d = snap.display.clone();
+        let fid = snap.frame_id.clone();
+        let wrects = snap.window_rects.clone();
+        let srects = snap.smart_snap_rects.clone();
+        let all_displays = sorted_frozen_display_targets(&map);
+        (d, fid, wrects, srects, all_displays)
+    };
+
+    let target_mode = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.mode))
+        .unwrap_or(CaptureMode::Standard);
+
+    let session = CaptureSessionData {
+        session_id: format!("cap_{}", uuid::Uuid::new_v4().simple()),
+        frame_id,
+        display_id: display_info.display_id,
+        display_origin_x: display_info.x,
+        display_origin_y: display_info.y,
+        screen_width_px: display_info.width_px,
+        screen_height_px: display_info.height_px,
+        scale_factor: display_info.scale_factor,
+        mode: target_mode,
+        window_rects,
+        smart_snap_rects,
+        created_at: now_epoch_ms(),
+        source_pin_id: None,
+        available_displays,
+    };
+
+    let prev_cap_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(session.clone()).map(|prev| prev.frame_id));
+    if let Some(old_fid) = prev_cap_fid {
+        let still_frozen = frozen_display_snapshots_slot()
+            .lock()
+            .is_ok_and(|map| map.values().any(|s| s.frame_id == old_fid));
+        if !still_frozen {
+            let _ = state.release_frame_if_unreferenced(&old_fid);
+        }
+    }
+    if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+        *preserved = false;
+    }
+
+    windows::relocate_overlay_for_frozen_display(app, &display_info, &session)?;
+    Ok(Some(session))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,70 +445,178 @@ pub async fn start_capture(
         None
     };
 
+    clear_frozen_display_snapshots(&state);
+
     let enable_smart_snap = settings.enable_smart_snap
         && !matches!(
             target_mode,
             CaptureMode::Eyedropper | CaptureMode::RecordFullscreen
         );
     let hdr_tone_map = settings.hdr_tone_mapping_enabled;
-    let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            tauri::async_runtime::spawn_blocking(move || {
-                let (display_info, mut frame) =
-                    capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
-                if hdr_tone_map {
-                    apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
-                }
-                // Smart-snap edge analysis scans every pixel (~8M on 4K); run it in parallel with
-                // window-rect enumeration and display listing so the overlay appears sooner.
-                let frame_ref = &frame;
-                let (window_rects, smart_snap_rects, available_displays) =
-                    std::thread::scope(|scope| {
-                        let snap_job = enable_smart_snap.then(|| {
-                            scope.spawn(move || {
-                                detect_smart_snap_regions(
-                                    &frame_ref.rgba,
-                                    frame_ref.width,
-                                    frame_ref.height,
-                                )
+
+    type CapturedDisplayBundle = (
+        DisplayTargetInfo,
+        RgbaFrame,
+        Vec<WindowSnapRect>,
+        Vec<SmartSnapCandidate>,
+    );
+
+    let (primary_display_id, captured_bundles, available_displays) = tokio::time::timeout(
+        Duration::from_secs(12),
+        tauri::async_runtime::spawn_blocking(move || {
+            let available_displays = platform_list_displays().unwrap_or_default();
+            if available_displays.len() > 1 {
+                let target_id = chosen_display
+                    .or_else(|| {
+                        select_display_for_cursor(
+                            &available_displays,
+                            get_cursor_position_physical(),
+                        )
+                    })
+                    .or_else(|| {
+                        available_displays
+                            .iter()
+                            .find(|d| d.is_default)
+                            .map(|d| d.display_id)
+                    })
+                    .unwrap_or(available_displays[0].display_id);
+
+                // Simultaneously capture ALL connected monitors at the exact instant capture
+                // starts so hover menus and transient popups stay frozen on every display.
+                let bundles: Vec<CapturedDisplayBundle> = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = available_displays
+                        .iter()
+                        .map(|disp| {
+                            let disp_id = disp.display_id;
+                            scope.spawn(move || -> Option<CapturedDisplayBundle> {
+                                let (display_info, mut frame) =
+                                    capture_display(Some(disp_id)).ok()?;
+                                if hdr_tone_map {
+                                    apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
+                                }
+                                let window_rects = list_visible_window_rects(
+                                    display_info.x,
+                                    display_info.y,
+                                    display_info.width_px,
+                                    display_info.height_px,
+                                    display_info.scale_factor,
+                                );
+                                let smart_snap_rects = if enable_smart_snap {
+                                    detect_smart_snap_regions(
+                                        &frame.rgba,
+                                        frame.width,
+                                        frame.height,
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
+                                Some((display_info, frame, window_rects, smart_snap_rects))
                             })
-                        });
-                        let window_rects = list_visible_window_rects(
-                            display_info.x,
-                            display_info.y,
-                            display_info.width_px,
-                            display_info.height_px,
-                            display_info.scale_factor,
-                        );
-                        let available_displays = platform_list_displays().unwrap_or_default();
-                        let smart_snap_rects =
-                            snap_job.and_then(|job| job.join().ok()).unwrap_or_default();
-                        (window_rects, smart_snap_rects, available_displays)
-                    });
-                Ok::<_, String>((
-                    display_info,
-                    frame,
-                    window_rects,
-                    smart_snap_rects,
-                    available_displays,
-                ))
-            }),
-        )
-        .await
-        .map_err(|_| "截屏超时，请重试（若系统显示驱动繁忙，请稍候再试）".to_string())?
-        .map_err(|e| format!("截屏后台线程异常: {e}"))??;
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .filter_map(|job| job.join().ok().flatten())
+                        .collect()
+                });
 
-    let (frame_id, entry) = state
-        .frames
-        .lock()
-        .map_err(|_| "frame store lock poisoned".to_string())?
-        .insert_and_get_entry(frame, "cap");
+                if !bundles.is_empty() {
+                    let resolved_primary = if bundles.iter().any(|b| b.0.display_id == target_id) {
+                        target_id
+                    } else {
+                        bundles[0].0.display_id
+                    };
+                    return Ok::<_, String>((resolved_primary, bundles, available_displays));
+                }
+            }
 
-    // Pre-warm fast PNG encoding immediately in parallel while overlay reveals & WebView paints.
-    tauri::async_runtime::spawn_blocking(move || {
-        let _ = entry.encoded_png();
-    });
+            let (display_info, mut frame) =
+                capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
+            if hdr_tone_map {
+                apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
+            }
+            let frame_ref = &frame;
+            let (window_rects, smart_snap_rects) = std::thread::scope(|scope| {
+                let snap_job = enable_smart_snap.then(|| {
+                    scope.spawn(move || {
+                        detect_smart_snap_regions(
+                            &frame_ref.rgba,
+                            frame_ref.width,
+                            frame_ref.height,
+                        )
+                    })
+                });
+                let window_rects = list_visible_window_rects(
+                    display_info.x,
+                    display_info.y,
+                    display_info.width_px,
+                    display_info.height_px,
+                    display_info.scale_factor,
+                );
+                let smart_snap_rects =
+                    snap_job.and_then(|job| job.join().ok()).unwrap_or_default();
+                (window_rects, smart_snap_rects)
+            });
+            let pid = display_info.display_id;
+            let fallback_avail = if available_displays.is_empty() {
+                vec![display_info.clone()]
+            } else {
+                available_displays
+            };
+            Ok::<_, String>((
+                pid,
+                vec![(display_info, frame, window_rects, smart_snap_rects)],
+                fallback_avail,
+            ))
+        }),
+    )
+    .await
+    .map_err(|_| "截屏超时，请重试（若系统显示驱动繁忙，请稍候再试）".to_string())?
+    .map_err(|e| format!("截屏后台线程异常: {e}"))??;
+
+    let captured_at = now_epoch_ms();
+    let mut primary_tuple: Option<(
+        DisplayTargetInfo,
+        String,
+        Vec<WindowSnapRect>,
+        Vec<SmartSnapCandidate>,
+    )> = None;
+    let mut frozen_map: HashMap<u32, FrozenDisplaySnapshot> = HashMap::new();
+
+    for (d_info, frame, w_rects, s_rects) in captured_bundles {
+        let is_primary = d_info.display_id == primary_display_id;
+        let prefix = if is_primary { "cap" } else { "cap_frz" };
+        let (fid, entry) = state
+            .frames
+            .lock()
+            .map_err(|_| "frame store lock poisoned".to_string())?
+            .insert_and_get_entry(frame, prefix);
+        let frame_arc = Arc::clone(&entry.frame);
+        // Pre-warm fast PNG encoding immediately in parallel while overlay reveals & WebView paints.
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = entry.encoded_png();
+        });
+        if is_primary {
+            primary_tuple = Some((d_info.clone(), fid.clone(), w_rects.clone(), s_rects.clone()));
+        }
+        frozen_map.insert(
+            d_info.display_id,
+            FrozenDisplaySnapshot {
+                display: d_info,
+                frame: frame_arc,
+                frame_id: fid,
+                window_rects: w_rects,
+                smart_snap_rects: s_rects,
+                captured_at,
+            },
+        );
+    }
+
+    if let Ok(mut slot) = frozen_display_snapshots_slot().lock() {
+        *slot = frozen_map;
+    }
+
+    let (display_info, frame_id, window_rects, smart_snap_rects) =
+        primary_tuple.ok_or_else(|| "未能获取主显示器截屏画面".to_string())?;
 
     let session = CaptureSessionData {
         session_id: format!("cap_{}", uuid::Uuid::new_v4().simple()),
@@ -383,7 +630,7 @@ pub async fn start_capture(
         mode: target_mode,
         window_rects,
         smart_snap_rects,
-        created_at: now_epoch_ms(),
+        created_at: captured_at,
         source_pin_id: None,
         available_displays,
     };
@@ -394,7 +641,12 @@ pub async fn start_capture(
         .ok()
         .and_then(|mut active| active.replace(session.clone()).map(|prev| prev.frame_id));
     if let Some(old_fid) = prev_cap_fid {
-        let _ = state.release_frame_if_unreferenced(&old_fid);
+        let still_frozen = frozen_display_snapshots_slot()
+            .lock()
+            .is_ok_and(|map| map.values().any(|s| s.frame_id == old_fid));
+        if !still_frozen {
+            let _ = state.release_frame_if_unreferenced(&old_fid);
+        }
     }
     if let Ok(mut preserved) = state.active_capture_preserved.lock() {
         *preserved = false;
@@ -404,14 +656,79 @@ pub async fn start_capture(
     Ok(session)
 }
 
+/// Lists all displays simultaneously frozen during the current capture session.
+#[tauri::command]
+pub async fn list_frozen_capture_displays(
+    state: State<'_, AppState>,
+) -> Result<Vec<FrozenCaptureDisplayInfo>, String> {
+    let active_display_id = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.display_id));
+    let map = frozen_display_snapshots_slot()
+        .lock()
+        .map_err(|_| "frozen display cache lock poisoned".to_string())?;
+    let mut list: Vec<FrozenCaptureDisplayInfo> = map
+        .values()
+        .map(|snap| FrozenCaptureDisplayInfo {
+            display_id: snap.display.display_id,
+            name: snap.display.name.clone(),
+            x: snap.display.x,
+            y: snap.display.y,
+            width_px: snap.display.width_px,
+            height_px: snap.display.height_px,
+            scale_factor: snap.display.scale_factor,
+            is_default: snap.display.is_default,
+            is_active: active_display_id == Some(snap.display.display_id),
+            frame_id: snap.frame_id.clone(),
+            captured_at: snap.captured_at,
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.display_id.cmp(&b.display_id))
+    });
+    Ok(list)
+}
+
+/// Instantly switches the capture overlay to another monitor's pre-frozen snapshot so hover
+/// menus and transient popups captured across every display remain intact.
+#[tauri::command]
+pub async fn switch_frozen_capture_display(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    display_id: String,
+) -> Result<CaptureSessionData, String> {
+    let trimmed = display_id.trim();
+    let parsed_id = trimmed.parse::<u32>().ok().or_else(|| {
+        frozen_display_snapshots_slot().lock().ok().and_then(|map| {
+            map.values()
+                .find(|s| s.display.name.eq_ignore_ascii_case(trimmed))
+                .map(|s| s.display.display_id)
+        })
+    });
+    let target_id = parsed_id.ok_or_else(|| format!("无效的显示器标识: {display_id}"))?;
+    if let Some(session) = activate_frozen_display_snapshot(&app, &state, target_id)? {
+        return Ok(session);
+    }
+    switch_capture_display(app, state, target_id).await
+}
+
 /// Switches the active capture overlay live to another monitor (`display_id`), preserving
-/// the current capture mode while recapturing and relocating across Windows mixed-DPI displays.
+/// the current capture mode. Uses pre-frozen simultaneous display snapshots when available.
 #[tauri::command]
 pub async fn switch_capture_display(
     app: AppHandle,
     state: State<'_, AppState>,
     display_id: u32,
 ) -> Result<CaptureSessionData, String> {
+    if let Some(frozen_session) = activate_frozen_display_snapshot(&app, &state, display_id)? {
+        return Ok(frozen_session);
+    }
     let Some(_capture_guard) = CaptureInFlightGuard::try_acquire(&state.capture_in_flight) else {
         return Err("正在准备截屏画面，请稍候".to_string());
     };
@@ -755,6 +1072,7 @@ pub async fn cancel_capture(app: AppHandle, state: State<'_, AppState>) -> Resul
     if let Some(old_fid) = prev_fid {
         let _ = state.release_frame_if_unreferenced(&old_fid);
     }
+    clear_frozen_display_snapshots(&state);
     windows::hide_overlay_window(&app);
     Ok(())
 }
@@ -1254,6 +1572,7 @@ async fn execute_capture_action(
         if let Some(old_fid) = done_cap_fid {
             let _ = state.release_frame_if_unreferenced(&old_fid);
         }
+        clear_frozen_display_snapshots(&state);
         windows::hide_overlay_window(&app);
     }
 
@@ -2451,6 +2770,103 @@ pub async fn quick_access_ocr_item(
     Ok(())
 }
 
+/// Runs offline OCR on a base64-encoded PNG/image frame (e.g. captured from a Quick Access
+/// `<video>` or `<img>` canvas frame), optionally opening the OCR result window.
+#[tauri::command]
+pub async fn recognize_base64_frame_offline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    png_base64: String,
+    source_label: Option<String>,
+    open_window: Option<bool>,
+) -> Result<OcrResultData, String> {
+    let app_check = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_check
+            .state::<AppState>()
+            .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
+    })
+    .await
+    .map_err(|e| format!("校验 OCR 授权失败: {e}"))?;
+    if !unlocked {
+        let _ = windows::open_paywall_window(&app);
+        return Err("离线文字识别为 Pro 专业版功能".to_string());
+    }
+
+    let cleaned = png_base64
+        .trim()
+        .split_once(";base64,")
+        .map_or_else(|| png_base64.trim(), |(_, payload)| payload.trim())
+        .to_string();
+    if cleaned.is_empty() {
+        return Err("待识别画面数据为空".to_string());
+    }
+
+    let decoded_frame = tauri::async_runtime::spawn_blocking(move || {
+        let bytes = BASE64_STANDARD
+            .decode(cleaned.as_bytes())
+            .map_err(|e| format!("解析画面 Base64 数据失败: {e}"))?;
+        decode_image_bytes(&bytes).map_err(|e| format!("解码待识别画面失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("解码画面线程异常: {e}"))??;
+
+    let (fid, entry) = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .insert_and_get_entry(decoded_frame, "qa_ocr");
+    let frame_arc = Arc::clone(&entry.frame);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+
+    let app_ocr = app.clone();
+    let fid_clone = fid.clone();
+    let mut ocr = tauri::async_runtime::spawn_blocking(move || {
+        app_ocr
+            .state::<AppState>()
+            .recognize_frame_ocr(&frame_arc, &fid_clone, None)
+    })
+    .await
+    .map_err(|e| format!("OCR 识别线程异常: {e}"))??;
+
+    if let Some(label) = source_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && ocr.engine_name.trim().is_empty())
+    {
+        ocr.engine_name = label.to_string();
+    }
+    if let Ok(mut active) = state.active_ocr.lock() {
+        *active = Some(ocr.clone());
+    }
+    if open_window.unwrap_or(true) {
+        windows::open_ocr_result_window(&app)?;
+    }
+    let _ = app.emit("ocr-result-updated", true);
+    Ok(ocr)
+}
+
+/// Registers a Quick Access video/GIF file with the local media streaming protocol and returns
+/// its `media_id` so Quick Access can play and frame-capture `<video>` without CORS tainting.
+#[tauri::command]
+pub async fn resolve_quick_access_media_id(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<String, String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let path_str = item.saved_path.trim();
+    if path_str.is_empty() {
+        return Err("当前媒体条目尚未生成本地文件".to_string());
+    }
+    let pb = PathBuf::from(path_str);
+    if !pb.is_file() {
+        return Err("媒体文件不存在或已被移除".to_string());
+    }
+    Ok(state.register_media_file(&pb))
+}
+
 #[tauri::command]
 pub async fn quick_access_upload_item(
     app: AppHandle,
@@ -2460,6 +2876,56 @@ pub async fn quick_access_upload_item(
     let item = find_quick_access_item(&state, &item_id)?;
     ensure_cloud_upload_pro(&app, false).await?;
     ensure_upload_configured_fast(&state)?;
+
+    let saved_trimmed = item.saved_path.trim();
+    let lower_saved = saved_trimmed.to_ascii_lowercase();
+    let is_media_file = !saved_trimmed.is_empty()
+        && Path::new(saved_trimmed).is_file()
+        && (matches!(item.media_kind.as_str(), "video" | "gif")
+            || lower_saved.ends_with(".mp4")
+            || lower_saved.ends_with(".webm")
+            || lower_saved.ends_with(".mov")
+            || lower_saved.ends_with(".gif"));
+
+    if is_media_file {
+        let pb = PathBuf::from(saved_trimmed);
+        let mime = if lower_saved.ends_with(".webm") {
+            "video/webm"
+        } else if lower_saved.ends_with(".mov") {
+            "video/quicktime"
+        } else if lower_saved.ends_with(".gif") {
+            "image/gif"
+        } else {
+            "video/mp4"
+        };
+        let url = upload_media_file_for_share(&app, &pb, mime).await?;
+        let byte_size = fs::metadata(&pb).map(|m| m.len()).unwrap_or(0);
+        let file_name = pb
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "recording.mp4".to_string());
+        let provider = state
+            .settings
+            .lock()
+            .map(|s| s.image_upload.provider)
+            .unwrap_or_default();
+        if let Ok(mut list) = state.quick_access_items.lock() {
+            if let Some(entry) = list.iter_mut().find(|it| it.id == item.id) {
+                entry.action_label = "已上传云端并复制分享链接".to_string();
+            }
+            let _ = app.emit("quick-access-updated", &*list);
+        }
+        return Ok(ImageUploadResult {
+            formatted_link: url.clone(),
+            url,
+            format: UploadLinkFormat::Url,
+            copied_to_clipboard: true,
+            provider,
+            file_name,
+            byte_size,
+        });
+    }
+
     let frame = state
         .load_frame_or_history(&item.frame_id)
         .ok_or_else(|| "图像帧已释放".to_string())?;

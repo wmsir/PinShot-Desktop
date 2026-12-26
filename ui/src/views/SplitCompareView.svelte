@@ -10,7 +10,9 @@
     isTauriRuntime,
     listHistory,
     listPins,
+    mediaUrl,
     pickLocalImagePath,
+    pickLocalMediaFile,
     pinFrame,
     repeatLastCapture,
     resolveSaveTargetPath,
@@ -78,6 +80,164 @@
   let imgALoaded = $state(false);
   let imgBLoaded = $state(false);
 
+  // Video slot interactive frame-scrubber state (Slot A & Slot B)
+  interface CompareVideoSlotInfo {
+    mediaId: string;
+    filePath: string;
+    src: string;
+  }
+  let videoAEl = $state<HTMLVideoElement | null>(null);
+  let videoBEl = $state<HTMLVideoElement | null>(null);
+  let videoATime = $state(0);
+  let videoADuration = $state(0);
+  let videoAPlaying = $state(false);
+  let videoAFrameUrl = $state('');
+  let videoBTime = $state(0);
+  let videoBDuration = $state(0);
+  let videoBPlaying = $state(false);
+  let videoBFrameUrl = $state('');
+  let videoPlaybackRaf = 0;
+
+  function parseCompareVideoSlot(
+    slot: { sourceKind?: string; label?: string } | null | undefined
+  ): CompareVideoSlotInfo | null {
+    if (!slot) return null;
+    const sk = (slot.sourceKind || '').trim();
+    if (sk.startsWith('video:')) {
+      const rest = sk.slice('video:'.length);
+      const sep = rest.indexOf(':');
+      if (sep > 0) {
+        const mediaId = rest.slice(0, sep).trim();
+        const filePath = rest.slice(sep + 1).trim();
+        if (mediaId) {
+          return { mediaId, filePath, src: mediaUrl(mediaId) };
+        }
+      }
+    }
+    if (/\.(mp4|webm|mov)$/i.test(sk)) {
+      return { mediaId: '', filePath: sk, src: sk };
+    }
+    return null;
+  }
+
+  const videoSlotA = $derived<CompareVideoSlotInfo | null>(parseCompareVideoSlot(session.left));
+  const videoSlotB = $derived<CompareVideoSlotInfo | null>(parseCompareVideoSlot(session.right));
+  const slotAVisualSrc = $derived(
+    videoSlotA && videoAFrameUrl
+      ? videoAFrameUrl
+      : session.left
+        ? frameUrl(session.left.frameId)
+        : ''
+  );
+  const slotBVisualSrc = $derived(
+    videoSlotB && videoBFrameUrl
+      ? videoBFrameUrl
+      : session.right
+        ? frameUrl(session.right.frameId)
+        : ''
+  );
+
+  function formatScrubTime(sec: number): string {
+    if (!Number.isFinite(sec) || sec < 0) return '00:00.00';
+    const mins = Math.floor(sec / 60);
+    const rem = sec - mins * 60;
+    return `${String(mins).padStart(2, '0')}:${rem.toFixed(2).padStart(5, '0')}`;
+  }
+
+  function captureVideoSlotFrame(side: 'left' | 'right'): void {
+    const vid = side === 'left' ? videoAEl : videoBEl;
+    if (!vid || vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = vid.videoWidth;
+    canvas.height = vid.videoHeight;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/png');
+      if (side === 'left') {
+        videoAFrameUrl = dataUrl;
+        imgALoaded = false;
+      } else {
+        videoBFrameUrl = dataUrl;
+        imgBLoaded = false;
+      }
+    } catch {
+      // Ignore tainted-canvas or unready frame
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  function seekVideoSlot(side: 'left' | 'right', targetSec: number): void {
+    const vid = side === 'left' ? videoAEl : videoBEl;
+    const dur = side === 'left' ? videoADuration : videoBDuration;
+    const clamped = Math.max(0, Math.min(dur > 0 ? dur : targetSec, targetSec));
+    if (side === 'left') {
+      videoATime = clamped;
+    } else {
+      videoBTime = clamped;
+    }
+    if (vid) {
+      vid.currentTime = clamped;
+    }
+  }
+
+  function stepVideoSlotFrame(side: 'left' | 'right', deltaFrames: number): void {
+    const cur = side === 'left' ? videoATime : videoBTime;
+    const vid = side === 'left' ? videoAEl : videoBEl;
+    if (vid && !vid.paused) {
+      vid.pause();
+    }
+    seekVideoSlot(side, cur + deltaFrames * (1 / 30));
+  }
+
+  function toggleVideoSlotPlay(side: 'left' | 'right'): void {
+    const vid = side === 'left' ? videoAEl : videoBEl;
+    if (!vid) return;
+    if (vid.paused) {
+      void vid.play().catch(() => {});
+    } else {
+      vid.pause();
+      captureVideoSlotFrame(side);
+    }
+  }
+
+  function scheduleVideoPlaybackPump(): void {
+    if (videoPlaybackRaf) return;
+    const step = () => {
+      videoPlaybackRaf = 0;
+      let active = false;
+      if (videoAPlaying && videoAEl && !videoAEl.paused) {
+        videoATime = videoAEl.currentTime;
+        captureVideoSlotFrame('left');
+        active = true;
+      }
+      if (videoBPlaying && videoBEl && !videoBEl.paused) {
+        videoBTime = videoBEl.currentTime;
+        captureVideoSlotFrame('right');
+        active = true;
+      }
+      if (active) {
+        videoPlaybackRaf = requestAnimationFrame(step);
+      }
+    };
+    videoPlaybackRaf = requestAnimationFrame(step);
+  }
+
+  async function handlePickLocalVideo(slot: 'left' | 'right'): Promise<void> {
+    try {
+      const path = await pickLocalMediaFile();
+      if (!path) return;
+      session = await setSplitCompareSlot({ slot, sourceKind: 'file', sourceId: path });
+      pickerSlot = null;
+      flashStatus(`已载入本地视频至${slot === 'left' ? '图 A' : '图 B'}，可拖动时间轴逐帧对比`);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
   let pickerSlot = $state<'left' | 'right' | null>(null);
   let pendingCaptureSlot = $state<'left' | 'right' | null>(null);
   let preCaptureHistoryTopId = $state<string | null>(null);
@@ -127,9 +287,17 @@
     }
     if (nextLeftId !== prevLeftId) {
       imgALoaded = false;
+      videoAFrameUrl = '';
+      videoATime = 0;
+      videoADuration = 0;
+      videoAPlaying = false;
     }
     if (nextRightId !== prevRightId) {
       imgBLoaded = false;
+      videoBFrameUrl = '';
+      videoBTime = 0;
+      videoBDuration = 0;
+      videoBPlaying = false;
     }
     void tick().then(() => {
       if (next.left && imgAEl?.complete && imgAEl.naturalWidth > 0) {
@@ -154,7 +322,7 @@
     try {
       const [p, h] = await Promise.all([listPins(), listHistory()]);
       recentPins = p;
-      recentHistory = h.filter((it) => it.kind !== 'recording').slice(0, 16);
+      recentHistory = h.slice(0, 20);
     } catch {
       // Non-fatal
     }
@@ -426,6 +594,7 @@
       if (diffScheduleTimer) clearTimeout(diffScheduleTimer);
       if (diffRafId) cancelAnimationFrame(diffRafId);
       if (pointerRafId) cancelAnimationFrame(pointerRafId);
+      if (videoPlaybackRaf) cancelAnimationFrame(videoPlaybackRaf);
       releaseDiffScratchCanvases();
       if (resizeObs) resizeObs.disconnect();
       for (const fn of unlisteners) fn();
@@ -927,10 +1096,18 @@
       <button
         type="button"
         class="slot-btn"
-        aria-label="从本地文件选择图 A"
+        aria-label="从本地图片文件选择图 A"
         onclick={() => handlePickLocalFile('left')}
       >
         本地
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从本地视频文件选择图 A 进行帧对比"
+        onclick={() => handlePickLocalVideo('left')}
+      >
+        视频
       </button>
     </div>
 
@@ -981,10 +1158,18 @@
       <button
         type="button"
         class="slot-btn"
-        aria-label="从本地文件选择图 B"
+        aria-label="从本地图片文件选择图 B"
         onclick={() => handlePickLocalFile('right')}
       >
         本地
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从本地视频文件选择图 B 进行帧对比"
+        onclick={() => handlePickLocalVideo('right')}
+      >
+        视频
       </button>
     </div>
 
@@ -1038,6 +1223,95 @@
     </div>
   </section>
 
+  {#if videoSlotA || videoSlotB}
+    <section class="video-scrubber-bar" aria-label="视频帧时间戳精准对比控制栏">
+      {#if videoSlotA}
+        <div class="video-scrub-item">
+          <span class="slot-tag a">视频 A 帧</span>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label={videoAPlaying ? '暂停视频 A' : '播放视频 A'}
+            onclick={() => toggleVideoSlotPlay('left')}
+          >
+            {videoAPlaying ? '⏸' : '▶'}
+          </button>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="视频 A 后退一帧"
+            onclick={() => stepVideoSlotFrame('left', -1)}
+          >
+            -1帧
+          </button>
+          <input
+            type="range"
+            min="0"
+            max={Math.max(videoADuration, 0.1)}
+            step="0.033"
+            value={videoATime}
+            class="scrub-slider"
+            aria-label="拖动视频 A 时间轴选择对比帧"
+            oninput={(e) => seekVideoSlot('left', Number(e.currentTarget.value))}
+          />
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="视频 A 前进一帧"
+            onclick={() => stepVideoSlotFrame('left', 1)}
+          >
+            +1帧
+          </button>
+          <span class="mono scrub-time">
+            {formatScrubTime(videoATime)} / {formatScrubTime(videoADuration)}
+          </span>
+        </div>
+      {/if}
+      {#if videoSlotB}
+        <div class="video-scrub-item">
+          <span class="slot-tag b">视频 B 帧</span>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label={videoBPlaying ? '暂停视频 B' : '播放视频 B'}
+            onclick={() => toggleVideoSlotPlay('right')}
+          >
+            {videoBPlaying ? '⏸' : '▶'}
+          </button>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="视频 B 后退一帧"
+            onclick={() => stepVideoSlotFrame('right', -1)}
+          >
+            -1帧
+          </button>
+          <input
+            type="range"
+            min="0"
+            max={Math.max(videoBDuration, 0.1)}
+            step="0.033"
+            value={videoBTime}
+            class="scrub-slider"
+            aria-label="拖动视频 B 时间轴选择对比帧"
+            oninput={(e) => seekVideoSlot('right', Number(e.currentTarget.value))}
+          />
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="视频 B 前进一帧"
+            onclick={() => stepVideoSlotFrame('right', 1)}
+          >
+            +1帧
+          </button>
+          <span class="mono scrub-time">
+            {formatScrubTime(videoBTime)} / {formatScrubTime(videoBDuration)}
+          </span>
+        </div>
+      {/if}
+    </section>
+  {/if}
+
   {#if pickerSlot}
     <div class="picker-drawer">
       <div class="picker-head">
@@ -1078,11 +1352,11 @@
           <button
             type="button"
             class="picker-item"
-            aria-label={`选择历史截图 ${h.title}`}
+            aria-label={`选择历史${h.kind === 'recording' ? '录屏' : '截图'} ${h.title}`}
             onclick={() => pickerSlot && handlePickExisting(pickerSlot, 'history', h.id)}
           >
             <img src={thumbUrl(h.frameId)} alt={h.title} loading="lazy" decoding="async" />
-            <span>{h.title || '历史截图'}</span>
+            <span>{h.kind === 'recording' ? '🎬 ' : ''}{h.title || '历史记录'}</span>
           </button>
         {/each}
       </div>
@@ -1114,12 +1388,60 @@
     <div class="toast-line" role="status">{statusNotice}</div>
   {/if}
 
-  <!-- Hidden clean source images for pixel diff & high-DPI export -->
+  <!-- Hidden clean source images & video decoders for frame-accurate curtain/diff & export -->
   <div class="hidden-preload" aria-hidden="true">
+    {#if videoSlotA}
+      <video
+        bind:this={videoAEl}
+        src={videoSlotA.src}
+        crossorigin="anonymous"
+        muted
+        playsinline
+        preload="auto"
+        onloadedmetadata={() => {
+          if (videoAEl && Number.isFinite(videoAEl.duration)) {
+            videoADuration = videoAEl.duration;
+          }
+        }}
+        onloadeddata={() => captureVideoSlotFrame('left')}
+        onseeked={() => captureVideoSlotFrame('left')}
+        onplay={() => {
+          videoAPlaying = true;
+          scheduleVideoPlaybackPump();
+        }}
+        onpause={() => {
+          videoAPlaying = false;
+        }}
+      ></video>
+    {/if}
+    {#if videoSlotB}
+      <video
+        bind:this={videoBEl}
+        src={videoSlotB.src}
+        crossorigin="anonymous"
+        muted
+        playsinline
+        preload="auto"
+        onloadedmetadata={() => {
+          if (videoBEl && Number.isFinite(videoBEl.duration)) {
+            videoBDuration = videoBEl.duration;
+          }
+        }}
+        onloadeddata={() => captureVideoSlotFrame('right')}
+        onseeked={() => captureVideoSlotFrame('right')}
+        onplay={() => {
+          videoBPlaying = true;
+          scheduleVideoPlaybackPump();
+        }}
+        onpause={() => {
+          videoBPlaying = false;
+        }}
+      ></video>
+    {/if}
     {#if session.left}
       <img
         bind:this={imgAEl}
-        src={frameUrl(session.left.frameId)}
+        src={slotAVisualSrc}
         crossorigin="anonymous"
         alt=""
         onload={() => {
@@ -1131,7 +1453,7 @@
     {#if session.right}
       <img
         bind:this={imgBEl}
-        src={frameUrl(session.right.frameId)}
+        src={slotBVisualSrc}
         crossorigin="anonymous"
         alt=""
         onload={() => {
@@ -1167,7 +1489,7 @@
               style:transform={`translate(${panX}px, ${panY}px) scale(${zoom})`}
             >
               <img
-                src={frameUrl(session.left.frameId)}
+                src={slotAVisualSrc}
                 alt={session.left.label}
                 class="compare-img"
                 class:pixelated={zoom >= 2}
@@ -1184,7 +1506,7 @@
               style:transform={`translate(${panX + rightOffsetX * zoom}px, ${panY + rightOffsetY * zoom}px) scale(${zoom})`}
             >
               <img
-                src={frameUrl(session.right.frameId)}
+                src={slotBVisualSrc}
                 alt={session.right.label}
                 class="compare-img"
                 class:pixelated={zoom >= 2}
@@ -1221,7 +1543,7 @@
       >
         {#if session.left}
           <img
-            src={frameUrl(session.left.frameId)}
+            src={slotAVisualSrc}
             alt={session.left.label}
             class="stack-img"
             class:pixelated={zoom >= 2}
@@ -1230,7 +1552,7 @@
         {/if}
         {#if session.right}
           <img
-            src={frameUrl(session.right.frameId)}
+            src={slotBVisualSrc}
             alt={session.right.label}
             class="stack-img"
             class:pixelated={zoom >= 2}
@@ -1290,6 +1612,36 @@
   .mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+  }
+
+  .video-scrubber-bar {
+    padding: 6px 14px;
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .video-scrub-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 320px;
+    min-width: 260px;
+  }
+
+  .scrub-slider {
+    flex: 1;
+    min-width: 110px;
+    accent-color: var(--brand-primary);
+  }
+
+  .scrub-time {
+    font-size: 11px;
+    color: var(--text-secondary);
+    white-space: nowrap;
   }
 
   .compare-shell {

@@ -133,7 +133,12 @@
   } from '../lib/photoBeauty';
   import { modalFocus, preferredScrollBehavior } from '../lib/uiUtils';
   import {
+    ICO_SIZE_PRESETS,
+    exportPhotoMultiSizeIco,
     isArchivePasswordRequiredError,
+    isExtendedArchivePathV18,
+    normalizeIcoSizesV18,
+    pickIcoSavePathV18,
   } from '../lib/apiPhotoV17';
   import {
     formatFileSize,
@@ -232,7 +237,7 @@
     { id: 'webp', label: 'WebP', ext: 'webp', desc: '网页动静通用 · 高画质', hasQuality: false },
     { id: 'bmp', label: 'BMP', ext: 'bmp', desc: '未压缩位图 · 兼容老系统', hasQuality: false },
     { id: 'tiff', label: 'TIFF', ext: 'tiff', desc: '印刷归档 · 高保真', hasQuality: false },
-    { id: 'ico', label: 'ICO', ext: 'ico', desc: '桌面图标 · 自动 256px', hasQuality: false },
+    { id: 'ico', label: 'ICO', ext: 'ico', desc: '桌面多尺寸图标 · 16–256px', hasQuality: false },
     { id: 'pdf', label: 'PDF', ext: 'pdf', desc: '单页文档 · 方便打印发送', hasQuality: true },
   ];
 
@@ -330,6 +335,8 @@
   let trashArmed = $state(false);
   let trashArmTimer: ReturnType<typeof setTimeout> | null = null;
   let icoLayerIndex = $state(0);
+  let exportIcoSizes = $state<number[]>([16, 32, 48, 64, 128, 256]);
+  let exportIcoBusy = $state(false);
   let printSheetOpen = $state(false);
   let printSheetPaths = $state<string[]>([]);
   let dedicatedPrintSheetUrl = $state<string | null>(null);
@@ -1158,7 +1165,7 @@
   }
 
   async function openPathWithProFallback(targetPath: string): Promise<void> {
-    if (isArchivePhotoPath(targetPath)) {
+    if (isArchivePhotoPath(targetPath) || isExtendedArchivePathV18(targetPath)) {
       await openArchiveDirectly(targetPath);
       return;
     }
@@ -2671,11 +2678,42 @@
     }
   }
 
+  function toggleExportIcoSize(sz: number): void {
+    if (exportIcoSizes.includes(sz)) {
+      if (exportIcoSizes.length <= 1) return;
+      exportIcoSizes = exportIcoSizes.filter((v) => v !== sz);
+    } else {
+      exportIcoSizes = normalizeIcoSizesV18([...exportIcoSizes, sz]);
+    }
+  }
+
+  async function handleExportMultiSizeIcoFromEditor(): Promise<void> {
+    if (!session || exportIcoBusy) return;
+    const picked = await pickIcoSavePathV18(`${baseStemFromSession('_icon')}.ico`);
+    if (!picked) return;
+    exportIcoBusy = true;
+    try {
+      const res = await exportPhotoMultiSizeIco({
+        sourcePath: session.sourcePath,
+        frameId: session.frameId,
+        sizes: exportIcoSizes,
+        targetPath: picked,
+      });
+      flashToast(
+        `已生成 ${res.layerCount} 层多尺寸 ICO (${res.sizes.join('/')} px)：${res.savedPath}`
+      );
+    } catch (err) {
+      flashToast(`打包多尺寸 ICO 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      exportIcoBusy = false;
+    }
+  }
+
   async function handleLosslessRotateJpeg(clockwiseDegrees: number): Promise<void> {
     if (!session?.sourcePath) return;
     try {
       await photoLosslessRotateJpeg(session.sourcePath, clockwiseDegrees);
-      flashToast(`已完成 JPEG 无损旋转 ${clockwiseDegrees > 0 ? '+90°' : '-90°'}`);
+      flashToast(`已完成原图无损旋转 ${clockwiseDegrees > 0 ? '+90°' : '-90°'}`);
       await handleOpenPath(session.sourcePath);
     } catch (err) {
       flashToast(`无损旋转失败：${String(err)}`);
@@ -5867,6 +5905,37 @@
                   </label>
                 {/if}
 
+                {#if exportFormat === 'ico'}
+                  <div class="pe-ico-multi-box">
+                    <div class="pe-ico-multi-label">多尺寸 ICO 图标层（可选 16–256px）</div>
+                    <div class="pe-ico-multi-grid">
+                      {#each ICO_SIZE_PRESETS as sz (sz)}
+                        <label class="pe-ico-multi-chk">
+                          <input
+                            type="checkbox"
+                            checked={exportIcoSizes.includes(sz)}
+                            aria-label={`勾选打包 ${sz}×${sz} ICO 图标尺寸层`}
+                            onchange={() => toggleExportIcoSize(sz)}
+                          />
+                          <span class="mono">{sz}px</span>
+                        </label>
+                      {/each}
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary full"
+                      disabled={!sourceImage || exportIcoBusy || Boolean(busyLabel)}
+                      aria-label="打包导出包含所选多尺寸层的 ICO 图标文件"
+                      onclick={() => void handleExportMultiSizeIcoFromEditor()}
+                    >
+                      <Icon name="download" size={13} />
+                      {exportIcoBusy
+                        ? '正在打包多尺寸 ICO…'
+                        : `打包导出多尺寸 ICO (${exportIcoSizes.length} 层)…`}
+                    </button>
+                  </div>
+                {/if}
+
                 <label class="pe-check-row">
                   <input
                     type="checkbox"
@@ -8143,5 +8212,36 @@
       max-width: 100% !important;
       height: auto !important;
     }
+  }
+
+  .pe-ico-multi-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pe-ico-multi-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .pe-ico-multi-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .pe-ico-multi-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-primary);
+    cursor: pointer;
   }
 </style>

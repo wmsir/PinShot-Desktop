@@ -39,10 +39,29 @@ static MASK_TRACKER_STOP: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::n
 static MASKED_WINDOW_IDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
 static MASK_STYLE: OnceLock<Mutex<String>> = OnceLock::new();
 static LATEST_MASKED_RECTS: OnceLock<Mutex<Vec<LiveMaskedWindowRect>>> = OnceLock::new();
+static ACTIVE_TOOL: OnceLock<Mutex<String>> = OnceLock::new();
+static SPOTLIGHT_ZOOM: OnceLock<Mutex<f64>> = OnceLock::new();
 
 static SHOW_KEYSTROKES: AtomicBool = AtomicBool::new(false);
 static HIGHLIGHT_CLICKS: AtomicBool = AtomicBool::new(false);
 static DRAWING_MODE: AtomicBool = AtomicBool::new(false);
+
+fn active_tool_slot() -> &'static Mutex<String> {
+    ACTIVE_TOOL.get_or_init(|| Mutex::new("pen".to_string()))
+}
+
+fn spotlight_zoom_slot() -> &'static Mutex<f64> {
+    SPOTLIGHT_ZOOM.get_or_init(|| Mutex::new(2.0))
+}
+
+fn normalize_live_assist_tool(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "arrow" => "arrow".to_string(),
+        "laser" | "laser-pointer" => "laser".to_string(),
+        "zoom-spotlight" | "spotlight" | "magnifier" => "zoom-spotlight".to_string(),
+        _ => "pen".to_string(),
+    }
+}
 
 fn observer_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
     OBSERVER_STOP.get_or_init(|| Mutex::new(None))
@@ -366,10 +385,20 @@ pub fn stop_live_assist_overlay_session(app: &AppHandle) {
     if let Ok(mut latest) = latest_masked_rects_slot().lock() {
         latest.clear();
     }
+    if let Ok(mut tool) = active_tool_slot().lock() {
+        *tool = "pen".to_string();
+    }
+    if let Ok(mut zoom) = spotlight_zoom_slot().lock() {
+        *zoom = 2.0;
+    }
 
     let empty: Vec<LiveMaskedWindowRect> = Vec::new();
     let _ = app.emit_to(WINDOW_LIVE_ASSIST, "live-assist-masked-windows", &empty);
     let _ = app.emit("live-assist-mask-updated", &empty);
+    let _ = app.emit(
+        "live-assist-tool-changed",
+        serde_json::json!({ "tool": "pen", "zoomFactor": 2.0 }),
+    );
     let _ = app.emit("live-assist-draw-mode", false);
     let _ = app.emit("live-assist-clear", true);
 
@@ -472,7 +501,110 @@ pub fn clear_live_assist_drawings(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns the current Live Recording Assist HUD flags (`showKeystrokes`, `highlightClicks`, `drawingMode`, `maskedWindowIds`, `maskStyle`, `maskedWindows`).
+/// Switches the active presenter tool (`pen`, `arrow`, `laser`, `zoom-spotlight`) and optional
+/// spotlight magnification (`1.5..=4.0`), activating the live assist overlay if needed.
+#[tauri::command]
+pub async fn set_live_assist_tool(
+    app: AppHandle,
+    tool: String,
+    zoom_factor: Option<f64>,
+) -> Result<serde_json::Value, String> {
+    let normalized = normalize_live_assist_tool(&tool);
+    if let Ok(mut guard) = active_tool_slot().lock() {
+        *guard = normalized.clone();
+    }
+    let resolved_zoom = {
+        let mut guard = spotlight_zoom_slot()
+            .lock()
+            .map_err(|_| "spotlight_zoom lock poisoned".to_string())?;
+        if let Some(z) = zoom_factor.filter(|v| v.is_finite()) {
+            *guard = z.clamp(1.5, 4.0);
+        }
+        *guard
+    };
+
+    if matches!(normalized.as_str(), "laser" | "zoom-spotlight") {
+        DRAWING_MODE.store(true, Ordering::SeqCst);
+        if app.get_webview_window(WINDOW_LIVE_ASSIST).is_none() {
+            let _ = crate::windows::open_live_assist_window(&app);
+            sync_live_assist_to_recording_display(&app);
+        }
+        if let Some(win) = app.get_webview_window(WINDOW_LIVE_ASSIST) {
+            ensure_live_assist_included_in_capture(&win);
+            let _ = win.set_ignore_cursor_events(false);
+            let _ = win.set_always_on_top(true);
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        let _ = app.emit("live-assist-draw-mode", true);
+    }
+
+    let payload = serde_json::json!({
+        "tool": normalized,
+        "zoomFactor": resolved_zoom,
+        "drawingMode": DRAWING_MODE.load(Ordering::SeqCst),
+    });
+    let _ = app.emit("live-assist-tool-changed", &payload);
+    Ok(payload)
+}
+
+/// Captures a clean backdrop frame of the active display for the Live Zoom Magnifier Spotlight
+/// (`2x`/`3x` circular loupe) without including the dimmed spotlight overlay itself.
+#[tauri::command]
+pub async fn capture_live_assist_backdrop_frame(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let target_display_id = state
+        .recording_state
+        .lock()
+        .ok()
+        .map(|rs| rs.config.display_id)
+        .filter(|&id| id > 0);
+
+    let was_visible = app
+        .get_webview_window(WINDOW_LIVE_ASSIST)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if was_visible {
+        if let Some(win) = app.get_webview_window(WINDOW_LIVE_ASSIST) {
+            let _ = win.hide();
+        }
+        tokio::time::sleep(Duration::from_millis(28)).await;
+    }
+
+    let capture_res = tauri::async_runtime::spawn_blocking(move || {
+        pinshot_platform::capture_display(target_display_id)
+            .map(|(_, frame)| frame)
+            .map_err(|e| format!("捕获实时聚光放大底图失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("捕获实时聚光底图线程异常: {e}"));
+
+    if let Some(win) = was_visible
+        .then(|| app.get_webview_window(WINDOW_LIVE_ASSIST))
+        .flatten()
+    {
+        let _ = win.show();
+        let _ = win.set_always_on_top(true);
+        if DRAWING_MODE.load(Ordering::SeqCst) {
+            let _ = win.set_focus();
+        }
+    }
+
+    let frame = capture_res??;
+    let (frame_id, entry) = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .insert_and_get_entry(frame, "live_zoom");
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+    Ok(frame_id)
+}
+
+/// Returns the current Live Recording Assist HUD flags (`showKeystrokes`, `highlightClicks`, `drawingMode`, `activeTool`, `spotlightZoom`, `maskedWindowIds`, `maskStyle`, `maskedWindows`).
 #[tauri::command]
 pub fn get_live_assist_state(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let recording_active = state
@@ -491,10 +623,17 @@ pub fn get_live_assist_state(state: State<'_, AppState>) -> Result<serde_json::V
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let active_tool = active_tool_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "pen".to_string());
+    let spotlight_zoom = spotlight_zoom_slot().lock().map(|g| *g).unwrap_or(2.0);
     Ok(serde_json::json!({
         "showKeystrokes": SHOW_KEYSTROKES.load(Ordering::SeqCst),
         "highlightClicks": HIGHLIGHT_CLICKS.load(Ordering::SeqCst),
         "drawingMode": DRAWING_MODE.load(Ordering::SeqCst),
+        "activeTool": active_tool,
+        "spotlightZoom": spotlight_zoom,
         "recordingActive": recording_active,
         "maskedWindowIds": masked_ids,
         "maskStyle": mask_style,

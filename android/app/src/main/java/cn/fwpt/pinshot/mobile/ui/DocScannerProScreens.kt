@@ -785,11 +785,21 @@ internal fun OAuthPkceCloudAuthDialog(
             CloudOAuthProvider.ALIYUN_DRIVE -> MediaSourceKind.ALIYUN_DRIVE
             CloudOAuthProvider.BAIDU_NETDISK -> MediaSourceKind.BAIDU_NETDISK
             CloudOAuthProvider.ONE_DRIVE -> MediaSourceKind.ONE_DRIVE
+            CloudOAuthProvider.QUARK_DRIVE -> MediaSourceKind.QUARK_DRIVE
+            CloudOAuthProvider.TIANYI_CLOUD -> MediaSourceKind.TIANYI_CLOUD
+            CloudOAuthProvider.DRIVE_115 -> MediaSourceKind.DRIVE_115
+            CloudOAuthProvider.GOOGLE_DRIVE -> MediaSourceKind.GOOGLE_DRIVE
+            CloudOAuthProvider.DROPBOX -> MediaSourceKind.DROPBOX
         }
         val defaultEndpoint = when (provider) {
             CloudOAuthProvider.ALIYUN_DRIVE -> "https://openapi.alipan.com"
             CloudOAuthProvider.BAIDU_NETDISK -> "https://pan.baidu.com"
             CloudOAuthProvider.ONE_DRIVE -> "https://graph.microsoft.com/v1.0"
+            CloudOAuthProvider.QUARK_DRIVE -> "https://drive-pc.quark.cn"
+            CloudOAuthProvider.TIANYI_CLOUD -> "https://cloud.189.cn"
+            CloudOAuthProvider.DRIVE_115 -> "https://proapi.115.com"
+            CloudOAuthProvider.GOOGLE_DRIVE -> "https://www.googleapis.com/drive/v3"
+            CloudOAuthProvider.DROPBOX -> "https://api.dropboxapi.com/2"
         }
         val defaultRoot = if (provider == CloudOAuthProvider.BAIDU_NETDISK) "/apps/PinShot" else "/"
         val src = MediaSourceConfig(

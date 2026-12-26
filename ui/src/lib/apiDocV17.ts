@@ -114,10 +114,22 @@ export interface PdfSignatureVerifyReport {
   signatures: PdfVerifiedSignatureInfo[];
 }
 
+export interface GenerateSigningCertV18Request extends GenerateSigningCertRequest {
+  algorithm?: 'ed25519' | 'ecdsa_p256' | 'ecdsa_p384' | 'sm2' | string;
+}
+
 export function docPdfGenerateSigningCert(
   request: GenerateSigningCertRequest
 ): Promise<GeneratedSigningIdentity> {
   return invoke<GeneratedSigningIdentity>('doc_pdf_generate_signing_cert', {
+    request,
+  });
+}
+
+export function docPdfGenerateSigningCertV18(
+  request: GenerateSigningCertV18Request
+): Promise<GeneratedSigningIdentity> {
+  return invoke<GeneratedSigningIdentity>('doc_pdf_generate_signing_cert_v18', {
     request,
   });
 }

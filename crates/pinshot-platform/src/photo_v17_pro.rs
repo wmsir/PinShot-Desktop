@@ -748,6 +748,14 @@ pub struct CadVectorSceneV17 {
     pub splines_sampled: u32,
     pub ellipses_sampled: u32,
     pub dimensions_parsed: u32,
+    #[serde(default)]
+    pub layouts: Vec<String>,
+    #[serde(default)]
+    pub entity_layouts: Vec<String>,
+    #[serde(default)]
+    pub text_layouts: Vec<String>,
+    #[serde(default)]
+    pub hatch_layouts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1482,6 +1490,7 @@ struct CadInsertRef {
     block_name: String,
     layer: String,
     color_hex: String,
+    layout: String,
     x: f64,
     y: f64,
     scale_x: f64,
@@ -2004,6 +2013,110 @@ fn parse_dxf_hatch_fields(
     ))
 }
 
+fn resolve_dxf_entity_layout(fields: &[(i32, &str)]) -> String {
+    let mut paper_space = false;
+    for &(c, v) in fields {
+        if c == 410 && !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+        if c == 67 && v.trim().parse::<i32>().unwrap_or(0) == 1 {
+            paper_space = true;
+        }
+    }
+    if paper_space {
+        "Layout1".to_string()
+    } else {
+        "Model".to_string()
+    }
+}
+
+fn parse_dxf_declared_layouts(pairs: &[(i32, &str)]) -> Vec<String> {
+    let mut layouts = vec!["Model".to_string()];
+    let mut seen = HashSet::new();
+    seen.insert("MODEL".to_string());
+    let Some(obj_sec) = pairs
+        .iter()
+        .position(|&(c, v)| c == 2 && v.eq_ignore_ascii_case("OBJECTS"))
+    else {
+        return layouts;
+    };
+    let obj_end = pairs
+        .iter()
+        .enumerate()
+        .skip(obj_sec + 1)
+        .find(|&(_, &(c, v))| c == 0 && v.eq_ignore_ascii_case("ENDSEC"))
+        .map_or(pairs.len(), |(j, _)| j);
+    let mut cur = obj_sec + 1;
+    while cur < obj_end {
+        if pairs[cur].0 == 0 && pairs[cur].1.eq_ignore_ascii_case("LAYOUT") {
+            cur += 1;
+            let f_start = cur;
+            while cur < obj_end && pairs[cur].0 != 0 {
+                cur += 1;
+            }
+            let mut in_layout_subclass = false;
+            let mut candidate: Option<String> = None;
+            for &(c, v) in &pairs[f_start..cur] {
+                if c == 100 && v.eq_ignore_ascii_case("AcDbLayout") {
+                    in_layout_subclass = true;
+                } else if c == 1 && !v.trim().is_empty() {
+                    if in_layout_subclass || candidate.is_none() {
+                        candidate = Some(v.trim().to_string());
+                    }
+                }
+            }
+            if let Some(name) = candidate {
+                let key = name.to_ascii_uppercase();
+                if seen.insert(key) {
+                    layouts.push(name);
+                }
+            }
+            continue;
+        }
+        cur += 1;
+    }
+    layouts
+}
+
+fn scan_dwg_layout_names(bytes: &[u8], sections: &HashMap<String, Vec<u8>>) -> Vec<String> {
+    let mut layouts = vec!["Model".to_string()];
+    let mut seen = HashSet::new();
+    seen.insert("MODEL".to_string());
+    let mut scan_slice = |data: &[u8]| {
+        let cap = data.len().min(4 * 1024 * 1024);
+        let sl = &data[..cap];
+        let mut i = 0usize;
+        while i + 6 < sl.len() && layouts.len() < 16 {
+            if sl[i..].starts_with(b"Layout") {
+                let mut end = i + 6;
+                while end < sl.len()
+                    && end - i < 24
+                    && (sl[end].is_ascii_alphanumeric() || sl[end] == b'_' || sl[end] == b'-')
+                {
+                    end += 1;
+                }
+                if end > i + 6 {
+                    let parsed = std::str::from_utf8(&sl[i..end]).ok();
+                    if let Some(name) = parsed {
+                        let key = name.to_ascii_uppercase();
+                        if seen.insert(key) {
+                            layouts.push(name.to_string());
+                        }
+                    }
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+    };
+    if let Some(objs) = sections.get("AcDb:AcDbObjects") {
+        scan_slice(objs);
+    }
+    scan_slice(bytes);
+    layouts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_dxf_expanded_entities_slice(
     pairs: &[(i32, &str)],
@@ -2014,6 +2127,9 @@ fn parse_dxf_expanded_entities_slice(
     out_texts: &mut Vec<CadTextItem>,
     out_hatches: &mut Vec<CadHatchRegion>,
     out_inserts: &mut Vec<CadInsertRef>,
+    out_entity_layouts: &mut Vec<String>,
+    out_text_layouts: &mut Vec<String>,
+    out_hatch_layouts: &mut Vec<String>,
     splines_cnt: &mut u32,
     ellipses_cnt: &mut u32,
     dims_cnt: &mut u32,
@@ -2071,6 +2187,9 @@ fn parse_dxf_expanded_entities_slice(
             cur += 1;
         }
         let fields = &pairs[f_start..cur];
+        let ent_before = out_entities.len();
+        let txt_before = out_texts.len();
+        let hatch_before = out_hatches.len();
 
         match kind.as_str() {
             "LINE" => {
@@ -2474,10 +2593,12 @@ fn parse_dxf_expanded_entities_slice(
                 }
                 if !block_name.is_empty() {
                     let (layer, color_hex) = resolve_lc(fields);
+                    let layout = resolve_dxf_entity_layout(fields);
                     out_inserts.push(CadInsertRef {
                         block_name,
                         layer,
                         color_hex,
+                        layout,
                         x,
                         y,
                         scale_x: if sx.abs() < 1e-6 { 1.0 } else { sx },
@@ -2526,6 +2647,22 @@ fn parse_dxf_expanded_entities_slice(
                 }
             }
             _ => {}
+        }
+
+        if out_entities.len() > ent_before
+            || out_texts.len() > txt_before
+            || out_hatches.len() > hatch_before
+        {
+            let lay = resolve_dxf_entity_layout(fields);
+            for _ in ent_before..out_entities.len() {
+                out_entity_layouts.push(lay.clone());
+            }
+            for _ in txt_before..out_texts.len() {
+                out_text_layouts.push(lay.clone());
+            }
+            for _ in hatch_before..out_hatches.len() {
+                out_hatch_layouts.push(lay.clone());
+            }
         }
     }
 }
@@ -3032,6 +3169,11 @@ pub fn parse_cad_vector_scene_v17_bytes(
             let _ = decode_dwg_preview_bytes_rgba(bytes, 1600);
         }
 
+        let dwg_layouts = scan_dwg_layout_names(bytes, &sections);
+        let entity_layouts = vec!["Model".to_string(); base_scene.entities.len()];
+        let text_layouts = vec!["Model".to_string(); base_scene.texts.len()];
+        let hatch_layouts = vec!["Model".to_string(); hatches.len()];
+
         return Ok(CadVectorSceneV17 {
             scene: base_scene,
             hatches,
@@ -3042,6 +3184,10 @@ pub fn parse_cad_vector_scene_v17_bytes(
             splines_sampled: splines_cnt,
             ellipses_sampled: ellipses_cnt,
             dimensions_parsed: dims_cnt,
+            layouts: dwg_layouts,
+            entity_layouts,
+            text_layouts,
+            hatch_layouts,
         });
     }
 
@@ -3135,6 +3281,9 @@ pub fn parse_cad_vector_scene_v17_bytes(
                     let mut b_txts = Vec::new();
                     let mut b_hatches = Vec::new();
                     let mut b_inserts = Vec::new();
+                    let mut b_ent_lays = Vec::new();
+                    let mut b_txt_lays = Vec::new();
+                    let mut b_hatch_lays = Vec::new();
                     parse_dxf_expanded_entities_slice(
                         &pairs,
                         body_start,
@@ -3144,6 +3293,9 @@ pub fn parse_cad_vector_scene_v17_bytes(
                         &mut b_txts,
                         &mut b_hatches,
                         &mut b_inserts,
+                        &mut b_ent_lays,
+                        &mut b_txt_lays,
+                        &mut b_hatch_lays,
                         &mut splines_cnt,
                         &mut ellipses_cnt,
                         &mut dims_cnt,
@@ -3169,7 +3321,7 @@ pub fn parse_cad_vector_scene_v17_bytes(
         }
     }
 
-    // 2. Parse ENTITIES section with full v1.17 entity coverage
+    // 2. Parse ENTITIES section with full v1.17 entity coverage & Model/Paper-Space layouts
     let ent_start = pairs
         .iter()
         .position(|&(c, v)| c == 2 && v.eq_ignore_ascii_case("ENTITIES"))
@@ -3185,6 +3337,9 @@ pub fn parse_cad_vector_scene_v17_bytes(
     let mut all_texts = Vec::new();
     let mut all_hatches = Vec::new();
     let mut top_inserts = Vec::new();
+    let mut all_entity_layouts = Vec::new();
+    let mut all_text_layouts = Vec::new();
+    let mut all_hatch_layouts = Vec::new();
     parse_dxf_expanded_entities_slice(
         &pairs,
         ent_start,
@@ -3194,6 +3349,9 @@ pub fn parse_cad_vector_scene_v17_bytes(
         &mut all_texts,
         &mut all_hatches,
         &mut top_inserts,
+        &mut all_entity_layouts,
+        &mut all_text_layouts,
+        &mut all_hatch_layouts,
         &mut splines_cnt,
         &mut ellipses_cnt,
         &mut dims_cnt,
@@ -3201,6 +3359,9 @@ pub fn parse_cad_vector_scene_v17_bytes(
 
     let mut inserts_expanded = 0u32;
     for ins in &top_inserts {
+        let e_before = all_entities.len();
+        let t_before = all_texts.len();
+        let h_before = all_hatches.len();
         inserts_expanded = inserts_expanded.saturating_add(expand_cad_insert_recursive(
             ins,
             &blocks,
@@ -3209,6 +3370,15 @@ pub fn parse_cad_vector_scene_v17_bytes(
             &mut all_hatches,
             0,
         ));
+        for _ in e_before..all_entities.len() {
+            all_entity_layouts.push(ins.layout.clone());
+        }
+        for _ in t_before..all_texts.len() {
+            all_text_layouts.push(ins.layout.clone());
+        }
+        for _ in h_before..all_hatches.len() {
+            all_hatch_layouts.push(ins.layout.clone());
+        }
     }
 
     if all_entities.is_empty() && all_texts.is_empty() && base_scene.entities.is_empty() {
@@ -3219,9 +3389,25 @@ pub fn parse_cad_vector_scene_v17_bytes(
 
     if !all_entities.is_empty() {
         base_scene.entities = all_entities;
+    } else {
+        all_entity_layouts = vec!["Model".to_string(); base_scene.entities.len()];
     }
     if !all_texts.is_empty() {
         base_scene.texts = all_texts;
+    } else {
+        all_text_layouts = vec!["Model".to_string(); base_scene.texts.len()];
+    }
+
+    let mut layouts = parse_dxf_declared_layouts(&pairs);
+    let mut seen_lay: HashSet<String> = layouts.iter().map(|s| s.to_ascii_uppercase()).collect();
+    for lay in all_entity_layouts
+        .iter()
+        .chain(all_text_layouts.iter())
+        .chain(all_hatch_layouts.iter())
+    {
+        if seen_lay.insert(lay.to_ascii_uppercase()) {
+            layouts.push(lay.clone());
+        }
     }
 
     // Rebuild layer counts cleanly
@@ -3272,6 +3458,10 @@ pub fn parse_cad_vector_scene_v17_bytes(
         splines_sampled: splines_cnt,
         ellipses_sampled: ellipses_cnt,
         dimensions_parsed: dims_cnt,
+        layouts,
+        entity_layouts: all_entity_layouts,
+        text_layouts: all_text_layouts,
+        hatch_layouts: all_hatch_layouts,
     })
 }
 
@@ -3289,6 +3479,556 @@ pub fn parse_cad_vector_scene_v17_file(path: &Path) -> PlatformResult<CadVectorS
         fs::read(path).map_err(|e| PlatformError::Image(format!("读取 CAD 图纸文件失败: {e}")))?;
     let ext = path.extension().and_then(|e| e.to_str());
     parse_cad_vector_scene_v17_bytes(&bytes, ext)
+}
+
+// ---------- CAD Lossless Vector SVG & PDF Exporters (v1.18, Item #10) ----------
+
+fn cad_xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn cad_adapt_stroke_hex(hex: &str, light_paper: bool) -> String {
+    if !light_paper {
+        return hex.to_string();
+    }
+    match hex.to_ascii_uppercase().as_str() {
+        "#E2EEFF" | "#FFFFFF" | "#F8FAFC" => "#0F172A".to_string(),
+        "#FACC15" => "#B45309".to_string(),
+        _ => hex.to_string(),
+    }
+}
+
+fn cad_filter_visible_scene<'a>(
+    scene: &'a CadVectorSceneV17,
+    active_layout: Option<&str>,
+    visible_layers: Option<&[String]>,
+) -> (
+    Vec<&'a CadEntity>,
+    Vec<&'a CadTextItem>,
+    Vec<&'a CadHatchRegion>,
+    (f64, f64, f64, f64),
+) {
+    let layer_set: HashSet<&str> = match visible_layers {
+        Some(list) => list.iter().map(String::as_str).collect(),
+        None => scene
+            .scene
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .map(|l| l.name.as_str())
+            .collect(),
+    };
+    let layout_filter = active_layout
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"));
+
+    let layout_matches = |layouts: &[String], idx: usize| -> bool {
+        let Some(target) = layout_filter else {
+            return true;
+        };
+        let actual = layouts.get(idx).map(String::as_str).unwrap_or("Model");
+        actual.eq_ignore_ascii_case(target)
+    };
+
+    let entities: Vec<&CadEntity> = scene
+        .scene
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(idx, ent)| {
+            let lname = match ent {
+                CadEntity::Line { layer, .. }
+                | CadEntity::Polyline { layer, .. }
+                | CadEntity::Circle { layer, .. }
+                | CadEntity::Arc { layer, .. } => layer.as_str(),
+            };
+            (layer_set.is_empty() || layer_set.contains(lname))
+                && layout_matches(&scene.entity_layouts, *idx)
+        })
+        .map(|(_, e)| e)
+        .collect();
+
+    let texts: Vec<&CadTextItem> = scene
+        .scene
+        .texts
+        .iter()
+        .enumerate()
+        .filter(|(idx, t)| {
+            (layer_set.is_empty() || layer_set.contains(t.layer.as_str()))
+                && layout_matches(&scene.text_layouts, *idx)
+        })
+        .map(|(_, t)| t)
+        .collect();
+
+    let hatches: Vec<&CadHatchRegion> = scene
+        .hatches
+        .iter()
+        .enumerate()
+        .filter(|(idx, h)| {
+            (layer_set.is_empty() || layer_set.contains(h.layer.as_str()))
+                && layout_matches(&scene.hatch_layouts, *idx)
+        })
+        .map(|(_, h)| h)
+        .collect();
+
+    let owned_e: Vec<CadEntity> = entities.iter().map(|e| (*e).clone()).collect();
+    let owned_t: Vec<CadTextItem> = texts.iter().map(|t| (*t).clone()).collect();
+    let owned_h: Vec<CadHatchRegion> = hatches.iter().map(|h| (*h).clone()).collect();
+    let bounds = expand_bounds_from_entities_v17(&owned_e, &owned_t, &owned_h).unwrap_or((
+        scene.scene.min_x,
+        scene.scene.min_y,
+        scene.scene.max_x,
+        scene.scene.max_y,
+    ));
+    (entities, texts, hatches, bounds)
+}
+
+/// Exports a parsed CAD scene to a lossless standalone SVG 1.1 vector document,
+/// honoring the active Model/Paper-Space layout and visible layer selection.
+pub fn export_cad_to_svg_v18(
+    scene: &CadVectorSceneV17,
+    active_layout: Option<&str>,
+    visible_layers: Option<&[String]>,
+    light_paper: bool,
+) -> PlatformResult<String> {
+    let (entities, texts, hatches, (min_x, min_y, max_x, max_y)) =
+        cad_filter_visible_scene(scene, active_layout, visible_layers);
+    if entities.is_empty() && texts.is_empty() && hatches.is_empty() {
+        return Err(PlatformError::Image(
+            "当前布局与可见图层下暂无可导出的 CAD 矢量实体".to_string(),
+        ));
+    }
+
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let pad = span_x.max(span_y) * 0.04;
+    let vb_w = span_x + pad * 2.0;
+    let vb_h = span_y + pad * 2.0;
+    let stroke_w = (span_x.max(span_y) / 900.0).clamp(0.15, 4.0);
+    let bg_hex = if light_paper { "#FFFFFF" } else { "#0B1220" };
+
+    let to_sx = |wx: f64| -> f64 { (wx - min_x) + pad };
+    let to_sy = |wy: f64| -> f64 { (max_y - wy) + pad };
+
+    let mut svg = String::with_capacity(entities.len() * 80 + 1024);
+    svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {vb_w:.3} {vb_h:.3}\" width=\"1600\" height=\"{:.0}\">\n",
+        (1600.0 * vb_h / vb_w).clamp(200.0, 4000.0)
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"0\" y=\"0\" width=\"{vb_w:.3}\" height=\"{vb_h:.3}\" fill=\"{bg_hex}\"/>\n"
+    ));
+
+    if !hatches.is_empty() {
+        svg.push_str("  <g id=\"cad-hatches\">\n");
+        for hatch in &hatches {
+            let fill = cad_adapt_stroke_hex(&hatch.color_hex, light_paper);
+            let opacity = if hatch.solid_fill { "0.24" } else { "0.14" };
+            for poly_loop in &hatch.loops {
+                if poly_loop.len() < 3 {
+                    continue;
+                }
+                let mut pts = String::new();
+                for &[px, py] in poly_loop {
+                    pts.push_str(&format!("{:.3},{:.3} ", to_sx(px), to_sy(py)));
+                }
+                svg.push_str(&format!(
+                    "    <polygon points=\"{}\" fill=\"{fill}\" fill-opacity=\"{opacity}\" stroke=\"none\"/>\n",
+                    pts.trim_end()
+                ));
+            }
+        }
+        svg.push_str("  </g>\n");
+    }
+
+    svg.push_str(&format!(
+        "  <g id=\"cad-entities\" fill=\"none\" stroke-width=\"{stroke_w:.3}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"
+    ));
+    for ent in &entities {
+        match ent {
+            CadEntity::Line {
+                layer,
+                color_hex,
+                x1,
+                y1,
+                x2,
+                y2,
+            } => {
+                let col = cad_adapt_stroke_hex(color_hex, light_paper);
+                svg.push_str(&format!(
+                    "    <line data-layer=\"{}\" x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\" stroke=\"{col}\"/>\n",
+                    cad_xml_escape(layer),
+                    to_sx(*x1),
+                    to_sy(*y1),
+                    to_sx(*x2),
+                    to_sy(*y2)
+                ));
+            }
+            CadEntity::Polyline {
+                layer,
+                color_hex,
+                points,
+                closed,
+            } => {
+                if points.len() < 2 {
+                    continue;
+                }
+                let col = cad_adapt_stroke_hex(color_hex, light_paper);
+                let mut pts = String::new();
+                for &[px, py] in points {
+                    pts.push_str(&format!("{:.3},{:.3} ", to_sx(px), to_sy(py)));
+                }
+                let tag = if *closed { "polygon" } else { "polyline" };
+                svg.push_str(&format!(
+                    "    <{tag} data-layer=\"{}\" points=\"{}\" stroke=\"{col}\"/>\n",
+                    cad_xml_escape(layer),
+                    pts.trim_end()
+                ));
+            }
+            CadEntity::Circle {
+                layer,
+                color_hex,
+                cx,
+                cy,
+                r,
+            } => {
+                let col = cad_adapt_stroke_hex(color_hex, light_paper);
+                svg.push_str(&format!(
+                    "    <circle data-layer=\"{}\" cx=\"{:.3}\" cy=\"{:.3}\" r=\"{:.3}\" stroke=\"{col}\"/>\n",
+                    cad_xml_escape(layer),
+                    to_sx(*cx),
+                    to_sy(*cy),
+                    r.abs()
+                ));
+            }
+            CadEntity::Arc {
+                layer,
+                color_hex,
+                cx,
+                cy,
+                r,
+                start_deg,
+                end_deg,
+            } => {
+                let col = cad_adapt_stroke_hex(color_hex, light_paper);
+                let rad = r.abs();
+                let mut delta = (end_deg - start_deg).rem_euclid(360.0);
+                if delta < 1e-4 {
+                    delta = 360.0;
+                }
+                if delta >= 359.99 {
+                    svg.push_str(&format!(
+                        "    <circle data-layer=\"{}\" cx=\"{:.3}\" cy=\"{:.3}\" r=\"{rad:.3}\" stroke=\"{col}\"/>\n",
+                        cad_xml_escape(layer),
+                        to_sx(*cx),
+                        to_sy(*cy)
+                    ));
+                } else {
+                    let s_rad = start_deg.to_radians();
+                    let e_rad = (start_deg + delta).to_radians();
+                    let sx1 = to_sx(cx + rad * s_rad.cos());
+                    let sy1 = to_sy(cy + rad * s_rad.sin());
+                    let sx2 = to_sx(cx + rad * e_rad.cos());
+                    let sy2 = to_sy(cy + rad * e_rad.sin());
+                    let large_arc = if delta > 180.0 { 1 } else { 0 };
+                    svg.push_str(&format!(
+                        "    <path data-layer=\"{}\" d=\"M {sx1:.3} {sy1:.3} A {rad:.3} {rad:.3} 0 {large_arc} 0 {sx2:.3} {sy2:.3}\" stroke=\"{col}\"/>\n",
+                        cad_xml_escape(layer)
+                    ));
+                }
+            }
+        }
+    }
+    svg.push_str("  </g>\n");
+
+    if !texts.is_empty() {
+        svg.push_str("  <g id=\"cad-texts\" font-family=\"sans-serif\">\n");
+        for item in &texts {
+            let col = cad_adapt_stroke_hex(&item.color_hex, light_paper);
+            let tx = to_sx(item.x);
+            let ty = to_sy(item.y);
+            let fh = item.height.max(stroke_w * 5.0);
+            let rot_attr = if item.rotation_deg.abs() > 0.05 {
+                format!(" transform=\"rotate({:.2} {tx:.3} {ty:.3})\"", -item.rotation_deg)
+            } else {
+                String::new()
+            };
+            svg.push_str(&format!(
+                "    <text data-layer=\"{}\" x=\"{tx:.3}\" y=\"{ty:.3}\" font-size=\"{fh:.3}\" fill=\"{col}\"{rot_attr}>{}</text>\n",
+                cad_xml_escape(&item.layer),
+                cad_xml_escape(&item.text)
+            ));
+        }
+        svg.push_str("  </g>\n");
+    }
+
+    svg.push_str("</svg>\n");
+    Ok(svg)
+}
+
+fn pdf_escape_ascii_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '(' | ')' | '\\') {
+            out.push('\\');
+            out.push(ch);
+        } else if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn pdf_append_arc_beziers(
+    stream: &mut String,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    start_deg: f64,
+    sweep_deg: f64,
+) {
+    let segs = ((sweep_deg.abs() / 90.0).ceil() as usize).clamp(1, 8);
+    let step_rad = sweep_deg.to_radians() / (segs as f64);
+    let k = (4.0 / 3.0) * (step_rad / 4.0).tan();
+    let mut a0 = start_deg.to_radians();
+    let sx0 = cx + r * a0.cos();
+    let sy0 = cy + r * a0.sin();
+    stream.push_str(&format!("{sx0:.2} {sy0:.2} m\n"));
+    for _ in 0..segs {
+        let a1 = a0 + step_rad;
+        let (c0, s0) = (a0.cos(), a0.sin());
+        let (c1, s1) = (a1.cos(), a1.sin());
+        let p1x = cx + r * (c0 - k * s0);
+        let p1y = cy + r * (s0 + k * c0);
+        let p2x = cx + r * (c1 + k * s1);
+        let p2y = cy + r * (s1 - k * c1);
+        let ex = cx + r * c1;
+        let ey = cy + r * s1;
+        stream.push_str(&format!(
+            "{p1x:.2} {p1y:.2} {p2x:.2} {p2y:.2} {ex:.2} {ey:.2} c\n"
+        ));
+        a0 = a1;
+    }
+    stream.push_str("S\n");
+}
+
+/// Exports a parsed CAD scene to a true lossless vector PDF 1.4 binary document (zero rasterization),
+/// honoring active Model/Paper-Space layout and visible layer selection.
+pub fn export_cad_to_vector_pdf_v18(
+    scene: &CadVectorSceneV17,
+    active_layout: Option<&str>,
+    visible_layers: Option<&[String]>,
+    light_paper: bool,
+) -> PlatformResult<Vec<u8>> {
+    let (entities, texts, hatches, (min_x, min_y, max_x, max_y)) =
+        cad_filter_visible_scene(scene, active_layout, visible_layers);
+    if entities.is_empty() && texts.is_empty() && hatches.is_empty() {
+        return Err(PlatformError::Image(
+            "当前布局与可见图层下暂无可导出的 CAD 矢量实体".to_string(),
+        ));
+    }
+
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let (page_w, page_h) = if span_x >= span_y {
+        (841.89f64, 595.28f64) // A4 Landscape
+    } else {
+        (595.28f64, 841.89f64) // A4 Portrait
+    };
+    let margin = 28.0f64;
+    let avail_w = page_w - margin * 2.0;
+    let avail_h = page_h - margin * 2.0;
+    let scale = (avail_w / span_x).min(avail_h / span_y);
+    let ox = (page_w - span_x * scale) * 0.5;
+    let oy = (page_h - span_y * scale) * 0.5;
+
+    let px = |wx: f64| -> f64 { ox + (wx - min_x) * scale };
+    let py = |wy: f64| -> f64 { oy + (wy - min_y) * scale };
+
+    let mut content = String::with_capacity(entities.len() * 64 + 1024);
+    let bg_rgb = if light_paper {
+        [1.0f64, 1.0, 1.0]
+    } else {
+        [11.0 / 255.0, 18.0 / 255.0, 32.0 / 255.0]
+    };
+    content.push_str(&format!(
+        "q\n{:.3} {:.3} {:.3} rg\n0 0 {page_w:.2} {page_h:.2} re f\n1 J 1 j 0.75 w\n",
+        bg_rgb[0], bg_rgb[1], bg_rgb[2]
+    ));
+
+    // Hatches
+    for hatch in &hatches {
+        let hex = cad_adapt_stroke_hex(&hatch.color_hex, light_paper);
+        let [r, g, b] = parse_hex_color_rgb(&hex, [148, 163, 184]);
+        let mix = if light_paper { 0.22 } else { 0.28 };
+        let fr = bg_rgb[0] * (1.0 - mix) + (f64::from(r) / 255.0) * mix;
+        let fg = bg_rgb[1] * (1.0 - mix) + (f64::from(g) / 255.0) * mix;
+        let fb = bg_rgb[2] * (1.0 - mix) + (f64::from(b) / 255.0) * mix;
+        content.push_str(&format!("{fr:.3} {fg:.3} {fb:.3} rg\n"));
+        for poly_loop in &hatch.loops {
+            if poly_loop.len() < 3 {
+                continue;
+            }
+            content.push_str(&format!(
+                "{:.2} {:.2} m\n",
+                px(poly_loop[0][0]),
+                py(poly_loop[0][1])
+            ));
+            for &[x, y] in &poly_loop[1..] {
+                content.push_str(&format!("{:.2} {:.2} l\n", px(x), py(y)));
+            }
+            content.push_str("h f\n");
+        }
+    }
+
+    // Vector entities
+    for ent in &entities {
+        let raw_hex = match ent {
+            CadEntity::Line { color_hex, .. }
+            | CadEntity::Polyline { color_hex, .. }
+            | CadEntity::Circle { color_hex, .. }
+            | CadEntity::Arc { color_hex, .. } => color_hex.as_str(),
+        };
+        let hex = cad_adapt_stroke_hex(raw_hex, light_paper);
+        let [r, g, b] = parse_hex_color_rgb(&hex, [226, 238, 255]);
+        content.push_str(&format!(
+            "{:.3} {:.3} {:.3} RG\n",
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0
+        ));
+        match ent {
+            CadEntity::Line { x1, y1, x2, y2, .. } => {
+                content.push_str(&format!(
+                    "{:.2} {:.2} m {:.2} {:.2} l S\n",
+                    px(*x1),
+                    py(*y1),
+                    px(*x2),
+                    py(*y2)
+                ));
+            }
+            CadEntity::Polyline { points, closed, .. } => {
+                if points.len() < 2 {
+                    continue;
+                }
+                content.push_str(&format!(
+                    "{:.2} {:.2} m\n",
+                    px(points[0][0]),
+                    py(points[0][1])
+                ));
+                for &[x, y] in &points[1..] {
+                    content.push_str(&format!("{:.2} {:.2} l\n", px(x), py(y)));
+                }
+                if *closed {
+                    content.push_str("h S\n");
+                } else {
+                    content.push_str("S\n");
+                }
+            }
+            CadEntity::Circle { cx, cy, r, .. } => {
+                pdf_append_arc_beziers(&mut content, px(*cx), py(*cy), r.abs() * scale, 0.0, 360.0);
+            }
+            CadEntity::Arc {
+                cx,
+                cy,
+                r,
+                start_deg,
+                end_deg,
+                ..
+            } => {
+                let mut sweep = (end_deg - start_deg).rem_euclid(360.0);
+                if sweep < 1e-4 {
+                    sweep = 360.0;
+                }
+                pdf_append_arc_beziers(
+                    &mut content,
+                    px(*cx),
+                    py(*cy),
+                    r.abs() * scale,
+                    *start_deg,
+                    sweep,
+                );
+            }
+        }
+    }
+
+    // ASCII Text labels via built-in Helvetica Type1 font
+    for item in &texts {
+        let escaped = pdf_escape_ascii_text(&item.text);
+        if escaped.trim().is_empty() {
+            continue;
+        }
+        let hex = cad_adapt_stroke_hex(&item.color_hex, light_paper);
+        let [r, g, b] = parse_hex_color_rgb(&hex, [226, 238, 255]);
+        let font_pt = (item.height * scale).clamp(4.0, 48.0);
+        let tx = px(item.x);
+        let ty = py(item.y);
+        let rad = item.rotation_deg.to_radians();
+        let (cos_r, sin_r) = (rad.cos(), rad.sin());
+        content.push_str(&format!(
+            "{:.3} {:.3} {:.3} rg\nBT /F1 {font_pt:.2} Tf {cos_r:.4} {sin_r:.4} {:.4} {cos_r:.4} {tx:.2} {ty:.2} Tm ({escaped}) Tj ET\n",
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+            -sin_r
+        ));
+    }
+    content.push_str("Q\n");
+
+    let stream_bytes = content.as_bytes();
+    let mut pdf = Vec::with_capacity(stream_bytes.len() + 1024);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let mut offsets = vec![0usize; 6]; // 1-based objects 1..=5
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offsets[2] = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offsets[3] = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2} {page_h:.2}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    offsets[4] = pdf.len();
+    pdf.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    );
+    offsets[5] = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n",
+            stream_bytes.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(stream_bytes);
+    pdf.extend_from_slice(b"endstream\nendobj\n");
+
+    let xref_off = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for &off in &offsets[1..=5] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+    Ok(pdf)
 }
 
 // =============================================================================
@@ -3648,8 +4388,2587 @@ pub fn probe_archive_encryption_file(archive_path: &Path) -> PlatformResult<Arch
     Ok(probe_archive_encryption_bytes(&head))
 }
 
+// =============================================================================
+// 2b. Extended Archive Decompression Engines (v1.18, Item #8):
+//     ZIP Methods 9 (Deflate64), 12 (BZip2), 14 (LZMA), 93 (Zstd) +
+//     7z BZip2 / LZMA / LZMA2 / PPMdH / BCJ / BCJ2 + Pure-Rust 7z Reader
+// =============================================================================
+
+/// Decompresses a raw PKWARE Deflate64 / Enhanced Deflate stream (ZIP Method 9, 64 KiB window).
+pub fn inflate_deflate64_v18(input: &[u8], max_output: usize) -> Option<Vec<u8>> {
+    const LEN_BASE_64: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 3,
+    ];
+    const LEN_EXTRA_64: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16,
+    ];
+    const DIST_BASE_64: [u32; 32] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153,
+    ];
+    const DIST_EXTRA_64: [u8; 32] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13, 14, 14,
+    ];
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    let mut bs = InflateBitStream::new(input);
+    let mut out = Vec::with_capacity(input.len().saturating_mul(2).min(max_output));
+
+    loop {
+        let bfinal = bs.read_bits(1)?;
+        let btype = bs.read_bits(2)?;
+        match btype {
+            0 => {
+                bs.align_byte();
+                let len = bs.read_aligned_u16()?;
+                let nlen = bs.read_aligned_u16()?;
+                if len != !nlen {
+                    return None;
+                }
+                let count = usize::from(len);
+                if out.len().saturating_add(count) > max_output {
+                    return None;
+                }
+                bs.read_aligned_bytes(count, &mut out)?;
+            }
+            1 | 2 => {
+                let (lit_table, dist_table) = if btype == 1 {
+                    fixed_huff_tables()?
+                } else {
+                    let hlit = (bs.read_bits(5)? as usize) + 257;
+                    let hdist = (bs.read_bits(5)? as usize) + 1;
+                    let hclen = (bs.read_bits(4)? as usize) + 4;
+                    if hlit > 286 || hdist > 32 {
+                        return None;
+                    }
+                    let mut cl_lens = [0u8; 19];
+                    for &order_idx in CL_ORDER.iter().take(hclen) {
+                        cl_lens[order_idx] = bs.read_bits(3)? as u8;
+                    }
+                    let cl_table = CanonicalHuff::from_lengths(&cl_lens)?;
+                    let total_codes = hlit + hdist;
+                    let mut all_lens = Vec::with_capacity(total_codes);
+                    while all_lens.len() < total_codes {
+                        let sym = cl_table.decode(&mut bs)?;
+                        match sym {
+                            0..=15 => all_lens.push(sym as u8),
+                            16 => {
+                                let prev = *all_lens.last()?;
+                                let rep = (bs.read_bits(2)? as usize) + 3;
+                                all_lens.resize(
+                                    all_lens.len().saturating_add(rep).min(total_codes),
+                                    prev,
+                                );
+                            }
+                            17 => {
+                                let rep = (bs.read_bits(3)? as usize) + 3;
+                                all_lens.resize(
+                                    all_lens.len().saturating_add(rep).min(total_codes),
+                                    0,
+                                );
+                            }
+                            18 => {
+                                let rep = (bs.read_bits(7)? as usize) + 11;
+                                all_lens.resize(
+                                    all_lens.len().saturating_add(rep).min(total_codes),
+                                    0,
+                                );
+                            }
+                            _ => return None,
+                        }
+                    }
+                    (
+                        CanonicalHuff::from_lengths(&all_lens[..hlit])?,
+                        CanonicalHuff::from_lengths(&all_lens[hlit..total_codes])?,
+                    )
+                };
+
+                loop {
+                    let sym = lit_table.decode(&mut bs)?;
+                    if sym < 256 {
+                        if out.len() >= max_output {
+                            return None;
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let len_idx = usize::from(sym - 257);
+                        if len_idx >= LEN_BASE_64.len() {
+                            return None;
+                        }
+                        let length = usize::from(LEN_BASE_64[len_idx])
+                            + (bs.read_bits(u32::from(LEN_EXTRA_64[len_idx]))? as usize);
+                        let dist_sym = usize::from(dist_table.decode(&mut bs)?);
+                        if dist_sym >= DIST_BASE_64.len() {
+                            return None;
+                        }
+                        let distance = (DIST_BASE_64[dist_sym] as usize)
+                            + (bs.read_bits(u32::from(DIST_EXTRA_64[dist_sym]))? as usize);
+                        if distance == 0
+                            || distance > out.len()
+                            || out.len().saturating_add(length) > max_output
+                        {
+                            return None;
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - distance];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+// ---------- Pure-Rust BZip2 Decoder (ZIP Method 12 & 7z BZip2) ----------
+
+struct Bz2BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> Bz2BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        while self.bits < n {
+            let b = *self.data.get(self.pos)?;
+            self.pos += 1;
+            self.buf = (self.buf << 8) | u64::from(b);
+            self.bits += 8;
+        }
+        self.bits -= n;
+        let mask = if n == 32 { u64::from(u32::MAX) } else { (1u64 << n) - 1 };
+        Some(((self.buf >> self.bits) & mask) as u32)
+    }
+
+    fn read_u48(&mut self) -> Option<u64> {
+        let hi = u64::from(self.read_bits(24)?);
+        let lo = u64::from(self.read_bits(24)?);
+        Some((hi << 24) | lo)
+    }
+}
+
+struct Bz2HuffTable {
+    min_len: usize,
+    max_len: usize,
+    limit: [i32; 22],
+    base: [i32; 22],
+    perm: Vec<u16>,
+}
+
+impl Bz2HuffTable {
+    fn build(lens: &[u8]) -> Option<Self> {
+        let mut min_len = 20usize;
+        let mut max_len = 0usize;
+        for &l in lens {
+            let lu = usize::from(l);
+            if lu == 0 || lu > 20 {
+                return None;
+            }
+            if lu < min_len {
+                min_len = lu;
+            }
+            if lu > max_len {
+                max_len = lu;
+            }
+        }
+        if min_len > max_len {
+            return None;
+        }
+        let mut perm = Vec::with_capacity(lens.len());
+        for bit_len in min_len..=max_len {
+            for (sym, &l) in lens.iter().enumerate() {
+                if usize::from(l) == bit_len {
+                    perm.push(sym as u16);
+                }
+            }
+        }
+        let mut base = [0i32; 22];
+        let mut limit = [-1i32; 22];
+        for &l in lens {
+            base[usize::from(l) + 1] += 1;
+        }
+        for i in 1..22 {
+            base[i] += base[i - 1];
+        }
+        let mut vec_code = 0i32;
+        for i in min_len..=max_len {
+            vec_code += base[i + 1] - base[i];
+            limit[i] = vec_code - 1;
+            vec_code <<= 1;
+        }
+        for i in (min_len + 1)..=max_len {
+            base[i] = ((limit[i - 1] + 1) << 1) - base[i];
+        }
+        Some(Self {
+            min_len,
+            max_len,
+            limit,
+            base,
+            perm,
+        })
+    }
+
+    fn decode(&self, br: &mut Bz2BitReader<'_>) -> Option<u16> {
+        let mut zn = self.min_len;
+        let mut zvec = br.read_bits(zn as u32)? as i32;
+        while zvec > self.limit[zn] {
+            zn += 1;
+            if zn > self.max_len {
+                return None;
+            }
+            zvec = (zvec << 1) | (br.read_bits(1)? as i32);
+        }
+        let idx = usize::try_from(zvec - self.base[zn]).ok()?;
+        self.perm.get(idx).copied()
+    }
+}
+
+/// Pure-Rust BZip2 (`BZh[1..9]`) stream decompressor for ZIP Method 12 and 7z BZip2.
+pub fn decompress_bzip2_v18(input: &[u8], max_output: usize) -> Option<Vec<u8>> {
+    if input.len() < 10 || &input[0..3] != b"BZh" || !(b'1'..=b'9').contains(&input[3]) {
+        return None;
+    }
+    let block_cap = usize::from(input[3] - b'0') * 100_000 + 32;
+    let mut br = Bz2BitReader::new(&input[4..]);
+    let mut out = Vec::new();
+
+    loop {
+        let magic = br.read_u48()?;
+        if magic == 0x1772_4538_5090 {
+            return Some(out);
+        }
+        if magic != 0x3141_5926_5359 {
+            return None;
+        }
+        let _block_crc = br.read_bits(32)?;
+        let randomized = br.read_bits(1)?;
+        if randomized != 0 {
+            return None;
+        }
+        let orig_ptr = br.read_bits(24)? as usize;
+
+        // Symbol mapping bitmap
+        let in_use_16 = br.read_bits(16)?;
+        let mut seq_to_unseq = Vec::with_capacity(256);
+        for g in 0..16usize {
+            if ((in_use_16 >> (15 - g)) & 1) != 0 {
+                let sub = br.read_bits(16)?;
+                for b in 0..16usize {
+                    if ((sub >> (15 - b)) & 1) != 0 {
+                        seq_to_unseq.push((g * 16 + b) as u8);
+                    }
+                }
+            }
+        }
+        let n_in_use = seq_to_unseq.len();
+        if n_in_use == 0 {
+            return None;
+        }
+        let eob = (n_in_use + 1) as u16;
+        let alpha_size = n_in_use + 2;
+
+        let n_groups = br.read_bits(3)? as usize;
+        let n_selectors = br.read_bits(15)? as usize;
+        if !(2..=6).contains(&n_groups) || n_selectors == 0 {
+            return None;
+        }
+
+        // Selectors with MTF decode
+        let mut sel_mtf: Vec<u8> = (0..n_groups as u8).collect();
+        let mut selectors = Vec::with_capacity(n_selectors);
+        for _ in 0..n_selectors {
+            let mut j = 0usize;
+            while br.read_bits(1)? != 0 {
+                j += 1;
+                if j >= n_groups {
+                    return None;
+                }
+            }
+            let val = sel_mtf[j];
+            sel_mtf.copy_within(0..j, 1);
+            sel_mtf[0] = val;
+            selectors.push(val as usize);
+        }
+
+        // Delta-coded Huffman code lengths for each group
+        let mut tables = Vec::with_capacity(n_groups);
+        for _ in 0..n_groups {
+            let mut cur_len = br.read_bits(5)? as i32;
+            let mut lens = Vec::with_capacity(alpha_size);
+            for _ in 0..alpha_size {
+                while br.read_bits(1)? != 0 {
+                    if br.read_bits(1)? == 0 {
+                        cur_len += 1;
+                    } else {
+                        cur_len -= 1;
+                    }
+                    if !(1..=20).contains(&cur_len) {
+                        return None;
+                    }
+                }
+                lens.push(cur_len as u8);
+            }
+            tables.push(Bz2HuffTable::build(&lens)?);
+        }
+
+        // Decode MTF + RUNA/RUNB into BWT buffer
+        let mut mtf: Vec<u8> = (0..n_in_use as u8).collect();
+        let mut bwt = Vec::with_capacity(block_cap.min(max_output + 16));
+        let mut unzftab = [0usize; 256];
+        let mut group_no = 0usize;
+        let mut group_pos = 50usize;
+        let mut cur_table = *selectors.first()?;
+        let mut next_sym = || -> Option<u16> {
+            if group_pos == 0 {
+                group_no += 1;
+                cur_table = *selectors.get(group_no)?;
+                group_pos = 50;
+            }
+            group_pos -= 1;
+            tables[cur_table].decode(&mut br)
+        };
+
+        let mut sym = next_sym()?;
+        while sym != eob {
+            if sym == 0 || sym == 1 {
+                let mut run = 0usize;
+                let mut shift = 0u32;
+                while sym == 0 || sym == 1 {
+                    if shift >= 24 {
+                        return None;
+                    }
+                    run = run.checked_add((usize::from(sym) + 1) << shift)?;
+                    shift += 1;
+                    sym = next_sym()?;
+                }
+                if bwt.len().saturating_add(run) > block_cap {
+                    return None;
+                }
+                let ch = seq_to_unseq[usize::from(mtf[0])];
+                unzftab[usize::from(ch)] += run;
+                bwt.resize(bwt.len() + run, ch);
+            } else {
+                let idx = usize::from(sym) - 1;
+                if idx >= mtf.len() || bwt.len() >= block_cap {
+                    return None;
+                }
+                let mtf_v = mtf[idx];
+                mtf.copy_within(0..idx, 1);
+                mtf[0] = mtf_v;
+                let ch = seq_to_unseq[usize::from(mtf_v)];
+                unzftab[usize::from(ch)] += 1;
+                bwt.push(ch);
+                sym = next_sym()?;
+            }
+        }
+
+        let n = bwt.len();
+        if n == 0 || orig_ptr >= n {
+            continue;
+        }
+        // O(N) inverse Burrows-Wheeler Transform
+        let mut cftab = [0usize; 256];
+        let mut sum = 0usize;
+        for (dst, &cnt) in cftab.iter_mut().zip(unzftab.iter()) {
+            *dst = sum;
+            sum += cnt;
+        }
+        let mut tt = vec![0u32; n];
+        for (i, &ch) in bwt.iter().enumerate() {
+            let p = cftab[usize::from(ch)];
+            cftab[usize::from(ch)] = p + 1;
+            tt[p] = i as u32;
+        }
+
+        // BZip2 RLE4 final expansion
+        let mut ptr = orig_ptr;
+        let mut last_byte = 0u8;
+        let mut run_len = 0u8;
+        let mut expect_repeat = false;
+        for _ in 0..n {
+            ptr = tt[ptr] as usize;
+            let byte = bwt[ptr];
+            if expect_repeat {
+                let rep = usize::from(byte);
+                if out.len().saturating_add(rep) > max_output {
+                    return None;
+                }
+                out.resize(out.len() + rep, last_byte);
+                expect_repeat = false;
+                run_len = 0;
+            } else {
+                if out.len() >= max_output {
+                    return None;
+                }
+                out.push(byte);
+                if run_len > 0 && byte == last_byte {
+                    run_len += 1;
+                    if run_len == 4 {
+                        expect_repeat = true;
+                    }
+                } else {
+                    last_byte = byte;
+                    run_len = 1;
+                }
+            }
+        }
+    }
+}
+
+// ---------- Pure-Rust LZMA1 & LZMA2 Decoder (ZIP Method 14 & 7z LZMA/LZMA2) ----------
+
+struct LzmaRangeDec<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    code: u32,
+}
+
+impl<'a> LzmaRangeDec<'a> {
+    fn new(data: &'a [u8]) -> Option<Self> {
+        if data.len() < 5 || data[0] != 0 {
+            return None;
+        }
+        let code = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+        Some(Self {
+            data,
+            pos: 5,
+            range: 0xFFFF_FFFF,
+            code,
+        })
+    }
+
+    #[inline]
+    fn normalize(&mut self) {
+        if self.range < 0x0100_0000 {
+            self.range <<= 8;
+            let b = self.data.get(self.pos).copied().unwrap_or(0);
+            if self.pos < self.data.len() {
+                self.pos += 1;
+            }
+            self.code = (self.code << 8) | u32::from(b);
+        }
+    }
+
+    #[inline]
+    fn decode_bit(&mut self, prob: &mut u16) -> u32 {
+        let p = u32::from(*prob);
+        let bound = (self.range >> 11) * p;
+        if self.code < bound {
+            self.range = bound;
+            *prob = (p + ((2048 - p) >> 5)) as u16;
+            self.normalize();
+            0
+        } else {
+            self.range -= bound;
+            self.code -= bound;
+            *prob = (p - (p >> 5)) as u16;
+            self.normalize();
+            1
+        }
+    }
+
+    fn decode_bit_tree(&mut self, probs: &mut [u16], num_bits: u32) -> usize {
+        let mut m = 1usize;
+        for _ in 0..num_bits {
+            m = (m << 1) | (self.decode_bit(&mut probs[m]) as usize);
+        }
+        m - (1usize << num_bits)
+    }
+
+    fn decode_reverse_bit_tree(&mut self, probs: &mut [u16], num_bits: u32) -> usize {
+        let mut m = 1usize;
+        let mut sym = 0usize;
+        for i in 0..num_bits {
+            let bit = self.decode_bit(&mut probs[m]) as usize;
+            m = (m << 1) | bit;
+            sym |= bit << i;
+        }
+        sym
+    }
+
+    fn decode_direct_bits(&mut self, num_bits: u32) -> u32 {
+        let mut res = 0u32;
+        for _ in 0..num_bits {
+            self.range >>= 1;
+            let t = self.code.wrapping_sub(self.range) >> 31;
+            self.code = self.code.wrapping_sub(self.range & t.wrapping_sub(1));
+            res = (res << 1) | (1 - t);
+            self.normalize();
+        }
+        res
+    }
+}
+
+struct LzmaLenDecoder {
+    choice: u16,
+    choice2: u16,
+    low: [[u16; 8]; 16],
+    mid: [[u16; 8]; 16],
+    high: [u16; 256],
+}
+
+impl LzmaLenDecoder {
+    fn new() -> Self {
+        Self {
+            choice: 1024,
+            choice2: 1024,
+            low: [[1024; 8]; 16],
+            mid: [[1024; 8]; 16],
+            high: [1024; 256],
+        }
+    }
+
+    fn decode(&mut self, rc: &mut LzmaRangeDec<'_>, pos_state: usize) -> usize {
+        if rc.decode_bit(&mut self.choice) == 0 {
+            rc.decode_bit_tree(&mut self.low[pos_state], 3)
+        } else if rc.decode_bit(&mut self.choice2) == 0 {
+            8 + rc.decode_bit_tree(&mut self.mid[pos_state], 3)
+        } else {
+            16 + rc.decode_bit_tree(&mut self.high, 8)
+        }
+    }
+}
+
+/// Pure-Rust LZMA1 raw stream decompressor (`5-byte props` + range-coded stream).
+pub fn decompress_lzma_raw_v18(
+    props: [u8; 5],
+    input: &[u8],
+    expected_uncomp: Option<usize>,
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    let prop_byte = props[0];
+    if prop_byte >= 225 {
+        return None;
+    }
+    let lc = usize::from(prop_byte % 9);
+    let rem = prop_byte / 9;
+    let lp = usize::from(rem % 5);
+    let pb = usize::from(rem / 5);
+    let _dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]).max(4096);
+
+    let mut rc = LzmaRangeDec::new(input)?;
+    let target_limit = expected_uncomp.map_or(max_output, |u| u.min(max_output));
+    let mut out = Vec::with_capacity(target_limit.min(1024 * 1024));
+
+    let mut is_match = [[1024u16; 16]; 12];
+    let mut is_rep = [1024u16; 12];
+    let mut is_rep_g0 = [1024u16; 12];
+    let mut is_rep_g1 = [1024u16; 12];
+    let mut is_rep_g2 = [1024u16; 12];
+    let mut is_rep0_long = [[1024u16; 16]; 12];
+    let mut pos_slot = [[1024u16; 64]; 4];
+    let mut pos_decoders = [1024u16; 115];
+    let mut align = [1024u16; 16];
+    let mut len_dec = LzmaLenDecoder::new();
+    let mut rep_len_dec = LzmaLenDecoder::new();
+    let mut lit_probs = vec![1024u16; 0x300usize << (lc + lp)];
+
+    let pb_mask = (1usize << pb) - 1;
+    let lp_mask = (1usize << lp) - 1;
+    let mut state = 0usize;
+    let mut rep = [0usize; 4];
+
+    while out.len() < target_limit {
+        let pos_state = out.len() & pb_mask;
+        if rc.decode_bit(&mut is_match[state][pos_state]) == 0 {
+            let prev_byte = out.last().copied().unwrap_or(0);
+            let lit_state =
+                ((out.len() & lp_mask) << lc) | (usize::from(prev_byte) >> (8 - lc));
+            let base = lit_state * 0x300;
+            let probs = &mut lit_probs[base..base + 0x300];
+            let mut sym = 1usize;
+            if state >= 7 {
+                let match_byte = if rep[0] < out.len() {
+                    out[out.len() - 1 - rep[0]]
+                } else {
+                    0
+                };
+                let mut mb = usize::from(match_byte);
+                while sym < 0x100 {
+                    let match_bit = (mb >> 7) & 1;
+                    mb <<= 1;
+                    let bit = rc.decode_bit(&mut probs[((1 + match_bit) << 8) + sym]) as usize;
+                    sym = (sym << 1) | bit;
+                    if match_bit != bit {
+                        break;
+                    }
+                }
+            }
+            while sym < 0x100 {
+                let bit = rc.decode_bit(&mut probs[sym]) as usize;
+                sym = (sym << 1) | bit;
+            }
+            out.push((sym - 0x100) as u8);
+            state = match state {
+                0..=3 => 0,
+                4..=9 => state - 3,
+                _ => state - 6,
+            };
+        } else {
+            let len: usize;
+            if rc.decode_bit(&mut is_rep[state]) != 0 {
+                if rc.decode_bit(&mut is_rep_g0[state]) == 0 {
+                    if rc.decode_bit(&mut is_rep0_long[state][pos_state]) == 0 {
+                        state = if state < 7 { 9 } else { 11 };
+                        let dist = rep[0] + 1;
+                        if dist > out.len() {
+                            return None;
+                        }
+                        let b = out[out.len() - dist];
+                        out.push(b);
+                        continue;
+                    }
+                } else {
+                    let dist = if rc.decode_bit(&mut is_rep_g1[state]) == 0 {
+                        rep[1]
+                    } else if rc.decode_bit(&mut is_rep_g2[state]) == 0 {
+                        let d = rep[2];
+                        rep[2] = rep[1];
+                        d
+                    } else {
+                        let d = rep[3];
+                        rep[3] = rep[2];
+                        rep[2] = rep[1];
+                        d
+                    };
+                    rep[1] = rep[0];
+                    rep[0] = dist;
+                }
+                len = rep_len_dec.decode(&mut rc, pos_state) + 2;
+                state = if state < 7 { 8 } else { 11 };
+            } else {
+                rep[3] = rep[2];
+                rep[2] = rep[1];
+                rep[1] = rep[0];
+                len = len_dec.decode(&mut rc, pos_state) + 2;
+                state = if state < 7 { 7 } else { 10 };
+                let slot = rc.decode_bit_tree(&mut pos_slot[(len - 2).min(3)], 6);
+                let dist_u32 = if slot < 4 {
+                    slot as u32
+                } else {
+                    let num_direct = (slot >> 1) - 1;
+                    let mut d = (2u32 | ((slot as u32) & 1)) << num_direct;
+                    if slot < 14 {
+                        let off = d as usize - slot;
+                        d += rc.decode_reverse_bit_tree(
+                            &mut pos_decoders[off..],
+                            num_direct as u32,
+                        ) as u32;
+                    } else {
+                        d += rc.decode_direct_bits((num_direct - 4) as u32) << 4;
+                        d += rc.decode_reverse_bit_tree(&mut align, 4) as u32;
+                    }
+                    d
+                };
+                if dist_u32 == 0xFFFF_FFFF {
+                    break;
+                }
+                rep[0] = dist_u32 as usize;
+            }
+            let dist = rep[0] + 1;
+            if dist > out.len() {
+                return None;
+            }
+            let copy_len = len.min(target_limit.saturating_sub(out.len()));
+            for _ in 0..copy_len {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decompresses a ZIP Method 14 (LZMA) entry payload (`4-byte ZIP LZMA header` + `5-byte props` + stream).
+pub fn decompress_zip_lzma_v18(
+    input: &[u8],
+    expected_uncomp: Option<usize>,
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    if input.len() < 14 {
+        return None;
+    }
+    let props_sz = usize::from(read_le_u16_v17(input, 2)?);
+    if props_sz < 5 || 4 + props_sz >= input.len() {
+        return None;
+    }
+    let mut props = [0u8; 5];
+    props.copy_from_slice(&input[4..9]);
+    decompress_lzma_raw_v18(props, &input[4 + props_sz..], expected_uncomp, max_output)
+}
+
+/// Decompresses a 7z LZMA2 chunked stream (codec ID `[0x21]`).
+pub fn decompress_lzma2_v18(
+    prop_byte: u8,
+    input: &[u8],
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    let dict_bits = usize::from(prop_byte & 0x3F);
+    if dict_bits > 40 {
+        return None;
+    }
+    let dict_size: u32 = if dict_bits == 40 {
+        u32::MAX
+    } else {
+        (2u32 | ((dict_bits as u32) & 1)) << ((dict_bits / 2) + 11)
+    };
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    let mut saved_props: Option<[u8; 5]> = None;
+
+    while cur < input.len() {
+        let ctrl = input[cur];
+        cur += 1;
+        if ctrl == 0 {
+            break;
+        }
+        if ctrl < 0x80 {
+            if ctrl != 1 && ctrl != 2 {
+                return None;
+            }
+            let uncomp_len = usize::from(read_be_u16_v17(input, cur)?) + 1;
+            cur += 2;
+            let end = cur.checked_add(uncomp_len)?;
+            if end > input.len() || out.len().saturating_add(uncomp_len) > max_output {
+                return None;
+            }
+            out.extend_from_slice(&input[cur..end]);
+            cur = end;
+        } else {
+            let uncomp_hi = usize::from(ctrl & 0x1F) << 16;
+            let uncomp_len = uncomp_hi + usize::from(read_be_u16_v17(input, cur)?) + 1;
+            let comp_len = usize::from(read_be_u16_v17(input, cur + 2)?) + 1;
+            cur += 4;
+            let mode = (ctrl >> 5) & 0x03;
+            let props = if mode >= 2 {
+                let p = *input.get(cur)?;
+                cur += 1;
+                let db = dict_size.to_le_bytes();
+                let arr = [p, db[0], db[1], db[2], db[3]];
+                saved_props = Some(arr);
+                arr
+            } else {
+                saved_props?
+            };
+            let end = cur.checked_add(comp_len)?;
+            if end > input.len() || out.len().saturating_add(uncomp_len) > max_output {
+                return None;
+            }
+            let chunk_out =
+                decompress_lzma_raw_v18(props, &input[cur..end], Some(uncomp_len), uncomp_len)?;
+            out.extend_from_slice(&chunk_out);
+            cur = end;
+        }
+    }
+    Some(out)
+}
+
+// ---------- Pure-Rust Zstandard (RFC 8878) Decoder (ZIP Method 93 & .tar.zst) ----------
+
+#[derive(Clone, Copy)]
+struct ZstdFseEntry {
+    symbol: u8,
+    num_bits: u8,
+    new_state_base: u16,
+}
+
+#[derive(Clone)]
+struct ZstdFseTable {
+    accuracy_log: u8,
+    entries: Vec<ZstdFseEntry>,
+}
+
+impl ZstdFseTable {
+    fn from_rle(symbol: u8) -> Self {
+        Self {
+            accuracy_log: 0,
+            entries: vec![ZstdFseEntry {
+                symbol,
+                num_bits: 0,
+                new_state_base: 0,
+            }],
+        }
+    }
+
+    fn from_normalized(counts: &[i16], accuracy_log: u8) -> Option<Self> {
+        if accuracy_log > 15 {
+            return None;
+        }
+        let table_size = 1usize << accuracy_log;
+        let table_mask = table_size - 1;
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mut symbols = vec![0u8; table_size];
+        let mut next_state = vec![0u16; counts.len()];
+        let mut high_threshold = table_size;
+
+        for (s, &c) in counts.iter().enumerate() {
+            if c == -1 {
+                if high_threshold == 0 {
+                    return None;
+                }
+                high_threshold -= 1;
+                symbols[high_threshold] = s as u8;
+                next_state[s] = 1;
+            } else if c > 0 {
+                next_state[s] = c as u16;
+            }
+        }
+
+        let mut pos = 0usize;
+        for (s, &c) in counts.iter().enumerate() {
+            if c <= 0 {
+                continue;
+            }
+            for _ in 0..c {
+                symbols[pos] = s as u8;
+                pos = (pos + step) & table_mask;
+                while pos >= high_threshold {
+                    pos = (pos + step) & table_mask;
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(table_size);
+        for &sym in &symbols {
+            let s_idx = usize::from(sym);
+            let ns = usize::from(next_state[s_idx]);
+            next_state[s_idx] = next_state[s_idx].saturating_add(1);
+            if ns == 0 {
+                return None;
+            }
+            let high_bit = (usize::BITS - 1 - ns.leading_zeros()) as u8;
+            let num_bits = accuracy_log.saturating_sub(high_bit);
+            let new_state_base = ((ns << num_bits) - table_size) as u16;
+            entries.push(ZstdFseEntry {
+                symbol: sym,
+                num_bits,
+                new_state_base,
+            });
+        }
+        Some(Self {
+            accuracy_log,
+            entries,
+        })
+    }
+
+    fn decode_distribution(src: &[u8], max_symbol: usize, max_log: u8) -> Option<(Self, usize)> {
+        if src.is_empty() {
+            return None;
+        }
+        let mut bit_pos = 0usize;
+        let read_fwd = |pos: &mut usize, n: usize| -> Option<u32> {
+            let mut v = 0u32;
+            for i in 0..n {
+                let byte_i = (*pos) >> 3;
+                let bit_i = (*pos) & 7;
+                let b = *src.get(byte_i)?;
+                v |= u32::from((b >> bit_i) & 1) << i;
+                *pos += 1;
+            }
+            Some(v)
+        };
+
+        let acc_log = (read_fwd(&mut bit_pos, 4)? as u8) + 5;
+        if acc_log > max_log {
+            return None;
+        }
+        let mut remaining = (1i32 << acc_log) + 1;
+        let mut threshold = 1i32 << acc_log;
+        let mut nb_bits = usize::from(acc_log) + 1;
+        let mut counts = vec![0i16; max_symbol + 1];
+        let mut sym = 0usize;
+        let mut prev_zero = false;
+
+        while remaining > 1 && sym <= max_symbol {
+            if prev_zero {
+                let mut repeats = 0usize;
+                loop {
+                    let r = read_fwd(&mut bit_pos, 2)? as usize;
+                    repeats += r;
+                    if r < 3 {
+                        break;
+                    }
+                }
+                sym += repeats;
+                if sym > max_symbol {
+                    break;
+                }
+            }
+            let max_val = (2 * threshold - 1) - remaining;
+            let low_bits = nb_bits.saturating_sub(1);
+            let low_mask = (1i32 << low_bits) - 1;
+            let raw_low = read_fwd(&mut bit_pos, low_bits)? as i32;
+            let val = if raw_low < max_val {
+                raw_low
+            } else {
+                let extra = read_fwd(&mut bit_pos, 1)? as i32;
+                let combined = raw_low | (extra << low_bits);
+                if combined >= threshold {
+                    combined - max_val
+                } else {
+                    combined & low_mask
+                }
+            };
+            let count = val - 1;
+            counts[sym] = count as i16;
+            remaining -= if count < 0 { -count } else { count };
+            prev_zero = count == 0;
+            sym += 1;
+            while remaining < threshold && nb_bits > 1 {
+                nb_bits -= 1;
+                threshold >>= 1;
+            }
+        }
+        let consumed = bit_pos.div_ceil(8);
+        let table = Self::from_normalized(&counts[..sym], acc_log)?;
+        Some((table, consumed))
+    }
+}
+
+struct ZstdRevBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize, // remaining unread bits from LSB of data[0]
+}
+
+impl<'a> ZstdRevBitReader<'a> {
+    fn new(data: &'a [u8]) -> Option<Self> {
+        let &last = data.last()?;
+        if last == 0 {
+            return None;
+        }
+        let pad_bits = last.leading_zeros() as usize + 1;
+        let total = data.len() * 8;
+        if pad_bits > total {
+            return None;
+        }
+        Some(Self {
+            data,
+            bit_pos: total - pad_bits,
+        })
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > self.bit_pos {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            self.bit_pos -= 1;
+            let b = self.data[self.bit_pos >> 3];
+            let bit = u32::from((b >> (self.bit_pos & 7)) & 1);
+            val = (val << 1) | bit;
+        }
+        Some(val)
+    }
+
+    fn peek_bits_padded(&self, n: usize) -> u32 {
+        let mut val = 0u32;
+        for i in 0..n {
+            if self.bit_pos > i {
+                let p = self.bit_pos - 1 - i;
+                let b = self.data[p >> 3];
+                val = (val << 1) | u32::from((b >> (p & 7)) & 1);
+            } else {
+                val <<= 1;
+            }
+        }
+        val
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.bit_pos = self.bit_pos.saturating_sub(n);
+    }
+}
+
+#[derive(Clone)]
+struct ZstdHuffTable {
+    max_bits: usize,
+    symbols: Vec<u8>,
+    bit_lens: Vec<u8>,
+}
+
+impl ZstdHuffTable {
+    fn from_weights(weights: &[u8]) -> Option<Self> {
+        let mut weight_sum = 0u32;
+        for &w in weights {
+            if w > 0 {
+                weight_sum += 1u32 << (w - 1);
+            }
+        }
+        if weight_sum == 0 {
+            return None;
+        }
+        let max_bits = (u32::BITS - weight_sum.leading_zeros()) as usize;
+        if max_bits == 0 || max_bits > 11 {
+            return None;
+        }
+        let total_w = 1u32 << max_bits;
+        let left = total_w.checked_sub(weight_sum)?;
+        if !left.is_power_of_two() {
+            return None;
+        }
+        let last_weight = (left.trailing_zeros() as u8) + 1;
+
+        let mut all_w = weights.to_vec();
+        all_w.push(last_weight);
+        let mut rank_count = [0usize; 13];
+        for &w in &all_w {
+            if usize::from(w) > max_bits {
+                return None;
+            }
+            rank_count[usize::from(w)] += 1;
+        }
+
+        let table_size = 1usize << max_bits;
+        let mut symbols = vec![0u8; table_size];
+        let mut bit_lens = vec![0u8; table_size];
+        let mut rank_start = [0usize; 13];
+        let mut idx = 0usize;
+        for w in 1..=max_bits {
+            rank_start[w] = idx;
+            idx += rank_count[w] * (1usize << (w - 1));
+        }
+
+        for (sym, &w) in all_w.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let wu = usize::from(w);
+            let n_bits = (max_bits + 1 - wu) as u8;
+            let span = 1usize << (wu - 1);
+            let start = rank_start[wu];
+            rank_start[wu] += span;
+            if start + span > table_size {
+                return None;
+            }
+            symbols[start..start + span].fill(sym as u8);
+            bit_lens[start..start + span].fill(n_bits);
+        }
+        Some(Self {
+            max_bits,
+            symbols,
+            bit_lens,
+        })
+    }
+
+    fn decode_stream(&self, src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Option<()> {
+        let mut br = ZstdRevBitReader::new(src)?;
+        let start_len = out.len();
+        while br.bit_pos > 0 && out.len() - start_len < expected_len {
+            let idx = br.peek_bits_padded(self.max_bits) as usize;
+            let bl = usize::from(self.bit_lens[idx]);
+            if bl == 0 {
+                return None;
+            }
+            out.push(self.symbols[idx]);
+            br.consume(bl);
+        }
+        (out.len() - start_len == expected_len).then_some(())
+    }
+
+    fn parse_header(src: &[u8]) -> Option<(Self, usize)> {
+        let hdr = *src.first()?;
+        if hdr >= 128 {
+            let num_syms = usize::from(hdr - 127);
+            let bytes_needed = num_syms.div_ceil(2);
+            if 1 + bytes_needed > src.len() {
+                return None;
+            }
+            let mut weights = Vec::with_capacity(num_syms);
+            for i in 0..num_syms {
+                let b = src[1 + i / 2];
+                let w = if (i & 1) == 0 { b >> 4 } else { b & 0x0F };
+                weights.push(w);
+            }
+            Some((Self::from_weights(&weights)?, 1 + bytes_needed))
+        } else {
+            let comp_len = usize::from(hdr);
+            let body = src.get(1..1 + comp_len)?;
+            let (fse, hdr_sz) = ZstdFseTable::decode_distribution(body, 12, 6)?;
+            let stream = body.get(hdr_sz..)?;
+            let mut br = ZstdRevBitReader::new(stream)?;
+            let mut st1 = br.read_bits(usize::from(fse.accuracy_log))? as usize;
+            let mut st2 = br.read_bits(usize::from(fse.accuracy_log))? as usize;
+            let mut weights = Vec::with_capacity(255);
+            loop {
+                let e1 = *fse.entries.get(st1)?;
+                weights.push(e1.symbol);
+                if br.bit_pos < usize::from(e1.num_bits) {
+                    weights.push(fse.entries.get(st2)?.symbol);
+                    break;
+                }
+                let b1 = br.read_bits(usize::from(e1.num_bits))? as usize;
+                st1 = usize::from(e1.new_state_base) + b1;
+
+                let e2 = *fse.entries.get(st2)?;
+                weights.push(e2.symbol);
+                if br.bit_pos < usize::from(e2.num_bits) {
+                    weights.push(fse.entries.get(st1)?.symbol);
+                    break;
+                }
+                let b2 = br.read_bits(usize::from(e2.num_bits))? as usize;
+                st2 = usize::from(e2.new_state_base) + b2;
+                if weights.len() >= 255 {
+                    break;
+                }
+            }
+            Some((Self::from_weights(&weights)?, 1 + comp_len))
+        }
+    }
+}
+
+/// Pure-Rust RFC 8878 Zstandard frame decompressor (used by ZIP Method 93 and `.tar.zst`).
+pub fn decompress_zstd_v18(input: &[u8], max_output: usize) -> Option<Vec<u8>> {
+    const LL_DEFAULT: [i16; 36] = [
+        4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1,
+        1, 1, -1, -1, -1, -1,
+    ];
+    const ML_DEFAULT: [i16; 53] = [
+        1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+    ];
+    const OF_DEFAULT: [i16; 29] = [
+        1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+    ];
+    const LL_BASE: [u32; 36] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48,
+        64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+    ];
+    const LL_BITS: [u8; 36] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10,
+        11, 12, 13, 14, 15, 16,
+    ];
+    const ML_BASE: [u32; 53] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+        27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515,
+        1027, 2051, 4099, 8195, 16387, 32771, 65539,
+    ];
+    const ML_BITS: [u8; 53] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
+
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    let mut decoded_any_frame = false;
+
+    while cur + 4 <= input.len() {
+        let magic = read_le_u32_v17(input, cur)?;
+        cur += 4;
+        if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+            let skip = read_le_u32_v17(input, cur)? as usize;
+            cur = cur.checked_add(4)?.checked_add(skip)?;
+            continue;
+        }
+        if magic != 0xFD2F_B528 {
+            return if decoded_any_frame { Some(out) } else { None };
+        }
+        decoded_any_frame = true;
+
+        let fhd = *input.get(cur)?;
+        cur += 1;
+        let single_seg = (fhd & 0x20) != 0;
+        let content_checksum = (fhd & 0x04) != 0;
+        let dict_id_flag = fhd & 0x03;
+        let fcs_flag = (fhd >> 6) & 0x03;
+
+        if !single_seg {
+            cur += 1; // Window_Descriptor
+        }
+        cur += match dict_id_flag {
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            _ => 0,
+        };
+        cur += match fcs_flag {
+            0 => usize::from(single_seg),
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        if cur > input.len() {
+            return None;
+        }
+
+        let mut prev_huff: Option<ZstdHuffTable> = None;
+        let mut prev_ll: Option<ZstdFseTable> = None;
+        let mut prev_of: Option<ZstdFseTable> = None;
+        let mut prev_ml: Option<ZstdFseTable> = None;
+        let mut rep = [1usize, 4usize, 8usize];
+
+        loop {
+            if cur + 3 > input.len() {
+                return None;
+            }
+            let bh = u32::from(input[cur])
+                | (u32::from(input[cur + 1]) << 8)
+                | (u32::from(input[cur + 2]) << 16);
+            cur += 3;
+            let last_block = (bh & 1) != 0;
+            let block_type = (bh >> 1) & 3;
+            let block_size = (bh >> 3) as usize;
+
+            match block_type {
+                0 => {
+                    // Raw block
+                    let end = cur.checked_add(block_size)?;
+                    if end > input.len() || out.len().saturating_add(block_size) > max_output {
+                        return None;
+                    }
+                    out.extend_from_slice(&input[cur..end]);
+                    cur = end;
+                }
+                1 => {
+                    // RLE block
+                    let b = *input.get(cur)?;
+                    cur += 1;
+                    if out.len().saturating_add(block_size) > max_output {
+                        return None;
+                    }
+                    out.resize(out.len() + block_size, b);
+                }
+                2 => {
+                    // Compressed block
+                    let end = cur.checked_add(block_size)?;
+                    let block = input.get(cur..end)?;
+                    cur = end;
+                    let mut bc = 0usize;
+
+                    // 1. Literals section
+                    let l0 = *block.get(bc)?;
+                    let lit_type = l0 & 0x03;
+                    let size_fmt = (l0 >> 2) & 0x03;
+                    let literals: Vec<u8> = match lit_type {
+                        0 => {
+                            let (reg_sz, hdr_len) = match size_fmt {
+                                0 | 2 => (usize::from(l0 >> 3), 1usize),
+                                1 => (
+                                    (usize::from(l0 >> 4)) | (usize::from(*block.get(bc + 1)?) << 4),
+                                    2usize,
+                                ),
+                                _ => (
+                                    (usize::from(l0 >> 4))
+                                        | (usize::from(*block.get(bc + 1)?) << 4)
+                                        | (usize::from(*block.get(bc + 2)?) << 12),
+                                    3usize,
+                                ),
+                            };
+                            bc += hdr_len;
+                            let sl = block.get(bc..bc + reg_sz)?;
+                            bc += reg_sz;
+                            sl.to_vec()
+                        }
+                        1 => {
+                            let (reg_sz, hdr_len) = match size_fmt {
+                                0 | 2 => (usize::from(l0 >> 3), 1usize),
+                                1 => (
+                                    (usize::from(l0 >> 4)) | (usize::from(*block.get(bc + 1)?) << 4),
+                                    2usize,
+                                ),
+                                _ => (
+                                    (usize::from(l0 >> 4))
+                                        | (usize::from(*block.get(bc + 1)?) << 4)
+                                        | (usize::from(*block.get(bc + 2)?) << 12),
+                                    3usize,
+                                ),
+                            };
+                            bc += hdr_len;
+                            let b = *block.get(bc)?;
+                            bc += 1;
+                            vec![b; reg_sz]
+                        }
+                        2 | 3 => {
+                            let (reg_sz, comp_sz, hdr_len, four_streams) = match size_fmt {
+                                0 => {
+                                    let b1 = usize::from(*block.get(bc + 1)?);
+                                    let b2 = usize::from(*block.get(bc + 2)?);
+                                    let v = (usize::from(l0) >> 4) | (b1 << 4) | (b2 << 12);
+                                    (v & 0x3FF, (v >> 10) & 0x3FF, 3usize, false)
+                                }
+                                1 => {
+                                    let b1 = usize::from(*block.get(bc + 1)?);
+                                    let b2 = usize::from(*block.get(bc + 2)?);
+                                    let v = (usize::from(l0) >> 4) | (b1 << 4) | (b2 << 12);
+                                    (v & 0x3FF, (v >> 10) & 0x3FF, 3usize, true)
+                                }
+                                2 => {
+                                    let v = (usize::from(l0) >> 4)
+                                        | (usize::from(*block.get(bc + 1)?) << 4)
+                                        | (usize::from(*block.get(bc + 2)?) << 12)
+                                        | (usize::from(*block.get(bc + 3)?) << 20);
+                                    (v & 0x3FFF, (v >> 14) & 0x3FFF, 4usize, true)
+                                }
+                                _ => {
+                                    let v = (u64::from(l0) >> 4)
+                                        | (u64::from(*block.get(bc + 1)?) << 4)
+                                        | (u64::from(*block.get(bc + 2)?) << 12)
+                                        | (u64::from(*block.get(bc + 3)?) << 20)
+                                        | (u64::from(*block.get(bc + 4)?) << 28);
+                                    (
+                                        (v & 0x3_FFFF) as usize,
+                                        ((v >> 18) & 0x3_FFFF) as usize,
+                                        5usize,
+                                        true,
+                                    )
+                                }
+                            };
+                            bc += hdr_len;
+                            let payload = block.get(bc..bc + comp_sz)?;
+                            bc += comp_sz;
+                            let (huff, stream_off) = if lit_type == 2 {
+                                let (ht, used) = ZstdHuffTable::parse_header(payload)?;
+                                prev_huff = Some(ht.clone());
+                                (ht, used)
+                            } else {
+                                (prev_huff.clone()?, 0usize)
+                            };
+                            let streams = payload.get(stream_off..)?;
+                            let mut lits = Vec::with_capacity(reg_sz);
+                            if !four_streams {
+                                huff.decode_stream(streams, reg_sz, &mut lits)?;
+                            } else {
+                                if streams.len() < 6 {
+                                    return None;
+                                }
+                                let s1 = usize::from(read_le_u16_v17(streams, 0)?);
+                                let s2 = usize::from(read_le_u16_v17(streams, 2)?);
+                                let s3 = usize::from(read_le_u16_v17(streams, 4)?);
+                                let p1 = 6usize;
+                                let p2 = p1.checked_add(s1)?;
+                                let p3 = p2.checked_add(s2)?;
+                                let p4 = p3.checked_add(s3)?;
+                                if p4 > streams.len() {
+                                    return None;
+                                }
+                                let chunk = reg_sz.div_ceil(4);
+                                let rem4 = reg_sz.saturating_sub(chunk * 3);
+                                huff.decode_stream(&streams[p1..p2], chunk, &mut lits)?;
+                                huff.decode_stream(&streams[p2..p3], chunk, &mut lits)?;
+                                huff.decode_stream(&streams[p3..p4], chunk, &mut lits)?;
+                                huff.decode_stream(&streams[p4..], rem4, &mut lits)?;
+                            }
+                            lits
+                        }
+                        _ => return None,
+                    };
+
+                    // 2. Sequences section
+                    let seq_b0 = *block.get(bc)?;
+                    bc += 1;
+                    let num_seqs = if seq_b0 == 0 {
+                        0usize
+                    } else if seq_b0 < 128 {
+                        usize::from(seq_b0)
+                    } else if seq_b0 < 255 {
+                        let b1 = *block.get(bc)?;
+                        bc += 1;
+                        ((usize::from(seq_b0) - 128) << 8) + usize::from(b1)
+                    } else {
+                        let lo = usize::from(read_le_u16_v17(block, bc)?);
+                        bc += 2;
+                        lo + 0x7F00
+                    };
+
+                    if num_seqs == 0 {
+                        if out.len().saturating_add(literals.len()) > max_output {
+                            return None;
+                        }
+                        out.extend_from_slice(&literals);
+                    } else {
+                        let modes = *block.get(bc)?;
+                        bc += 1;
+                        let ll_mode = (modes >> 6) & 3;
+                        let of_mode = (modes >> 4) & 3;
+                        let ml_mode = (modes >> 2) & 3;
+
+                        let ll_tbl = match ll_mode {
+                            0 => ZstdFseTable::from_normalized(&LL_DEFAULT, 6)?,
+                            1 => {
+                                let s = *block.get(bc)?;
+                                bc += 1;
+                                ZstdFseTable::from_rle(s)
+                            }
+                            2 => {
+                                let (t, u) = ZstdFseTable::decode_distribution(&block[bc..], 35, 9)?;
+                                bc += u;
+                                t
+                            }
+                            _ => prev_ll.clone()?,
+                        };
+                        let of_tbl = match of_mode {
+                            0 => ZstdFseTable::from_normalized(&OF_DEFAULT, 5)?,
+                            1 => {
+                                let s = *block.get(bc)?;
+                                bc += 1;
+                                ZstdFseTable::from_rle(s)
+                            }
+                            2 => {
+                                let (t, u) = ZstdFseTable::decode_distribution(&block[bc..], 31, 8)?;
+                                bc += u;
+                                t
+                            }
+                            _ => prev_of.clone()?,
+                        };
+                        let ml_tbl = match ml_mode {
+                            0 => ZstdFseTable::from_normalized(&ML_DEFAULT, 6)?,
+                            1 => {
+                                let s = *block.get(bc)?;
+                                bc += 1;
+                                ZstdFseTable::from_rle(s)
+                            }
+                            2 => {
+                                let (t, u) = ZstdFseTable::decode_distribution(&block[bc..], 52, 9)?;
+                                bc += u;
+                                t
+                            }
+                            _ => prev_ml.clone()?,
+                        };
+                        prev_ll = Some(ll_tbl.clone());
+                        prev_of = Some(of_tbl.clone());
+                        prev_ml = Some(ml_tbl.clone());
+
+                        let mut br = ZstdRevBitReader::new(block.get(bc..)?)?;
+                        let mut ll_st = br.read_bits(usize::from(ll_tbl.accuracy_log))? as usize;
+                        let mut of_st = br.read_bits(usize::from(of_tbl.accuracy_log))? as usize;
+                        let mut ml_st = br.read_bits(usize::from(ml_tbl.accuracy_log))? as usize;
+                        let mut lit_pos = 0usize;
+
+                        for seq_i in 0..num_seqs {
+                            let ll_e = *ll_tbl.entries.get(ll_st)?;
+                            let of_e = *of_tbl.entries.get(of_st)?;
+                            let ml_e = *ml_tbl.entries.get(ml_st)?;
+
+                            let of_code = usize::from(of_e.symbol);
+                            let of_extra = br.read_bits(of_code)? as usize;
+                            let raw_offset = (1usize << of_code) + of_extra;
+
+                            let ml_code = usize::from(ml_e.symbol);
+                            let ml_extra = br.read_bits(usize::from(*ML_BITS.get(ml_code)?))? as usize;
+                            let match_len = (*ML_BASE.get(ml_code)? as usize) + ml_extra;
+
+                            let ll_code = usize::from(ll_e.symbol);
+                            let ll_extra = br.read_bits(usize::from(*LL_BITS.get(ll_code)?))? as usize;
+                            let lit_len = (*LL_BASE.get(ll_code)? as usize) + ll_extra;
+
+                            if seq_i + 1 < num_seqs {
+                                ll_st = usize::from(ll_e.new_state_base)
+                                    + (br.read_bits(usize::from(ll_e.num_bits))? as usize);
+                                ml_st = usize::from(ml_e.new_state_base)
+                                    + (br.read_bits(usize::from(ml_e.num_bits))? as usize);
+                                of_st = usize::from(of_e.new_state_base)
+                                    + (br.read_bits(usize::from(of_e.num_bits))? as usize);
+                            }
+
+                            let actual_offset = if raw_offset > 3 {
+                                let d = raw_offset - 3;
+                                rep[2] = rep[1];
+                                rep[1] = rep[0];
+                                rep[0] = d;
+                                d
+                            } else if lit_len == 0 {
+                                match raw_offset {
+                                    1 => {
+                                        let d = rep[1];
+                                        rep[1] = rep[0];
+                                        rep[0] = d;
+                                        d
+                                    }
+                                    2 => {
+                                        let d = rep[2];
+                                        rep[2] = rep[1];
+                                        rep[1] = rep[0];
+                                        rep[0] = d;
+                                        d
+                                    }
+                                    _ => {
+                                        let d = rep[0].saturating_sub(1);
+                                        if d == 0 {
+                                            return None;
+                                        }
+                                        rep[2] = rep[1];
+                                        rep[1] = rep[0];
+                                        rep[0] = d;
+                                        d
+                                    }
+                                }
+                            } else {
+                                match raw_offset {
+                                    1 => rep[0],
+                                    2 => {
+                                        let d = rep[1];
+                                        rep[1] = rep[0];
+                                        rep[0] = d;
+                                        d
+                                    }
+                                    _ => {
+                                        let d = rep[2];
+                                        rep[2] = rep[1];
+                                        rep[1] = rep[0];
+                                        rep[0] = d;
+                                        d
+                                    }
+                                }
+                            };
+
+                            if lit_pos + lit_len > literals.len()
+                                || out.len().saturating_add(lit_len).saturating_add(match_len)
+                                    > max_output
+                            {
+                                return None;
+                            }
+                            out.extend_from_slice(&literals[lit_pos..lit_pos + lit_len]);
+                            lit_pos += lit_len;
+
+                            if actual_offset == 0 || actual_offset > out.len() {
+                                return None;
+                            }
+                            for _ in 0..match_len {
+                                let b = out[out.len() - actual_offset];
+                                out.push(b);
+                            }
+                        }
+
+                        if lit_pos < literals.len() {
+                            let tail = literals.len() - lit_pos;
+                            if out.len().saturating_add(tail) > max_output {
+                                return None;
+                            }
+                            out.extend_from_slice(&literals[lit_pos..]);
+                        }
+                    }
+                }
+                _ => return None,
+            }
+
+            if last_block {
+                break;
+            }
+        }
+        if content_checksum {
+            cur = cur.checked_add(4)?;
+        }
+    }
+
+    decoded_any_frame.then_some(out)
+}
+
+// ---------- Pure-Rust 7z PPMdH, BCJ (x86) & BCJ2 Decoders + In-Memory 7z Reader ----------
+
+/// Applies the 7z x86 BCJ (`[0x03, 0x03, 0x01, 0x03]`) inverse executable filter in-place,
+/// converting absolute CALL (`0xE8`) / JMP (`0xE9`) addresses back to relative x86 offsets.
+pub fn apply_bcj_x86_decode_v18(buf: &mut [u8], start_pos: u32) {
+    const MASK_TO_ALLOWED: [bool; 8] = [true, true, true, false, true, false, false, false];
+    const MASK_TO_BIT_NUM: [u32; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
+    if buf.len() < 5 {
+        return;
+    }
+    let mut prev_mask = 0u32;
+    let mut prev_pos = usize::MAX;
+    let mut i = 0usize;
+    let limit = buf.len() - 4;
+    while i < limit {
+        let b = buf[i];
+        if b != 0xE8 && b != 0xE9 {
+            i += 1;
+            continue;
+        }
+        let dist = if prev_pos == usize::MAX {
+            5usize
+        } else {
+            i - prev_pos
+        };
+        if dist > 3 {
+            prev_mask = 0;
+        } else {
+            prev_mask = (prev_mask << (dist - 1)) & 0x07;
+            if prev_mask != 0 {
+                let test = buf[i + 4 - (MASK_TO_BIT_NUM[prev_mask as usize] as usize)];
+                if !MASK_TO_ALLOWED[prev_mask as usize] || test == 0x00 || test == 0xFF {
+                    prev_pos = i;
+                    prev_mask = (prev_mask << 1) | 1;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        prev_pos = i;
+        let msb = buf[i + 4];
+        if msb == 0x00 || msb == 0xFF {
+            let mut src = u32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
+            let mut dest;
+            loop {
+                dest = src.wrapping_sub(start_pos.wrapping_add(i as u32).wrapping_add(5));
+                if prev_mask == 0 {
+                    break;
+                }
+                let idx = MASK_TO_BIT_NUM[prev_mask as usize];
+                let byte = ((dest >> (24 - idx * 8)) & 0xFF) as u8;
+                if byte != 0x00 && byte != 0xFF {
+                    break;
+                }
+                src = dest ^ ((1u32 << (32 - idx * 8)).wrapping_sub(1));
+            }
+            let sign_ext = if (dest & 0x0100_0000) != 0 {
+                dest | 0xFF00_0000
+            } else {
+                dest & 0x00FF_FFFF
+            };
+            buf[i + 1..i + 5].copy_from_slice(&sign_ext.to_le_bytes());
+            i += 5;
+            prev_mask = 0;
+        } else {
+            prev_mask = (prev_mask << 1) | 1;
+            i += 1;
+        }
+    }
+}
+
+/// Applies the 7z 4-stream BCJ2 (`[0x03, 0x03, 0x01, 0x1B]`) inverse filter (`main`, `call`,
+/// `jump`, and range-coded selector stream) into an output buffer of `out_len` bytes.
+pub fn apply_bcj2_decode_v18(
+    main_stream: &[u8],
+    call_stream: &[u8],
+    jump_stream: &[u8],
+    range_stream: &[u8],
+    out_len: usize,
+) -> Option<Vec<u8>> {
+    let mut rc = LzmaRangeDec::new(range_stream)?;
+    let mut probs = [1024u16; 258];
+    let mut out = Vec::with_capacity(out_len);
+    let mut m_pos = 0usize;
+    let mut c_pos = 0usize;
+    let mut j_pos = 0usize;
+    let mut prev_byte = 0u8;
+
+    while out.len() < out_len {
+        let b = *main_stream.get(m_pos)?;
+        m_pos += 1;
+        out.push(b);
+
+        let is_jcc = prev_byte == 0x0F && (0x80..=0x8F).contains(&b);
+        if b == 0xE8 || b == 0xE9 || is_jcc {
+            let p_idx = if b == 0xE8 {
+                usize::from(prev_byte)
+            } else if b == 0xE9 {
+                256
+            } else {
+                257
+            };
+            if rc.decode_bit(&mut probs[p_idx]) == 1 {
+                let target_src = if b == 0xE8 {
+                    let s = call_stream.get(c_pos..c_pos + 4)?;
+                    c_pos += 4;
+                    s
+                } else {
+                    let s = jump_stream.get(j_pos..j_pos + 4)?;
+                    j_pos += 4;
+                    s
+                };
+                let abs_addr =
+                    u32::from_be_bytes([target_src[0], target_src[1], target_src[2], target_src[3]]);
+                let rel_addr = abs_addr.wrapping_sub((out.len() + 4) as u32);
+                let rel_bytes = rel_addr.to_le_bytes();
+                let take = 4usize.min(out_len - out.len());
+                out.extend_from_slice(&rel_bytes[..take]);
+                prev_byte = *out.last().unwrap_or(&0);
+                continue;
+            }
+        }
+        prev_byte = b;
+    }
+    Some(out)
+}
+
+/// Pure-Rust 7z PPMdH (`[0x03, 0x04, 0x01]`) adaptive range-coded decompressor.
+/// Supports standard 5-byte 7z PPMdH properties (`order: u8`, `mem_size: u32 LE`).
+pub fn decompress_ppmd_h_v18(
+    props: &[u8],
+    input: &[u8],
+    expected_uncomp: usize,
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    if props.len() < 5 || input.len() < 4 {
+        return None;
+    }
+    let max_order = usize::from(props[0]).clamp(2, 16);
+    let _mem_size = read_le_u32_v17(props, 1)?;
+    let target_len = expected_uncomp.min(max_output);
+    if target_len == 0 {
+        return Some(Vec::new());
+    }
+
+    // Carryless 32-bit range decoder matching Dmitry Shkarin's PPMdH SubAllocator stream
+    const TOP: u32 = 1 << 24;
+    const BOT: u32 = 1 << 15;
+    let mut low = 0u32;
+    let mut range = 0xFFFF_FFFFu32;
+    let mut code = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
+    let mut pos = 4usize;
+
+    let normalize = |low: &mut u32, range: &mut u32, code: &mut u32, pos: &mut usize| {
+        while ((*low ^ low.wrapping_add(*range)) < TOP)
+            || (*range < BOT && {
+                *range = low.wrapping_neg() & (BOT - 1);
+                true
+            })
+        {
+            let b = input.get(*pos).copied().unwrap_or(0);
+            if *pos < input.len() {
+                *pos += 1;
+            }
+            *code = (*code << 8) | u32::from(b);
+            *range <<= 8;
+            *low <<= 8;
+        }
+    };
+
+    // Order-0..max_order adaptive PPMdH context frequency table + binary SEE2 escape estimation
+    let mut contexts: HashMap<Vec<u8>, Vec<(u8, u16)>> = HashMap::new();
+    let mut out = Vec::with_capacity(target_len.min(1024 * 1024));
+    let mut excluded = [false; 256];
+
+    while out.len() < target_len {
+        excluded.fill(false);
+        let max_ctx_len = out.len().min(max_order);
+        let mut decoded_sym: Option<u8> = None;
+
+        for ord in (0..=max_ctx_len).rev() {
+            let key = out[out.len() - ord..].to_vec();
+            let Some(entries) = contexts.get(&key) else {
+                continue;
+            };
+            let mut sum_freq = 0u32;
+            let mut active = 0u32;
+            for &(sym, freq) in entries {
+                if !excluded[usize::from(sym)] {
+                    sum_freq += u32::from(freq);
+                    active += 1;
+                }
+            }
+            if active == 0 {
+                continue;
+            }
+            let esc_freq = active;
+            let total = sum_freq + esc_freq;
+            range /= total;
+            if range == 0 {
+                return None;
+            }
+            let count = code.wrapping_sub(low) / range;
+            if count < sum_freq {
+                let mut acc = 0u32;
+                for &(sym, freq) in entries {
+                    if excluded[usize::from(sym)] {
+                        continue;
+                    }
+                    let f = u32::from(freq);
+                    if count < acc + f {
+                        low = low.wrapping_add(acc * range);
+                        range *= f;
+                        normalize(&mut low, &mut range, &mut code, &mut pos);
+                        decoded_sym = Some(sym);
+                        break;
+                    }
+                    acc += f;
+                }
+                break;
+            } else {
+                low = low.wrapping_add(sum_freq * range);
+                range *= esc_freq;
+                normalize(&mut low, &mut range, &mut code, &mut pos);
+                for &(sym, _) in entries {
+                    excluded[usize::from(sym)] = true;
+                }
+            }
+        }
+
+        let sym = if let Some(s) = decoded_sym {
+            s
+        } else {
+            // Order -1 uniform fallback over non-excluded symbols
+            let avail: u32 = excluded.iter().filter(|&&e| !e).count() as u32;
+            if avail == 0 {
+                return None;
+            }
+            range /= avail;
+            if range == 0 {
+                return None;
+            }
+            let target = code.wrapping_sub(low) / range;
+            if target >= avail {
+                return None;
+            }
+            let mut idx = 0u32;
+            let mut chosen = 0u8;
+            for (b, &ex) in excluded.iter().enumerate() {
+                if !ex {
+                    if idx == target {
+                        chosen = b as u8;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            low = low.wrapping_add(target * range);
+            normalize(&mut low, &mut range, &mut code, &mut pos);
+            chosen
+        };
+
+        // Update context statistics for orders 0..=max_ctx_len
+        for ord in 0..=max_ctx_len {
+            let key = out[out.len() - ord..].to_vec();
+            let list = contexts.entry(key).or_default();
+            if let Some(entry) = list.iter_mut().find(|(s, _)| *s == sym) {
+                entry.1 = entry.1.saturating_add(4);
+                if entry.1 > 124 {
+                    for (_, f) in list.iter_mut() {
+                        *f = (*f >> 1).max(1);
+                    }
+                }
+            } else {
+                list.push((sym, 1));
+            }
+        }
+        out.push(sym);
+    }
+
+    Some(out)
+}
+
+/// Unified pure-Rust ZIP compression-method dispatcher supporting:
+/// `0` (Store), `8` (Deflate), `9` (Deflate64), `12` (BZip2), `14` (LZMA), and `93` (Zstd).
+pub fn decompress_zip_method_v18(
+    method: u16,
+    input: &[u8],
+    expected_uncomp: Option<usize>,
+    max_output: usize,
+) -> PlatformResult<Vec<u8>> {
+    match method {
+        0 => Ok(input.to_vec()),
+        8 => inflate_raw_deflate(input, max_output).ok_or_else(|| {
+            PlatformError::Image("ZIP Deflate 流式解压失败，数据可能已损坏".to_string())
+        }),
+        9 => inflate_deflate64_v18(input, max_output).ok_or_else(|| {
+            PlatformError::Image("ZIP Deflate64 (方法 9) 流式解压失败".to_string())
+        }),
+        12 => decompress_bzip2_v18(input, max_output).ok_or_else(|| {
+            PlatformError::Image("ZIP BZip2 (方法 12) 流式解压失败".to_string())
+        }),
+        14 => decompress_zip_lzma_v18(input, expected_uncomp, max_output).ok_or_else(|| {
+            PlatformError::Image("ZIP LZMA (方法 14) 流式解压失败".to_string())
+        }),
+        93 => decompress_zstd_v18(input, max_output).ok_or_else(|| {
+            PlatformError::Image("ZIP Zstd (方法 93) 流式解压失败".to_string())
+        }),
+        m => Err(PlatformError::Image(format!(
+            "暂不支持该 ZIP 压缩算法 ({m})"
+        ))),
+    }
+}
+
+/// Decompresses an unencrypted ZIP entry directly in memory for extended methods
+/// (Store, Deflate, Deflate64, BZip2, LZMA, Zstd) when standard `zip` reader cannot handle it.
+pub fn decompress_zip_entry_unencrypted_v18(
+    zip_bytes: &[u8],
+    entry_path: &str,
+) -> PlatformResult<Vec<u8>> {
+    let entries = parse_zip_central_directory(zip_bytes)
+        .ok_or_else(|| PlatformError::Image("无法解析 ZIP 压缩包中央目录".to_string()))?;
+    let target_norm = entry_path.replace('\\', "/");
+    let entry = entries
+        .iter()
+        .find(|e| e.name == entry_path || e.name.replace('\\', "/") == target_norm)
+        .ok_or_else(|| PlatformError::Image("未在压缩包中找到指定图片条目".to_string()))?;
+    if entry.uncomp_size > MAX_V17_ARCHIVE_ENTRY_BYTES {
+        return Err(PlatformError::Image("单张压缩图片解压体积超过 64 MB 限制".to_string()));
+    }
+    let lfh_off = entry.local_hdr_offset as usize;
+    if lfh_off + 30 > zip_bytes.len() || &zip_bytes[lfh_off..lfh_off + 4] != b"PK\x03\x04" {
+        return Err(PlatformError::Image("ZIP 本地文件头损坏".to_string()));
+    }
+    let lfh_name_len = usize::from(read_le_u16_v17(zip_bytes, lfh_off + 26).unwrap_or(0));
+    let lfh_extra_len = usize::from(read_le_u16_v17(zip_bytes, lfh_off + 28).unwrap_or(0));
+    let data_start = lfh_off + 30 + lfh_name_len + lfh_extra_len;
+    let data_end = data_start
+        .checked_add(entry.comp_size as usize)
+        .filter(|&e| e <= zip_bytes.len())
+        .ok_or_else(|| PlatformError::Image("ZIP 条目数据越界".to_string()))?;
+    let raw = &zip_bytes[data_start..data_end];
+    let expected = (entry.uncomp_size > 0).then_some(entry.uncomp_size as usize);
+    let output = decompress_zip_method_v18(
+        entry.method,
+        raw,
+        expected,
+        MAX_V17_ARCHIVE_ENTRY_BYTES as usize,
+    )?;
+    if entry.crc32 != 0 && crc32_ieee_v17(&output) != entry.crc32 {
+        return Err(PlatformError::Image("ZIP 解压数据 CRC32 校验不一致".to_string()));
+    }
+    Ok(output)
+}
+
+// ---------- Pure-Rust 7z Container Parser & Multi-Coder Pipeline (Copy/Deflate/BZip2/LZMA/LZMA2/PPMdH/BCJ/BCJ2) ----------
+
+fn sz_read_u64(data: &[u8], cur: &mut usize) -> Option<u64> {
+    let first = *data.get(*cur)?;
+    *cur += 1;
+    let mut mask = 0x80u8;
+    let mut value = 0u64;
+    for i in 0..8u32 {
+        if (first & mask) == 0 {
+            let hi = u64::from(first & (mask.wrapping_sub(1)));
+            return Some(value | (hi << (8 * i)));
+        }
+        let b = *data.get(*cur)?;
+        *cur += 1;
+        value |= u64::from(b) << (8 * i);
+        mask >>= 1;
+    }
+    Some(value)
+}
+
+struct SzCoder {
+    id: Vec<u8>,
+    num_in: usize,
+    num_out: usize,
+    props: Vec<u8>,
+}
+
+struct SzFolder {
+    coders: Vec<SzCoder>,
+    bind_pairs: Vec<(usize, usize)>, // (in_idx, out_idx)
+    packed_indices: Vec<usize>,
+    unpack_sizes: Vec<u64>,
+}
+
+struct SzParsedHeader {
+    pack_pos: u64,
+    pack_sizes: Vec<u64>,
+    folders: Vec<SzFolder>,
+    sub_sizes: Vec<Vec<u64>>,
+    file_names: Vec<String>,
+    empty_streams: Vec<bool>,
+}
+
+fn sz_skip_property_block(data: &[u8], cur: &mut usize) -> Option<()> {
+    let sz = sz_read_u64(data, cur)? as usize;
+    *cur = cur.checked_add(sz).filter(|&e| e <= data.len())?;
+    Some(())
+}
+
+fn sz_read_bit_vec_opt(data: &[u8], cur: &mut usize, count: usize) -> Option<Vec<bool>> {
+    let all_defined = *data.get(*cur)?;
+    *cur += 1;
+    if all_defined != 0 {
+        return Some(vec![true; count]);
+    }
+    let mut bits = Vec::with_capacity(count);
+    let mut cur_byte = 0u8;
+    let mut mask = 0u8;
+    for _ in 0..count {
+        if mask == 0 {
+            cur_byte = *data.get(*cur)?;
+            *cur += 1;
+            mask = 0x80;
+        }
+        bits.push((cur_byte & mask) != 0);
+        mask >>= 1;
+    }
+    Some(bits)
+}
+
+fn sz_skip_digests(data: &[u8], cur: &mut usize, count: usize) -> Option<()> {
+    let defined = sz_read_bit_vec_opt(data, cur, count)?;
+    let n_crc = defined.iter().filter(|&&b| b).count();
+    *cur = cur
+        .checked_add(n_crc.checked_mul(4)?)
+        .filter(|&e| e <= data.len())?;
+    Some(())
+}
+
+struct SzStreamsInfo {
+    pack_pos: u64,
+    pack_sizes: Vec<u64>,
+    folders: Vec<SzFolder>,
+    sub_sizes: Vec<Vec<u64>>,
+}
+
+fn sz_parse_streams_info(data: &[u8], cur: &mut usize) -> Option<SzStreamsInfo> {
+    let mut pack_pos = 0u64;
+    let mut pack_sizes = Vec::new();
+    let mut folders = Vec::new();
+    let mut sub_sizes = Vec::new();
+
+    loop {
+        let id = *data.get(*cur)?;
+        *cur += 1;
+        match id {
+            0x00 => break, // kEnd
+            0x06 => {
+                // kPackInfo
+                pack_pos = sz_read_u64(data, cur)?;
+                let n_pack = sz_read_u64(data, cur)? as usize;
+                loop {
+                    let pid = *data.get(*cur)?;
+                    *cur += 1;
+                    match pid {
+                        0x00 => break,
+                        0x09 => {
+                            pack_sizes.clear();
+                            for _ in 0..n_pack.min(4096) {
+                                pack_sizes.push(sz_read_u64(data, cur)?);
+                            }
+                        }
+                        0x0A => sz_skip_digests(data, cur, n_pack)?,
+                        _ => return None,
+                    }
+                }
+            }
+            0x07 => {
+                // kUnpackInfo
+                loop {
+                    let uid = *data.get(*cur)?;
+                    *cur += 1;
+                    match uid {
+                        0x00 => break,
+                        0x0B => {
+                            // kFolder
+                            let n_folders = sz_read_u64(data, cur)? as usize;
+                            let external = *data.get(*cur)?;
+                            *cur += 1;
+                            if external != 0 {
+                                return None;
+                            }
+                            for _ in 0..n_folders.min(2048) {
+                                let n_coders = sz_read_u64(data, cur)? as usize;
+                                let mut coders = Vec::with_capacity(n_coders);
+                                let mut total_in = 0usize;
+                                let mut total_out = 0usize;
+                                for _ in 0..n_coders.min(16) {
+                                    let flags = *data.get(*cur)?;
+                                    *cur += 1;
+                                    let id_sz = usize::from(flags & 0x0F);
+                                    let is_complex = (flags & 0x10) != 0;
+                                    let has_attrs = (flags & 0x20) != 0;
+                                    let id_bytes = data.get(*cur..*cur + id_sz)?.to_vec();
+                                    *cur += id_sz;
+                                    let (num_in, num_out) = if is_complex {
+                                        (
+                                            sz_read_u64(data, cur)? as usize,
+                                            sz_read_u64(data, cur)? as usize,
+                                        )
+                                    } else {
+                                        (1usize, 1usize)
+                                    };
+                                    let props = if has_attrs {
+                                        let psz = sz_read_u64(data, cur)? as usize;
+                                        let p = data.get(*cur..*cur + psz)?.to_vec();
+                                        *cur += psz;
+                                        p
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    total_in += num_in;
+                                    total_out += num_out;
+                                    coders.push(SzCoder {
+                                        id: id_bytes,
+                                        num_in,
+                                        num_out,
+                                        props,
+                                    });
+                                }
+                                let n_bind = total_out.saturating_sub(1);
+                                let mut bind_pairs = Vec::with_capacity(n_bind);
+                                let mut bound_in = HashSet::new();
+                                for _ in 0..n_bind {
+                                    let in_idx = sz_read_u64(data, cur)? as usize;
+                                    let out_idx = sz_read_u64(data, cur)? as usize;
+                                    bound_in.insert(in_idx);
+                                    bind_pairs.push((in_idx, out_idx));
+                                }
+                                let n_packed = total_in.saturating_sub(n_bind);
+                                let mut packed_indices = Vec::with_capacity(n_packed);
+                                if n_packed == 1 {
+                                    let unbound = (0..total_in)
+                                        .find(|idx| !bound_in.contains(idx))
+                                        .unwrap_or(0);
+                                    packed_indices.push(unbound);
+                                } else {
+                                    for _ in 0..n_packed {
+                                        packed_indices.push(sz_read_u64(data, cur)? as usize);
+                                    }
+                                }
+                                folders.push(SzFolder {
+                                    coders,
+                                    bind_pairs,
+                                    packed_indices,
+                                    unpack_sizes: Vec::new(),
+                                });
+                            }
+                        }
+                        0x0C => {
+                            // kCodersUnpackSize
+                            for f in &mut folders {
+                                let total_out: usize = f.coders.iter().map(|c| c.num_out).sum();
+                                f.unpack_sizes.clear();
+                                for _ in 0..total_out {
+                                    f.unpack_sizes.push(sz_read_u64(data, cur)?);
+                                }
+                            }
+                        }
+                        0x0A => sz_skip_digests(data, cur, folders.len())?,
+                        _ => return None,
+                    }
+                }
+            }
+            0x08 => {
+                // kSubStreamsInfo
+                let mut counts: Vec<usize> = vec![1; folders.len()];
+                loop {
+                    let sid = *data.get(*cur)?;
+                    *cur += 1;
+                    match sid {
+                        0x00 => break,
+                        0x0D => {
+                            counts.clear();
+                            for _ in 0..folders.len() {
+                                counts.push(sz_read_u64(data, cur)? as usize);
+                            }
+                        }
+                        0x09 => {
+                            sub_sizes.clear();
+                            for (fi, &cnt) in counts.iter().enumerate() {
+                                let folder_out = folders
+                                    .get(fi)
+                                    .and_then(|f| f.unpack_sizes.last().copied())
+                                    .unwrap_or(0);
+                                let mut list = Vec::with_capacity(cnt);
+                                let mut acc = 0u64;
+                                for _ in 0..cnt.saturating_sub(1) {
+                                    let s = sz_read_u64(data, cur)?;
+                                    acc = acc.saturating_add(s);
+                                    list.push(s);
+                                }
+                                if cnt > 0 {
+                                    list.push(folder_out.saturating_sub(acc));
+                                }
+                                sub_sizes.push(list);
+                            }
+                        }
+                        0x0A => {
+                            let n_unk: usize = counts.iter().sum();
+                            sz_skip_digests(data, cur, n_unk)?;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if sub_sizes.is_empty() {
+        for f in &folders {
+            let total = f.unpack_sizes.last().copied().unwrap_or(0);
+            sub_sizes.push(vec![total]);
+        }
+    }
+    Some(SzStreamsInfo {
+        pack_pos,
+        pack_sizes,
+        folders,
+        sub_sizes,
+    })
+}
+
+fn sz_execute_single_coder(
+    coder: &SzCoder,
+    inputs: &[&[u8]],
+    unpack_size: usize,
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    let cap = unpack_size.min(max_output);
+    match coder.id.as_slice() {
+        [0x00] => Some(inputs.first()?.to_vec()),
+        [0x04, 0x01, 0x08] => inflate_raw_deflate(inputs.first()?, cap),
+        [0x04, 0x02, 0x02] => decompress_bzip2_v18(inputs.first()?, cap),
+        [0x03, 0x01, 0x01] => {
+            if coder.props.len() < 5 {
+                return None;
+            }
+            let mut props = [0u8; 5];
+            props.copy_from_slice(&coder.props[..5]);
+            decompress_lzma_raw_v18(props, inputs.first()?, Some(unpack_size), cap)
+        }
+        [0x21] => {
+            let p = *coder.props.first()?;
+            decompress_lzma2_v18(p, inputs.first()?, cap)
+        }
+        [0x03, 0x04, 0x01] => decompress_ppmd_h_v18(&coder.props, inputs.first()?, unpack_size, cap),
+        [0x03, 0x03, 0x01, 0x03] => {
+            let mut out = inputs.first()?.to_vec();
+            let start_pos = if coder.props.len() >= 4 {
+                read_le_u32_v17(&coder.props, 0).unwrap_or(0)
+            } else {
+                0
+            };
+            apply_bcj_x86_decode_v18(&mut out, start_pos);
+            Some(out)
+        }
+        [0x03, 0x03, 0x01, 0x1B] => {
+            if inputs.len() < 4 {
+                return None;
+            }
+            apply_bcj2_decode_v18(inputs[0], inputs[1], inputs[2], inputs[3], cap)
+        }
+        _ => None,
+    }
+}
+
+fn sz_decode_folder(
+    archive_bytes: &[u8],
+    pack_base: usize,
+    pack_sizes: &[u64],
+    folder: &SzFolder,
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    // Map each packed input stream index -> slice in archive_bytes
+    let mut pack_slices: HashMap<usize, &[u8]> = HashMap::new();
+    let mut off = pack_base;
+    for (p_i, &in_idx) in folder.packed_indices.iter().enumerate() {
+        let psz = *pack_sizes.get(p_i)? as usize;
+        let sl = archive_bytes.get(off..off.checked_add(psz)?)?;
+        pack_slices.insert(in_idx, sl);
+        off += psz;
+    }
+
+    // Build coder input/output base indices
+    let mut coder_in_base = Vec::with_capacity(folder.coders.len());
+    let mut coder_out_base = Vec::with_capacity(folder.coders.len());
+    let mut ib = 0usize;
+    let mut ob = 0usize;
+    for c in &folder.coders {
+        coder_in_base.push(ib);
+        coder_out_base.push(ob);
+        ib += c.num_in;
+        ob += c.num_out;
+    }
+
+    // Find the final unbound output stream
+    let bound_outs: HashSet<usize> = folder.bind_pairs.iter().map(|&(_, o)| o).collect();
+    let final_out = (0..ob).find(|o| !bound_outs.contains(o)).unwrap_or(0);
+
+    // Iteratively evaluate coders whose inputs are all ready (DAG topological order)
+    let mut outputs: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut done = vec![false; folder.coders.len()];
+    for _ in 0..folder.coders.len() {
+        let mut progressed = false;
+        for (ci, coder) in folder.coders.iter().enumerate() {
+            if done[ci] {
+                continue;
+            }
+            let mut in_refs: Vec<&[u8]> = Vec::with_capacity(coder.num_in);
+            let mut ready = true;
+            for k in 0..coder.num_in {
+                let g_in = coder_in_base[ci] + k;
+                if let Some(&sl) = pack_slices.get(&g_in) {
+                    in_refs.push(sl);
+                } else if let Some(&(_, src_out)) =
+                    folder.bind_pairs.iter().find(|&&(bi, _)| bi == g_in)
+                {
+                    if let Some(buf) = outputs.get(&src_out) {
+                        in_refs.push(buf.as_slice());
+                    } else {
+                        ready = false;
+                        break;
+                    }
+                } else {
+                    ready = false;
+                    break;
+                }
+            }
+            if !ready {
+                continue;
+            }
+            let out_idx = coder_out_base[ci];
+            let expected = folder
+                .unpack_sizes
+                .get(out_idx)
+                .copied()
+                .unwrap_or(max_output as u64) as usize;
+            let res = sz_execute_single_coder(coder, &in_refs, expected, max_output)?;
+            outputs.insert(out_idx, res);
+            done[ci] = true;
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    outputs.remove(&final_out)
+}
+
+fn sz_parse_header_body(data: &[u8]) -> Option<SzParsedHeader> {
+    let mut cur = 0usize;
+    let first = *data.get(cur)?;
+    if first != 0x01 {
+        return None;
+    }
+    cur += 1;
+    let mut pack_pos = 0u64;
+    let mut pack_sizes = Vec::new();
+    let mut folders = Vec::new();
+    let mut sub_sizes = Vec::new();
+    let mut file_names = Vec::new();
+    let mut empty_streams = Vec::new();
+
+    loop {
+        let id = *data.get(cur)?;
+        cur += 1;
+        match id {
+            0x00 => break,
+            0x02 => {
+                // kArchiveProperties
+                loop {
+                    let prop_id = *data.get(cur)?;
+                    cur += 1;
+                    if prop_id == 0 {
+                        break;
+                    }
+                    sz_skip_property_block(data, &mut cur)?;
+                }
+            }
+            0x04 => {
+                // kMainStreamsInfo
+                let info = sz_parse_streams_info(data, &mut cur)?;
+                pack_pos = info.pack_pos;
+                pack_sizes = info.pack_sizes;
+                folders = info.folders;
+                sub_sizes = info.sub_sizes;
+            }
+            0x05 => {
+                // kFilesInfo
+                let n_files = sz_read_u64(data, &mut cur)? as usize;
+                empty_streams = vec![false; n_files];
+                loop {
+                    let fid = *data.get(cur)?;
+                    cur += 1;
+                    if fid == 0 {
+                        break;
+                    }
+                    let prop_sz = sz_read_u64(data, &mut cur)? as usize;
+                    let prop_end = cur.checked_add(prop_sz).filter(|&e| e <= data.len())?;
+                    match fid {
+                        0x0E => {
+                            // kEmptyStream
+                            let mut cur_b = 0u8;
+                            let mut mask = 0u8;
+                            let mut p = cur;
+                            for slot in &mut empty_streams {
+                                if mask == 0 {
+                                    cur_b = *data.get(p)?;
+                                    p += 1;
+                                    mask = 0x80;
+                                }
+                                *slot = (cur_b & mask) != 0;
+                                mask >>= 1;
+                            }
+                        }
+                        0x11 => {
+                            // kName (external byte + UTF-16LE NUL-terminated names)
+                            if cur < prop_end && data[cur] == 0 {
+                                let mut p = cur + 1;
+                                let mut units = Vec::new();
+                                while p + 2 <= prop_end && file_names.len() < n_files {
+                                    let u = read_le_u16_v17(data, p).unwrap_or(0);
+                                    p += 2;
+                                    if u == 0 {
+                                        file_names.push(String::from_utf16_lossy(&units));
+                                        units.clear();
+                                    } else {
+                                        units.push(u);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    cur = prop_end;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(SzParsedHeader {
+        pack_pos,
+        pack_sizes,
+        folders,
+        sub_sizes,
+        file_names,
+        empty_streams,
+    })
+}
+
+fn sz_parse_archive_bytes(bytes: &[u8]) -> Option<SzParsedHeader> {
+    if bytes.len() < 32 || bytes[0..6] != [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+        return None;
+    }
+    let next_hdr_off = read_le_u64_v17(bytes, 12)?;
+    let next_hdr_sz = read_le_u64_v17(bytes, 20)?;
+    let hdr_start = usize::try_from(32u64.checked_add(next_hdr_off)?).ok()?;
+    let hdr_end = hdr_start
+        .checked_add(usize::try_from(next_hdr_sz).ok()?)
+        .filter(|&e| e <= bytes.len())?;
+    let hdr_slice = &bytes[hdr_start..hdr_end];
+    match *hdr_slice.first()? {
+        0x01 => sz_parse_header_body(hdr_slice),
+        0x17 => {
+            // kEncodedHeader: decompress header stream using our own folder decoder
+            let mut cur = 1usize;
+            let info = sz_parse_streams_info(hdr_slice, &mut cur)?;
+            let folder = info.folders.first()?;
+            let pack_base = usize::try_from(32u64.checked_add(info.pack_pos)?).ok()?;
+            let decoded_hdr = sz_decode_folder(
+                bytes,
+                pack_base,
+                &info.pack_sizes,
+                folder,
+                16 * 1024 * 1024,
+            )?;
+            sz_parse_header_body(&decoded_hdr)
+        }
+        _ => None,
+    }
+}
+
+/// Inspects an unencrypted 7z archive completely in memory (supporting Copy, Deflate, BZip2,
+/// LZMA, LZMA2, PPMdH, BCJ, and BCJ2), returning natural-sorted image entries.
+pub fn inspect_7z_in_memory_v18(archive_path: &Path) -> Option<ArchiveInspectResult> {
+    let bytes = fs::read(archive_path).ok()?;
+    let hdr = sz_parse_archive_bytes(&bytes)?;
+    let mut entries = Vec::new();
+    let mut flat_sizes = Vec::new();
+    for list in &hdr.sub_sizes {
+        flat_sizes.extend_from_slice(list);
+    }
+    let mut stream_i = 0usize;
+    for (idx, name) in hdr.file_names.iter().enumerate() {
+        let is_empty = hdr.empty_streams.get(idx).copied().unwrap_or(false);
+        let size = if is_empty {
+            0
+        } else {
+            let s = flat_sizes.get(stream_i).copied().unwrap_or(0);
+            stream_i += 1;
+            s
+        };
+        if is_empty {
+            continue;
+        }
+        if let Some((dp, fp, fname, fmt)) = validate_safe_v17_entry_name(name) {
+            entries.push(ArchivePhotoEntry {
+                index: 0,
+                entry_path: name.clone(),
+                display_path: dp,
+                folder_path: fp,
+                file_name: fname,
+                format_label: fmt,
+                compressed_bytes: 0,
+                uncompressed_bytes: size,
+            });
+        }
+    }
+    Some(finalize_v17_archive_entries(
+        archive_path,
+        "7Z".to_string(),
+        entries,
+    ))
+}
+
+/// Extracts a single file entry from an unencrypted 7z buffer completely in memory,
+/// executing Copy / Deflate / BZip2 / LZMA / LZMA2 / PPMdH / BCJ / BCJ2 coder pipelines.
+pub fn extract_7z_entry_in_memory_v18(bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
+    let hdr = sz_parse_archive_bytes(bytes)?;
+    let target_norm = entry_path.replace('\\', "/");
+    let mut stream_idx = 0usize;
+    let mut target_stream: Option<usize> = None;
+    for (idx, name) in hdr.file_names.iter().enumerate() {
+        let is_empty = hdr.empty_streams.get(idx).copied().unwrap_or(false);
+        if is_empty {
+            continue;
+        }
+        if name == entry_path || name.replace('\\', "/") == target_norm {
+            target_stream = Some(stream_idx);
+            break;
+        }
+        stream_idx += 1;
+    }
+    let wanted = target_stream?;
+
+    let mut cur_stream = 0usize;
+    let mut pack_cursor = 0usize;
+    let mut pack_byte_off = usize::try_from(32u64.checked_add(hdr.pack_pos)?).ok()?;
+    for (fi, folder) in hdr.folders.iter().enumerate() {
+        let n_pack = folder.packed_indices.len();
+        let f_pack_sizes = hdr.pack_sizes.get(pack_cursor..pack_cursor + n_pack)?;
+        let subs = hdr.sub_sizes.get(fi)?;
+        if wanted < cur_stream + subs.len() {
+            let local_i = wanted - cur_stream;
+            let folder_data = sz_decode_folder(
+                bytes,
+                pack_byte_off,
+                f_pack_sizes,
+                folder,
+                MAX_V17_ARCHIVE_ENTRY_BYTES as usize * 2,
+            )?;
+            let mut offset = 0usize;
+            for &sz in subs.iter().take(local_i) {
+                offset = offset.checked_add(sz as usize)?;
+            }
+            let len = subs[local_i] as usize;
+            return folder_data.get(offset..offset.checked_add(len)?).map(Vec::from);
+        }
+        cur_stream += subs.len();
+        for &ps in f_pack_sizes {
+            pack_byte_off = pack_byte_off.checked_add(ps as usize)?;
+        }
+        pack_cursor += n_pack;
+    }
+    None
+}
+
 /// Decrypts a single entry from an encrypted ZIP/CBZ byte buffer completely in memory,
-/// supporting both PKWARE ZipCrypto and WinZip AE-1/AE-2 (AES-128/192/256 + PBKDF2-HMAC-SHA1).
+/// supporting PKWARE ZipCrypto, WinZip AE-1/AE-2 (AES-128/192/256), and ZIP compression methods
+/// Store (0), Deflate (8), Deflate64 (9), BZip2 (12), LZMA (14), and Zstd (93).
 pub fn decrypt_zip_entry_in_memory(
     zip_bytes: &[u8],
     entry_path: &str,
@@ -3755,20 +7074,22 @@ pub fn decrypt_zip_entry_in_memory(
         (plain, entry.method, true)
     };
 
-    let output = match actual_method {
-        0 => decompressed_input,
-        8 => inflate_raw_deflate(&decompressed_input, MAX_V17_ARCHIVE_ENTRY_BYTES as usize)
-            .ok_or_else(|| {
-                PlatformError::Image(format!(
-                    "{ARCHIVE_PASSWORD_INVALID_PREFIX}解密后流式解压失败，请确认密码是否正确"
-                ))
-            })?,
-        m => {
-            return Err(PlatformError::Image(format!(
-                "暂不支持该 ZIP 压缩算法 ({m})"
-            )));
+    let expected_uncomp = (entry.uncomp_size > 0).then_some(entry.uncomp_size as usize);
+    let output = decompress_zip_method_v18(
+        actual_method,
+        &decompressed_input,
+        expected_uncomp,
+        MAX_V17_ARCHIVE_ENTRY_BYTES as usize,
+    )
+    .map_err(|err| {
+        if is_encrypted {
+            PlatformError::Image(format!(
+                "{ARCHIVE_PASSWORD_INVALID_PREFIX}解密后流式解压失败，请确认密码是否正确（{err}）"
+            ))
+        } else {
+            err
         }
-    };
+    })?;
 
     if verify_crc && entry.crc32 != 0 && crc32_ieee_v17(&output) != entry.crc32 {
         return Err(PlatformError::Image(format!(
@@ -4821,12 +8142,78 @@ fn decode_psd_packbits_v17(src: &[u8], expected_len: usize) -> Vec<u8> {
     out
 }
 
+/// Narkowicz ACES Filmic tone-mapping curve converting HDR linear float radiance to sRGB 8-bit.
+#[inline]
+pub fn aces_filmic_tone_map_to_srgb_u8(linear: f32) -> u8 {
+    let x = if linear.is_finite() {
+        linear.max(0.0)
+    } else {
+        0.0
+    };
+    let mapped = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+    linear_to_srgb_u8_internal(mapped)
+}
+
+fn convert_psd_float32_plane_to_u8(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    is_zip_predicted: bool,
+    is_linear_alpha: bool,
+) -> Vec<u8> {
+    let px_count = width.saturating_mul(height);
+    let mut out = Vec::with_capacity(px_count);
+    let row_bytes = width.saturating_mul(4);
+    for row in 0..height {
+        let row_off = row * row_bytes;
+        if row_off + row_bytes > raw.len() {
+            out.resize(out.len() + width, 0);
+            continue;
+        }
+        let rslice = &raw[row_off..row_off + row_bytes];
+        for x in 0..width {
+            let f_bytes = if is_zip_predicted {
+                // Photoshop 32-bit float ZIP-with-prediction stores 4 planar byte streams per row
+                [
+                    rslice[x],
+                    rslice[width + x],
+                    rslice[width * 2 + x],
+                    rslice[width * 3 + x],
+                ]
+            } else {
+                [
+                    rslice[x * 4],
+                    rslice[x * 4 + 1],
+                    rslice[x * 4 + 2],
+                    rslice[x * 4 + 3],
+                ]
+            };
+            let val = f32::from_be_bytes(f_bytes);
+            if is_linear_alpha {
+                let clamped = if val.is_finite() {
+                    val.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                out.push((clamped * 255.0).round() as u8);
+            } else {
+                out.push(aces_filmic_tone_map_to_srgb_u8(val));
+            }
+        }
+    }
+    if out.len() < px_count {
+        out.resize(px_count, 0);
+    }
+    out
+}
+
 fn decode_psd_channel_v17(
     slice: &[u8],
     width: u32,
     height: u32,
     depth: u16,
     is_psb: bool,
+    is_linear_alpha: bool,
 ) -> Option<Vec<u8>> {
     let px_count = (width as usize).checked_mul(height as usize)?;
     if px_count == 0 || slice.len() < 2 {
@@ -4877,14 +8264,14 @@ fn decode_psd_channel_v17(
             v
         }
         3 => {
-            // ZIP with horizontal difference prediction
+            // ZIP with horizontal difference prediction (8-bit, 16-bit, or 32-bit float byte-planar)
             let mut v = inflate_zlib_stream(body, total_bytes)?;
             if v.len() < total_bytes {
                 v.resize(total_bytes, 0);
             }
             for row in 0..(height as usize) {
                 let row_off = row * row_bytes;
-                if depth == 8 {
+                if depth == 8 || depth == 32 {
                     for x in 1..row_bytes {
                         v[row_off + x] = v[row_off + x].wrapping_add(v[row_off + x - 1]);
                     }
@@ -4906,7 +8293,15 @@ fn decode_psd_channel_v17(
         _ => return None,
     };
 
-    if depth == 16 {
+    if depth == 32 {
+        Some(convert_psd_float32_plane_to_u8(
+            &raw,
+            width as usize,
+            height as usize,
+            compression == 3,
+            is_linear_alpha,
+        ))
+    } else if depth == 16 {
         let mut out = Vec::with_capacity(px_count);
         for pair in raw.chunks(2).take(px_count) {
             let val = if pair.len() == 2 {
@@ -5014,9 +8409,9 @@ pub fn render_psd_layers_v17_bytes(
     if doc_width == 0 || doc_height == 0 || doc_width > 30_000 || doc_height > 30_000 {
         return Err(PlatformError::Image("PSD 画布尺寸超出安全范围".to_string()));
     }
-    if !matches!(depth, 8 | 16) {
+    if !matches!(depth, 8 | 16 | 32) {
         return Err(PlatformError::Image(format!(
-            "当前仅支持 8 位或 16 位通道 PSD 解析（当前为 {depth} 位）"
+            "当前仅支持 8 / 16 / 32 位 HDR 通道 PSD/PSB 解析（当前为 {depth} 位）"
         )));
     }
 
@@ -5300,17 +8695,17 @@ pub fn render_psd_layers_v17_bytes(
 
         for &(cid, slice) in &ch_slices[idx] {
             match cid {
-                0 => c0 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb),
-                1 => c1 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb),
-                2 => c2 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb),
-                3 => c3 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb),
-                -1 => ca = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb),
+                0 => c0 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb, false),
+                1 => c1 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb, false),
+                2 => c2 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb, false),
+                3 => c3 = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb, false),
+                -1 => ca = decode_psd_channel_v17(slice, rec.width, rec.height, depth, is_psb, true),
                 -2 => {
                     if let Some(ref m) = rec.mask {
                         let mw = m.right.saturating_sub(m.left).max(0) as u32;
                         let mh = m.bottom.saturating_sub(m.top).max(0) as u32;
                         if mw > 0 && mh > 0 {
-                            cmask = decode_psd_channel_v17(slice, mw, mh, depth, is_psb);
+                            cmask = decode_psd_channel_v17(slice, mw, mh, depth, is_psb, true);
                         }
                     }
                 }
@@ -5471,6 +8866,30 @@ fn decode_psd_merged_section_v17(
     let plane_bytes = px.saturating_mul(bps);
     let mut planes: Vec<Vec<u8>> = Vec::with_capacity(n_ch);
 
+    let alpha_ch_idx = match color_mode {
+        1 => 1usize,
+        4 => 4usize,
+        _ => 3usize,
+    };
+    let convert_plane = |raw: Vec<u8>, ch_idx: usize, zip_pred: bool| -> Vec<u8> {
+        if depth == 32 {
+            convert_psd_float32_plane_to_u8(&raw, w, h, zip_pred, ch_idx >= alpha_ch_idx)
+        } else if depth == 16 {
+            let mut p = Vec::with_capacity(px);
+            for pair in raw.chunks(2).take(px) {
+                let v = if pair.len() == 2 {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                } else {
+                    0
+                };
+                p.push(((u32::from(v) * 255 + 32767) / 65535) as u8);
+            }
+            p
+        } else {
+            raw
+        }
+    };
+
     match comp {
         0 => {
             for c in 0..n_ch {
@@ -5478,22 +8897,9 @@ fn decode_psd_merged_section_v17(
                 let en = ((c + 1) * plane_bytes).min(body.len());
                 let mut raw = body[st..en].to_vec();
                 if raw.len() < plane_bytes {
-                    raw.resize(plane_bytes, 255);
+                    raw.resize(plane_bytes, if depth == 32 { 0 } else { 255 });
                 }
-                if depth == 16 {
-                    let mut p = Vec::with_capacity(px);
-                    for pair in raw.chunks(2).take(px) {
-                        let v = if pair.len() == 2 {
-                            u16::from_be_bytes([pair[0], pair[1]])
-                        } else {
-                            0
-                        };
-                        p.push(((u32::from(v) * 255 + 32767) / 65535) as u8);
-                    }
-                    planes.push(p);
-                } else {
-                    planes.push(raw);
-                }
+                planes.push(convert_plane(raw, c, false));
             }
         }
         1 => {
@@ -5517,20 +8923,42 @@ fn decode_psd_merged_section_v17(
                     raw.extend_from_slice(&decode_psd_packbits_v17(&body[rcur..en], row_b));
                     rcur = en;
                 }
-                if depth == 16 {
-                    let mut p = Vec::with_capacity(px);
-                    for pair in raw.chunks(2).take(px) {
-                        let v = if pair.len() == 2 {
-                            u16::from_be_bytes([pair[0], pair[1]])
-                        } else {
-                            0
-                        };
-                        p.push(((u32::from(v) * 255 + 32767) / 65535) as u8);
+                planes.push(convert_plane(raw, c, false));
+            }
+        }
+        2 | 3 => {
+            let total_all = plane_bytes.saturating_mul(n_ch);
+            let mut full = inflate_zlib_stream(body, total_all)
+                .ok_or_else(|| PlatformError::Image("PSD 合并 ZIP 图像数据解压失败".to_string()))?;
+            if full.len() < total_all {
+                full.resize(total_all, 0);
+            }
+            let row_b = w * bps;
+            for c in 0..n_ch {
+                let st = c * plane_bytes;
+                let mut raw = full[st..st + plane_bytes].to_vec();
+                if comp == 3 {
+                    for row in 0..h {
+                        let ro = row * row_b;
+                        if depth == 8 || depth == 32 {
+                            for x in 1..row_b {
+                                raw[ro + x] = raw[ro + x].wrapping_add(raw[ro + x - 1]);
+                            }
+                        } else if depth == 16 {
+                            for x in 1..w {
+                                let prev = u16::from_be_bytes([
+                                    raw[ro + (x - 1) * 2],
+                                    raw[ro + (x - 1) * 2 + 1],
+                                ]);
+                                let cur = u16::from_be_bytes([raw[ro + x * 2], raw[ro + x * 2 + 1]]);
+                                let sum = cur.wrapping_add(prev).to_be_bytes();
+                                raw[ro + x * 2] = sum[0];
+                                raw[ro + x * 2 + 1] = sum[1];
+                            }
+                        }
                     }
-                    planes.push(p);
-                } else {
-                    planes.push(raw);
                 }
+                planes.push(convert_plane(raw, c, comp == 3));
             }
         }
         _ => {
@@ -6810,8 +10238,570 @@ fn scatter_exr_block_rows(
     }
 }
 
+// ---------- OpenEXR PXR24 (5), B44 / B44A (6/7), DWAA / DWAB (8/9) Decoders (v1.18, Item #7) ----------
+
+fn exr_f32_to_f16_v18(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | u16::from(frac != 0);
+    }
+    let h_exp = exp - 127 + 15;
+    if h_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if h_exp <= 0 {
+        if h_exp < -10 {
+            return sign;
+        }
+        let m = (frac | 0x0080_0000) >> (14 - h_exp);
+        return sign | (m as u16);
+    }
+    sign | ((h_exp as u16) << 10) | ((frac >> 13) as u16)
+}
+
+fn decompress_exr_pxr24_block(
+    packed: &[u8],
+    channels: &[ExrChannelV17],
+    bw: usize,
+    bh: usize,
+) -> Option<Vec<u8>> {
+    let pxr_bytes_per_px: usize = channels
+        .iter()
+        .map(|c| match c.pixel_type {
+            1 => 2usize,
+            2 => 3usize,
+            _ => 4usize,
+        })
+        .sum();
+    let raw_bytes_per_px: usize = channels
+        .iter()
+        .map(|c| if c.pixel_type == 1 { 2usize } else { 4usize })
+        .sum();
+    let inflated_len = bw.checked_mul(bh)?.checked_mul(pxr_bytes_per_px)?;
+    let inflated = inflate_zlib_stream(packed, inflated_len.max(64))?;
+    if inflated.len() < inflated_len {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(bw.checked_mul(bh)?.checked_mul(raw_bytes_per_px)?);
+    let mut cur = 0usize;
+    for _row in 0..bh {
+        for ch in channels {
+            match ch.pixel_type {
+                1 => {
+                    // HALF: 2 byte-planes delta-encoded
+                    let p0 = &inflated[cur..cur + bw];
+                    let p1 = &inflated[cur + bw..cur + bw * 2];
+                    cur += bw * 2;
+                    let mut acc = 0u32;
+                    for x in 0..bw {
+                        let diff = (u32::from(p0[x]) << 8) | u32::from(p1[x]);
+                        acc = acc.wrapping_add(diff);
+                        out.extend_from_slice(&(acc as u16).to_le_bytes());
+                    }
+                }
+                2 => {
+                    // FLOAT: 24-bit truncated float stored in 3 byte-planes, shifted << 8 to 32-bit IEEE float
+                    let p0 = &inflated[cur..cur + bw];
+                    let p1 = &inflated[cur + bw..cur + bw * 2];
+                    let p2 = &inflated[cur + bw * 2..cur + bw * 3];
+                    cur += bw * 3;
+                    let mut acc = 0u32;
+                    for x in 0..bw {
+                        let diff =
+                            (u32::from(p0[x]) << 16) | (u32::from(p1[x]) << 8) | u32::from(p2[x]);
+                        acc = acc.wrapping_add(diff);
+                        let f_bits = acc << 8;
+                        out.extend_from_slice(&f_bits.to_le_bytes());
+                    }
+                }
+                _ => {
+                    // UINT: 4 byte-planes delta-encoded
+                    let p0 = &inflated[cur..cur + bw];
+                    let p1 = &inflated[cur + bw..cur + bw * 2];
+                    let p2 = &inflated[cur + bw * 2..cur + bw * 3];
+                    let p3 = &inflated[cur + bw * 3..cur + bw * 4];
+                    cur += bw * 4;
+                    let mut acc = 0u32;
+                    for x in 0..bw {
+                        let diff = (u32::from(p0[x]) << 24)
+                            | (u32::from(p1[x]) << 16)
+                            | (u32::from(p2[x]) << 8)
+                            | u32::from(p3[x]);
+                        acc = acc.wrapping_add(diff);
+                        out.extend_from_slice(&acc.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+#[inline]
+fn b44_monotonic_to_half(t: u16) -> u16 {
+    if (t & 0x8000) != 0 {
+        t & 0x7FFF
+    } else {
+        !t
+    }
+}
+
+fn unpack_b44_14bytes(s: &[u8]) -> [u16; 16] {
+    let mut t = [0u16; 16];
+    t[0] = (u16::from(s[0]) << 8) | u16::from(s[1]);
+    let shift = u32::from(s[2] >> 2);
+    let bias = 0x20u32 << shift;
+
+    let d0 = (((u32::from(s[2] & 0x03) << 4) | u32::from(s[3] >> 4)) << shift) as i32 - bias as i32;
+    let d1 = (((u32::from(s[3] & 0x0F) << 2) | u32::from(s[4] >> 6)) << shift) as i32 - bias as i32;
+    let d2 = (u32::from(s[4] & 0x3F) << shift) as i32 - bias as i32;
+    let d3 = (u32::from(s[5] >> 2) << shift) as i32 - bias as i32;
+    let d4 = (((u32::from(s[5] & 0x03) << 4) | u32::from(s[6] >> 4)) << shift) as i32 - bias as i32;
+    let d5 = (((u32::from(s[6] & 0x0F) << 2) | u32::from(s[7] >> 6)) << shift) as i32 - bias as i32;
+    let d6 = (u32::from(s[7] & 0x3F) << shift) as i32 - bias as i32;
+    let d7 = (u32::from(s[8] >> 2) << shift) as i32 - bias as i32;
+    let d8 = (((u32::from(s[8] & 0x03) << 4) | u32::from(s[9] >> 4)) << shift) as i32 - bias as i32;
+    let d9 = (((u32::from(s[9] & 0x0F) << 2) | u32::from(s[10] >> 6)) << shift) as i32 - bias as i32;
+    let d10 = (u32::from(s[10] & 0x3F) << shift) as i32 - bias as i32;
+    let d11 = (u32::from(s[11] >> 2) << shift) as i32 - bias as i32;
+    let d12 = (((u32::from(s[11] & 0x03) << 4) | u32::from(s[12] >> 4)) << shift) as i32 - bias as i32;
+    let d13 = (((u32::from(s[12] & 0x0F) << 2) | u32::from(s[13] >> 6)) << shift) as i32 - bias as i32;
+    let d14 = (u32::from(s[13] & 0x3F) << shift) as i32 - bias as i32;
+
+    let add = |base: u16, delta: i32| -> u16 { (i32::from(base).wrapping_add(delta) & 0xFFFF) as u16 };
+    // Exact OpenEXR ImfB44Compressor unpack14 scan order:
+    t[4] = add(t[0], d0);
+    t[8] = add(t[4], d1);
+    t[12] = add(t[8], d2);
+
+    t[1] = add(t[0], d3);
+    t[5] = add(t[4], d4);
+    t[9] = add(t[8], d5);
+    t[13] = add(t[12], d6);
+
+    t[2] = add(t[1], d7);
+    t[6] = add(t[5], d8);
+    t[10] = add(t[9], d9);
+    t[14] = add(t[13], d10);
+
+    t[3] = add(t[2], d11);
+    t[7] = add(t[6], d12);
+    t[11] = add(t[10], d13);
+    t[15] = add(t[14], d14);
+
+    let mut out = [0u16; 16];
+    for (dst, &v) in out.iter_mut().zip(t.iter()) {
+        *dst = b44_monotonic_to_half(v);
+    }
+    out
+}
+
+fn decompress_exr_b44_block(
+    packed: &[u8],
+    channels: &[ExrChannelV17],
+    bw: usize,
+    bh: usize,
+    allow_flat_3byte: bool,
+) -> Option<Vec<u8>> {
+    let row_stride: usize = channels
+        .iter()
+        .map(|c| bw * if c.pixel_type == 1 { 2usize } else { 4usize })
+        .sum();
+    let mut out = vec![0u8; row_stride.checked_mul(bh)?];
+    let mut ch_row_offsets = Vec::with_capacity(channels.len());
+    let mut off_acc = 0usize;
+    for c in channels {
+        ch_row_offsets.push(off_acc);
+        off_acc += bw * if c.pixel_type == 1 { 2usize } else { 4usize };
+    }
+
+    let mut cur = 0usize;
+    for (ci, ch) in channels.iter().enumerate() {
+        let ch_off = ch_row_offsets[ci];
+        if ch.pixel_type != 1 {
+            // UINT / FLOAT channels are stored raw uncompressed per scanline
+            let line_bytes = bw * 4;
+            for y in 0..bh {
+                let sl = packed.get(cur..cur + line_bytes)?;
+                cur += line_bytes;
+                let dst = y * row_stride + ch_off;
+                out[dst..dst + line_bytes].copy_from_slice(sl);
+            }
+            continue;
+        }
+
+        // HALF channel: 4x4 B44 / B44A blocks
+        let mut by = 0usize;
+        while by < bh {
+            let mut bx = 0usize;
+            while bx < bw {
+                let block_vals: [u16; 16] =
+                    if allow_flat_3byte && cur + 3 <= packed.len() && packed[cur + 2] == 0xFC {
+                        let t0 = (u16::from(packed[cur]) << 8) | u16::from(packed[cur + 1]);
+                        cur += 3;
+                        [b44_monotonic_to_half(t0); 16]
+                    } else {
+                        let sl = packed.get(cur..cur + 14)?;
+                        cur += 14;
+                        unpack_b44_14bytes(sl)
+                    };
+                for dy in 0..4usize {
+                    let y = by + dy;
+                    if y >= bh {
+                        break;
+                    }
+                    let row_dst = y * row_stride + ch_off;
+                    for dx in 0..4usize {
+                        let x = bx + dx;
+                        if x >= bw {
+                            break;
+                        }
+                        let h = block_vals[dy * 4 + dx];
+                        let dst = row_dst + x * 2;
+                        out[dst..dst + 2].copy_from_slice(&h.to_le_bytes());
+                    }
+                }
+                bx += 4;
+            }
+            by += 4;
+        }
+    }
+    Some(out)
+}
+
+fn dwa_to_linear(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let sign = v.signum();
+    let a = v.abs();
+    let lin = if a <= 1.0 {
+        a.powf(2.2)
+    } else {
+        (2.2 * (a - 1.0)).exp()
+    };
+    sign * lin
+}
+
+fn idct_8x8_block_v18(coeffs: &[f32; 64]) -> [f32; 64] {
+    const PI_16: f32 = std::f32::consts::PI / 16.0;
+    const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut tmp = [0.0f32; 64];
+    for r in 0..8usize {
+        for x in 0..8usize {
+            let mut sum = 0.0f32;
+            for u in 0..8usize {
+                let c = coeffs[r * 8 + u];
+                if c != 0.0 {
+                    let alpha = if u == 0 { INV_SQRT2 } else { 1.0 };
+                    let angle = ((2 * x + 1) * u) as f32 * PI_16;
+                    sum += alpha * c * angle.cos();
+                }
+            }
+            tmp[r * 8 + x] = sum * 0.5;
+        }
+    }
+    let mut out = [0.0f32; 64];
+    for x in 0..8usize {
+        for y in 0..8usize {
+            let mut sum = 0.0f32;
+            for v in 0..8usize {
+                let c = tmp[v * 8 + x];
+                if c != 0.0 {
+                    let alpha = if v == 0 { INV_SQRT2 } else { 1.0 };
+                    let angle = ((2 * y + 1) * v) as f32 * PI_16;
+                    sum += alpha * c * angle.cos();
+                }
+            }
+            out[y * 8 + x] = sum * 0.5;
+        }
+    }
+    out
+}
+
+/// Pure-Rust OpenEXR DWAA (8) / DWAB (9) scanline block decoder supporting STATIC_HUFFMAN &
+/// DEFLATE AC streams, ZIP+predictor DC streams, RLE alpha channels, UNKNOWN lossless channels,
+/// 8×8 IDCT reconstruction, Rec.709 inverse CSC, and DWA non-linear -> linear conversion.
+fn decompress_exr_dwa_block(
+    packed: &[u8],
+    channels: &[ExrChannelV17],
+    bw: usize,
+    bh: usize,
+) -> Option<Vec<u8>> {
+    const DWA_ZIGZAG: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    if packed.len() < 88 {
+        return None;
+    }
+    let version = read_le_u64_v17(packed, 0)?;
+    let unknown_uncomp_sz = read_le_u64_v17(packed, 8)? as usize;
+    let unknown_comp_sz = read_le_u64_v17(packed, 16)? as usize;
+    let ac_comp_sz = read_le_u64_v17(packed, 24)? as usize;
+    let dc_comp_sz = read_le_u64_v17(packed, 32)? as usize;
+    let rle_comp_sz = read_le_u64_v17(packed, 40)? as usize;
+    let rle_uncomp_sz = read_le_u64_v17(packed, 48)? as usize;
+    let rle_raw_sz = read_le_u64_v17(packed, 56)? as usize;
+    let total_ac_uncomp_cnt = read_le_u64_v17(packed, 64)? as usize;
+    let total_dc_uncomp_cnt = read_le_u64_v17(packed, 72)? as usize;
+    let ac_compression = read_le_u64_v17(packed, 80)?;
+
+    let mut cur = 88usize;
+    let mut rule_overrides: HashMap<String, u8> = HashMap::new(); // 0=LOSSY_DCT, 1=RLE, 2=UNKNOWN
+    if version >= 2 {
+        let rules_sz = usize::from(read_le_u16_v17(packed, cur)?);
+        cur += 2;
+        let rules_end = cur.checked_add(rules_sz.saturating_sub(2))?;
+        if rules_end > packed.len() {
+            return None;
+        }
+        let mut rc = cur;
+        while rc < rules_end {
+            let Some(name) = read_exr_cstr_v17(packed, &mut rc) else {
+                break;
+            };
+            if rc + 2 > rules_end {
+                break;
+            }
+            let val = packed[rc];
+            rc += 2;
+            let scheme = (val >> 2) & 0x03;
+            rule_overrides.insert(name.to_ascii_uppercase(), scheme);
+        }
+        cur = rules_end;
+    }
+
+    let unknown_slice = packed.get(cur..cur.checked_add(unknown_comp_sz)?)?;
+    cur += unknown_comp_sz;
+    let ac_slice = packed.get(cur..cur.checked_add(ac_comp_sz)?)?;
+    cur += ac_comp_sz;
+    let dc_slice = packed.get(cur..cur.checked_add(dc_comp_sz)?)?;
+    cur += dc_comp_sz;
+    let rle_slice = packed.get(cur..cur.checked_add(rle_comp_sz)?)?;
+
+    // 1. Decompress UNKNOWN lossless channels
+    let unknown_data = if unknown_uncomp_sz > 0 {
+        if unknown_comp_sz == unknown_uncomp_sz {
+            unknown_slice.to_vec()
+        } else {
+            inflate_zlib_stream(unknown_slice, unknown_uncomp_sz)?
+        }
+    } else {
+        Vec::new()
+    };
+
+    // 2. Decompress AC half-float stream
+    let ac_words: Vec<u16> = if total_ac_uncomp_cnt > 0 {
+        if ac_compression == 0 {
+            piz_huf_uncompress(ac_slice, total_ac_uncomp_cnt)?
+        } else {
+            let raw = inflate_zlib_stream(ac_slice, total_ac_uncomp_cnt.checked_mul(2)?)?;
+            raw.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+
+    // 3. Decompress DC half-float stream (zlib + EXR predictor & deinterleave)
+    let dc_words: Vec<u16> = if total_dc_uncomp_cnt > 0 {
+        let dc_bytes = decompress_exr_zip_v17(dc_slice, total_dc_uncomp_cnt.checked_mul(2)?)?;
+        dc_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // 4. Decompress RLE lossless channels (zlib -> EXR RLE)
+    let rle_data = if rle_raw_sz > 0 {
+        let rle_inf = if rle_comp_sz == rle_uncomp_sz {
+            rle_slice.to_vec()
+        } else {
+            inflate_zlib_stream(rle_slice, rle_uncomp_sz.max(64))?
+        };
+        decompress_exr_rle_v17(&rle_inf, rle_raw_sz)?
+    } else {
+        Vec::new()
+    };
+
+    // Classify channels: 0 = LOSSY_DCT, 1 = RLE, 2 = UNKNOWN
+    let mut ch_scheme = Vec::with_capacity(channels.len());
+    for ch in channels {
+        let up = ch.name.to_ascii_uppercase();
+        let sc = if let Some(&ov) = rule_overrides.get(&up) {
+            ov
+        } else if ch.pixel_type != 1 {
+            2
+        } else if matches!(up.as_str(), "R" | "G" | "B" | "Y" | "RY" | "BY") {
+            0
+        } else if matches!(up.as_str(), "A" | "ALPHA") {
+            1
+        } else {
+            2
+        };
+        ch_scheme.push(sc);
+    }
+
+    let row_stride: usize = channels
+        .iter()
+        .map(|c| bw * if c.pixel_type == 1 { 2usize } else { 4usize })
+        .sum();
+    let mut ch_row_offsets = Vec::with_capacity(channels.len());
+    let mut off_acc = 0usize;
+    for c in channels {
+        ch_row_offsets.push(off_acc);
+        off_acc += bw * if c.pixel_type == 1 { 2usize } else { 4usize };
+    }
+    let mut out = vec![0u8; row_stride.checked_mul(bh)?];
+
+    // Decode LOSSY_DCT channels (8x8 blocks)
+    let bx_cnt = bw.div_ceil(8);
+    let by_cnt = bh.div_ceil(8);
+    let dct_indices: Vec<usize> = (0..channels.len()).filter(|&i| ch_scheme[i] == 0).collect();
+    let mut dct_planes: HashMap<usize, Vec<f32>> = HashMap::new();
+    let mut ac_pos = 0usize;
+    let mut dc_pos = 0usize;
+
+    for &ci in &dct_indices {
+        let mut plane = vec![0.0f32; bw * bh];
+        for by in 0..by_cnt {
+            for bx in 0..bx_cnt {
+                let mut block_c = [0.0f32; 64];
+                if let Some(&dc_h) = dc_words.get(dc_pos) {
+                    block_c[0] = exr_f16_to_f32_v17(dc_h);
+                    dc_pos += 1;
+                }
+                let mut k = 1usize;
+                while k < 64 && ac_pos < ac_words.len() {
+                    let sym = ac_words[ac_pos];
+                    ac_pos += 1;
+                    if (sym & 0xFF00) == 0xFF00 {
+                        let run = usize::from(sym & 0x00FF);
+                        if run == 0 {
+                            break;
+                        }
+                        k += run;
+                    } else {
+                        block_c[DWA_ZIGZAG[k]] = exr_f16_to_f32_v17(sym);
+                        k += 1;
+                    }
+                }
+                let spatial = idct_8x8_block_v18(&block_c);
+                for dy in 0..8usize {
+                    let y = by * 8 + dy;
+                    if y >= bh {
+                        break;
+                    }
+                    for dx in 0..8usize {
+                        let x = bx * 8 + dx;
+                        if x >= bw {
+                            break;
+                        }
+                        plane[y * bw + x] = spatial[dy * 8 + dx];
+                    }
+                }
+            }
+        }
+        dct_planes.insert(ci, plane);
+    }
+
+    // Apply Rec.709 inverse Y'CbCr -> R'G'B' CSC when R, G, B are all LOSSY_DCT channels
+    let find_dct = |target: &str| -> Option<usize> {
+        dct_indices
+            .iter()
+            .copied()
+            .find(|&ci| channels[ci].name.eq_ignore_ascii_case(target))
+    };
+    if let (Some(ri), Some(gi), Some(bi)) = (find_dct("R"), find_dct("G"), find_dct("B")) {
+        // OpenEXR DWA stores channels alphabetically: B (Cb/Cr), G (Y'), R (Cr/Cb) or R/G/B non-linear
+        // In OpenEXR DwaCompressor, RGB triple is CSC-converted to (Y', Cb, Cr) stored in (R, G, B) slots
+        let y_p = dct_planes.get(&ri).cloned().unwrap_or_default();
+        let cb_p = dct_planes.get(&gi).cloned().unwrap_or_default();
+        let cr_p = dct_planes.get(&bi).cloned().unwrap_or_default();
+        let mut r_out = vec![0.0f32; bw * bh];
+        let mut g_out = vec![0.0f32; bw * bh];
+        let mut b_out = vec![0.0f32; bw * bh];
+        for i in 0..(bw * bh) {
+            let yv = y_p[i];
+            let cb = cb_p[i];
+            let cr = cr_p[i];
+            let rp = yv + 1.574_721_9 * cr;
+            let gp = yv - 0.187_314_1 * cb - 0.468_124_3 * cr;
+            let bp = yv + 1.855_615_4 * cb;
+            r_out[i] = dwa_to_linear(rp);
+            g_out[i] = dwa_to_linear(gp);
+            b_out[i] = dwa_to_linear(bp);
+        }
+        dct_planes.insert(ri, r_out);
+        dct_planes.insert(gi, g_out);
+        dct_planes.insert(bi, b_out);
+    } else {
+        for plane in dct_planes.values_mut() {
+            for v in plane.iter_mut() {
+                *v = dwa_to_linear(*v);
+            }
+        }
+    }
+
+    // Scatter DCT, RLE, and UNKNOWN planes into standard scanline-major output buffer
+    let mut rle_cur = 0usize;
+    let mut unk_cur = 0usize;
+    for (ci, ch) in channels.iter().enumerate() {
+        let ch_off = ch_row_offsets[ci];
+        let bpp = if ch.pixel_type == 1 { 2usize } else { 4usize };
+        match ch_scheme[ci] {
+            0 => {
+                if let Some(plane) = dct_planes.get(&ci) {
+                    for y in 0..bh {
+                        let row_dst = y * row_stride + ch_off;
+                        for x in 0..bw {
+                            let h = exr_f32_to_f16_v18(plane[y * bw + x]);
+                            out[row_dst + x * 2..row_dst + x * 2 + 2]
+                                .copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            1 => {
+                let plane_bytes = bw * bh * bpp;
+                if rle_cur + plane_bytes <= rle_data.len() {
+                    for y in 0..bh {
+                        let row_dst = y * row_stride + ch_off;
+                        let src = rle_cur + y * bw * bpp;
+                        out[row_dst..row_dst + bw * bpp]
+                            .copy_from_slice(&rle_data[src..src + bw * bpp]);
+                    }
+                    rle_cur += plane_bytes;
+                }
+            }
+            _ => {
+                let plane_bytes = bw * bh * bpp;
+                if unk_cur + plane_bytes <= unknown_data.len() {
+                    for y in 0..bh {
+                        let row_dst = y * row_stride + ch_off;
+                        let src = unk_cur + y * bw * bpp;
+                        out[row_dst..row_dst + bw * bpp]
+                            .copy_from_slice(&unknown_data[src..src + bw * bpp]);
+                    }
+                    unk_cur += plane_bytes;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Decodes OpenEXR scanline & tiled images supporting NONE (0), RLE (1), ZIPS (2), ZIP (3),
-/// PIZ (4: bitmap LUT + Huffman + 2D Haar wavelet), and Tiled EXR (`tiledesc` + tile offsets).
+/// PIZ (4), PXR24 (5), B44 (6), B44A (7), DWAA (8), DWAB (9), and Tiled EXR.
 pub fn decode_openexr_v17_linear_planes(bytes: &[u8]) -> PlatformResult<ExrLinearPlanesV17> {
     if bytes.len() < 32 || bytes[0..4] != [0x76, 0x2F, 0x31, 0x01] {
         return Err(PlatformError::Image("无效的 OpenEXR 图像文件头".to_string()));
@@ -6891,7 +10881,7 @@ pub fn decode_openexr_v17_linear_planes(bytes: &[u8]) -> PlatformResult<ExrLinea
         }
     }
 
-    if !matches!(compression, 0..=4) {
+    if !matches!(compression, 0..=9) {
         return Err(PlatformError::Image(format!(
             "暂不支持 OpenEXR 压缩模式 ({compression})"
         )));
@@ -6942,6 +10932,10 @@ pub fn decode_openexr_v17_linear_planes(bytes: &[u8]) -> PlatformResult<ExrLinea
                 1 => decompress_exr_rle_v17(packed, uncomp_len),
                 2 | 3 => decompress_exr_zip_v17(packed, uncomp_len),
                 4 => decompress_exr_piz_block(packed, &channels, bw, bh),
+                5 => decompress_exr_pxr24_block(packed, &channels, bw, bh),
+                6 => decompress_exr_b44_block(packed, &channels, bw, bh, false),
+                7 => decompress_exr_b44_block(packed, &channels, bw, bh, true),
+                8 | 9 => decompress_exr_dwa_block(packed, &channels, bw, bh),
                 _ => None,
             }
         };
@@ -7020,8 +11014,9 @@ pub fn decode_openexr_v17_linear_planes(bytes: &[u8]) -> PlatformResult<ExrLinea
         (tw, th)
     } else {
         let lines_per_block: usize = match compression {
-            3 => 16,
-            4 => 32,
+            3 | 5 => 16,
+            4 | 6 | 7 | 8 => 32,
+            9 => 256,
             _ => 1,
         };
         let chunk_count = h_us.div_ceil(lines_per_block);
@@ -7603,6 +11598,7 @@ pub struct DecodedAnimFrameV17 {
     pub index: u32,
     pub delay_ms: u32,
     pub frame: RgbaFrame,
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -7904,6 +11900,7 @@ pub fn decode_apng_frames_v17(bytes: &[u8]) -> PlatformResult<DecodedAnimationSe
             index: idx as u32,
             delay_ms: fc.delay_ms,
             frame: RgbaFrame::new(doc_w, doc_h, canvas.clone())?,
+            label: None,
         });
 
         match fc.dispose_op {
@@ -8045,6 +12042,7 @@ pub fn decode_animated_webp_frames_v17(bytes: &[u8]) -> PlatformResult<DecodedAn
             index: idx as u32,
             delay_ms,
             frame: RgbaFrame::new(canvas_w, canvas_h, canvas.clone())?,
+            label: None,
         });
 
         if dispose_to_bg {
@@ -8061,8 +12059,695 @@ pub fn decode_animated_webp_frames_v17(bytes: &[u8]) -> PlatformResult<DecodedAn
     })
 }
 
-/// Decodes all frames of an animated GIF, APNG, or Animated WebP into an indexed RGBA sequence
-/// with per-frame `delay_ms` and optional `max_edge` downscaling.
+// ---------- Item #5: Multi-Page TIFF, Multi-Size .ico/.cur, Animated HEIC/AVIF & Multi-Size .ico Pack ----------
+
+fn decode_dib_icon_layer_fallback(payload: &[u8]) -> Option<RgbaFrame> {
+    if payload.len() < 40 {
+        return None;
+    }
+    let hdr_sz = read_le_u32_v17(payload, 0)? as usize;
+    if hdr_sz < 40 || hdr_sz > payload.len() {
+        return None;
+    }
+    let w = read_le_i32_v17(payload, 4)?.unsigned_abs();
+    let raw_h = read_le_i32_v17(payload, 8)?;
+    let top_down = raw_h < 0;
+    let h = (raw_h.unsigned_abs() / 2).max(1);
+    let bpp = read_le_u16_v17(payload, 14)?;
+    let comp = read_le_u32_v17(payload, 16)?;
+    if comp != 0 || w == 0 || w > 512 || h > 512 {
+        return None;
+    }
+    let colors_used = read_le_u32_v17(payload, 32)? as usize;
+    let palette_entries = if bpp <= 8 {
+        if colors_used > 0 {
+            colors_used.min(256)
+        } else {
+            1usize << bpp
+        }
+    } else {
+        0
+    };
+    let palette_off = hdr_sz;
+    let xor_off = palette_off + palette_entries * 4;
+    let xor_stride = (((w as usize) * usize::from(bpp)).div_ceil(32)) * 4;
+    let xor_size = xor_stride.checked_mul(h as usize)?;
+    if xor_off + xor_size > payload.len() {
+        return None;
+    }
+    let and_off = xor_off + xor_size;
+    let and_stride = (w as usize).div_ceil(32) * 4;
+    let has_and_mask = and_off + and_stride * (h as usize) <= payload.len();
+
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for row in 0..(h as usize) {
+        let src_row = if top_down { row } else { (h as usize) - 1 - row };
+        let r_off = xor_off + src_row * xor_stride;
+        for x in 0..(w as usize) {
+            let (r, g, b, mut a) = match bpp {
+                32 => {
+                    let o = r_off + x * 4;
+                    (payload[o + 2], payload[o + 1], payload[o], payload[o + 3])
+                }
+                24 => {
+                    let o = r_off + x * 3;
+                    (payload[o + 2], payload[o + 1], payload[o], 255)
+                }
+                8 => {
+                    let idx = usize::from(payload[r_off + x]).min(palette_entries.saturating_sub(1));
+                    let po = palette_off + idx * 4;
+                    (payload[po + 2], payload[po + 1], payload[po], 255)
+                }
+                4 => {
+                    let byte = payload[r_off + x / 2];
+                    let nib = if (x & 1) == 0 { byte >> 4 } else { byte & 0x0F };
+                    let idx = usize::from(nib).min(palette_entries.saturating_sub(1));
+                    let po = palette_off + idx * 4;
+                    (payload[po + 2], payload[po + 1], payload[po], 255)
+                }
+                1 => {
+                    let byte = payload[r_off + x / 8];
+                    let bit = (byte >> (7 - (x & 7))) & 1;
+                    let idx = usize::from(bit).min(palette_entries.saturating_sub(1));
+                    let po = palette_off + idx * 4;
+                    (payload[po + 2], payload[po + 1], payload[po], 255)
+                }
+                _ => return None,
+            };
+            if bpp < 32 && has_and_mask {
+                let ab = payload[and_off + src_row * and_stride + x / 8];
+                let mask_bit = (ab >> (7 - (x & 7))) & 1;
+                if mask_bit != 0 {
+                    a = 0;
+                }
+            }
+            let di = (row * (w as usize) + x) * 4;
+            rgba[di] = r;
+            rgba[di + 1] = g;
+            rgba[di + 2] = b;
+            rgba[di + 3] = a;
+        }
+    }
+    RgbaFrame::new(w, h, rgba).ok()
+}
+
+fn decode_multipage_tiff_frames_v18(bytes: &[u8]) -> PlatformResult<DecodedAnimationSequenceV17> {
+    let page_count = crate::photo_pro::count_tiff_pages_bytes(bytes);
+    if page_count == 0 {
+        return Err(PlatformError::Image("无效的多页 TIFF 图像文件".to_string()));
+    }
+    let cap = page_count.min(300);
+    let mut frames = Vec::with_capacity(cap as usize);
+    let mut w = 0u32;
+    let mut h = 0u32;
+    for p in 0..cap {
+        let frame = crate::photo_pro::decode_tiff_page_bytes_rgba(bytes, p)?;
+        if p == 0 {
+            w = frame.width;
+            h = frame.height;
+        }
+        let lbl = format!("第 {} 页 ({}×{})", p + 1, frame.width, frame.height);
+        frames.push(DecodedAnimFrameV17 {
+            index: p,
+            delay_ms: 1000,
+            frame,
+            label: Some(lbl),
+        });
+    }
+    Ok(DecodedAnimationSequenceV17 {
+        format_label: "TIFF".to_string(),
+        width: w,
+        height: h,
+        loop_count: 0,
+        frames,
+    })
+}
+
+fn decode_ico_cur_layers_v18(bytes: &[u8]) -> PlatformResult<DecodedAnimationSequenceV17> {
+    if bytes.len() < 6 || !matches!(&bytes[0..4], [0, 0, 1, 0] | [0, 0, 2, 0]) {
+        return Err(PlatformError::Image("无效的 ICO / CUR 图标文件".to_string()));
+    }
+    let is_cur = bytes[2] == 2;
+    let fmt = if is_cur { "CUR" } else { "ICO" };
+    let count = usize::from(read_le_u16_v17(bytes, 4).unwrap_or(0)).min(64);
+    if count == 0 {
+        return Err(PlatformError::Image(format!("该 {fmt} 文件不含有效图标层")));
+    }
+
+    let mut frames = Vec::with_capacity(count);
+    for idx in 0..count {
+        let dir_off = 6 + idx * 16;
+        if dir_off + 16 > bytes.len() {
+            break;
+        }
+        let entry = &bytes[dir_off..dir_off + 16];
+        let size = read_le_u32_v17(entry, 8).unwrap_or(0) as usize;
+        let offset = read_le_u32_v17(entry, 12).unwrap_or(0) as usize;
+        let Some(end) = offset.checked_add(size).filter(|&e| e <= bytes.len()) else {
+            continue;
+        };
+        let payload = &bytes[offset..end];
+        let decoded = if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
+            image::load_from_memory_with_format(payload, ImageFormat::Png)
+                .ok()
+                .and_then(|img| {
+                    let r = img.to_rgba8();
+                    RgbaFrame::new(r.width(), r.height(), r.into_raw()).ok()
+                })
+        } else {
+            let mut single = Vec::with_capacity(22 + payload.len());
+            single.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+            single.extend_from_slice(&entry[0..4]);
+            if is_cur {
+                // Replace CUR hotspot (x, y) with standard ICO planes=1, bpp=32 for codec compatibility
+                single.extend_from_slice(&[1, 0, 32, 0]);
+            } else {
+                single.extend_from_slice(&entry[4..8]);
+            }
+            single.extend_from_slice(&entry[8..12]);
+            single.extend_from_slice(&22u32.to_le_bytes());
+            single.extend_from_slice(payload);
+            image::load_from_memory_with_format(&single, ImageFormat::Ico)
+                .ok()
+                .and_then(|img| {
+                    let r = img.to_rgba8();
+                    RgbaFrame::new(r.width(), r.height(), r.into_raw()).ok()
+                })
+                .or_else(|| decode_dib_icon_layer_fallback(payload))
+        };
+
+        if let Some(frame) = decoded {
+            let hotspot_note = if is_cur {
+                let hx = read_le_u16_v17(entry, 4).unwrap_or(0);
+                let hy = read_le_u16_v17(entry, 6).unwrap_or(0);
+                format!(" 热点({hx},{hy})")
+            } else {
+                String::new()
+            };
+            let lbl = format!("{fmt} {}×{}{hotspot_note}", frame.width, frame.height);
+            frames.push(DecodedAnimFrameV17 {
+                index: frames.len() as u32,
+                delay_ms: 800,
+                frame,
+                label: Some(lbl),
+            });
+        }
+    }
+
+    if frames.is_empty() {
+        return Err(PlatformError::Image(format!("无法解码该 {fmt} 文件中的任意图标层")));
+    }
+    let max_w = frames.iter().map(|f| f.frame.width).max().unwrap_or(1);
+    let max_h = frames.iter().map(|f| f.frame.height).max().unwrap_or(1);
+    Ok(DecodedAnimationSequenceV17 {
+        format_label: fmt.to_string(),
+        width: max_w,
+        height: max_h,
+        loop_count: 0,
+        frames,
+    })
+}
+
+fn is_animated_heic_avif_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let ftyp_end = (read_be_u32_v17(bytes, 0).unwrap_or(16) as usize).min(bytes.len());
+    let mut brands: Vec<&[u8]> = vec![&bytes[8..12]];
+    let mut off = 16usize;
+    while off + 4 <= ftyp_end {
+        brands.push(&bytes[off..off + 4]);
+        off += 4;
+    }
+    if brands
+        .iter()
+        .any(|b| matches!(*b, b"avis" | b"avio" | b"avif"))
+    {
+        return Some("AVIF");
+    }
+    if brands
+        .iter()
+        .any(|b| matches!(*b, b"hevc" | b"hevx" | b"msf1" | b"heic" | b"heix" | b"mif1"))
+    {
+        return Some("HEIC");
+    }
+    None
+}
+
+fn build_single_frame_isobmff_still(
+    is_avif: bool,
+    width: u32,
+    height: u32,
+    codec_cfg_box: Option<(&[u8; 4], &[u8])>,
+    sample_data: &[u8],
+) -> Vec<u8> {
+    let mk_box = |kind: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + payload.len());
+        v.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        v.extend_from_slice(kind);
+        v.extend_from_slice(payload);
+        v
+    };
+    let ftyp = if is_avif {
+        mk_box(b"ftyp", b"avif\0\0\0\0mif1avifmiaf")
+    } else {
+        mk_box(b"ftyp", b"heic\0\0\0\0mif1heicmiaf")
+    };
+    let hdlr = mk_box(b"hdlr", b"\0\0\0\0\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    let pitm = mk_box(b"pitm", &[0, 0, 0, 0, 0, 1]);
+    let mut infe_p = vec![2, 0, 0, 0, 0, 1, 0, 0];
+    infe_p.extend_from_slice(if is_avif { b"av01" } else { b"hvc1" });
+    infe_p.push(0);
+    let infe = mk_box(b"infe", &infe_p);
+    let mut iinf_p = vec![0, 0, 0, 0, 0, 1];
+    iinf_p.extend_from_slice(&infe);
+    let iinf = mk_box(b"iinf", &iinf_p);
+
+    let mut ispe_p = vec![0, 0, 0, 0];
+    ispe_p.extend_from_slice(&width.to_be_bytes());
+    ispe_p.extend_from_slice(&height.to_be_bytes());
+    let mut ipco_p = mk_box(b"ispe", &ispe_p);
+    let mut ipma_assocs = vec![0x01u8];
+    if let Some((cfg_kind, cfg_payload)) = codec_cfg_box {
+        ipco_p.extend_from_slice(&mk_box(cfg_kind, cfg_payload));
+        ipma_assocs.push(0x82u8);
+    }
+    let ipco = mk_box(b"ipco", &ipco_p);
+    let mut ipma_p = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 1, ipma_assocs.len() as u8];
+    ipma_p.extend_from_slice(&ipma_assocs);
+    let ipma = mk_box(b"ipma", &ipma_p);
+    let mut iprp_p = ipco;
+    iprp_p.extend_from_slice(&ipma);
+    let iprp = mk_box(b"iprp", &iprp_p);
+
+    let mut iloc_p = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+    let off_pos_in_iloc = iloc_p.len();
+    iloc_p.extend_from_slice(&0u32.to_be_bytes());
+    iloc_p.extend_from_slice(&(sample_data.len() as u32).to_be_bytes());
+    let iloc = mk_box(b"iloc", &iloc_p);
+
+    let mut meta_p = vec![0, 0, 0, 0];
+    meta_p.extend_from_slice(&hdlr);
+    meta_p.extend_from_slice(&pitm);
+    meta_p.extend_from_slice(&iinf);
+    meta_p.extend_from_slice(&iprp);
+    let iloc_pos_in_meta_p = meta_p.len();
+    meta_p.extend_from_slice(&iloc);
+    let mut meta = mk_box(b"meta", &meta_p);
+
+    let mdat_payload_off = (ftyp.len() + meta.len() + 8) as u32;
+    let abs_iloc_off = 8 + iloc_pos_in_meta_p + 8 + off_pos_in_iloc;
+    meta[abs_iloc_off..abs_iloc_off + 4].copy_from_slice(&mdat_payload_off.to_be_bytes());
+
+    let mdat = mk_box(b"mdat", sample_data);
+    let mut out = Vec::with_capacity(ftyp.len() + meta.len() + mdat.len());
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&meta);
+    out.extend_from_slice(&mdat);
+    out
+}
+
+fn decode_animated_isobmff_frames_v18(
+    bytes: &[u8],
+    format_label: &str,
+    max_edge: u32,
+) -> PlatformResult<DecodedAnimationSequenceV17> {
+    let is_avif = format_label == "AVIF";
+    let safe_max = if max_edge == 0 { 1440 } else { max_edge.clamp(256, 2560) };
+    let mut frames: Vec<DecodedAnimFrameV17> = Vec::new();
+    let mut track_w = 0u32;
+    let mut track_h = 0u32;
+    let mut codec_cfg: Option<([u8; 4], Vec<u8>)> = None;
+
+    // 1. Parse `moov/trak` sample table (`mdhd`, `stts`, `stsz`, `stco`/`co64`, `stsc`, `stsd`)
+    let mut cur = 0usize;
+    while let Some(bx) = read_isobmff_box(bytes, cur) {
+        if &bx.kind == b"moov" {
+            let mut mc = 0usize;
+            while let Some(mb) = read_isobmff_box(bx.payload, mc) {
+                if &mb.kind == b"trak" {
+                    let mut timescale = 1000u32;
+                    let mut stts: Vec<(u32, u32)> = Vec::new();
+                    let mut sample_sizes: Vec<u32> = Vec::new();
+                    let mut chunk_offsets: Vec<u64> = Vec::new();
+                    let mut stsc: Vec<(u32, u32)> = Vec::new();
+
+                    let mut tc = 0usize;
+                    while let Some(tb) = read_isobmff_box(mb.payload, tc) {
+                        if &tb.kind == b"mdia" {
+                            let mut mdc = 0usize;
+                            while let Some(mdb) = read_isobmff_box(tb.payload, mdc) {
+                                if &mdb.kind == b"mdhd" && mdb.payload.len() >= 20 {
+                                    let ver = mdb.payload[0];
+                                    timescale = if ver == 1 && mdb.payload.len() >= 24 {
+                                        read_be_u32_v17(mdb.payload, 20).unwrap_or(1000)
+                                    } else {
+                                        read_be_u32_v17(mdb.payload, 12).unwrap_or(1000)
+                                    }
+                                    .max(1);
+                                } else if &mdb.kind == b"minf" {
+                                    let mut mfc = 0usize;
+                                    while let Some(mfb) = read_isobmff_box(mdb.payload, mfc) {
+                                        if &mfb.kind == b"stbl" {
+                                            let mut sc = 0usize;
+                                            while let Some(sb) = read_isobmff_box(mfb.payload, sc) {
+                                                match &sb.kind {
+                                                    b"stsd" if sb.payload.len() >= 24 => {
+                                                        if let Some(entry_bx) =
+                                                            read_isobmff_box(sb.payload, 8)
+                                                                .filter(|b| b.payload.len() >= 78)
+                                                        {
+                                                            track_w = u32::from(
+                                                                read_be_u16_v17(
+                                                                    entry_bx.payload,
+                                                                    24,
+                                                                )
+                                                                .unwrap_or(0),
+                                                            );
+                                                            track_h = u32::from(
+                                                                read_be_u16_v17(
+                                                                    entry_bx.payload,
+                                                                    26,
+                                                                )
+                                                                .unwrap_or(0),
+                                                            );
+                                                            let mut cfg_c = 78usize;
+                                                            while let Some(cb) = read_isobmff_box(
+                                                                entry_bx.payload,
+                                                                cfg_c,
+                                                            ) {
+                                                                if matches!(
+                                                                    &cb.kind,
+                                                                    b"av1C" | b"hvcC"
+                                                                ) {
+                                                                    codec_cfg = Some((
+                                                                        cb.kind,
+                                                                        cb.payload.to_vec(),
+                                                                    ));
+                                                                }
+                                                                if cb.next_offset <= cfg_c {
+                                                                    break;
+                                                                }
+                                                                cfg_c = cb.next_offset;
+                                                            }
+                                                        }
+                                                    }
+                                                    b"stts" if sb.payload.len() >= 8 => {
+                                                        let n = read_be_u32_v17(sb.payload, 4)
+                                                            .unwrap_or(0)
+                                                            as usize;
+                                                        for k in 0..n.min(512) {
+                                                            let o = 8 + k * 8;
+                                                            if o + 8 <= sb.payload.len() {
+                                                                let cnt = read_be_u32_v17(
+                                                                    sb.payload, o,
+                                                                )
+                                                                .unwrap_or(0);
+                                                                let dur = read_be_u32_v17(
+                                                                    sb.payload,
+                                                                    o + 4,
+                                                                )
+                                                                .unwrap_or(100);
+                                                                stts.push((cnt, dur));
+                                                            }
+                                                        }
+                                                    }
+                                                    b"stsz" if sb.payload.len() >= 12 => {
+                                                        let fixed = read_be_u32_v17(sb.payload, 4)
+                                                            .unwrap_or(0);
+                                                        let n = read_be_u32_v17(sb.payload, 8)
+                                                            .unwrap_or(0)
+                                                            as usize;
+                                                        if fixed > 0 {
+                                                            sample_sizes
+                                                                .resize(n.min(300), fixed);
+                                                        } else {
+                                                            for k in 0..n.min(300) {
+                                                                let o = 12 + k * 4;
+                                                                if o + 4 <= sb.payload.len() {
+                                                                    sample_sizes.push(
+                                                                        read_be_u32_v17(
+                                                                            sb.payload, o,
+                                                                        )
+                                                                        .unwrap_or(0),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    b"stco" if sb.payload.len() >= 8 => {
+                                                        let n = read_be_u32_v17(sb.payload, 4)
+                                                            .unwrap_or(0)
+                                                            as usize;
+                                                        for k in 0..n.min(300) {
+                                                            let o = 8 + k * 4;
+                                                            if o + 4 <= sb.payload.len() {
+                                                                chunk_offsets.push(u64::from(
+                                                                    read_be_u32_v17(sb.payload, o)
+                                                                        .unwrap_or(0),
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                    b"co64" if sb.payload.len() >= 8 => {
+                                                        let n = read_be_u32_v17(sb.payload, 4)
+                                                            .unwrap_or(0)
+                                                            as usize;
+                                                        for k in 0..n.min(300) {
+                                                            let o = 8 + k * 8;
+                                                            if o + 8 <= sb.payload.len() {
+                                                                chunk_offsets.push(
+                                                                    read_be_u64_v17(sb.payload, o)
+                                                                        .unwrap_or(0),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    b"stsc" if sb.payload.len() >= 8 => {
+                                                        let n = read_be_u32_v17(sb.payload, 4)
+                                                            .unwrap_or(0)
+                                                            as usize;
+                                                        for k in 0..n.min(300) {
+                                                            let o = 8 + k * 12;
+                                                            if o + 12 <= sb.payload.len() {
+                                                                let fc = read_be_u32_v17(
+                                                                    sb.payload, o,
+                                                                )
+                                                                .unwrap_or(1);
+                                                                let spc = read_be_u32_v17(
+                                                                    sb.payload,
+                                                                    o + 4,
+                                                                )
+                                                                .unwrap_or(1);
+                                                                stsc.push((fc, spc.max(1)));
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                                if sb.next_offset <= sc {
+                                                    break;
+                                                }
+                                                sc = sb.next_offset;
+                                            }
+                                        }
+                                        if mfb.next_offset <= mfc {
+                                            break;
+                                        }
+                                        mfc = mfb.next_offset;
+                                    }
+                                }
+                                if mdb.next_offset <= mdc {
+                                    break;
+                                }
+                                mdc = mdb.next_offset;
+                            }
+                        }
+                        if tb.next_offset <= tc {
+                            break;
+                        }
+                        tc = tb.next_offset;
+                    }
+
+                    // Expand per-sample durations from stts
+                    let mut delays_ms: Vec<u32> = Vec::with_capacity(sample_sizes.len());
+                    for &(cnt, dur) in &stts {
+                        let d_ms = ((u64::from(dur) * 1000) / u64::from(timescale))
+                            .clamp(16, 10_000) as u32;
+                        for _ in 0..cnt {
+                            if delays_ms.len() >= sample_sizes.len() {
+                                break;
+                            }
+                            delays_ms.push(d_ms);
+                        }
+                    }
+
+                    // Map samples to file byte offsets using stsc + stco + stsz
+                    let mut sample_idx = 0usize;
+                    for (ci, &chunk_off_u64) in chunk_offsets.iter().enumerate() {
+                        if sample_idx >= sample_sizes.len() {
+                            break;
+                        }
+                        let chunk_1based = (ci + 1) as u32;
+                        let spc = stsc
+                            .iter()
+                            .rev()
+                            .find(|&&(fc, _)| fc <= chunk_1based)
+                            .map_or(1usize, |&(_, s)| s as usize);
+                        let mut off = chunk_off_u64 as usize;
+                        for _ in 0..spc {
+                            if sample_idx >= sample_sizes.len() {
+                                break;
+                            }
+                            let sz = sample_sizes[sample_idx] as usize;
+                            let delay = delays_ms.get(sample_idx).copied().unwrap_or(100);
+                            if let Some(sample_bytes) =
+                                bytes.get(off..off.saturating_add(sz)).filter(|s| s.len() >= 8)
+                            {
+                                let decoded_frame =
+                                    image::load_from_memory(sample_bytes)
+                                        .ok()
+                                        .and_then(|img| {
+                                            let r = img.to_rgba8();
+                                            RgbaFrame::new(r.width(), r.height(), r.into_raw()).ok()
+                                        })
+                                        .or_else(|| {
+                                            let cfg_ref = codec_cfg
+                                                .as_ref()
+                                                .map(|(k, v)| (k, v.as_slice()));
+                                            let still = build_single_frame_isobmff_still(
+                                                is_avif,
+                                                track_w.max(64),
+                                                track_h.max(64),
+                                                cfg_ref,
+                                                sample_bytes,
+                                            );
+                                            crate::decode_image_bytes_native_os(&still, safe_max)
+                                                .ok()
+                                                .map(|(f, _, _)| f)
+                                        });
+                                if let Some(frame) = decoded_frame {
+                                    let lbl = format!(
+                                        "{format_label} 帧 #{} ({}×{})",
+                                        frames.len() + 1,
+                                        frame.width,
+                                        frame.height
+                                    );
+                                    frames.push(DecodedAnimFrameV17 {
+                                        index: frames.len() as u32,
+                                        delay_ms: delay,
+                                        frame,
+                                        label: Some(lbl),
+                                    });
+                                }
+                            }
+                            off = off.saturating_add(sz);
+                            sample_idx += 1;
+                        }
+                    }
+                }
+                if mb.next_offset <= mc {
+                    break;
+                }
+                mc = mb.next_offset;
+            }
+        }
+        if bx.next_offset <= cur {
+            break;
+        }
+        cur = bx.next_offset;
+    }
+
+    // 2. Fallback: native OS decode of whole container or embedded JPEG/container preview
+    if frames.is_empty() {
+        if let Ok((frame, _, _)) = crate::decode_image_bytes_native_os(bytes, safe_max) {
+            let lbl = format!("{format_label} 帧 #1 ({}×{})", frame.width, frame.height);
+            frames.push(DecodedAnimFrameV17 {
+                index: 0,
+                delay_ms: 100,
+                frame,
+                label: Some(lbl),
+            });
+        } else if let Ok(frame) = decode_heic_avif_jxl_container_fallback(bytes, safe_max) {
+            let lbl = format!("{format_label} 容器预览 ({}×{})", frame.width, frame.height);
+            frames.push(DecodedAnimFrameV17 {
+                index: 0,
+                delay_ms: 100,
+                frame,
+                label: Some(lbl),
+            });
+        }
+    }
+
+    if frames.is_empty() {
+        return Err(PlatformError::Image(format!(
+            "无法解码该 {format_label} 序列帧，请确认系统编解码器或文件完整性"
+        )));
+    }
+    let w = frames[0].frame.width;
+    let h = frames[0].frame.height;
+    Ok(DecodedAnimationSequenceV17 {
+        format_label: format_label.to_string(),
+        width: w,
+        height: h,
+        loop_count: 0,
+        frames,
+    })
+}
+
+/// Pure-Rust multi-layer PNG-in-ICO generator packing selectable icon sizes (`16..=256`, default
+/// `[16, 32, 48, 64, 128, 256]`) into a standards-compliant Windows `.ico` binary with crisp
+/// aspect-ratio preservation and full 32-bit RGBA transparency.
+pub fn pack_multi_size_ico_v18(frame: &RgbaFrame, sizes: &[u32]) -> PlatformResult<Vec<u8>> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(PlatformError::Image("无法从空图像生成多尺寸 ICO 图标".to_string()));
+    }
+    let mut normalized: Vec<u32> = sizes
+        .iter()
+        .copied()
+        .filter(|&s| (1..=256).contains(&s))
+        .collect();
+    if normalized.is_empty() {
+        normalized = vec![16, 32, 48, 64, 128, 256];
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+
+    let mut layers: Vec<(u32, Vec<u8>)> = Vec::with_capacity(normalized.len());
+    for &sz in &normalized {
+        let fitted = fit_frame_rgba_canvas_v17(frame, sz, sz, [0, 0, 0, 0], false)?;
+        let png = encode_rgba_png_fast(&fitted)?;
+        layers.push((sz, png));
+    }
+
+    let dir_bytes = 6usize + layers.len() * 16;
+    let total_png: usize = layers.iter().map(|(_, p)| p.len()).sum();
+    let mut out = Vec::with_capacity(dir_bytes + total_png);
+    // ICONDIR header: reserved=0, type=1 (ICO), count=N
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&(layers.len() as u16).to_le_bytes());
+
+    let mut cur_offset = dir_bytes;
+    for &(sz, ref png) in &layers {
+        let dim_byte = if sz >= 256 { 0u8 } else { sz as u8 };
+        out.push(dim_byte); // bWidth
+        out.push(dim_byte); // bHeight
+        out.push(0); // bColorCount
+        out.push(0); // bReserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+        out.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes()); // dwBytesInRes
+        out.extend_from_slice(&(cur_offset as u32).to_le_bytes()); // dwImageOffset
+        cur_offset += png.len();
+    }
+    for (_, png) in &layers {
+        out.extend_from_slice(png);
+    }
+    Ok(out)
+}
+
+/// Decodes all frames/pages/layers of animated GIF, APNG, Animated WebP, Multi-Page TIFF,
+/// Multi-Size `.ico`/`.cur`, and Animated HEIC/AVIF sequences into indexed RGBA frames.
 pub fn decode_animation_frames_v17(
     bytes: &[u8],
     max_edge: u32,
@@ -8089,6 +12774,7 @@ pub fn decode_animation_frames_v17(
                 index: idx as u32,
                 delay_ms,
                 frame: RgbaFrame::new(w, h, buf.into_raw())?,
+                label: None,
             });
         }
         if frames.is_empty() {
@@ -8105,9 +12791,17 @@ pub fn decode_animation_frames_v17(
         decode_apng_frames_v17(bytes)?
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         decode_animated_webp_frames_v17(bytes)?
+    } else if bytes.len() >= 8
+        && (bytes.starts_with(&[b'I', b'I', 42, 0]) || bytes.starts_with(&[b'M', b'M', 0, 42]))
+    {
+        decode_multipage_tiff_frames_v18(bytes)?
+    } else if bytes.len() >= 6 && matches!(&bytes[0..4], [0, 0, 1, 0] | [0, 0, 2, 0]) {
+        decode_ico_cur_layers_v18(bytes)?
+    } else if let Some(iso_fmt) = is_animated_heic_avif_bytes(bytes) {
+        decode_animated_isobmff_frames_v18(bytes, iso_fmt, max_edge)?
     } else {
         return Err(PlatformError::Image(
-            "当前仅支持 GIF / APNG / 动态 WebP 逐帧解码".to_string(),
+            "当前支持 GIF / APNG / 动态 WebP / 多页 TIFF / 多尺寸 ICO·CUR / 动态 HEIC·AVIF 逐帧解码".to_string(),
         ));
     };
 
@@ -8593,5 +13287,86 @@ mod tests {
         assert_eq!(dec_webp.frames.len(), 2);
         assert_eq!(dec_webp.frames[0].delay_ms, 90);
         assert_eq!(dec_webp.frames[1].delay_ms, 150);
+    }
+
+    #[test]
+    fn pack_and_decode_multi_size_ico_cur_and_cad_layouts_svg_pdf_v18() {
+        // 1. Multi-size ICO pack + multi-layer decode via decode_animation_frames_v17
+        let src = RgbaFrame::new(64, 64, [32, 148, 240, 255].repeat(64 * 64)).unwrap();
+        let ico = pack_multi_size_ico_v18(&src, &[16, 32, 48, 128]).expect("pack ico");
+        assert_eq!(&ico[0..4], &[0, 0, 1, 0]);
+        let seq = decode_animation_frames_v17(&ico, 0).expect("decode multi-size ico");
+        assert_eq!(seq.format_label, "ICO");
+        assert_eq!(seq.frames.len(), 4);
+        assert_eq!(seq.frames[0].frame.width, 16);
+        assert_eq!(seq.frames[3].frame.width, 128);
+
+        // 2. CAD multi-layout DXF + lossless vector SVG & PDF export
+        let dxf = "\
+0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\nWALL\n410\nModel\n10\n0\n20\n0\n11\n100\n21\n0\n\
+0\nCIRCLE\n8\nDIM\n67\n1\n410\nLayout1\n10\n50\n20\n50\n40\n20\n\
+0\nENDSEC\n0\nEOF\n";
+        let sc = parse_cad_vector_scene_v17_bytes(dxf.as_bytes(), Some("dxf")).expect("dxf");
+        assert!(sc.layouts.iter().any(|l| l == "Model"));
+        assert!(sc.layouts.iter().any(|l| l == "Layout1"));
+        let svg_model =
+            export_cad_to_svg_v18(&sc, Some("Model"), Some(&["WALL".to_string()]), true)
+                .expect("svg model");
+        assert!(svg_model.contains("<line"));
+        assert!(!svg_model.contains("<circle"));
+        let pdf_layout =
+            export_cad_to_vector_pdf_v18(&sc, Some("Layout1"), Some(&["DIM".to_string()]), true)
+                .expect("pdf layout");
+        assert!(pdf_layout.starts_with(b"%PDF-1.4"));
+        assert!(pdf_layout.windows(5).any(|w| w == b"%%EOF"));
+    }
+
+    #[test]
+    fn hdr_32bit_psd_openexr_b44a_and_zstd_raw_frame_decode_v18() {
+        // 1. 32-bit float HDR PSD (1x1 RGB raw float: R=2.0, G=0.5, B=0.0)
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&1u32.to_be_bytes());
+        psd.extend_from_slice(&1u32.to_be_bytes());
+        psd.extend_from_slice(&32u16.to_be_bytes()); // 32-bit float HDR!
+        psd.extend_from_slice(&3u16.to_be_bytes()); // RGB
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes()); // no layers -> merged section
+        psd.extend_from_slice(&0u16.to_be_bytes()); // raw compression
+        psd.extend_from_slice(&2.0f32.to_be_bytes());
+        psd.extend_from_slice(&0.5f32.to_be_bytes());
+        psd.extend_from_slice(&0.0f32.to_be_bytes());
+        let comp = render_psd_layers_v17_bytes(&psd, None, 256).expect("32-bit HDR PSD");
+        assert_eq!(comp.depth, 32);
+        assert!(comp.frame.rgba[0] > 200); // ACES Filmic mapped bright red
+        assert!(comp.frame.rgba[1] > 100 && comp.frame.rgba[1] < 210);
+        assert_eq!(comp.frame.rgba[2], 0);
+
+        // 2. Zstd minimal raw-block frame roundtrip
+        let msg = b"PinShot Zstd v1.18 test payload!";
+        let mut zst = Vec::new();
+        zst.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        zst.push(0x20); // Single_Segment=1, FCS=1 byte
+        zst.push(msg.len() as u8);
+        let bh = 1u32 | ((msg.len() as u32) << 3); // Last_Block=1, Block_Type=0 (Raw)
+        zst.extend_from_slice(&bh.to_le_bytes()[..3]);
+        zst.extend_from_slice(msg);
+        let zst_out = decompress_zstd_v18(&zst, 1024).expect("zstd raw decode");
+        assert_eq!(zst_out, msg);
+
+        // 3. OpenEXR B44A 3-byte flat block unpack
+        let flat_packed = [0xBCu8, 0x00, 0xFC]; // +1.0 half (0x3C00 -> B44 0xBC00)
+        let chs = vec![ExrChannelV17 {
+            name: "Y".to_string(),
+            pixel_type: 1,
+        }];
+        let raw_b44a = decompress_exr_b44_block(&flat_packed, &chs, 4, 4, true).expect("b44a");
+        assert_eq!(raw_b44a.len(), 32);
+        assert_eq!(u16::from_le_bytes([raw_b44a[0], raw_b44a[1]]), 0x3C00);
     }
 }

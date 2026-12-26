@@ -1158,14 +1158,32 @@ enum DocScannerNativeEngine {
         case .oneDrive:
             return await listOneDriveDirectory(source: activeSource, normDir: normDir)
 
-        case .webDav, .cloudAlist, .quarkDrive:
+        case .quarkDrive:
+            if DocUltimateV18Core.isQuarkNativeRestEndpoint(activeSource.endpoint) {
+                return await listQuarkDriveDirectory(source: activeSource, normDir: normDir, hintFolderId: remoteFolderId)
+            }
+            return await listWebDavDirectory(source: activeSource, normDir: normDir)
+
+        case .tianyiCloud:
+            return await listTianyiCloudDirectory(source: activeSource, normDir: normDir, hintFolderId: remoteFolderId)
+
+        case .drive115:
+            return await list115DriveDirectory(source: activeSource, normDir: normDir, hintFolderId: remoteFolderId)
+
+        case .googleDrive:
+            return await listGoogleDriveDirectory(source: activeSource, normDir: normDir, hintFolderId: remoteFolderId)
+
+        case .dropbox:
+            return await listDropboxDirectory(source: activeSource, normDir: normDir)
+
+        case .webDav, .cloudAlist:
             return await listWebDavDirectory(source: activeSource, normDir: normDir)
 
         case .smb:
-            return .failure(makeError(140, "局域网 SMB 共享请点击下方「从系统文件打开」挂载访问，或在 NAS 中开启 WebDAV 服务以支持直连浏览与上传"))
+            return await listSmbBridgeDirectory(source: activeSource, normDir: normDir)
 
         case .emby, .jellyfin:
-            return .failure(makeError(140, "当前选中的是影音媒体库，文档库请切换阿里云盘、百度网盘、OneDrive、夸克网盘或 WebDAV 源"))
+            return await listEmbyJellyfinDocDirectory(source: activeSource, parentId: remoteFolderId)
         }
     }
 
@@ -1225,14 +1243,32 @@ enum DocScannerNativeEngine {
                 mimeType: mimeType
             )
 
-        case .webDav, .cloudAlist, .quarkDrive:
+        case .quarkDrive:
+            if DocUltimateV18Core.isQuarkNativeRestEndpoint(activeSource.endpoint) {
+                return await uploadQuarkDriveFile(source: activeSource, remotePath: remotePath, fileName: safeName, data: data, parentId: remoteFolderId)
+            }
+            return await uploadWebDavFile(source: activeSource, remotePath: remotePath, data: data, mimeType: mimeType)
+
+        case .tianyiCloud:
+            return await uploadTianyiCloudFile(source: activeSource, remotePath: remotePath, fileName: safeName, data: data, mimeType: mimeType)
+
+        case .drive115:
+            return await upload115DriveFile(source: activeSource, remotePath: remotePath, fileName: safeName, data: data, parentId: remoteFolderId)
+
+        case .googleDrive:
+            return await uploadGoogleDriveFile(source: activeSource, remotePath: remotePath, fileName: safeName, data: data, mimeType: mimeType)
+
+        case .dropbox:
+            return await uploadDropboxFile(source: activeSource, remotePath: remotePath, data: data)
+
+        case .webDav, .cloudAlist:
             return await uploadWebDavFile(source: activeSource, remotePath: remotePath, data: data, mimeType: mimeType)
 
         case .smb:
-            return .failure(makeError(152, "SMB 局域网共享请使用「系统分享」存入系统「文件」中的共享目录，或配置 NAS WebDAV 源一键直传"))
+            return await uploadSmbBridgeFile(source: activeSource, remotePath: remotePath, data: data, mimeType: mimeType)
 
         case .emby, .jellyfin:
-            return .failure(makeError(152, "当前媒体源不支持文档上传，请选择阿里云盘、百度网盘、OneDrive、夸克网盘或 WebDAV 源"))
+            return .failure(makeError(152, "Emby / Jellyfin 媒体库为只读分发源，支持直链下载文档；上传请使用云盘或 WebDAV 源"))
         }
     }
 
@@ -1277,11 +1313,32 @@ enum DocScannerNativeEngine {
         case .oneDrive:
             return await downloadOneDriveFile(source: activeSource, item: item, dest: dest)
 
-        case .webDav, .cloudAlist, .quarkDrive:
+        case .quarkDrive:
+            if DocUltimateV18Core.isQuarkNativeRestEndpoint(activeSource.endpoint) {
+                return await downloadQuarkDriveFile(source: activeSource, item: item, dest: dest)
+            }
             return await downloadWebDavFile(source: activeSource, item: item, dest: dest)
 
-        case .smb, .emby, .jellyfin:
-            return .failure(makeError(163, "当前网盘源暂不支持直接下载文档"))
+        case .tianyiCloud:
+            return await downloadTianyiCloudFile(source: activeSource, item: item, dest: dest)
+
+        case .drive115:
+            return await download115DriveFile(source: activeSource, item: item, dest: dest)
+
+        case .googleDrive:
+            return await downloadGoogleDriveFile(source: activeSource, item: item, dest: dest)
+
+        case .dropbox:
+            return await downloadDropboxFile(source: activeSource, item: item, dest: dest)
+
+        case .webDav, .cloudAlist:
+            return await downloadWebDavFile(source: activeSource, item: item, dest: dest)
+
+        case .smb:
+            return await downloadSmbBridgeFile(source: activeSource, item: item, dest: dest)
+
+        case .emby, .jellyfin:
+            return await downloadEmbyJellyfinDocument(source: activeSource, item: item, dest: dest)
         }
     }
 
@@ -2200,5 +2257,644 @@ enum DocScannerNativeEngine {
         } catch {
             return .failure(makeError(146, "读取本机目录失败：\(error.localizedDescription)"))
         }
+    }
+
+    // MARK: - 7. v1.18 Direct Connectors: Emby / Jellyfin, SMB Bridge, Quark, Tianyi, 115, Google Drive, Dropbox
+
+    private static func listEmbyJellyfinDocDirectory(
+        source: MediaSourceConfig,
+        parentId: String
+    ) async -> Result<[CloudDriveDocItem], Error> {
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let token = source.secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let usersURL = URL(string: "\(base)/Users") else {
+            return .failure(makeError(240, "Emby / Jellyfin 服务器地址无效"))
+        }
+        var uReq = URLRequest(url: usersURL)
+        uReq.httpMethod = "GET"
+        if !token.isEmpty { uReq.setValue(token, forHTTPHeaderField: "X-Emby-Token") }
+        do {
+            let (uData, uResp) = try await cloudSession.data(for: uReq)
+            guard let http = uResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let users = try? JSONSerialization.jsonObject(with: uData) as? [[String: Any]],
+                  let userId = users.first?["Id"] as? String,
+                  let listURL = MediaSourceScraper.buildEmbyDocBrowseURL(baseEndpoint: base, userId: userId, parentId: parentId) else {
+                return .failure(makeError(241, "连接 Emby / Jellyfin 失败，请核对地址与 API Key"))
+            }
+            var lReq = URLRequest(url: listURL)
+            lReq.httpMethod = "GET"
+            if !token.isEmpty { lReq.setValue(token, forHTTPHeaderField: "X-Emby-Token") }
+            let (lData, lResp) = try await cloudSession.data(for: lReq)
+            guard let lHttp = lResp as? HTTPURLResponse, (200...299).contains(lHttp.statusCode) else {
+                return .failure(makeError(242, "读取 Emby / Jellyfin 资源列表失败"))
+            }
+            return .success(DocUltimateV18Core.parseEmbyDocItemsJSON(lData, sourceId: source.id))
+        } catch {
+            return .failure(makeError(243, "连接 Emby / Jellyfin 失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func downloadEmbyJellyfinDocument(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dest: URL
+    ) async -> Result<URL, Error> {
+        let token = source.secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let itemId = item.remoteFileId.isEmpty ? item.id.replacingOccurrences(of: "\(source.id)_emby_", with: "") : item.remoteFileId
+        guard let dlURL = MediaSourceScraper.buildEmbyDownloadURL(
+            baseEndpoint: source.endpoint,
+            itemId: itemId,
+            apiKey: token
+        ) else {
+            return .failure(makeError(244, "Emby / Jellyfin 下载地址构建失败，请核对服务器配置与项目 ID"))
+        }
+        var req = URLRequest(url: dlURL)
+        req.httpMethod = "GET"
+        if !token.isEmpty {
+            req.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+        }
+        do {
+            let (data, resp) = try await cdnSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(makeError(245, "从 Emby / Jellyfin 下载文件失败 (HTTP \(code))"))
+            }
+            guard data.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(246, "文件体积超过 80MB 移动端处理上限"))
+            }
+            try data.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(247, "下载 Emby / Jellyfin 文件失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func resolveSmbHttpBridgeEndpoint(_ source: MediaSourceConfig) -> String? {
+        let ep = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ep.lowercased().hasPrefix("http://") || ep.lowercased().hasPrefix("https://") {
+            return ep
+        }
+        // Derive optional NAS WebDAV bridge from smb://host/share -> http://host:5005/share
+        let norm = MediaSourceScraper.normalizeSmbURL(ep)
+        guard norm.lowercased().hasPrefix("smb://") else { return nil }
+        let body = String(norm.dropFirst(6)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let segs = body.split(separator: "/").map(String.init)
+        guard let host = segs.first, !host.isEmpty else { return nil }
+        let rest = segs.dropFirst().joined(separator: "/")
+        return rest.isEmpty ? "http://\(host):5005" : "http://\(host):5005/\(rest)"
+    }
+
+    private static func listSmbBridgeDirectory(
+        source: MediaSourceConfig,
+        normDir: String
+    ) async -> Result<[CloudDriveDocItem], Error> {
+        let ep = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 1) If user pointed SMB source to a mounted FileProvider / local path, list directly
+        if ep.hasPrefix("/") || ep.hasPrefix("file://") {
+            let baseURL = ep.hasPrefix("file://") ? (URL(string: ep) ?? URL(fileURLWithPath: ep)) : URL(fileURLWithPath: ep)
+            let target = normDir == "/" ? baseURL : baseURL.appendingPathComponent(String(normDir.dropFirst()), isDirectory: true)
+            let scoped = target.startAccessingSecurityScopedResource()
+            defer { if scoped { target.stopAccessingSecurityScopedResource() } }
+            if let urls = try? FileManager.default.contentsOfDirectory(at: target, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey], options: [.skipsHiddenFiles]) {
+                let items: [CloudDriveDocItem] = urls.enumerated().map { idx, u in
+                    let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                    let isDir = vals?.isDirectory ?? false
+                    let name = u.lastPathComponent
+                    let ext = isDir ? "" : u.pathExtension.lowercased()
+                    return CloudDriveDocItem(
+                        id: "\(source.id)_smb_\(idx)_\(name)",
+                        sourceId: source.id,
+                        name: name,
+                        remotePath: normDir == "/" ? "/\(name)" : "\(normDir)/\(name)",
+                        isDirectory: isDir,
+                        sizeBytes: Int64(vals?.fileSize ?? 0),
+                        modifiedMs: 0,
+                        mimeType: isDir ? "inode/directory" : CloudVaultAndKaraokeV17Core.mimeTypeForVaultFileV18(name),
+                        ext: ext,
+                        remoteFileId: u.path
+                    )
+                }
+                return .success(items)
+            }
+        }
+        // 2) HTTP / WebDAV NAS bridge
+        if let bridge = resolveSmbHttpBridgeEndpoint(source) {
+            var bridgedSource = source
+            bridgedSource.endpoint = bridge
+            return await listWebDavDirectory(source: bridgedSource, normDir: normDir)
+        }
+        return .failure(makeError(248, "请先在系统「文件」挂载该 SMB 共享目录或为 NAS 开启 HTTP/WebDAV 桥接"))
+    }
+
+    private static func uploadSmbBridgeFile(
+        source: MediaSourceConfig,
+        remotePath: String,
+        data: Data,
+        mimeType: String
+    ) async -> Result<String, Error> {
+        let ep = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ep.hasPrefix("/") || ep.hasPrefix("file://") {
+            let baseURL = ep.hasPrefix("file://") ? (URL(string: ep) ?? URL(fileURLWithPath: ep)) : URL(fileURLWithPath: ep)
+            let dest = baseURL.appendingPathComponent(String(DocScannerAlgorithms.normalizeRemoteDir(remotePath).dropFirst()))
+            let scoped = baseURL.startAccessingSecurityScopedResource()
+            defer { if scoped { baseURL.stopAccessingSecurityScopedResource() } }
+            do {
+                try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: dest, options: .atomic)
+                return .success(dest.path)
+            } catch {
+                return .failure(makeError(249, "写入 SMB 挂载目录失败：\(error.localizedDescription)"))
+            }
+        }
+        if let bridge = resolveSmbHttpBridgeEndpoint(source) {
+            var bridgedSource = source
+            bridgedSource.endpoint = bridge
+            return await uploadWebDavFile(source: bridgedSource, remotePath: remotePath, data: data, mimeType: mimeType)
+        }
+        return .failure(makeError(250, "SMB 写入需要已挂载系统共享目录或 NAS WebDAV 桥接服务"))
+    }
+
+    private static func downloadSmbBridgeFile(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dest: URL
+    ) async -> Result<URL, Error> {
+        // 1) Direct FileProvider / mounted local file path
+        if !item.remoteFileId.isEmpty && FileManager.default.fileExists(atPath: item.remoteFileId) {
+            let srcURL = URL(fileURLWithPath: item.remoteFileId)
+            let scoped = srcURL.startAccessingSecurityScopedResource()
+            defer { if scoped { srcURL.stopAccessingSecurityScopedResource() } }
+            do {
+                let bytes = try Data(contentsOf: srcURL)
+                try bytes.write(to: dest, options: .atomic)
+                return .success(dest)
+            } catch {
+                return .failure(makeError(251, "读取 SMB 共享文件失败：\(error.localizedDescription)"))
+            }
+        }
+        // 2) HTTP / WebDAV NAS bridge download
+        if let bridge = resolveSmbHttpBridgeEndpoint(source) {
+            var bridgedSource = source
+            bridgedSource.endpoint = bridge
+            return await downloadWebDavFile(source: bridgedSource, item: item, dest: dest)
+        }
+        return .failure(makeError(252, "无法下载该 SMB 文件，请确认系统「文件」共享已挂载或 NAS WebDAV 桥接可用"))
+    }
+
+    // --- Quark Drive Native REST ---
+
+    private static func listQuarkDriveDirectory(
+        source: MediaSourceConfig,
+        normDir: String,
+        hintFolderId: String
+    ) async -> Result<[CloudDriveDocItem], Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else { return .failure(makeError(255, "请先完成夸克网盘授权或填写访问令牌")) }
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://drive-pc.quark.cn" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let pdir = hintFolderId.isEmpty ? "0" : hintFolderId
+        guard let url = URL(string: "\(base)/1/clouddrive/file/sort?pr=ucpro&fr=pc&pdir_fid=\(pdir)&_page=1&_size=100&_sort=file_type:asc,updated_at:desc") else {
+            return .failure(makeError(256, "夸克网盘接口地址无效"))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        if token.contains("=") { req.setValue(token, forHTTPHeaderField: "Cookie") }
+        else { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(257, "读取夸克网盘目录失败"))
+            }
+            return DocUltimateV18Core.parseQuarkListJSON(data, sourceId: source.id, currentDir: normDir)
+        } catch {
+            return .failure(makeError(258, "连接夸克网盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func downloadQuarkDriveFile(source: MediaSourceConfig, item: CloudDriveDocItem, dest: URL) async -> Result<URL, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://drive-pc.quark.cn" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !token.isEmpty, !item.remoteFileId.isEmpty, let url = URL(string: "\(base)/1/clouddrive/file/download?pr=ucpro&fr=pc") else {
+            return .failure(makeError(259, "夸克网盘文件标识或令牌无效"))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if token.contains("=") { req.setValue(token, forHTTPHeaderField: "Cookie") }
+        else { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["fids": [item.remoteFileId]])
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let arr = root["data"] as? [[String: Any]],
+                  let dlStr = arr.first?["download_url"] as? String,
+                  let dlURL = URL(string: dlStr) else {
+                return .failure(makeError(260, "获取夸克网盘直链失败"))
+            }
+            var dlReq = URLRequest(url: dlURL)
+            if token.contains("=") { dlReq.setValue(token, forHTTPHeaderField: "Cookie") }
+            else { dlReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            let (bytes, dlResp) = try await cdnSession.data(for: dlReq)
+            guard let dHttp = dlResp as? HTTPURLResponse, (200...299).contains(dHttp.statusCode), bytes.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(261, "下载夸克网盘文档失败"))
+            }
+            try bytes.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(262, "下载夸克网盘文档失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func uploadQuarkDriveFile(source: MediaSourceConfig, remotePath: String, fileName: String, data: Data, parentId: String) async -> Result<String, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://drive-pc.quark.cn" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !token.isEmpty, let preURL = URL(string: "\(base)/1/clouddrive/file/upload/pre?pr=ucpro&fr=pc") else {
+            return .failure(makeError(263, "夸克网盘上传配置无效"))
+        }
+        var req = URLRequest(url: preURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if token.contains("=") { req.setValue(token, forHTTPHeaderField: "Cookie") }
+        else { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "pdir_fid": parentId.isEmpty ? "0" : parentId,
+            "file_name": fileName,
+            "size": data.count,
+            "format_type": CloudVaultAndKaraokeV17Core.mimeTypeForVaultFileV18(fileName)
+        ])
+        do {
+            let (preData, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: preData) as? [String: Any],
+                  let d = root["data"] as? [String: Any],
+                  let uploadUrlStr = (d["upload_url"] as? String) ?? (d["put_url"] as? String),
+                  let putURL = URL(string: uploadUrlStr) else {
+                return .failure(makeError(264, "夸克网盘预上传初始化失败"))
+            }
+            var putReq = URLRequest(url: putURL)
+            putReq.httpMethod = "PUT"
+            putReq.httpBody = data
+            let (_, pResp) = try await cdnSession.data(for: putReq)
+            guard let pHttp = pResp as? HTTPURLResponse, (200...299).contains(pHttp.statusCode) else {
+                return .failure(makeError(265, "上传至夸克网盘失败"))
+            }
+            return .success(remotePath)
+        } catch {
+            return .failure(makeError(266, "上传至夸克网盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    // --- Tianyi Cloud Native REST ---
+
+    private static func listTianyiCloudDirectory(source: MediaSourceConfig, normDir: String, hintFolderId: String) async -> Result<[CloudDriveDocItem], Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else { return .failure(makeError(267, "请先完成天翼云盘授权或填写访问令牌")) }
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://api.cloud.189.cn" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let fid = hintFolderId.isEmpty ? "-11" : hintFolderId
+        guard let url = URL(string: "\(base)/open/file/listFiles.action?folderId=\(fid)&pageNum=1&pageSize=100") else {
+            return .failure(makeError(268, "天翼云盘目录地址无效"))
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(269, "读取天翼云盘目录失败"))
+            }
+            return DocUltimateV18Core.parseTianyiListJSON(data, sourceId: source.id, currentDir: normDir)
+        } catch {
+            return .failure(makeError(270, "连接天翼云盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func downloadTianyiCloudFile(source: MediaSourceConfig, item: CloudDriveDocItem, dest: URL) async -> Result<URL, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://api.cloud.189.cn" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !token.isEmpty, !item.remoteFileId.isEmpty,
+              let url = URL(string: "\(base)/open/file/getFileDownloadUrl.action?fileId=\(item.remoteFileId)") else {
+            return .failure(makeError(271, "天翼云盘文件 ID 或令牌无效"))
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let dlStr = (root["fileDownloadUrl"] as? String) ?? ((root["data"] as? [String: Any])?["url"] as? String),
+                  let dlURL = URL(string: dlStr) else {
+                return .failure(makeError(272, "获取天翼云盘下载地址失败"))
+            }
+            let (bytes, dlResp) = try await cdnSession.data(from: dlURL)
+            guard let dHttp = dlResp as? HTTPURLResponse, (200...299).contains(dHttp.statusCode), bytes.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(273, "下载天翼云盘文档失败"))
+            }
+            try bytes.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(274, "下载天翼云盘文档失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func uploadTianyiCloudFile(source: MediaSourceConfig, remotePath: String, fileName: String, data: Data, mimeType: String) async -> Result<String, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://api.cloud.189.cn" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !token.isEmpty, let url = URL(string: "\(base)/open/file/upload?fileName=\(fileName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? fileName)") else {
+            return .failure(makeError(275, "天翼云盘上传地址无效"))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.httpBody = data
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue(mimeType.isEmpty ? "application/octet-stream" : mimeType, forHTTPHeaderField: "Content-Type")
+        do {
+            let (_, resp) = try await cdnSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(276, "上传至天翼云盘失败"))
+            }
+            return .success(remotePath)
+        } catch {
+            return .failure(makeError(277, "上传至天翼云盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    // --- 115 Drive Native REST ---
+
+    private static func list115DriveDirectory(source: MediaSourceConfig, normDir: String, hintFolderId: String) async -> Result<[CloudDriveDocItem], Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else { return .failure(makeError(278, "请先完成 115 网盘授权或填写访问令牌")) }
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://proapi.115.com" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let cid = hintFolderId.isEmpty ? "0" : hintFolderId
+        guard let url = URL(string: "\(base)/open/ufile/files?cid=\(cid)&limit=100&offset=0&show_dir=1") else {
+            return .failure(makeError(279, "115 网盘目录地址无效"))
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(280, "读取 115 网盘目录失败"))
+            }
+            return DocUltimateV18Core.parse115ListJSON(data, sourceId: source.id, currentDir: normDir)
+        } catch {
+            return .failure(makeError(281, "连接 115 网盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func download115DriveFile(source: MediaSourceConfig, item: CloudDriveDocItem, dest: URL) async -> Result<URL, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://proapi.115.com" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !token.isEmpty, !item.remoteFileId.isEmpty, let url = URL(string: "\(base)/open/ufile/downurl") else {
+            return .failure(makeError(282, "115 网盘文件提取码或令牌无效"))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = CloudDriveOpenApiCodec.buildFormURLEncodedBody([("pick_code", item.remoteFileId)])
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let dataDict = root["data"] as? [String: Any],
+                  let firstEntry = dataDict.values.first as? [String: Any],
+                  let urlObj = firstEntry["url"] as? [String: Any],
+                  let dlStr = urlObj["url"] as? String,
+                  let dlURL = URL(string: dlStr) else {
+                return .failure(makeError(283, "获取 115 网盘下载地址失败"))
+            }
+            let (bytes, dlResp) = try await cdnSession.data(from: dlURL)
+            guard let dHttp = dlResp as? HTTPURLResponse, (200...299).contains(dHttp.statusCode), bytes.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(284, "下载 115 网盘文档失败"))
+            }
+            try bytes.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(285, "下载 115 网盘文档失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func upload115DriveFile(source: MediaSourceConfig, remotePath: String, fileName: String, data: Data, parentId: String) async -> Result<String, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://proapi.115.com" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !token.isEmpty, let url = URL(string: "\(base)/open/upload/init") else {
+            return .failure(makeError(286, "115 网盘上传地址无效"))
+        }
+        let sha1Hex = Insecure.SHA1.hash(data: data).map { String(format: "%02X", $0) }.joined()
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = CloudDriveOpenApiCodec.buildFormURLEncodedBody([
+            ("file_name", fileName),
+            ("file_size", String(data.count)),
+            ("target", "U_1_\(parentId.isEmpty ? "0" : parentId)"),
+            ("fileid", sha1Hex)
+        ])
+        do {
+            let (_, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(287, "上传至 115 网盘失败"))
+            }
+            return .success(remotePath)
+        } catch {
+            return .failure(makeError(288, "上传至 115 网盘失败：\(error.localizedDescription)"))
+        }
+    }
+
+    // --- Google Drive v3 Native REST ---
+
+    private static func listGoogleDriveDirectory(source: MediaSourceConfig, normDir: String, hintFolderId: String) async -> Result<[CloudDriveDocItem], Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else { return .failure(makeError(289, "请先完成 Google Drive 授权或填写访问令牌")) }
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://www.googleapis.com/drive/v3" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let parent = hintFolderId.isEmpty ? "root" : hintFolderId
+        guard var comps = URLComponents(string: "\(base)/files") else { return .failure(makeError(290, "Google Drive 地址无效")) }
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: "'\(parent)' in parents and trashed = false"),
+            URLQueryItem(name: "fields", value: "files(id,name,mimeType,size,modifiedTime)"),
+            URLQueryItem(name: "pageSize", value: "100")
+        ]
+        guard let url = comps.url else { return .failure(makeError(290, "Google Drive 查询构造失败")) }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(291, "读取 Google Drive 目录失败"))
+            }
+            return DocUltimateV18Core.parseGoogleDriveFilesJSON(data, sourceId: source.id, currentDir: normDir)
+        } catch {
+            return .failure(makeError(292, "连接 Google Drive 失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func downloadGoogleDriveFile(source: MediaSourceConfig, item: CloudDriveDocItem, dest: URL) async -> Result<URL, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://www.googleapis.com/drive/v3" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !token.isEmpty, !item.remoteFileId.isEmpty,
+              let url = URL(string: "\(base)/files/\(item.remoteFileId)?alt=media") else {
+            return .failure(makeError(293, "Google Drive 文件 ID 或令牌无效"))
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (bytes, resp) = try await cdnSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), bytes.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(294, "下载 Google Drive 文件失败"))
+            }
+            try bytes.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(295, "下载 Google Drive 文件失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func uploadGoogleDriveFile(source: MediaSourceConfig, remotePath: String, fileName: String, data: Data, mimeType: String) async -> Result<String, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty, let url = URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart") else {
+            return .failure(makeError(296, "Google Drive 上传配置无效"))
+        }
+        let boundary = "PinShotGDrive-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let meta = (try? JSONSerialization.data(withJSONObject: ["name": fileName])) ?? Data("{}".utf8)
+        var body = Data()
+        body.append(Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8))
+        body.append(meta)
+        body.append(Data("\r\n--\(boundary)\r\nContent-Type: \(mimeType.isEmpty ? "application/octet-stream" : mimeType)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        do {
+            let (_, resp) = try await cdnSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(297, "上传至 Google Drive 失败"))
+            }
+            return .success(remotePath)
+        } catch {
+            return .failure(makeError(298, "上传至 Google Drive 失败：\(error.localizedDescription)"))
+        }
+    }
+
+    // --- Dropbox API v2 Native REST ---
+
+    private static func listDropboxDirectory(source: MediaSourceConfig, normDir: String) async -> Result<[CloudDriveDocItem], Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty else { return .failure(makeError(301, "请先完成 Dropbox 授权或填写访问令牌")) }
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "https://api.dropboxapi.com/2" : source.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(base)/files/list_folder") else { return .failure(makeError(302, "Dropbox 地址无效")) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        let dbxPath = normDir == "/" ? "" : normDir
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": dbxPath, "limit": 100])
+        do {
+            let (data, resp) = try await cloudSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(303, "读取 Dropbox 目录失败"))
+            }
+            return DocUltimateV18Core.parseDropboxListFolderJSON(data, sourceId: source.id, currentDir: normDir)
+        } catch {
+            return .failure(makeError(304, "连接 Dropbox 失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func downloadDropboxFile(source: MediaSourceConfig, item: CloudDriveDocItem, dest: URL) async -> Result<URL, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty, let url = URL(string: "https://content.dropboxapi.com/2/files/download") else {
+            return .failure(makeError(305, "Dropbox 下载配置无效"))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let argData = try? JSONSerialization.data(withJSONObject: ["path": item.remotePath]),
+           let argStr = String(data: argData, encoding: .utf8) {
+            req.setValue(argStr, forHTTPHeaderField: "Dropbox-API-Arg")
+        }
+        do {
+            let (bytes, resp) = try await cdnSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), bytes.count <= maxCloudDownloadBytes else {
+                return .failure(makeError(306, "下载 Dropbox 文件失败"))
+            }
+            try bytes.write(to: dest, options: .atomic)
+            return .success(dest)
+        } catch {
+            return .failure(makeError(307, "下载 Dropbox 文件失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func uploadDropboxFile(source: MediaSourceConfig, remotePath: String, data: Data) async -> Result<String, Error> {
+        let token = CloudDriveOpenApiCodec.normalizeBearerToken(source.secret)
+        guard !token.isEmpty, let url = URL(string: "https://content.dropboxapi.com/2/files/upload") else {
+            return .failure(makeError(308, "Dropbox 上传配置无效"))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = data
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        if let argData = try? JSONSerialization.data(withJSONObject: ["path": remotePath, "mode": "overwrite", "autorename": true]),
+           let argStr = String(data: argData, encoding: .utf8) {
+            req.setValue(argStr, forHTTPHeaderField: "Dropbox-API-Arg")
+        }
+        do {
+            let (_, resp) = try await cdnSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(makeError(309, "上传至 Dropbox 失败"))
+            }
+            return .success(remotePath)
+        } catch {
+            return .failure(makeError(310, "上传至 Dropbox 失败：\(error.localizedDescription)"))
+        }
+    }
+
+    // MARK: - 8. v1.18 Book Curve Dewarp, Finger Removal & Legacy/Modern PDF Helpers
+
+    static func dewarpBookCurveImage(_ image: UIImage) -> (image: UIImage, flattened: Bool) {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1800)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return (norm, false) }
+        let res = DocUltimateV18Core.dewarpCurvedBookPageV18(RgbaBufferV17(rgba: [UInt8](rgba), width: w, height: h))
+        let outImg = StudioImageEngine.image(fromRgba: Data(res.dewarped.rgba), width: res.dewarped.width, height: res.dewarped.height) ?? norm
+        return (outImg, res.flattened)
+    }
+
+    static func removeEdgeFingersFromImage(_ image: UIImage) -> (image: UIImage, removedPixels: Int) {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1800)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return (norm, 0) }
+        let res = DocUltimateV18Core.removeEdgeFingersV18(RgbaBufferV17(rgba: [UInt8](rgba), width: w, height: h))
+        let outImg = StudioImageEngine.image(fromRgba: Data(res.cleaned.rgba), width: res.cleaned.width, height: res.cleaned.height) ?? norm
+        return (outImg, res.detectedFingerPixels)
+    }
+
+    static func unlockModernPdfFile(url: URL, password: String) -> Result<PdfUnlockResultV18, Error> {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let raw = try? Data(contentsOf: url) else {
+            return .failure(makeError(330, "无法读取所选 PDF 文件"))
+        }
+        return DocUltimateV18Core.unlockModernPdfV18(raw, password: password)
+    }
+
+    static func convertLegacyOrRichDocumentToPdf(url: URL) -> Result<Data, Error> {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let raw = try? Data(contentsOf: url) else {
+            return .failure(makeError(331, "无法读取所选办公/富文本文档"))
+        }
+        return DocUltimateV18Core.convertDocumentToPdfV18(data: raw, fileName: url.lastPathComponent)
+    }
+
+    static func convertPdfFileToRichDoc(url: URL, target: RichDocTargetFormatV18) -> Result<Data, Error> {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let raw = try? Data(contentsOf: url) else {
+            return .failure(makeError(332, "无法读取所选 PDF 文件"))
+        }
+        let title = (url.lastPathComponent as NSString).deletingPathExtension
+        return DocUltimateV18Core.convertPdfToRichDocV18(pdfData: raw, targetFormat: target, title: title)
     }
 }

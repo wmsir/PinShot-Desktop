@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     AnnotationHistory,
@@ -304,8 +305,23 @@
   let actionBusy = $state(false);
   let activeActionKind = $state<string | null>(null);
   let actionBusyWatchdog: ReturnType<typeof setTimeout> | null = null;
+  interface FrozenCaptureDisplayInfo {
+    displayId: number;
+    name: string;
+    x: number;
+    y: number;
+    widthPx: number;
+    heightPx: number;
+    scaleFactor: number;
+    isDefault: boolean;
+    isActive: boolean;
+    frameId: string;
+    capturedAt: number;
+  }
+
   let switchingDisplay = $state(false);
   let fallbackDisplays = $state<DisplayTargetInfo[]>([]);
+  let frozenDisplays = $state<FrozenCaptureDisplayInfo[]>([]);
   let qrOverlay = $state<QrScanResultData | null>(null);
   let hudNotice = $state('');
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -605,6 +621,20 @@
         })
         .catch(() => {
           // Non-fatal fallback
+        });
+    }
+
+    if (isTauriRuntime()) {
+      void invoke<FrozenCaptureDisplayInfo[]>('list_frozen_capture_displays')
+        .then((frozenList) => {
+          if (!overlayDisposed && Array.isArray(frozenList)) {
+            frozenDisplays = frozenList;
+          }
+        })
+        .catch(() => {
+          if (!overlayDisposed) {
+            frozenDisplays = [];
+          }
         });
     }
 
@@ -1243,7 +1273,19 @@
     switchingDisplay = true;
     cancelPendingRafs();
     try {
-      const nextSession = await switchCaptureDisplay(targetDisplayId);
+      const hasFrozen = frozenDisplays.some((d) => d.displayId === targetDisplayId);
+      let nextSession: CaptureSessionData;
+      if (hasFrozen && isTauriRuntime()) {
+        try {
+          nextSession = await invoke<CaptureSessionData>('switch_frozen_capture_display', {
+            displayId: String(targetDisplayId),
+          });
+        } catch {
+          nextSession = await switchCaptureDisplay(targetDisplayId);
+        }
+      } else {
+        nextSession = await switchCaptureDisplay(targetDisplayId);
+      }
       if (!overlayDisposed && nextSession && nextSession.sessionId !== session?.sessionId) {
         selecting = false;
         resizingEdge = null;
@@ -3123,7 +3165,27 @@
         aria-label="多显示器截图切换栏"
         onmousedown={(e) => e.stopPropagation()}
       >
-        {#if availableDisplays.length > 1}
+        {#if frozenDisplays.length > 1}
+          <span class="mon-frozen-badge" title="所有显示器已在截屏瞬间同步定格，切屏不丢失悬停菜单">
+            ❄ 已同步冻结 {frozenDisplays.length} 屏
+          </span>
+          {#each frozenDisplays as disp, idx (disp.displayId)}
+            <button
+              type="button"
+              class="mon-btn frozen-pill"
+              class:active={session.displayId === disp.displayId}
+              disabled={switchingDisplay}
+              aria-label={`即时切换至已冻结的显示器 ${idx + 1}${disp.isDefault ? '（主屏）' : ''} (${disp.widthPx}×${disp.heightPx})`}
+              aria-pressed={session.displayId === disp.displayId}
+              onmousedown={guardToolbarMouseDown}
+              onclick={() => switchToDisplay(disp.displayId)}
+            >
+              <span>🖥 显示器 {idx + 1}{disp.isDefault ? ' (主)' : ''}</span>
+              <span class="mon-res mono">· {disp.widthPx}×{disp.heightPx}</span>
+            </button>
+          {/each}
+          <span class="mon-hint mono">Tab 瞬切</span>
+        {:else if availableDisplays.length > 1}
           {#each availableDisplays as disp, idx (disp.displayId)}
             <button
               type="button"
@@ -4594,6 +4656,17 @@
   .mon-res {
     font-size: 10.5px;
     opacity: 0.85;
+  }
+
+  .mon-frozen-badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #7dd3fc;
+    background: rgba(14, 165, 233, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    border-radius: 999px;
+    padding: 2px 8px;
+    white-space: nowrap;
   }
 
   .mon-hint {

@@ -1142,6 +1142,36 @@ pub fn show_overlay_for_display(
     Ok(())
 }
 
+/// Seamlessly relocates an already-active capture overlay onto another pre-frozen display
+/// without hiding or re-capturing the live desktop, keeping hover menus and popups frozen.
+pub fn relocate_overlay_for_frozen_display(
+    app: &AppHandle,
+    display: &DisplayTargetInfo,
+    session: &CaptureSessionData,
+) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_OVERLAY).is_none() {
+        return show_overlay_for_display(app, display, session);
+    }
+    let win = app
+        .get_webview_window(WINDOW_OVERLAY)
+        .ok_or_else(|| "overlay window unavailable".to_string())?;
+    let target_pos = PhysicalPosition::new(display.x, display.y);
+    let target_size = PhysicalSize::new(display.width_px.max(320), display.height_px.max(240));
+    let _ = win.set_position(target_pos);
+    let _ = win.set_size(target_size);
+    // Double-apply across mixed-DPI monitors to avoid WM_DPICHANGED drift
+    let _ = win.set_position(target_pos);
+    let _ = win.set_size(target_size);
+    let _ = win.set_always_on_top(true);
+    if !win.is_visible().unwrap_or(false) {
+        let _ = win.show();
+    }
+    focus_window_foreground(&win);
+    wake_webview_compositor(&win, false);
+    let _ = app.emit("capture-session-updated", session);
+    Ok(())
+}
+
 /// Forces OS-level keyboard and CJK IME foreground activation for borderless always-on-top windows
 /// (such as the capture overlay or quick clipboard popup) even after global hotkey activation.
 pub fn focus_window_foreground(win: &WebviewWindow) {

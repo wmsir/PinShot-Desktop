@@ -356,15 +356,52 @@ object AndroidDocHubBridge {
 
     fun eraseEdgeFingersBitmap(source: Bitmap): Bitmap {
         val rgba = StudioBitmapEngine.bitmapToRgbaBytes(source)
-        val cleaned = DocScannerAlgorithms.eraseEdgeFingersRgba(rgba, source.width, source.height)
+        val (cleaned, _) = DocUltimateV18Engine.removeEdgeFingersV18(rgba, source.width, source.height)
         return StudioBitmapEngine.rgbaBytesToBitmap(cleaned, source.width, source.height)
     }
 
     fun decurveBookPageBitmap(source: Bitmap, isLeftPage: Boolean = true): Bitmap {
         val rgba = StudioBitmapEngine.bitmapToRgbaBytes(source)
-        val flat = DocScannerAlgorithms.decurveBookPageRgba(rgba, source.width, source.height, isLeftPage)
+        val meshRes = DocUltimateV18Engine.dewarpBookCurveMeshV18(
+            rgba = rgba,
+            width = source.width,
+            height = source.height,
+            isLeftPage = isLeftPage,
+            removeEdgeFingers = false
+        )
+        val flat = DocScannerAlgorithms.decurveBookPageRgba(meshRes.rgba, meshRes.width, meshRes.height, isLeftPage)
         return StudioBitmapEngine.rgbaBytesToBitmap(flat, source.width, source.height)
     }
+
+    suspend fun convertPdfToRichDocV18(
+        context: Context,
+        pdfUri: Uri,
+        title: String,
+        format: RichDocExportFormat
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val pages = renderPdfPagesToBitmaps(context, pdfUri, maxPages = 20, maxEdge = 1500).getOrThrow()
+            try {
+                val ocr = batchRecognizeOcr(pages, pageBreak = true).getOrThrow()
+                val paras = ocr.formattedText.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                val tables = listOfNotNull(ocr.table)
+                DocUltimateV18Engine.exportDocumentToRichFormat(
+                    title = title.ifBlank { "PDF 转换文档" },
+                    paragraphs = paras,
+                    tables = tables,
+                    format = format
+                )
+            } finally {
+                pages.forEach { runCatching { it.recycle() } }
+            }
+        }
+    }
+
+    fun exportMultiTablesMergedXlsxV18(
+        tables: List<Pair<String, RecognizedTable>>,
+        mode: XlsxTableMergeMode,
+        masterSheetName: String = "合并汇总表"
+    ): Result<ByteArray> = DocUltimateV18Engine.exportMergedTablesToXlsxV18(tables, mode, masterSheetName)
 
     fun splitAndEnhanceBookSpreadBitmap(
         source: Bitmap,
@@ -2158,9 +2195,40 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.WEB_DAV,
-                MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.QUARK_DRIVE -> {
+                MediaSourceKind.CLOUD_ALIST -> {
                     listWebDavDirectoryInternal(source, normDir)
+                }
+
+                MediaSourceKind.QUARK_DRIVE -> {
+                    if (CloudOAuthPkceEngine.isQuarkOpenApiEndpoint(source.endpoint) && source.secret.isNotBlank()) {
+                        listQuarkDriveDirectory(source, normDir, resolveCloudAccessToken(context, source))
+                    } else {
+                        listWebDavDirectoryInternal(source, normDir)
+                    }
+                }
+
+                MediaSourceKind.TIANYI_CLOUD -> {
+                    if (CloudOAuthPkceEngine.isTianyiOpenApiEndpoint(source.endpoint)) {
+                        listTianyiCloudDirectory(source, normDir, resolveCloudAccessToken(context, source))
+                    } else {
+                        listWebDavDirectoryInternal(source, normDir)
+                    }
+                }
+
+                MediaSourceKind.DRIVE_115 -> {
+                    if (CloudOAuthPkceEngine.isDrive115ApiEndpoint(source.endpoint)) {
+                        listDrive115Directory(source, normDir, resolveCloudAccessToken(context, source))
+                    } else {
+                        listWebDavDirectoryInternal(source, normDir)
+                    }
+                }
+
+                MediaSourceKind.GOOGLE_DRIVE -> {
+                    listGoogleDriveDirectory(source, normDir, resolveCloudAccessToken(context, source))
+                }
+
+                MediaSourceKind.DROPBOX -> {
+                    listDropboxDirectory(source, normDir, resolveCloudAccessToken(context, source))
                 }
 
                 MediaSourceKind.SMB -> {
@@ -2204,11 +2272,12 @@ object AndroidDocHubBridge {
                     }
                 }
 
-                MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN ->
-                    error("当前来源为影音媒体库，请选择阿里云盘、百度网盘、OneDrive、WebDAV、网盘聚合或 SMB 共享来管理文档")
+                MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN -> {
+                    listEmbyJellyfinDocuments(source)
+                }
 
                 MediaSourceKind.LOCAL_DEVICE ->
-                    error("请在网盘来源中选择阿里云盘、百度网盘、OneDrive、WebDAV、网盘聚合或 SMB 共享以浏览云端目录")
+                    error("请在网盘来源中选择阿里云盘、百度网盘、OneDrive、夸克、天翼、115、Google Drive、Dropbox、WebDAV 或 SMB/Emby/Jellyfin 共享以浏览云端目录")
             }
         }
     }
@@ -2255,9 +2324,26 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.WEB_DAV,
-                MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.QUARK_DRIVE -> {
+                MediaSourceKind.CLOUD_ALIST -> {
                     uploadWebDavFileInternal(source, normDir, logicalTarget, bytes, mimeType)
+                }
+
+                MediaSourceKind.QUARK_DRIVE,
+                MediaSourceKind.TIANYI_CLOUD,
+                MediaSourceKind.DRIVE_115 -> {
+                    if (source.endpoint.contains("/dav", ignoreCase = true) || source.username.isNotBlank()) {
+                        uploadWebDavFileInternal(source, normDir, logicalTarget, bytes, mimeType)
+                    } else {
+                        uploadGenericBearerFile(source, logicalTarget, safeName, bytes, mimeType, resolveCloudAccessToken(context, source))
+                    }
+                }
+
+                MediaSourceKind.GOOGLE_DRIVE -> {
+                    uploadGoogleDriveFile(safeName, bytes, mimeType, resolveCloudAccessToken(context, source))
+                }
+
+                MediaSourceKind.DROPBOX -> {
+                    uploadDropboxFile(source, logicalTarget, bytes, resolveCloudAccessToken(context, source))
                 }
 
                 MediaSourceKind.SMB -> {
@@ -2320,9 +2406,40 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.WEB_DAV,
-                MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.QUARK_DRIVE -> {
+                MediaSourceKind.CLOUD_ALIST -> {
                     downloadWebDavFileInternal(source, item, dstFile)
+                }
+
+                MediaSourceKind.QUARK_DRIVE -> {
+                    if (CloudOAuthPkceEngine.isQuarkOpenApiEndpoint(source.endpoint) && source.secret.isNotBlank()) {
+                        downloadQuarkDriveFile(item, dstFile, resolveCloudAccessToken(context, source))
+                    } else {
+                        downloadWebDavFileInternal(source, item, dstFile)
+                    }
+                }
+
+                MediaSourceKind.TIANYI_CLOUD -> {
+                    if (CloudOAuthPkceEngine.isTianyiOpenApiEndpoint(source.endpoint)) {
+                        downloadTianyiOr115File(source, item, dstFile, resolveCloudAccessToken(context, source))
+                    } else {
+                        downloadWebDavFileInternal(source, item, dstFile)
+                    }
+                }
+
+                MediaSourceKind.DRIVE_115 -> {
+                    if (CloudOAuthPkceEngine.isDrive115ApiEndpoint(source.endpoint)) {
+                        downloadTianyiOr115File(source, item, dstFile, resolveCloudAccessToken(context, source))
+                    } else {
+                        downloadWebDavFileInternal(source, item, dstFile)
+                    }
+                }
+
+                MediaSourceKind.GOOGLE_DRIVE -> {
+                    downloadGoogleDriveFile(item, dstFile, resolveCloudAccessToken(context, source))
+                }
+
+                MediaSourceKind.DROPBOX -> {
+                    downloadDropboxFile(source, item, dstFile, resolveCloudAccessToken(context, source))
                 }
 
                 MediaSourceKind.SMB -> {
@@ -2353,8 +2470,12 @@ object AndroidDocHubBridge {
                     }
                 }
 
-                MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN, MediaSourceKind.LOCAL_DEVICE ->
-                    error("当前来源不支持文档下载，请选择阿里云盘、百度网盘、OneDrive、WebDAV、网盘聚合或 SMB 共享")
+                MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN -> {
+                    downloadEmbyJellyfinDocument(source, item, dstFile)
+                }
+
+                MediaSourceKind.LOCAL_DEVICE ->
+                    error("当前来源不支持文档下载，请选择网盘、WebDAV、SMB 或 Emby/Jellyfin 共享")
             }
         }
     }
@@ -2585,7 +2706,12 @@ object AndroidDocHubBridge {
                         .build()
                     Request.Builder().url(url).get().build()
                 }
-                CloudOAuthProvider.ONE_DRIVE -> {
+                CloudOAuthProvider.ONE_DRIVE,
+                CloudOAuthProvider.QUARK_DRIVE,
+                CloudOAuthProvider.TIANYI_CLOUD,
+                CloudOAuthProvider.DRIVE_115,
+                CloudOAuthProvider.GOOGLE_DRIVE,
+                CloudOAuthProvider.DROPBOX -> {
                     val form = FormBody.Builder()
                         .add("client_id", session.clientId)
                         .add("grant_type", "authorization_code")
@@ -2639,7 +2765,12 @@ object AndroidDocHubBridge {
                     .build()
                 Request.Builder().url(url).get().build()
             }
-            CloudOAuthProvider.ONE_DRIVE -> {
+            CloudOAuthProvider.ONE_DRIVE,
+            CloudOAuthProvider.QUARK_DRIVE,
+            CloudOAuthProvider.TIANYI_CLOUD,
+            CloudOAuthProvider.DRIVE_115,
+            CloudOAuthProvider.GOOGLE_DRIVE,
+            CloudOAuthProvider.DROPBOX -> {
                 val form = FormBody.Builder()
                     .add("client_id", bundle.clientId)
                     .add("grant_type", "refresh_token")
@@ -2780,6 +2911,259 @@ object AndroidDocHubBridge {
                 .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
                 .build()
             executeSameOrigin(req).close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6B. Quark, Tianyi Cloud, 115 Drive, Google Drive, Dropbox & Emby/Jellyfin Doc Connectors
+    // -------------------------------------------------------------------------
+
+    private fun listGoogleDriveDirectory(source: MediaSourceConfig, normDir: String, token: String): List<CloudDriveDocItem> {
+        val url = "https://www.googleapis.com/drive/v3/files".toHttpUrlOrNull()!!.newBuilder()
+            .addQueryParameter("pageSize", "100")
+            .addQueryParameter("fields", "files(id,name,mimeType,size,modifiedTime)")
+            .addQueryParameter("q", "trashed = false")
+            .build()
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
+        val json = executeSameOrigin(req).use { resp ->
+            val body = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+            if (!resp.isSuccessful && body.isBlank()) error("Google Drive 目录读取失败 (HTTP ${resp.code})")
+            body
+        }
+        return CloudOAuthPkceEngine.parseGoogleDriveFileListJson(json, source.id, normDir).getOrThrow()
+    }
+
+    private fun uploadGoogleDriveFile(safeName: String, bytes: ByteArray, mimeType: String, token: String): String {
+        val url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=media".toHttpUrlOrNull()!!
+        val mt = runCatching { mimeType.toMediaType() }.getOrDefault("application/octet-stream".toMediaType())
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .header("X-Upload-Content-Name", safeName)
+            .post(bytes.toRequestBody(mt))
+            .build()
+        executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful) error("Google Drive 上传失败 (HTTP ${resp.code})")
+        }
+        return "/$safeName"
+    }
+
+    private fun downloadGoogleDriveFile(item: CloudDriveDocItem, dstFile: File, token: String): File {
+        require(item.providerFileId.isNotBlank()) { "缺少 Google Drive 文件 ID" }
+        val url = "https://www.googleapis.com/drive/v3/files/${item.providerFileId}?alt=media"
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
+        streamAuthorizedDownload(req, dstFile, "Google Drive 下载")
+        return dstFile
+    }
+
+    private fun listDropboxDirectory(source: MediaSourceConfig, normDir: String, token: String): List<CloudDriveDocItem> {
+        val full = combineLogicalPath(DocScannerAlgorithms.normalizeRemoteDir(source.rootPath), normDir)
+        val dbxPath = if (full == "/") "" else full
+        val payload = JSONObject().apply {
+            put("path", dbxPath)
+            put("recursive", false)
+            put("limit", 200)
+        }.toString()
+        val req = Request.Builder()
+            .url("https://api.dropboxapi.com/2/files/list_folder")
+            .header("Authorization", "Bearer $token")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val json = executeSameOrigin(req).use { resp ->
+            val body = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+            if (!resp.isSuccessful && body.isBlank()) error("Dropbox 目录读取失败 (HTTP ${resp.code})")
+            body
+        }
+        return CloudOAuthPkceEngine.parseDropboxFileListJson(json, source.id, normDir).getOrThrow()
+    }
+
+    private fun uploadDropboxFile(source: MediaSourceConfig, logicalTarget: String, bytes: ByteArray, token: String): String {
+        val full = combineLogicalPath(DocScannerAlgorithms.normalizeRemoteDir(source.rootPath), logicalTarget)
+        val apiArg = JSONObject().apply {
+            put("path", full)
+            put("mode", "overwrite")
+            put("autorename", true)
+        }.toString()
+        val req = Request.Builder()
+            .url("https://content.dropboxapi.com/2/files/upload")
+            .header("Authorization", "Bearer $token")
+            .header("Dropbox-API-Arg", apiArg)
+            .post(bytes.toRequestBody("application/octet-stream".toMediaType()))
+            .build()
+        executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful) error("Dropbox 上传失败 (HTTP ${resp.code})")
+        }
+        return logicalTarget
+    }
+
+    private fun downloadDropboxFile(source: MediaSourceConfig, item: CloudDriveDocItem, dstFile: File, token: String): File {
+        val dbxPath = item.providerFileId.ifBlank { combineLogicalPath(DocScannerAlgorithms.normalizeRemoteDir(source.rootPath), item.remotePath) }
+        val apiArg = JSONObject().apply { put("path", dbxPath) }.toString()
+        val req = Request.Builder()
+            .url("https://content.dropboxapi.com/2/files/download")
+            .header("Authorization", "Bearer $token")
+            .header("Dropbox-API-Arg", apiArg)
+            .post(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
+            .build()
+        streamAuthorizedDownload(req, dstFile, "Dropbox 下载")
+        return dstFile
+    }
+
+    private fun listQuarkDriveDirectory(source: MediaSourceConfig, normDir: String, token: String): List<CloudDriveDocItem> {
+        val base = source.endpoint.trim().trimEnd('/').ifBlank { "https://drive-pc.quark.cn" }
+        val url = "$base/1/clouddrive/file/sort".toHttpUrlOrNull()!!.newBuilder()
+            .addQueryParameter("pdir_fid", "0")
+            .addQueryParameter("_size", "100")
+            .build()
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
+        val json = executeSameOrigin(req).use { resp -> readBoundedText(resp, MAX_PROPFIND_XML_BYTES) }
+        return CloudOAuthPkceEngine.parseQuarkOrDomesticCloudListJson(json, source.id, normDir, "qk").getOrThrow()
+    }
+
+    private fun downloadQuarkDriveFile(item: CloudDriveDocItem, dstFile: File, token: String): File {
+        require(item.providerFileId.isNotBlank()) { "缺少夸克网盘文件 ID" }
+        val body = JSONObject().apply { put("fids", JSONArray(listOf(item.providerFileId))) }.toString()
+        val req = Request.Builder()
+            .url("https://drive-pc.quark.cn/1/clouddrive/file/download")
+            .header("Authorization", "Bearer $token")
+            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val json = executeSameOrigin(req).use { resp -> readBoundedText(resp, 128 * 1024) }
+        val arr = JSONObject(json.ifBlank { "{}" }).optJSONArray("data")
+        val dlUrl = arr?.optJSONObject(0)?.optString("download_url", "").orEmpty()
+        require(dlUrl.startsWith("http")) { "夸克网盘未返回有效下载地址" }
+        streamSignedHttpsDownload(dlUrl, dstFile, customUserAgent = null)
+        return dstFile
+    }
+
+    private fun listTianyiCloudDirectory(source: MediaSourceConfig, normDir: String, token: String): List<CloudDriveDocItem> {
+        val base = source.endpoint.trim().trimEnd('/').ifBlank { "https://cloud.189.cn" }
+        val url = "$base/api/open/file/listFiles.action".toHttpUrlOrNull()!!.newBuilder()
+            .addQueryParameter("folderId", "-11")
+            .addQueryParameter("pageSize", "100")
+            .build()
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token").header("Accept", "application/json;charset=UTF-8").get().build()
+        val json = executeSameOrigin(req).use { resp -> readBoundedText(resp, MAX_PROPFIND_XML_BYTES) }
+        return CloudOAuthPkceEngine.parseQuarkOrDomesticCloudListJson(json, source.id, normDir, "ty").getOrThrow()
+    }
+
+    private fun listDrive115Directory(source: MediaSourceConfig, normDir: String, token: String): List<CloudDriveDocItem> {
+        val base = source.endpoint.trim().trimEnd('/').ifBlank { "https://proapi.115.com" }
+        val url = "$base/open/ufile/files".toHttpUrlOrNull()!!.newBuilder()
+            .addQueryParameter("cid", "0")
+            .addQueryParameter("limit", "100")
+            .build()
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
+        val json = executeSameOrigin(req).use { resp -> readBoundedText(resp, MAX_PROPFIND_XML_BYTES) }
+        return CloudOAuthPkceEngine.parseQuarkOrDomesticCloudListJson(json, source.id, normDir, "115").getOrThrow()
+    }
+
+    private fun downloadTianyiOr115File(source: MediaSourceConfig, item: CloudDriveDocItem, dstFile: File, token: String): File {
+        require(item.providerFileId.isNotBlank()) { "缺少云盘文件 ID" }
+        val base = source.endpoint.trim().trimEnd('/')
+        val url = if (source.kind == MediaSourceKind.TIANYI_CLOUD) {
+            "$base/api/open/file/getFileDownloadUrl.action?fileId=${item.providerFileId}"
+        } else {
+            "$base/open/ufile/downurl?pick_code=${item.providerFileId}"
+        }
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
+        val json = executeSameOrigin(req).use { resp -> readBoundedText(resp, 128 * 1024) }
+        val obj = JSONObject(json.ifBlank { "{}" })
+        val dlUrl = obj.optString("fileDownloadUrl", obj.optJSONObject("data")?.optString("url", "").orEmpty()).trim()
+        require(dlUrl.startsWith("http")) { "${source.kind.label}未返回有效下载地址" }
+        streamSignedHttpsDownload(dlUrl, dstFile, customUserAgent = null)
+        return dstFile
+    }
+
+    private fun uploadGenericBearerFile(source: MediaSourceConfig, logicalTarget: String, safeName: String, bytes: ByteArray, mimeType: String, token: String): String {
+        val base = source.endpoint.trim().trimEnd('/')
+        val mt = runCatching { mimeType.toMediaType() }.getOrDefault("application/octet-stream".toMediaType())
+        val req = Request.Builder()
+            .url("$base/upload/${safeName}")
+            .header("Authorization", "Bearer $token")
+            .put(bytes.toRequestBody(mt))
+            .build()
+        executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful) error("${source.kind.label}上传失败 (HTTP ${resp.code})")
+        }
+        return logicalTarget
+    }
+
+    private fun listEmbyJellyfinDocuments(source: MediaSourceConfig): List<CloudDriveDocItem> {
+        val base = requireHttpUrl(source.endpoint).toString().trimEnd('/')
+        val token = source.secret.trim()
+        val userReq = Request.Builder().url("$base/Users").header("X-Emby-Token", token).get().build()
+        val userId = executeSameOrigin(userReq).use { resp ->
+            if (!resp.isSuccessful) error("Emby/Jellyfin 认证失败 (HTTP ${resp.code})")
+            val arr = JSONArray(readBoundedText(resp, 256 * 1024).ifBlank { "[]" })
+            if (arr.length() == 0) error("未找到 Emby/Jellyfin 用户")
+            arr.getJSONObject(0).getString("Id")
+        }
+        val itemsReq = Request.Builder()
+            .url("$base/Users/$userId/Items?Recursive=true&IncludeItemTypes=Book,Photo,Video,Audio&Fields=Path,DateCreated&Limit=200")
+            .header("X-Emby-Token", token)
+            .get()
+            .build()
+        val json = executeSameOrigin(itemsReq).use { resp ->
+            if (!resp.isSuccessful) error("读取媒体库文件失败 (HTTP ${resp.code})")
+            readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+        }
+        val arr = JSONObject(json.ifBlank { "{}" }).optJSONArray("Items") ?: JSONArray()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("Id", "").trim()
+                if (id.isEmpty()) continue
+                val path = o.optString("Path", o.optString("Name", "file"))
+                val fname = path.replace('\\', '/').substringAfterLast('/').ifBlank { o.optString("Name", "item_$id") }
+                val ext = fname.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                add(
+                    CloudDriveDocItem(
+                        id = "${source.id}_emby_$id",
+                        sourceId = source.id,
+                        name = fname,
+                        remotePath = "/$fname",
+                        isDirectory = false,
+                        sizeBytes = o.optLong("Size", 0L),
+                        modifiedMs = 0L,
+                        mimeType = guessMimeType(ext, false),
+                        extension = ext,
+                        providerFileId = id
+                    )
+                )
+            }
+        }
+    }
+
+    private fun downloadEmbyJellyfinDocument(source: MediaSourceConfig, item: CloudDriveDocItem, dstFile: File): File {
+        require(item.providerFileId.isNotBlank()) { "缺少 Emby/Jellyfin 文件 ID" }
+        val base = requireHttpUrl(source.endpoint).toString().trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/Items/${item.providerFileId}/Download")
+            .header("X-Emby-Token", source.secret.trim())
+            .get()
+            .build()
+        streamAuthorizedDownload(req, dstFile, "Emby/Jellyfin 文档下载")
+        return dstFile
+    }
+
+    private fun streamAuthorizedDownload(req: Request, dstFile: File, actionLabel: String) {
+        executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful) error("${actionLabel}失败 (HTTP ${resp.code})")
+            val body = resp.body ?: error("${actionLabel}返回空数据")
+            body.byteStream().use { ins ->
+                FileOutputStream(dstFile).use { fos ->
+                    val buf = ByteArray(16_384)
+                    var total = 0L
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_CLOUD_DOWNLOAD_BYTES) error("文件体积超过 80 MB 安全上限")
+                        fos.write(buf, 0, n)
+                    }
+                }
+            }
         }
     }
 

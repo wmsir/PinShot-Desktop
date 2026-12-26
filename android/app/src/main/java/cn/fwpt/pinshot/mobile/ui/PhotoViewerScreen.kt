@@ -1977,7 +1977,7 @@ fun PhotoViewerScreen(
             PhotoUltimateV17ToolkitDialog(
                 onOpenArchiveUnlock = { pass ->
                     activeSheet = MobileViewerSheet.ARCHIVE_READER
-                    val hint = if (pass.isBlank()) "已打开 7Z/RAR/ZIP 归档浏览器" else "已带密码解锁就绪，请选择加密压缩包"
+                    val hint = if (pass.isBlank()) "已打开 7Z/RAR/ZIP/EPUB/TAR 归档浏览器" else "已带密码解锁就绪，请选择加密压缩包"
                     onNotify(hint)
                 },
                 onExportApng = {
@@ -2014,13 +2014,86 @@ fun PhotoViewerScreen(
                         }
                     }
                 },
+                onExportMultiSizeIco = { sizes ->
+                    activeSheet = MobileViewerSheet.NONE
+                    val bmp = activeBitmap
+                    if (bmp == null) {
+                        onNotify("请先打开一张图片再生成多尺寸 ICO 图标")
+                    } else {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.exportMultiSizeIcoFromBitmapV18(appContext, bmp, sizes)
+                            }
+                            res.onSuccess { fname -> onNotify("已导出多尺寸 ICO 图标至下载目录：$fname") }
+                                .onFailure { err -> onNotify("生成 ICO 失败：${err.message}") }
+                        }
+                    }
+                },
+                onSliceCustomGrid = { rows, cols, radius ->
+                    activeSheet = MobileViewerSheet.NONE
+                    val bmp = activeBitmap
+                    if (bmp == null) {
+                        onNotify("请先打开一张图片再执行自定义网格切图")
+                    } else {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.exportCustomGridV18(appContext, bmp, rows, cols, radius)
+                            }
+                            onNotify(res.summaryMessage)
+                        }
+                    }
+                },
+                onSliceSmartLongImage = { preset ->
+                    activeSheet = MobileViewerSheet.NONE
+                    val bmp = activeBitmap
+                    if (bmp == null) {
+                        onNotify("请先打开长图再执行智能防文字截断分页")
+                    } else {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.exportSmartLongImagePagesV18(appContext, bmp, preset)
+                            }
+                            onNotify(res.summaryMessage)
+                        }
+                    }
+                },
+                onLosslessRotate90 = {
+                    activeSheet = MobileViewerSheet.NONE
+                    val srcUri = activeItem?.uriString?.let { Uri.parse(it) }
+                    if (srcUri == null) {
+                        onNotify("当前图片不支持无损文件头旋转")
+                    } else {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.exportLosslessRotatedPhotoV18(appContext, srcUri, 1)
+                            }
+                            res.onSuccess { (_, summary) -> onNotify(summary) }
+                                .onFailure { err -> onNotify("无损旋转失败：${err.message}") }
+                        }
+                    }
+                },
+                onEditCaptureTimestamp = { ts ->
+                    activeSheet = MobileViewerSheet.NONE
+                    val srcUri = activeItem?.uriString?.let { Uri.parse(it) }
+                    if (srcUri == null) {
+                        onNotify("请先选择相册中的图片以无损写入拍摄时间")
+                    } else {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.exportLosslessTimestampEditedPhotoV18(appContext, srcUri, ts)
+                            }
+                            res.onSuccess { (_, summary) -> onNotify(summary) }
+                                .onFailure { err -> onNotify("修改拍摄时间失败：${err.message}") }
+                        }
+                    }
+                },
                 onInspectCr3OrPsd = {
                     activeSheet = MobileViewerSheet.CAD_PSD_RAW
-                    onNotify("请选择 PSD / CR3 文件以解析图层树、CMYK 与原片预览")
+                    onNotify("请选择 PSD/PSB(含32位HDR) · OpenEXR · CR3 原片文件")
                 },
                 onInspectDwgCad = {
                     activeSheet = MobileViewerSheet.CAD_PSD_RAW
-                    onNotify("请选择 DWG (AC1018+) 或 DXF 图纸以解析块参照与剖面填充")
+                    onNotify("请选择 DWG / DXF 图纸以管理图层、切换布局并导出矢量 SVG/PDF")
                 },
                 onDismiss = { activeSheet = MobileViewerSheet.NONE }
             )

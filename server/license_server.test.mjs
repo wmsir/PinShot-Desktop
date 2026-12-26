@@ -263,7 +263,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.17.0');
+    assert.equal(health.json.version, '1.18.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -1307,7 +1307,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.17.0');
+    assert.equal(okOneId.json.serverVersion, '1.18.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -3267,14 +3267,22 @@ test('Official Hosted Cloud Share Hub: PBKDF2 password gate, expiry sweep, path 
   });
 
   try {
-    // 1. Reject disallowed MIME types (e.g. text/html or image/svg+xml) and invalid folder traversal slugs
-    const svgReject = await srv.requestJson('POST', '/api/v1/shares/upload', {
-      title: 'svg xss',
-      mimeType: 'image/svg+xml',
-      dataBase64: Buffer.from('<svg onload=alert(1)>').toString('base64'),
+    // 1. Reject disallowed executable/script MIME types (e.g. application/x-msdownload or application/javascript) and invalid folder traversal slugs
+    const exeReject = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'exe payload',
+      mimeType: 'application/x-msdownload',
+      dataBase64: Buffer.from('MZ\x90\x00').toString('base64'),
     });
-    assert.equal(svgReject.status, 415);
-    assert.equal(svgReject.json.errorCode, 'UNSUPPORTED_MEDIA_TYPE');
+    assert.equal(exeReject.status, 415);
+    assert.equal(exeReject.json.errorCode, 'UNSUPPORTED_MEDIA_TYPE');
+
+    const jsReject = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'js payload',
+      mimeType: 'application/javascript',
+      dataBase64: Buffer.from('alert(1)').toString('base64'),
+    });
+    assert.equal(jsReject.status, 415);
+    assert.equal(jsReject.json.errorCode, 'UNSUPPORTED_MEDIA_TYPE');
 
     const slugReject = await srv.requestJson('POST', '/api/v1/shares/upload', {
       title: 'bad folder',
@@ -4091,6 +4099,270 @@ test('v1.17.0 Personal Cloud Vault Pro: Chunked resumable upload, SHA-256 instan
     assert.equal(deltaEvents.json.events.length, 1);
     assert.equal(deltaEvents.json.events[0].type, 'trash');
     assert.equal(deltaEvents.json.events[0].itemId, mdItemId);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('v1.18 (#17 & #19): Expanded Vault & Share Whitelists, Sandboxed XSS Headers for .svg/.html, and Folder Collection Share Lifecycle + ZIP Archive', async () => {
+  let clockMs = 1_767_500_000_000;
+  const rsaKey = createTestRsaKey('fwpt-vault-v18');
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+    publicShareBaseUrl: 'https://fwpt.cn/pinshot-api',
+  });
+
+  const aliceJwt = () =>
+    signTestOneIdJwt(rsaKey, {
+      sub: 'user-alice-col-v18',
+      name: 'Alice',
+      email: 'alice18@fwpt.cn',
+      _nowMs: clockMs,
+    });
+  const bobJwt = () =>
+    signTestOneIdJwt(rsaKey, {
+      sub: 'user-bob-col-v18',
+      name: 'Bob',
+      email: 'bob18@fwpt.cn',
+      _nowMs: clockMs,
+    });
+
+  try {
+    // 1. Verify #17 expanded Vault whitelist across Archives, Design/CAD/RAW, Docs/Books, Audio/Video
+    const samples = [
+      'archive.7z',
+      'backup.rar',
+      'bundle.tar',
+      'log.tgz',
+      'design.psd',
+      'banner.psb',
+      'floorplan.dwg',
+      'sketch.dxf',
+      'photo.heic',
+      'hdr.avif',
+      'icon.ico',
+      'vector.svg',
+      'camera.cr3',
+      'camera.dng',
+      'camera.nef',
+      'camera.arw',
+      'camera.raf',
+      'invoice.ofd',
+      'legacy.doc',
+      'sheet.xls',
+      'deck.ppt',
+      'doc.wps',
+      'table.et',
+      'slides.dps',
+      'notes.rtf',
+      'book.epub',
+      'page.html',
+      'song.mp3',
+      'lossless.flac',
+      'voice.m4a',
+      'studio.wav',
+      'track.ogg',
+      'chat.opus',
+      'clip.webm',
+      'movie.mov',
+      'cinema.mkv',
+    ];
+    for (const name of samples) {
+      const parsed = sanitizeVaultFileName(name);
+      assert.equal(parsed.fileName, name);
+      assert.ok(parsed.mimeType.length > 0);
+    }
+    assert.throws(() => sanitizeVaultFileName('malware.exe'), /不支持/);
+    assert.throws(() => sanitizeVaultFileName('script.sh'), /不支持/);
+
+    // 2. Active formats (.svg & .html) accepted in Official Share Hub but MUST force sandbox + nosniff + attachment!
+    const svgUpload = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'vector-logo.svg',
+      mimeType: 'image/svg+xml',
+      dataBase64: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>').toString('base64'),
+    });
+    assert.equal(svgUpload.status, 201);
+    const svgRaw = await fetch(`${srv.baseUrl}/s/${svgUpload.json.shortId}/raw`);
+    assert.equal(svgRaw.status, 200);
+    assert.equal(svgRaw.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(svgRaw.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(svgRaw.headers.get('content-disposition') || '', /^attachment;/i);
+
+    const htmlUpload = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'export-report.html',
+      mimeType: 'text/html',
+      dataBase64: Buffer.from('<html><body><script>alert(1)</script></body></html>').toString('base64'),
+    });
+    assert.equal(htmlUpload.status, 201);
+    const htmlRaw = await fetch(`${srv.baseUrl}/s/${htmlUpload.json.shortId}/raw`);
+    assert.equal(htmlRaw.status, 200);
+    assert.equal(htmlRaw.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(htmlRaw.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(htmlRaw.headers.get('content-disposition') || '', /^attachment;/i);
+
+    // 3. Upload multi-format files into Alice's Cloud Vault folder '/设计交付' (+ a separate private file in '/私密')
+    const dxfBody = Buffer.from('0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n100\n21\n50\n0\nENDSEC\n0\nEOF\n', 'utf8');
+    const upDxf = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      {
+        name: '平面图.dxf',
+        folderPath: '/设计交付',
+        dataBase64: dxfBody.toString('base64'),
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(upDxf.status, 201);
+    const dxfId = upDxf.json.item.id;
+
+    const svgBody = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><circle cx="10" cy="10" r="8"/></svg>', 'utf8');
+    const upSvg = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      {
+        name: '品牌图标.svg',
+        folderPath: '/设计交付/素材',
+        dataBase64: svgBody.toString('base64'),
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(upSvg.status, 201);
+    const svgId = upSvg.json.item.id;
+
+    const upPrivate = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      {
+        name: '私密备忘.txt',
+        folderPath: '/私密',
+        dataBase64: Buffer.from('TOP_SECRET_DATA', 'utf8').toString('base64'),
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(upPrivate.status, 201);
+    const privateId = upPrivate.json.item.id;
+
+    // 4. Create password-protected Folder Collection Share
+    const colCreate = await srv.requestJson(
+      'POST',
+      '/pinshot-api/api/v1/vault/collections/share',
+      {
+        folderPath: '/设计交付',
+        title: 'Q4 设计交付包',
+        password: 'Code#2026',
+        expiresInHours: 48,
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(colCreate.status, 201);
+    assert.equal(colCreate.json.hasPassword, true);
+    assert.equal(colCreate.json.itemCount, 2);
+    assert.equal(
+      colCreate.json.shareUrl,
+      `https://fwpt.cn/pinshot-vault.html?collection=${colCreate.json.shareId}`
+    );
+    const colId = colCreate.json.shareId;
+
+    // Verify owner list + cross-account isolation
+    const aliceCols = await srv.requestJson('GET', '/api/v1/vault/collections', undefined, {
+      Authorization: `Bearer ${aliceJwt()}`,
+    });
+    assert.equal(aliceCols.status, 200);
+    assert.equal(aliceCols.json.collections.length, 1);
+    assert.equal(aliceCols.json.collections[0].shareId, colId);
+
+    const bobCols = await srv.requestJson('GET', '/api/v1/vault/collections', undefined, {
+      Authorization: `Bearer ${bobJwt()}`,
+    });
+    assert.equal(bobCols.status, 200);
+    assert.equal(bobCols.json.collections.length, 0);
+
+    // 5. Public viewer sees locked metadata only (no items leaked!) & content/archive blocked with 403
+    const lockedMeta = await srv.requestJson('GET', `/api/v1/vault/collections/${colId}`);
+    assert.equal(lockedMeta.status, 200);
+    assert.equal(lockedMeta.json.hasPassword, true);
+    assert.equal(lockedMeta.json.unlocked, false);
+    assert.deepEqual(lockedMeta.json.items, []);
+
+    const lockedItem = await fetch(`${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${dxfId}/content`);
+    assert.equal(lockedItem.status, 403);
+    const lockedZip = await fetch(`${srv.baseUrl}/api/v1/vault/collections/${colId}/archive.zip`);
+    assert.equal(lockedZip.status, 403);
+
+    // 6. Wrong extraction password -> 401; correct extraction password -> signed unlockToken
+    const badUnlock = await srv.requestJson('POST', `/api/v1/vault/collections/${colId}/unlock`, {
+      password: 'WrongPassword',
+    });
+    assert.equal(badUnlock.status, 401);
+
+    const okUnlock = await srv.requestJson('POST', `/api/v1/vault/collections/${colId}/unlock`, {
+      password: 'Code#2026',
+    });
+    assert.equal(okUnlock.status, 200);
+    const unlockTok = okUnlock.json.unlockToken;
+    assert.ok(unlockTok && unlockTok.includes('.'));
+
+    // 7. Unlocked metadata, item content (with sandbox + attachment for SVG), IDOR defense on privateId, and standard ZIP archive!
+    const unlockedMeta = await srv.requestJson('GET', `/api/v1/vault/collections/${colId}`, undefined, {
+      'X-Collection-Unlock': unlockTok,
+    });
+    assert.equal(unlockedMeta.status, 200);
+    assert.equal(unlockedMeta.json.unlocked, true);
+    assert.equal(unlockedMeta.json.items.length, 2);
+
+    const dxfContent = await fetch(
+      `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${dxfId}/content`,
+      { headers: { 'X-Collection-Unlock': unlockTok } }
+    );
+    assert.equal(dxfContent.status, 200);
+    assert.equal(dxfContent.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(dxfContent.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await dxfContent.text(), dxfBody.toString('utf8'));
+
+    // Active format (.svg) inside collection MUST force attachment on raw content endpoint
+    const svgContent = await fetch(
+      `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${svgId}/content`,
+      { headers: { 'X-Collection-Unlock': unlockTok } }
+    );
+    assert.equal(svgContent.status, 200);
+    assert.equal(svgContent.headers.get('content-security-policy'), 'sandbox');
+    assert.match(svgContent.headers.get('content-disposition') || '', /^attachment;/i);
+
+    // IDOR guard: item outside the shared folder MUST return 404 even with valid unlock token
+    const idorAttempt = await fetch(
+      `${srv.baseUrl}/api/v1/vault/collections/${colId}/items/${privateId}/content`,
+      { headers: { 'X-Collection-Unlock': unlockTok } }
+    );
+    assert.equal(idorAttempt.status, 404);
+
+    // Real zero-dep ZIP archive stream
+    const archiveRes = await fetch(`${srv.baseUrl}/pinshot-api/api/v1/vault/collections/${colId}/archive.zip`, {
+      headers: { 'X-Collection-Unlock': unlockTok },
+    });
+    assert.equal(archiveRes.status, 200);
+    assert.equal(archiveRes.headers.get('content-type'), 'application/zip');
+    const archiveBuf = Buffer.from(await archiveRes.arrayBuffer());
+    assert.equal(archiveBuf.readUInt32LE(0), 0x04034b50); // ZIP local header
+    assert.equal(archiveBuf.readUInt32LE(archiveBuf.length - 22), 0x06054b50); // EOCD
+    assert.equal(archiveBuf.readUInt16LE(archiveBuf.length - 12), 2); // 2 files
+    assert.ok(archiveBuf.includes(Buffer.from('平面图.dxf', 'utf8')));
+    assert.ok(archiveBuf.includes(Buffer.from('素材/品牌图标.svg', 'utf8')));
+
+    // 8. Bob cannot revoke Alice's collection; Alice revokes -> viewer gets 404
+    const bobRevoke = await srv.requestJson('DELETE', `/api/v1/vault/collections/${colId}`, undefined, {
+      Authorization: `Bearer ${bobJwt()}`,
+    });
+    assert.equal(bobRevoke.status, 404);
+
+    const aliceRevoke = await srv.requestJson('DELETE', `/api/v1/vault/collections/${colId}`, undefined, {
+      Authorization: `Bearer ${aliceJwt()}`,
+    });
+    assert.equal(aliceRevoke.status, 200);
+    assert.equal(aliceRevoke.json.revoked, true);
+
+    const afterRevoke = await srv.requestJson('GET', `/api/v1/vault/collections/${colId}`);
+    assert.equal(afterRevoke.status, 404);
   } finally {
     await srv.close();
   }

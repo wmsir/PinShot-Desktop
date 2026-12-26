@@ -19,11 +19,12 @@ use pinshot_core::doc_scanner::{
 use pinshot_core::doc_v17_deep::{
     auto_reorder_book_pages_by_printed_number, detect_running_headers_footers_and_joins,
     extract_signing_credentials_from_pem, extract_signing_credentials_from_pkcs12,
-    fill_acroform_pdf_lossless_incremental, generate_self_issued_signing_identity,
-    merge_multipage_split_tables, purify_board_or_projector_rgba,
-    purify_board_or_projector_to_pptx, recognize_handwritten_formula_from_strokes,
-    recognize_handwritten_formula_or_table_rgba, reconstruct_three_line_or_borderless_table,
-    sign_pdf_digital_pkcs7, verify_pdf_digital_signatures, BoardSurfaceMode, BookPageNumberEntry,
+    fill_acroform_pdf_lossless_incremental_v18, generate_self_issued_signing_identity,
+    generate_self_issued_signing_identity_v18, merge_multipage_split_tables,
+    purify_board_or_projector_rgba, purify_board_or_projector_to_pptx,
+    recognize_handwritten_formula_from_strokes, recognize_handwritten_formula_or_table_rgba,
+    reconstruct_three_line_or_borderless_table, sign_pdf_digital_pkcs7,
+    verify_pdf_digital_signatures, BoardSurfaceMode, BookPageNumberEntry,
     GeneratedSigningIdentity, PageTableCandidate, PdfDigitalSignOptions, PdfSignatureVerifyReport,
     PdfVisibleSigStamp,
 };
@@ -227,18 +228,31 @@ pub async fn doc_pdf_fill_forms_lossless(
 ) -> Result<PdfFillFormsLosslessResponse, String> {
     let safe_target = validate_export_path_v17(&request.target_path, &["pdf"])?;
     tauri::async_runtime::spawn_blocking(move || {
-        let (_, bytes) = load_unlocked_pdf_v17(&request.pdf_path, request.password.as_deref())?;
-        let fields = inspect_pdf_acroform_fields(&bytes)?;
+        let (_, original_bytes) = read_file_capped_v17(&request.pdf_path, " PDF ")?;
+        let summary = inspect_pdf_security(&original_bytes)?;
+        let unlocked_bytes = if summary.encrypted {
+            let pwd = request.password.as_deref().unwrap_or("").trim();
+            if pwd.is_empty() {
+                decrypt_pdf_14_bytes(&original_bytes, "")
+                    .map_err(|_| "该 PDF 已加密，请先输入打开密码后再操作".to_string())?
+            } else {
+                decrypt_pdf_14_bytes(&original_bytes, pwd)?
+            }
+        } else {
+            original_bytes.clone()
+        };
+        let fields = inspect_pdf_acroform_fields(&unlocked_bytes)?;
         if fields.is_empty() && !request.add_tamper_seal {
             return Err("该 PDF 未检测到交互式表单字段".to_string());
         }
 
         if !fields.is_empty() {
-            if let Ok(inc) = fill_acroform_pdf_lossless_incremental(
-                &bytes,
+            if let Ok(inc) = fill_acroform_pdf_lossless_incremental_v18(
+                &original_bytes,
                 &fields,
                 &request.updates,
                 request.add_tamper_seal,
+                request.password.as_deref(),
             ) {
                 let saved_path = write_bytes_v17(&safe_target, &inc.pdf_bytes)?;
                 return Ok(PdfFillFormsLosslessResponse {
@@ -251,9 +265,9 @@ pub async fn doc_pdf_fill_forms_lossless(
             }
         }
 
-        // Raster fallback only when source PDF uses unsupported encrypted/XRef-stream layout
-        let rich_pages = extract_native_pdf_rich_pages(&bytes).unwrap_or_default();
-        let page_jpegs = extract_pdf_page_jpegs_or_render(&bytes)
+        // Raster fallback only when lossless incremental update returns an error
+        let rich_pages = extract_native_pdf_rich_pages(&unlocked_bytes).unwrap_or_default();
+        let page_jpegs = extract_pdf_page_jpegs_or_render(&unlocked_bytes)
             .map_err(|e| format!("渲染 PDF 表单底图失败：{e}"))?;
         let dims_pt: Vec<(f32, f32)> = page_jpegs
             .iter()
@@ -272,7 +286,7 @@ pub async fn doc_pdf_fill_forms_lossless(
             .map(|(b, w, h)| (b.as_slice(), *w, *h))
             .collect();
         let (filled_pdf, filled_count, sha256_digest) = build_filled_acroform_pdf(
-            &bytes,
+            &unlocked_bytes,
             &refs,
             &dims_pt,
             &fields,
@@ -323,6 +337,33 @@ pub async fn doc_pdf_generate_signing_cert(
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GenerateSigningCertV18Request {
+    pub common_name: String,
+    pub organization: Option<String>,
+    pub email: Option<String>,
+    pub validity_days: Option<u32>,
+    pub algorithm: Option<String>,
+}
+
+#[tauri::command]
+pub async fn doc_pdf_generate_signing_cert_v18(
+    request: GenerateSigningCertV18Request,
+) -> Result<GeneratedSigningIdentity, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        generate_self_issued_signing_identity_v18(
+            &request.common_name,
+            request.organization.as_deref().unwrap_or(""),
+            request.email.as_deref().unwrap_or(""),
+            request.validity_days.unwrap_or(365),
+            request.algorithm.as_deref().unwrap_or("ed25519"),
+        )
+    })
+    .await
+    .map_err(|e| format!("生成本地数字签章证书线程异常: {e}"))?
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PdfDigitalSignRequest {
     pub pdf_path: String,
     pub password: Option<String>,
@@ -331,6 +372,7 @@ pub struct PdfDigitalSignRequest {
     pub signer_name: Option<String>,
     pub organization: Option<String>,
     pub email: Option<String>,
+    pub algorithm: Option<String>,
     pub cert_pem: Option<String>,
     pub key_pem: Option<String>,
     pub pkcs12_path: Option<String>,
@@ -392,11 +434,12 @@ pub async fn doc_pdf_sign_digital(
                 )?
             }
             _ => {
-                let ident = generate_self_issued_signing_identity(
+                let ident = generate_self_issued_signing_identity_v18(
                     request.signer_name.as_deref().unwrap_or("PinShot 签章人"),
                     request.organization.as_deref().unwrap_or("本地个人签章身份"),
                     request.email.as_deref().unwrap_or(""),
                     365,
+                    request.algorithm.as_deref().unwrap_or("ed25519"),
                 )?;
                 extract_signing_credentials_from_pem(&ident.cert_pem, &ident.private_key_pem)?
             }

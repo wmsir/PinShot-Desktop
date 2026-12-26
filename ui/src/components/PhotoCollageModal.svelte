@@ -239,6 +239,10 @@
   let bgId = $state('white');
   let gapPx = $state(20);
   let cornerRadius = $state(16);
+  let posterFrameEnabled = $state(false);
+  let posterOuterPad = $state(28);
+  let posterOuterRadius = $state(28);
+  let posterFrameBg = $state('#E2E8F0');
   let posterTitle = $state('');
   let posterSubtitle = $state('');
   let exportFormat = $state<'png' | 'jpeg'>('png');
@@ -320,7 +324,26 @@
     const ctx = targetCanvas.getContext('2d');
     if (!ctx) return;
 
-    // 1. Background fill
+    // 1. Optional Rounded Poster Outer Frame wrapper + Background fill
+    const framePad = posterFrameEnabled ? Math.round(posterOuterPad * scale) : 0;
+    const frameRad = posterFrameEnabled ? Math.round(posterOuterRadius * scale) : 0;
+    if (posterFrameEnabled && framePad > 0) {
+      ctx.fillStyle = posterFrameBg;
+      ctx.fillRect(0, 0, W, H);
+      ctx.save();
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.22)';
+      ctx.shadowBlur = Math.round(28 * scale);
+      ctx.shadowOffsetY = Math.round(10 * scale);
+      roundedRectPath(ctx, framePad, framePad, W - framePad * 2, H - framePad * 2, frameRad);
+      ctx.fillStyle = bg.c1;
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      roundedRectPath(ctx, framePad, framePad, W - framePad * 2, H - framePad * 2, frameRad);
+      ctx.clip();
+    }
+
     if (bg.type === 'gradient' && bg.c2) {
       const grad = ctx.createLinearGradient(0, 0, W, H);
       grad.addColorStop(0, bg.c1);
@@ -382,10 +405,10 @@
     }
 
     // 3. Draw photo slots
-    const contentX = outerPad;
-    const contentY = outerPad + headerH + filmRail;
-    const contentW = Math.max(10, W - outerPad * 2);
-    const contentH = Math.max(10, H - outerPad * 2 - headerH - filmRail * 2);
+    const contentX = outerPad + framePad;
+    const contentY = outerPad + framePad + headerH + filmRail;
+    const contentW = Math.max(10, W - (outerPad + framePad) * 2);
+    const contentH = Math.max(10, H - (outerPad + framePad) * 2 - headerH - filmRail * 2);
     const halfGap = (gapPx * scale) / 2;
     const rad = cornerRadius * scale;
 
@@ -453,6 +476,16 @@
         ctx.restore();
       }
     });
+
+    if (posterFrameEnabled && framePad > 0) {
+      ctx.restore();
+      ctx.save();
+      roundedRectPath(ctx, framePad, framePad, W - framePad * 2, H - framePad * 2, frameRad);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+      ctx.lineWidth = Math.max(1, 2 * scale);
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   $effect(() => {
@@ -461,6 +494,10 @@
     void activeBg;
     void gapPx;
     void cornerRadius;
+    void posterFrameEnabled;
+    void posterOuterPad;
+    void posterOuterRadius;
+    void posterFrameBg;
     void posterTitle;
     void posterSubtitle;
     void selectedSwapIndex;
@@ -787,6 +824,47 @@
               aria-label="调整拼图卡片圆角"
             />
           </label>
+          <label class="pc-check">
+            <input
+              type="checkbox"
+              bind:checked={posterFrameEnabled}
+              aria-label="开启圆角海报立体外画框"
+            />
+            <span>圆角海报外画框</span>
+          </label>
+          {#if posterFrameEnabled}
+            <label class="pc-slider">
+              <span>外框边距：<strong class="mono">{posterOuterPad} px</strong></span>
+              <input
+                type="range"
+                min="8"
+                max="72"
+                step="4"
+                bind:value={posterOuterPad}
+                aria-label="调整圆角海报外框留白边距"
+              />
+            </label>
+            <label class="pc-slider">
+              <span>外框圆角：<strong class="mono">{posterOuterRadius} px</strong></span>
+              <input
+                type="range"
+                min="0"
+                max="48"
+                step="2"
+                bind:value={posterOuterRadius}
+                aria-label="调整圆角海报外框圆角弧度"
+              />
+            </label>
+            <label class="pc-slider">
+              <span>外框衬底色</span>
+              <input
+                type="color"
+                class="pc-color"
+                bind:value={posterFrameBg}
+                aria-label="选择圆角海报外框衬底颜色"
+              />
+            </label>
+          {/if}
         </section>
 
         <section class="pc-group">
@@ -1116,6 +1194,25 @@
     gap: 4px;
     font-size: 12px;
     color: var(--text-secondary);
+  }
+
+  .pc-check {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .pc-color {
+    width: 100%;
+    height: 30px;
+    padding: 2px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
   }
 
   .pc-error {

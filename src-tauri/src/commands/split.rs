@@ -23,6 +23,79 @@ use pinshot_platform::{
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+const SPLIT_VIDEO_PREFIX: &str = "pinshot-media::";
+
+fn is_video_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mov"))
+}
+
+fn encode_split_dock_video_marker(media_id: &str, path: &Path) -> String {
+    format!("{SPLIT_VIDEO_PREFIX}{media_id}::{}", path.to_string_lossy())
+}
+
+fn parse_split_dock_video_marker(raw: &str) -> Option<(String, String)> {
+    let rest = raw.strip_prefix(SPLIT_VIDEO_PREFIX)?;
+    let (media_id, file_path) = rest.split_once("::")?;
+    if media_id.trim().is_empty() || file_path.trim().is_empty() {
+        return None;
+    }
+    Some((media_id.to_string(), file_path.to_string()))
+}
+
+fn build_video_cover_or_fallback_frame(state: &AppState, path: &Path) -> RgbaFrame {
+    if let Some(cover) = state
+        .media_manager
+        .extract_cover_rgba(path, 200, 1280)
+        .ok()
+        .filter(|c| c.width > 0 && c.height > 0)
+    {
+        return cover;
+    }
+    let w = 640u32;
+    let h = 360u32;
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = 15;
+        px[1] = 23;
+        px[2] = 42;
+        px[3] = 255;
+    }
+    RgbaFrame {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+fn load_video_compare_slot(
+    state: &AppState,
+    resolved: &Path,
+    label_override: Option<&str>,
+) -> Result<CompareImageSlot, String> {
+    let media_id = state.register_media_file(resolved);
+    let cover = build_video_cover_or_fallback_frame(state, resolved);
+    let (fid, w, h) = store_frame_pinned(state, cover, "cmp_vid")?;
+    let label = label_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            resolved
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("录屏视频 ({w}×{h})"))
+        });
+    Ok(CompareImageSlot {
+        label,
+        frame_id: fid,
+        width: w,
+        height: h,
+        source_kind: format!("video:{media_id}:{}", resolved.to_string_lossy()),
+    })
+}
+
 fn resolve_target_display(preferred_id: Option<u32>) -> DisplayTargetInfo {
     let displays = list_displays().unwrap_or_default();
     if let Some(found) = preferred_id.and_then(|id| displays.iter().find(|d| d.display_id == id)) {
@@ -325,6 +398,13 @@ fn load_image_slot_from_source(
                 .find(|it| it.id == did)
                 .cloned()
                 .ok_or_else(|| "未找到目标分屏参考卡".to_string())?;
+            let source_kind = if let Some((media_id, file_path)) =
+                parse_split_dock_video_marker(&item.text_content)
+            {
+                format!("video:{media_id}:{file_path}")
+            } else {
+                "dock".to_string()
+            };
             Ok(CompareImageSlot {
                 label: if item.title.trim().is_empty() {
                     format!("分屏卡 ({}×{})", item.width, item.height)
@@ -334,7 +414,7 @@ fn load_image_slot_from_source(
                 frame_id: item.frame_id,
                 width: item.width.max(1),
                 height: item.height.max(1),
-                source_kind: "dock".to_string(),
+                source_kind,
             })
         }
         "history" => {
@@ -347,12 +427,12 @@ fn load_image_slot_from_source(
                 .find(|h| h.id == hid)
                 .cloned()
                 .ok_or_else(|| "未找到目标历史记录".to_string())?;
-            if hist.kind == CaptureHistoryKind::Recording {
-                return Err("录屏视频不支持直接作为双图对比帧".to_string());
-            }
             let resolved = state
                 .resolve_existing_media_path(&hist.file_path, hist.kind)
-                .ok_or_else(|| "历史截图文件已移动或超出受管目录".to_string())?;
+                .ok_or_else(|| "历史媒体文件已移动或超出受管目录".to_string())?;
+            if hist.kind == CaptureHistoryKind::Recording || is_video_file_path(&resolved) {
+                return load_video_compare_slot(state, &resolved, Some(&hist.title));
+            }
             let frame = decode_image_file(&resolved)
                 .map_err(|e| format!("读取历史截图失败: {e}"))?;
             let (fid, w, h) = store_frame_pinned(state, frame, "cmp")?;
@@ -414,8 +494,14 @@ fn load_image_slot_from_source(
             let path = source_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "请选择有效的本地图片文件".to_string())?;
+                .ok_or_else(|| "请选择有效的本地图片或视频文件".to_string())?;
             let p = Path::new(path);
+            if is_video_file_path(p) {
+                if !p.is_file() {
+                    return Err("目标本地视频文件不存在或无法访问".to_string());
+                }
+                return load_video_compare_slot(state, p, None);
+            }
             let frame = decode_image_file(p).map_err(|e| format!("无法解码本地图片: {e}"))?;
             let (fid, w, h) = store_frame_pinned(state, frame, "cmp")?;
             let name = p
@@ -767,7 +853,7 @@ pub async fn add_item_to_split_dock(
             check_dock_capacity_unlocked(&app, &state)?;
             let hid = source_id
                 .as_deref()
-                .ok_or_else(|| "缺少历史截图 ID".to_string())?;
+                .ok_or_else(|| "缺少历史记录 ID".to_string())?;
             let hist = state
                 .history
                 .lock()
@@ -776,12 +862,51 @@ pub async fn add_item_to_split_dock(
                 .find(|h| h.id == hid)
                 .cloned()
                 .ok_or_else(|| "未找到目标历史记录".to_string())?;
-            if hist.kind == CaptureHistoryKind::Recording {
-                return Err("录屏文件暂不支持直接放入分屏参考栏".to_string());
-            }
             let resolved = state
                 .resolve_existing_media_path(&hist.file_path, hist.kind)
-                .ok_or_else(|| "历史截图文件已移动或超出受管目录".to_string())?;
+                .ok_or_else(|| "历史媒体文件已移动或超出受管目录".to_string())?;
+            if hist.kind == CaptureHistoryKind::Recording || is_video_file_path(&resolved) {
+                record_active_external_window();
+                let media_id = state.register_media_file(&resolved);
+                let marker = encode_split_dock_video_marker(&media_id, &resolved);
+                let app_bg = app.clone();
+                let resolved_bg = resolved.clone();
+                let cover = tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_bg.state::<AppState>();
+                    build_video_cover_or_fallback_frame(&st, &resolved_bg)
+                })
+                .await
+                .map_err(|e| format!("提取视频封面线程异常: {e}"))?;
+                let (fid, w, h) = store_frame_pinned(&state, cover, "dock_vid")?;
+                let title = if hist.title.trim().is_empty() {
+                    resolved
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("录屏参考 ({w}×{h})"))
+                } else {
+                    hist.title
+                };
+                let item = SplitDockItem {
+                    id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
+                    kind: SplitDockItemKind::Image,
+                    title,
+                    frame_id: fid,
+                    width: w,
+                    height: h,
+                    text_content: marker,
+                    created_at: now_epoch_ms(),
+                };
+                {
+                    let mut dock = state
+                        .split_dock
+                        .lock()
+                        .map_err(|_| "split_dock lock poisoned".to_string())?;
+                    dock.items.insert(0, item);
+                    dock.open = true;
+                    dock.collapsed = false;
+                }
+                return apply_split_dock_window_and_work_area(&app, &state, true);
+            }
             let frame = tauri::async_runtime::spawn_blocking(move || {
                 decode_image_file(&resolved)
                     .map_err(|e| format!("读取历史截图失败: {e}"))
@@ -794,6 +919,62 @@ pub async fn add_item_to_split_dock(
                 hist.title
             };
             push_frame_into_split_dock(&app, &state, frame, title, None)
+        }
+        "file" => {
+            check_dock_capacity_unlocked(&app, &state)?;
+            let raw_path = source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "请选择有效的本地图片或视频文件".to_string())?;
+            let path = Path::new(raw_path).to_path_buf();
+            if !path.is_file() {
+                return Err("目标本地文件不存在或无法访问".to_string());
+            }
+            let file_label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "本地媒体".to_string());
+            if is_video_file_path(&path) {
+                record_active_external_window();
+                let media_id = state.register_media_file(&path);
+                let marker = encode_split_dock_video_marker(&media_id, &path);
+                let app_bg = app.clone();
+                let path_bg = path.clone();
+                let cover = tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_bg.state::<AppState>();
+                    build_video_cover_or_fallback_frame(&st, &path_bg)
+                })
+                .await
+                .map_err(|e| format!("提取视频封面线程异常: {e}"))?;
+                let (fid, w, h) = store_frame_pinned(&state, cover, "dock_vid")?;
+                let item = SplitDockItem {
+                    id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
+                    kind: SplitDockItemKind::Image,
+                    title: file_label,
+                    frame_id: fid,
+                    width: w,
+                    height: h,
+                    text_content: marker,
+                    created_at: now_epoch_ms(),
+                };
+                {
+                    let mut dock = state
+                        .split_dock
+                        .lock()
+                        .map_err(|_| "split_dock lock poisoned".to_string())?;
+                    dock.items.insert(0, item);
+                    dock.open = true;
+                    dock.collapsed = false;
+                }
+                return apply_split_dock_window_and_work_area(&app, &state, true);
+            }
+            let frame = tauri::async_runtime::spawn_blocking(move || {
+                decode_image_file(&path).map_err(|e| format!("读取本地图片失败: {e}"))
+            })
+            .await
+            .map_err(|e| format!("读取本地图片线程异常: {e}"))??;
+            push_frame_into_split_dock(&app, &state, frame, file_label, None)
         }
         "clipboard" => {
             check_dock_capacity_unlocked(&app, &state)?;
@@ -1237,11 +1418,7 @@ pub async fn open_split_compare(
                     }
                 }
                 if let Ok(hist) = st.history.lock() {
-                    for h in hist
-                        .iter()
-                        .filter(|h| h.kind != CaptureHistoryKind::Recording)
-                        .take(8)
-                    {
+                    for h in hist.iter().take(8) {
                         candidates.push(("history".to_string(), h.id.clone()));
                     }
                 }

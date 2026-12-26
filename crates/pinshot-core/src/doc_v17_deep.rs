@@ -138,7 +138,11 @@ fn pdf_skip_value(bytes: &[u8], start: usize) -> usize {
             let mut pos = i + 2;
             let mut depth = 1usize;
             while pos < bytes.len() && depth > 0 {
-                if bytes[pos] == b'(' {
+                if bytes[pos] == b'%' {
+                    while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                        pos += 1;
+                    }
+                } else if bytes[pos] == b'(' {
                     pos = pdf_skip_literal_str(bytes, pos);
                 } else if bytes[pos] == b'<' && bytes.get(pos + 1) == Some(&b'<') {
                     depth += 1;
@@ -159,9 +163,15 @@ fn pdf_skip_value(bytes: &[u8], start: usize) -> usize {
             let mut pos = i + 1;
             let mut depth = 1usize;
             while pos < bytes.len() && depth > 0 {
-                if bytes[pos] == b'(' {
+                if bytes[pos] == b'%' {
+                    while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                        pos += 1;
+                    }
+                } else if bytes[pos] == b'(' {
                     pos = pdf_skip_literal_str(bytes, pos);
-                } else if bytes[pos] == b'<' && bytes.get(pos + 1) != Some(&b'<') {
+                } else if bytes[pos] == b'<' && bytes.get(pos + 1) == Some(&b'<') {
+                    pos = pdf_skip_value(bytes, pos);
+                } else if bytes[pos] == b'<' {
                     pos = pdf_skip_hex_str(bytes, pos);
                 } else if bytes[pos] == b'[' {
                     depth += 1;
@@ -246,7 +256,14 @@ fn pdf_dict_upsert(dict: &[u8], key: &[u8], new_val: &[u8]) -> Vec<u8> {
         return out;
     }
     // Insert right before the matching closing `>>` of the outer dictionary
-    if let Some(close_pos) = pdf_rfind_subslice(dict, b">>") {
+    let close_pos_opt = pdf_find_subslice(dict, b"<<")
+        .and_then(|open_pos| {
+            let end_pos = pdf_skip_value(dict, open_pos);
+            (end_pos >= open_pos + 4 && &dict[end_pos - 2..end_pos] == b">>")
+                .then_some(end_pos - 2)
+        })
+        .or_else(|| pdf_rfind_subslice(dict, b">>"));
+    if let Some(close_pos) = close_pos_opt {
         let mut out = Vec::with_capacity(dict.len() + key.len() + new_val.len() + 8);
         out.extend_from_slice(&dict[..close_pos]);
         if !out.ends_with(b" ") {
@@ -310,11 +327,736 @@ fn pdf_dict_parse_refs_array(dict: &[u8], key: &[u8]) -> Vec<u32> {
     out
 }
 
-struct ScannedRawPdf {
-    objects: BTreeMap<u32, Vec<u8>>,
+fn pdf_dict_parse_usize(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let (_, _, vs, ve) = pdf_top_level_dict_find_entry(dict, key)?;
+    let slice = dict[vs..ve].trim_ascii();
+    let (val, end) = pdf_parse_u64(slice, 0)?;
+    let rest = pdf_skip_ws(slice, end);
+    if rest < slice.len() {
+        return None;
+    }
+    usize::try_from(val).ok()
+}
+
+fn pdf_dict_parse_usize_array(dict: &[u8], key: &[u8]) -> Option<Vec<usize>> {
+    let (_, _, vs, ve) = pdf_top_level_dict_find_entry(dict, key)?;
+    let slice = dict[vs..ve].trim_ascii();
+    if !slice.starts_with(b"[") || !slice.ends_with(b"]") {
+        return None;
+    }
+    let inner = &slice[1..slice.len() - 1];
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < inner.len() {
+        i = pdf_skip_ws(inner, i);
+        if i >= inner.len() {
+            break;
+        }
+        let (val, end) = pdf_parse_u64(inner, i)?;
+        out.push(usize::try_from(val).ok()?);
+        i = end;
+    }
+    Some(out)
+}
+
+fn pdf_dict_parse_name(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let (_, _, vs, ve) = pdf_top_level_dict_find_entry(dict, key)?;
+    let slice = dict[vs..ve].trim_ascii();
+    slice.starts_with(b"/").then(|| slice.to_vec())
+}
+
+fn pdf_dict_is_type(dict: &[u8], expected: &[u8]) -> bool {
+    pdf_dict_parse_name(dict, b"/Type").as_deref() == Some(expected)
+}
+
+fn pdf_dict_extract_filters(dict: &[u8]) -> Vec<Vec<u8>> {
+    let Some((_, _, vs, ve)) = pdf_top_level_dict_find_entry(dict, b"/Filter") else {
+        return Vec::new();
+    };
+    let slice = dict[vs..ve].trim_ascii();
+    if slice.starts_with(b"/") {
+        return vec![slice.to_vec()];
+    }
+    if slice.starts_with(b"[") {
+        let mut out = Vec::new();
+        let mut i = 1usize;
+        while i < slice.len() {
+            i = pdf_skip_ws(slice, i);
+            if i >= slice.len() || slice[i] == b']' {
+                break;
+            }
+            if slice[i] == b'/' {
+                let start = i;
+                i += 1;
+                while i < slice.len() && !pdf_is_delim(slice[i]) {
+                    i += 1;
+                }
+                out.push(slice[start..i].to_vec());
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+fn pdf_dict_extract_decode_parms(
+    dict: &[u8],
+    objects: &BTreeMap<u32, Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let (_, _, vs, ve) = pdf_top_level_dict_find_entry(dict, b"/DecodeParms")?;
+    let slice = dict[vs..ve].trim_ascii();
+    if slice.starts_with(b"<<") {
+        return Some(slice.to_vec());
+    }
+    if slice.starts_with(b"[") {
+        let inner = &slice[1..slice.len().saturating_sub(1)];
+        let p = pdf_skip_ws(inner, 0);
+        if inner.get(p..p + 2) == Some(b"<<") {
+            let end = pdf_skip_value(inner, p);
+            return Some(inner[p..end].to_vec());
+        }
+        if let Some((num, p1)) = pdf_parse_u64(inner, p) {
+            let p2 = pdf_skip_ws(inner, p1);
+            if let Some((_, p3)) = pdf_parse_u64(inner, p2) {
+                let p4 = pdf_skip_ws(inner, p3);
+                if inner.get(p4) == Some(&b'R') {
+                    return u32::try_from(num)
+                        .ok()
+                        .and_then(|id| objects.get(&id).cloned());
+                }
+            }
+        }
+        return None;
+    }
+    pdf_dict_parse_ref(dict, b"/DecodeParms").and_then(|id| objects.get(&id).cloned())
+}
+
+fn decode_pdf_stream_v18(
+    dict: &[u8],
+    raw_stream: &[u8],
+    objects: &BTreeMap<u32, Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let filters = pdf_dict_extract_filters(dict);
+    let mut data = raw_stream.to_vec();
+    for flt in &filters {
+        match flt.as_slice() {
+            b"/FlateDecode" | b"/Fl" => {
+                data = crate::doc_scanner::pdf_flate_decode_v18(&data)?;
+            }
+            _ => {
+                return Err("暂不支持该 PDF 压缩流的解码过滤器".to_string());
+            }
+        }
+    }
+    if let Some(dp) = pdf_dict_extract_decode_parms(dict, objects) {
+        let predictor = pdf_dict_parse_usize(&dp, b"/Predictor").unwrap_or(1);
+        let columns = pdf_dict_parse_usize(&dp, b"/Columns").unwrap_or(1).max(1);
+        let colors = pdf_dict_parse_usize(&dp, b"/Colors").unwrap_or(1).max(1);
+        let bpc = pdf_dict_parse_usize(&dp, b"/BitsPerComponent")
+            .unwrap_or(8)
+            .max(1);
+        if (10..=15).contains(&predictor) {
+            let row_bytes = columns
+                .saturating_mul(colors)
+                .saturating_mul(bpc)
+                .div_ceil(8)
+                .max(1);
+            data = crate::doc_scanner::pdf_png_predictor_decode_v18(&data, row_bytes)?;
+        } else if predictor == 2 && bpc == 8 {
+            let row_bytes = columns.saturating_mul(colors).max(1);
+            for row in data.chunks_mut(row_bytes) {
+                let mut idx = colors;
+                while idx < row.len() {
+                    row[idx] = row[idx].wrapping_add(row[idx - colors]);
+                    idx += 1;
+                }
+            }
+        }
+    }
+    Ok(data)
+}
+
+fn pdf_decode_literal_string(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    if bytes.get(start) != Some(&b'(') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            let esc = bytes[i];
+            match esc {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 1;
+                }
+                b'f' => {
+                    out.push(0x0C);
+                    i += 1;
+                }
+                b'(' | b')' | b'\\' => {
+                    out.push(esc);
+                    i += 1;
+                }
+                b'\r' => {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                }
+                b'\n' => {
+                    i += 1;
+                }
+                b'0'..=b'7' => {
+                    let mut val = u16::from(esc - b'0');
+                    i += 1;
+                    let mut extra = 0usize;
+                    while extra < 2 {
+                        match bytes.get(i) {
+                            Some(&d) if (b'0'..=b'7').contains(&d) => {
+                                val = (val << 3) | u16::from(d - b'0');
+                                i += 1;
+                                extra += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    out.push((val & 0xFF) as u8);
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            out.push(b'(');
+            i += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((out, i + 1));
+            }
+            out.push(b')');
+            i += 1;
+        } else if b == b'\r' {
+            out.push(b'\n');
+            i += 1;
+            if bytes.get(i) == Some(&b'\n') {
+                i += 1;
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    None
+}
+
+fn pdf_decode_hex_string(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    if bytes.get(start) != Some(&b'<') || bytes.get(start + 1) == Some(&b'<') {
+        return None;
+    }
+    let mut nibbles = Vec::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'>' {
+            if !nibbles.len().is_multiple_of(2) {
+                nibbles.push(0);
+            }
+            let mut out = Vec::with_capacity(nibbles.len() / 2);
+            for pair in nibbles.chunks_exact(2) {
+                out.push((pair[0] << 4) | pair[1]);
+            }
+            return Some((out, i + 1));
+        }
+        let v = match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        if let Some(n) = v {
+            nibbles.push(n);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn encode_pdf_hex_bytes(raw: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(raw.len() * 2 + 2);
+    out.push(b'<');
+    for &b in raw {
+        out.push(HEX[usize::from(b >> 4)]);
+        out.push(HEX[usize::from(b & 0x0F)]);
+    }
+    out.push(b'>');
+    out
+}
+
+fn encode_utf16be_raw_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2 + 2);
+    out.push(0xFE);
+    out.push(0xFF);
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+    out
+}
+
+/// Encrypts every PDF literal `(...)` and hex `<...>` string inside a plaintext object body
+/// (such as an object unpacked from `/Type /ObjStm`) for top-level emission as `(obj_num, gen)`.
+fn encrypt_all_pdf_strings_in_body(
+    body: &[u8],
+    ctx: &crate::doc_scanner::PdfCryptContextV18,
+    obj_num: u32,
+    gen: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 64);
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b == b'%' {
+            let start = i;
+            while i < body.len() && body[i] != b'\n' && body[i] != b'\r' {
+                i += 1;
+            }
+            out.extend_from_slice(&body[start..i]);
+            continue;
+        }
+        if b == b'(' {
+            if let Some((raw, end)) = pdf_decode_literal_string(body, i) {
+                let enc = ctx.encrypt_bytes(obj_num, gen, &raw, false);
+                out.extend_from_slice(&encode_pdf_hex_bytes(&enc));
+                i = end;
+                continue;
+            }
+        } else if b == b'<' && body.get(i + 1) == Some(&b'<') {
+            out.extend_from_slice(b"<<");
+            i += 2;
+            continue;
+        } else if b == b'<' {
+            if let Some((raw, end)) = pdf_decode_hex_string(body, i) {
+                let enc = ctx.encrypt_bytes(obj_num, gen, &raw, false);
+                out.extend_from_slice(&encode_pdf_hex_bytes(&enc));
+                i = end;
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    out
+}
+
+struct ParsedIndirectObjV18 {
+    num: u32,
+    gen: u16,
+    dict_bytes: Vec<u8>,
+    stream_bytes: Option<Vec<u8>>,
+    end_offset: usize,
+}
+
+fn parse_indirect_obj_at(bytes: &[u8], offset: usize) -> Option<ParsedIndirectObjV18> {
+    let p0 = pdf_skip_ws(bytes, offset);
+    let (num_u64, p1) = pdf_parse_u64(bytes, p0)?;
+    if p1 >= bytes.len() || !pdf_is_ws(bytes[p1]) {
+        return None;
+    }
+    let p2 = pdf_skip_ws(bytes, p1);
+    let (gen_u64, p3) = pdf_parse_u64(bytes, p2)?;
+    let p4 = pdf_skip_ws(bytes, p3);
+    if bytes.get(p4..p4 + 3) != Some(b"obj")
+        || (p4 + 3 < bytes.len() && !pdf_is_delim(bytes[p4 + 3]))
+    {
+        return None;
+    }
+    let num = u32::try_from(num_u64).ok()?;
+    let gen = u16::try_from(gen_u64).ok()?;
+    let body_start = pdf_skip_ws(bytes, p4 + 3);
+
+    if bytes.get(body_start..body_start + 2) == Some(b"<<") {
+        let dict_end = pdf_skip_value(bytes, body_start);
+        let after_dict = pdf_skip_ws(bytes, dict_end);
+        if bytes.get(after_dict..after_dict + 6) == Some(b"stream") {
+            let stream_data_start = if bytes.get(after_dict + 6) == Some(&b'\r')
+                && bytes.get(after_dict + 7) == Some(&b'\n')
+            {
+                after_dict + 8
+            } else if matches!(bytes.get(after_dict + 6), Some(&b'\n' | &b'\r')) {
+                after_dict + 7
+            } else {
+                return None;
+            };
+            let dict_slice = &bytes[body_start..dict_end];
+            let mut stream_bounds: Option<(usize, usize)> = None;
+            if let Some(direct_len) = pdf_dict_parse_usize(dict_slice, b"/Length") {
+                let cand_end = stream_data_start.saturating_add(direct_len);
+                if cand_end <= bytes.len() {
+                    let tail = pdf_skip_ws(bytes, cand_end);
+                    if bytes.get(tail..tail + 9) == Some(b"endstream") {
+                        stream_bounds = Some((cand_end, tail + 9));
+                    }
+                }
+            }
+            let (stream_end, after_endstream) = match stream_bounds {
+                Some(bounds) => bounds,
+                None => {
+                    let rel_es = pdf_find_subslice(&bytes[stream_data_start..], b"endstream")?;
+                    let mut se = stream_data_start + rel_es;
+                    if se >= stream_data_start + 2
+                        && bytes[se - 2] == b'\r'
+                        && bytes[se - 1] == b'\n'
+                    {
+                        se -= 2;
+                    } else if se > stream_data_start
+                        && (bytes[se - 1] == b'\n' || bytes[se - 1] == b'\r')
+                    {
+                        se -= 1;
+                    }
+                    (se, stream_data_start + rel_es + 9)
+                }
+            };
+            let end_offset = pdf_find_subslice(&bytes[after_endstream..], b"endobj")
+                .map_or(after_endstream, |rel| after_endstream + rel + 6);
+            return Some(ParsedIndirectObjV18 {
+                num,
+                gen,
+                dict_bytes: dict_slice.to_vec(),
+                stream_bytes: Some(bytes[stream_data_start..stream_end].to_vec()),
+                end_offset,
+            });
+        }
+        let rel_eo = pdf_find_subslice(&bytes[dict_end..], b"endobj")?;
+        let eo = dict_end + rel_eo;
+        return Some(ParsedIndirectObjV18 {
+            num,
+            gen,
+            dict_bytes: bytes[body_start..eo].trim_ascii().to_vec(),
+            stream_bytes: None,
+            end_offset: eo + 6,
+        });
+    }
+
+    let rel_eo = pdf_find_subslice(&bytes[body_start..], b"endobj")?;
+    let eo = body_start + rel_eo;
+    Some(ParsedIndirectObjV18 {
+        num,
+        gen,
+        dict_bytes: bytes[body_start..eo].trim_ascii().to_vec(),
+        stream_bytes: None,
+        end_offset: eo + 6,
+    })
+}
+
+fn read_be_u64_slice(slice: &[u8]) -> u64 {
+    let mut acc = 0u64;
+    for &b in slice {
+        acc = (acc << 8) | u64::from(b);
+    }
+    acc
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XrefEntryV18 {
+    Free,
+    InUse { offset: usize, gen: u16 },
+    Compressed { obj_stm_num: u32, index_in_stm: usize },
+}
+
+#[derive(Default)]
+struct XrefParseState {
+    entries: BTreeMap<u32, XrefEntryV18>,
     max_obj_num: u32,
     root_num: Option<u32>,
     info_num: Option<u32>,
+    encrypt_raw: Option<Vec<u8>>,
+    id_array_raw: Option<Vec<u8>>,
+    has_encrypt: bool,
+    has_classic_trailer: bool,
+    has_xref_stream: bool,
+}
+
+impl XrefParseState {
+    fn absorb_trailer_dict(&mut self, td: &[u8]) {
+        if self.root_num.is_none() {
+            self.root_num = pdf_dict_parse_ref(td, b"/Root");
+        }
+        if self.info_num.is_none() {
+            self.info_num = pdf_dict_parse_ref(td, b"/Info");
+        }
+        if let Some((_, _, vs, ve)) = pdf_top_level_dict_find_entry(td, b"/Encrypt") {
+            self.has_encrypt = true;
+            if self.encrypt_raw.is_none() {
+                self.encrypt_raw = Some(td[vs..ve].trim_ascii().to_vec());
+            }
+        }
+        if self.id_array_raw.is_none() {
+            if let Some((_, _, vs, ve)) = pdf_top_level_dict_find_entry(td, b"/ID") {
+                self.id_array_raw = Some(td[vs..ve].trim_ascii().to_vec());
+            }
+        }
+        if let Some(sz) = pdf_dict_parse_usize(td, b"/Size") {
+            if let Ok(sz_u32) = u32::try_from(sz) {
+                self.max_obj_num = self.max_obj_num.max(sz_u32.saturating_sub(1));
+            }
+        }
+    }
+}
+
+/// Parses an ISO 32000-1 `/Type /XRef` cross-reference stream at `offset`.
+/// Returns `Some(prev_offset_opt)` if `offset` points to a valid XRef stream, or `None` otherwise.
+fn parse_xref_stream_at(
+    bytes: &[u8],
+    offset: usize,
+    state: &mut XrefParseState,
+) -> Option<Option<usize>> {
+    let obj = parse_indirect_obj_at(bytes, offset)?;
+    if !pdf_dict_is_type(&obj.dict_bytes, b"/XRef")
+        && pdf_top_level_dict_find_entry(&obj.dict_bytes, b"/W").is_none()
+    {
+        return None;
+    }
+    state.has_xref_stream = true;
+    state.max_obj_num = state.max_obj_num.max(obj.num);
+    state.absorb_trailer_dict(&obj.dict_bytes);
+
+    if let Some(ref raw_stream) = obj.stream_bytes {
+        let empty_objs = BTreeMap::new();
+        if let (Some(w), Ok(decoded)) = (
+            pdf_dict_parse_usize_array(&obj.dict_bytes, b"/W"),
+            decode_pdf_stream_v18(&obj.dict_bytes, raw_stream, &empty_objs),
+        ) {
+            if w.len() == 3 && w[0] <= 8 && w[1] <= 8 && w[2] <= 8 {
+                let (w0, w1, w2) = (w[0], w[1], w[2]);
+                let entry_size = w0 + w1 + w2;
+                if entry_size > 0 {
+                    let max_records = decoded.len() / entry_size;
+                    let subsections: Vec<(u32, usize)> =
+                        if let Some(idx_arr) = pdf_dict_parse_usize_array(&obj.dict_bytes, b"/Index")
+                        {
+                            idx_arr
+                                .chunks_exact(2)
+                                .filter_map(|pair| {
+                                    let s = u32::try_from(pair[0]).ok()?;
+                                    Some((s, pair[1].min(max_records)))
+                                })
+                                .collect()
+                        } else {
+                            let sz = pdf_dict_parse_usize(&obj.dict_bytes, b"/Size")
+                                .unwrap_or(max_records)
+                                .min(max_records);
+                            vec![(0u32, sz)]
+                        };
+
+                    let mut cursor = 0usize;
+                    for (start_id, count) in subsections {
+                        for k in 0..count {
+                            if cursor + entry_size > decoded.len() {
+                                break;
+                            }
+                            let rec = &decoded[cursor..cursor + entry_size];
+                            cursor += entry_size;
+                            let obj_id = start_id.saturating_add(k as u32);
+                            let entry_type = if w0 == 0 {
+                                1u64
+                            } else {
+                                read_be_u64_slice(&rec[..w0])
+                            };
+                            let f2 = read_be_u64_slice(&rec[w0..w0 + w1]);
+                            let f3 = read_be_u64_slice(&rec[w0 + w1..entry_size]);
+                            match entry_type {
+                                0 => {
+                                    state.entries.entry(obj_id).or_insert(XrefEntryV18::Free);
+                                }
+                                1 => {
+                                    if let (Ok(off), Ok(gen)) =
+                                        (usize::try_from(f2), u16::try_from(f3))
+                                    {
+                                        state.max_obj_num = state.max_obj_num.max(obj_id);
+                                        state.entries.entry(obj_id).or_insert(
+                                            XrefEntryV18::InUse { offset: off, gen },
+                                        );
+                                    }
+                                }
+                                2 => {
+                                    if let (Ok(stm_num), Ok(idx_in_stm)) =
+                                        (u32::try_from(f2), usize::try_from(f3))
+                                    {
+                                        state.max_obj_num = state.max_obj_num.max(obj_id);
+                                        state.entries.entry(obj_id).or_insert(
+                                            XrefEntryV18::Compressed {
+                                                obj_stm_num: stm_num,
+                                                index_in_stm: idx_in_stm,
+                                            },
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(pdf_dict_parse_usize(&obj.dict_bytes, b"/Prev"))
+}
+
+/// Parses a classic `xref` table and `trailer << ... >>` starting at `offset`
+/// (including optional hybrid-reference `/XRefStm`).
+fn parse_classic_xref_at(
+    bytes: &[u8],
+    offset: usize,
+    state: &mut XrefParseState,
+) -> Option<Option<usize>> {
+    let p0 = pdf_skip_ws(bytes, offset);
+    if bytes.get(p0..p0 + 4) != Some(b"xref")
+        || (p0 + 4 < bytes.len() && !pdf_is_delim(bytes[p0 + 4]))
+    {
+        return None;
+    }
+    let mut p = pdf_skip_ws(bytes, p0 + 4);
+    while p < bytes.len() && bytes.get(p..p + 7) != Some(b"trailer") {
+        let Some((start_u64, p1)) = pdf_parse_u64(bytes, p) else {
+            break;
+        };
+        let p2 = pdf_skip_ws(bytes, p1);
+        let Some((count_u64, p3)) = pdf_parse_u64(bytes, p2) else {
+            break;
+        };
+        p = pdf_skip_ws(bytes, p3);
+        let count = usize::try_from(count_u64).unwrap_or(0).min(1_000_000);
+        let start_id = u32::try_from(start_u64).unwrap_or(0);
+        for k in 0..count {
+            let Some((off_u64, q1)) = pdf_parse_u64(bytes, p) else {
+                break;
+            };
+            let q2 = pdf_skip_ws(bytes, q1);
+            let Some((gen_u64, q3)) = pdf_parse_u64(bytes, q2) else {
+                break;
+            };
+            let q4 = pdf_skip_ws(bytes, q3);
+            let Some(&flag) = bytes.get(q4) else {
+                break;
+            };
+            p = pdf_skip_ws(bytes, q4 + 1);
+            let obj_id = start_id.saturating_add(k as u32);
+            if flag == b'n' {
+                if let (Ok(off), Ok(gen)) = (usize::try_from(off_u64), u16::try_from(gen_u64)) {
+                    state.max_obj_num = state.max_obj_num.max(obj_id);
+                    state
+                        .entries
+                        .entry(obj_id)
+                        .or_insert(XrefEntryV18::InUse { offset: off, gen });
+                }
+            } else if flag == b'f' {
+                state.entries.entry(obj_id).or_insert(XrefEntryV18::Free);
+            }
+        }
+    }
+
+    if let Some(rel_tr) = pdf_find_subslice(&bytes[p..], b"trailer") {
+        let ds = pdf_skip_ws(bytes, p + rel_tr + 7);
+        if bytes.get(ds..ds + 2) == Some(b"<<") {
+            state.has_classic_trailer = true;
+            let de = pdf_skip_value(bytes, ds);
+            let td = &bytes[ds..de];
+            state.absorb_trailer_dict(td);
+            if let Some(xstm_off) = pdf_dict_parse_usize(td, b"/XRefStm") {
+                let _ = parse_xref_stream_at(bytes, xstm_off, state);
+            }
+            return Some(pdf_dict_parse_usize(td, b"/Prev"));
+        }
+    }
+    Some(None)
+}
+
+fn expand_obj_stm_items_v18(
+    stm_id: u32,
+    stm_dict: &[u8],
+    stm_gen: u16,
+    raw_stream: &[u8],
+    crypt: Option<&crate::doc_scanner::PdfCryptContextV18>,
+    objects: &BTreeMap<u32, Vec<u8>>,
+) -> Option<Vec<(u32, Vec<u8>)>> {
+    let decrypted = if let Some(ctx) = crypt {
+        ctx.decrypt_bytes(stm_id, stm_gen, raw_stream, true)
+    } else {
+        raw_stream.to_vec()
+    };
+    let decoded = decode_pdf_stream_v18(stm_dict, &decrypted, objects).ok()?;
+    let n = pdf_dict_parse_usize(stm_dict, b"/N")?.min(200_000);
+    let first = pdf_dict_parse_usize(stm_dict, b"/First")?;
+    if first == 0 || first > decoded.len() {
+        return None;
+    }
+    let header = &decoded[..first];
+    let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(n.min(4096));
+    let mut pos = 0usize;
+    while pairs.len() < n {
+        pos = pdf_skip_ws(header, pos);
+        let Some((obj_num, p1)) = pdf_parse_u64(header, pos) else {
+            break;
+        };
+        let p2 = pdf_skip_ws(header, p1);
+        let Some((rel_off, p3)) = pdf_parse_u64(header, p2) else {
+            break;
+        };
+        pos = p3;
+        if let (Ok(num_u32), Ok(off_us)) = (u32::try_from(obj_num), usize::try_from(rel_off)) {
+            pairs.push((num_u32, off_us));
+        }
+    }
+    let mut items = Vec::with_capacity(pairs.len());
+    for (idx, &(num, rel_off)) in pairs.iter().enumerate() {
+        let start = first.saturating_add(rel_off).min(decoded.len());
+        let end = pairs
+            .get(idx + 1)
+            .map_or(decoded.len(), |&(_, next_rel)| {
+                first.saturating_add(next_rel).min(decoded.len())
+            });
+        if end > start {
+            items.push((num, decoded[start..end].trim_ascii().to_vec()));
+        }
+    }
+    Some(items)
+}
+
+struct ScannedRawPdf {
+    objects: BTreeMap<u32, Vec<u8>>,
+    obj_generations: BTreeMap<u32, u16>,
+    from_obj_stm: HashSet<u32>,
+    max_obj_num: u32,
+    root_num: Option<u32>,
+    info_num: Option<u32>,
+    encrypt_raw: Option<Vec<u8>>,
     id_array_raw: Option<Vec<u8>>,
     last_startxref: Option<usize>,
     has_encrypt: bool,
@@ -329,102 +1071,195 @@ fn find_last_startxref_offset(bytes: &[u8]) -> Option<usize> {
 }
 
 fn scan_raw_pdf_structure(bytes: &[u8]) -> Result<ScannedRawPdf, String> {
+    scan_raw_pdf_structure_with_crypt(bytes, None)
+}
+
+fn scan_raw_pdf_structure_with_crypt(
+    bytes: &[u8],
+    crypt: Option<&crate::doc_scanner::PdfCryptContextV18>,
+) -> Result<ScannedRawPdf, String> {
     let hdr = &bytes[..bytes.len().min(1024)];
     if pdf_find_subslice(hdr, b"%PDF-").is_none() {
         return Err("无效的 PDF 文件：缺少标准 %PDF- 文件头".to_string());
     }
 
-    let mut objects: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-    let mut max_obj_num = 0u32;
-    let mut has_xref_stream = false;
-    let mut i = 0usize;
+    let last_startxref = find_last_startxref_offset(bytes);
+    let mut state = XrefParseState::default();
+    let mut latest_is_xref_stream = false;
 
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() && (i == 0 || pdf_is_ws(bytes[i - 1])) {
-            if let Some((num_u64, p1)) = pdf_parse_u64(bytes, i) {
-                if p1 < bytes.len() && pdf_is_ws(bytes[p1]) {
-                    let p2 = pdf_skip_ws(bytes, p1);
-                    if let Some((_gen_u64, p3)) = pdf_parse_u64(bytes, p2) {
-                        let p4 = pdf_skip_ws(bytes, p3);
-                        if bytes.get(p4..p4 + 3) == Some(b"obj")
-                            && (p4 + 3 >= bytes.len() || pdf_is_delim(bytes[p4 + 3]))
-                        {
-                            let body_start = p4 + 3;
-                            if let Some(rel_eo) = pdf_find_subslice(&bytes[body_start..], b"endobj")
-                            {
-                                let body = &bytes[body_start..body_start + rel_eo];
-                                if let Ok(num) = u32::try_from(num_u64) {
-                                    max_obj_num = max_obj_num.max(num);
-                                    if pdf_find_subslice(body, b"/Type /XRef").is_some()
-                                        || pdf_find_subslice(body, b"/Type/XRef").is_some()
-                                    {
-                                        has_xref_stream = true;
-                                    }
-                                    objects.insert(num, body.to_vec());
-                                }
-                                i = body_start + rel_eo + 6;
-                                continue;
-                            }
-                        }
+    // 1. Follow `startxref` and `/Prev` chain (supports classic xref tables, `/Type /XRef`
+    //    streams with FlateDecode + PNG predictor, and hybrid `/XRefStm` files)
+    let mut visited_xref_offs: HashSet<usize> = HashSet::new();
+    let mut cur_off = last_startxref;
+    let mut hop = 0usize;
+    while let Some(off) = cur_off {
+        if hop >= 64 || off >= bytes.len() || !visited_xref_offs.insert(off) {
+            break;
+        }
+        let next_prev = if let Some(prev) = parse_classic_xref_at(bytes, off, &mut state) {
+            prev
+        } else if let Some(prev) = parse_xref_stream_at(bytes, off, &mut state) {
+            if hop == 0 {
+                latest_is_xref_stream = true;
+            }
+            prev
+        } else {
+            None
+        };
+        cur_off = next_prev;
+        hop += 1;
+    }
+
+    // 2. Load top-level objects from authoritative XRef entries
+    let mut objects: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut obj_generations: BTreeMap<u32, u16> = BTreeMap::new();
+    let mut obj_streams: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut from_obj_stm: HashSet<u32> = HashSet::new();
+
+    for (&obj_id, entry) in &state.entries {
+        if let XrefEntryV18::InUse { offset, gen } = *entry {
+            if let Some(parsed) = parse_indirect_obj_at(bytes, offset) {
+                if parsed.num == obj_id {
+                    state.max_obj_num = state.max_obj_num.max(parsed.num);
+                    objects.insert(parsed.num, parsed.dict_bytes);
+                    obj_generations.insert(parsed.num, gen);
+                    if let Some(sb) = parsed.stream_bytes {
+                        obj_streams.insert(parsed.num, sb);
                     }
                 }
+            }
+        }
+    }
+
+    // 3. Linear scan fallback for any indirect objects not covered by the XRef table
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || pdf_is_ws(bytes[i - 1])) {
+            if let Some(parsed) = parse_indirect_obj_at(bytes, i) {
+                state.max_obj_num = state.max_obj_num.max(parsed.num);
+                if pdf_dict_is_type(&parsed.dict_bytes, b"/XRef") {
+                    state.has_xref_stream = true;
+                    state.absorb_trailer_dict(&parsed.dict_bytes);
+                }
+                if !state.entries.contains_key(&parsed.num) {
+                    objects.insert(parsed.num, parsed.dict_bytes);
+                    obj_generations.insert(parsed.num, parsed.gen);
+                    if let Some(sb) = parsed.stream_bytes {
+                        obj_streams.insert(parsed.num, sb);
+                    }
+                }
+                i = parsed.end_offset.max(i + 1);
+                continue;
             }
         }
         i += 1;
     }
 
-    let mut root_num = None;
-    let mut info_num = None;
-    let mut id_array_raw = None;
-    let mut has_encrypt = false;
-    let mut has_classic_trailer = false;
-
+    // 4. Fallback classic `trailer` scan (newest first) in case `startxref` was incomplete
+    let mut classic_trailers: Vec<&[u8]> = Vec::new();
     let mut cursor = 0usize;
     while let Some(rel) = pdf_find_subslice(&bytes[cursor..], b"trailer") {
         let pos = cursor + rel + 7;
         let ds = pdf_skip_ws(bytes, pos);
         if bytes.get(ds..ds + 2) == Some(b"<<") {
-            has_classic_trailer = true;
             let de = pdf_skip_value(bytes, ds);
-            let td = &bytes[ds..de];
-            if let Some(r) = pdf_dict_parse_ref(td, b"/Root") {
-                root_num = Some(r);
-            }
-            if let Some(inf) = pdf_dict_parse_ref(td, b"/Info") {
-                info_num = Some(inf);
-            }
-            if pdf_top_level_dict_find_entry(td, b"/Encrypt").is_some() {
-                has_encrypt = true;
-            }
-            if let Some((_, _, vs, ve)) = pdf_top_level_dict_find_entry(td, b"/ID") {
-                id_array_raw = Some(td[vs..ve].to_vec());
-            }
+            classic_trailers.push(&bytes[ds..de]);
         }
         cursor = pos;
     }
+    if !classic_trailers.is_empty() {
+        state.has_classic_trailer = true;
+        for td in classic_trailers.into_iter().rev() {
+            state.absorb_trailer_dict(td);
+        }
+    }
 
-    if root_num.is_none() {
+    // 5. Expand `/Type /ObjStm` compressed object streams (decrypting stream payload first
+    //    when the PDF is encrypted)
+    let mut obj_stm_ids: Vec<u32> = objects
+        .iter()
+        .filter(|(_, body)| pdf_dict_is_type(body, b"/ObjStm"))
+        .map(|(&id, _)| id)
+        .collect();
+    for entry in state.entries.values() {
+        if let XrefEntryV18::Compressed { obj_stm_num, .. } = *entry {
+            if !obj_stm_ids.contains(&obj_stm_num) {
+                obj_stm_ids.push(obj_stm_num);
+            }
+        }
+    }
+
+    let mut decoded_objstms: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
+    for stm_id in obj_stm_ids {
+        let Some(stm_dict) = objects.get(&stm_id) else {
+            continue;
+        };
+        let Some(raw_stream) = obj_streams.get(&stm_id) else {
+            continue;
+        };
+        let stm_gen = obj_generations.get(&stm_id).copied().unwrap_or(0);
+        if let Some(items) =
+            expand_obj_stm_items_v18(stm_id, stm_dict, stm_gen, raw_stream, crypt, &objects)
+        {
+            decoded_objstms.insert(stm_id, items);
+        }
+    }
+
+    for (&obj_num, entry) in &state.entries {
+        if let XrefEntryV18::Compressed {
+            obj_stm_num,
+            index_in_stm,
+        } = *entry
+        {
+            if let Some(items) = decoded_objstms.get(&obj_stm_num) {
+                let found = items
+                    .get(index_in_stm)
+                    .filter(|(n, _)| *n == obj_num)
+                    .or_else(|| items.iter().find(|(n, _)| *n == obj_num));
+                if let Some((_, body)) = found {
+                    state.max_obj_num = state.max_obj_num.max(obj_num);
+                    objects.insert(obj_num, body.clone());
+                    obj_generations.insert(obj_num, 0);
+                    from_obj_stm.insert(obj_num);
+                }
+            }
+        }
+    }
+
+    for items in decoded_objstms.values() {
+        for (obj_num, body) in items {
+            if !state.entries.contains_key(obj_num) && !objects.contains_key(obj_num) {
+                state.max_obj_num = state.max_obj_num.max(*obj_num);
+                objects.insert(*obj_num, body.clone());
+                obj_generations.insert(*obj_num, 0);
+                from_obj_stm.insert(*obj_num);
+            }
+        }
+    }
+
+    if state.root_num.is_none() {
         for (&num, body) in &objects {
-            if pdf_find_subslice(body, b"/Type /Catalog").is_some()
-                || pdf_find_subslice(body, b"/Type/Catalog").is_some()
-            {
-                root_num = Some(num);
+            if pdf_dict_is_type(body, b"/Catalog") {
+                state.root_num = Some(num);
                 break;
             }
         }
     }
 
-    let last_startxref = find_last_startxref_offset(bytes);
-    let has_xref_stream_only = has_xref_stream && !has_classic_trailer;
+    let has_xref_stream_only =
+        latest_is_xref_stream || (state.has_xref_stream && !state.has_classic_trailer);
 
     Ok(ScannedRawPdf {
         objects,
-        max_obj_num,
-        root_num,
-        info_num,
-        id_array_raw,
+        obj_generations,
+        from_obj_stm,
+        max_obj_num: state.max_obj_num,
+        root_num: state.root_num,
+        info_num: state.info_num,
+        encrypt_raw: state.encrypt_raw,
+        id_array_raw: state.id_array_raw,
         last_startxref,
-        has_encrypt,
+        has_encrypt: state.has_encrypt,
         has_xref_stream_only,
     })
 }
@@ -465,22 +1300,30 @@ fn encode_pdf_ascii_literal(text: &str) -> String {
     out
 }
 
-/// Appends an ISO 32000-1 multi-subsection `xref` table, `trailer`, `startxref`, and `%%EOF`
-/// after `new_objects` (`BTreeMap<u32, usize>` mapping object ID -> byte offset in `out`).
-fn append_incremental_xref_and_trailer(
-    out: &mut Vec<u8>,
-    new_objects: &BTreeMap<u32, usize>,
+struct IncrementalTrailerMeta<'a> {
     new_size: u32,
     root_num: u32,
     info_num: Option<u32>,
     prev_startxref: Option<usize>,
-    id_array_raw: Option<&[u8]>,
+    id_array_raw: Option<&'a [u8]>,
+    encrypt_raw: Option<&'a [u8]>,
+}
+
+/// Appends an ISO 32000-1 multi-subsection `xref` table, `trailer`, `startxref`, and `%%EOF`
+/// after `new_objects` (`BTreeMap<u32, (usize, u16)>` mapping object ID -> `(offset, gen)`).
+fn append_incremental_xref_and_trailer(
+    out: &mut Vec<u8>,
+    new_objects: &BTreeMap<u32, (usize, u16)>,
+    meta: &IncrementalTrailerMeta<'_>,
 ) {
     let xref_offset = out.len();
     out.extend_from_slice(b"xref\n");
 
     // Group contiguous object numbers into ISO 32000-1 subsections
-    let sorted_ids: Vec<(u32, usize)> = new_objects.iter().map(|(&id, &off)| (id, off)).collect();
+    let sorted_ids: Vec<(u32, usize, u16)> = new_objects
+        .iter()
+        .map(|(&id, &(off, gen))| (id, off, gen))
+        .collect();
     let mut idx = 0usize;
     while idx < sorted_ids.len() {
         let start_id = sorted_ids[idx].0;
@@ -490,31 +1333,108 @@ fn append_incremental_xref_and_trailer(
         }
         let count = end - idx;
         let _ = writeln!(out, "{start_id} {count}");
-        for &(_, off) in &sorted_ids[idx..end] {
-            let _ = writeln!(out, "{off:010} 00000 n ");
+        for &(_, off, gen) in &sorted_ids[idx..end] {
+            let _ = writeln!(out, "{off:010} {gen:05} n ");
         }
         idx = end;
     }
 
     out.extend_from_slice(b"trailer\n<< ");
-    let _ = write!(out, "/Size {new_size} /Root {root_num} 0 R");
-    if let Some(inf) = info_num {
+    let _ = write!(out, "/Size {} /Root {} 0 R", meta.new_size, meta.root_num);
+    if let Some(inf) = meta.info_num {
         let _ = write!(out, " /Info {inf} 0 R");
     }
-    if let Some(prev) = prev_startxref {
+    if let Some(prev) = meta.prev_startxref {
         let _ = write!(out, " /Prev {prev}");
     }
-    if let Some(id_raw) = id_array_raw {
+    if let Some(id_raw) = meta.id_array_raw {
         out.extend_from_slice(b" /ID ");
         out.extend_from_slice(id_raw);
     }
+    if let Some(enc_raw) = meta.encrypt_raw {
+        out.extend_from_slice(b" /Encrypt ");
+        out.extend_from_slice(enc_raw);
+    }
     let _ = writeln!(out, " >>\nstartxref\n{xref_offset}\n%%EOF");
+}
+
+/// Appends an ISO 32000-1 incremental uncompressed `/Type /XRef` stream (`/W [1 4 2]`),
+/// never encrypted, followed by `startxref` and `%%EOF`.
+fn append_incremental_xref_stream(
+    out: &mut Vec<u8>,
+    new_objects: &BTreeMap<u32, (usize, u16)>,
+    xref_obj_id: u32,
+    meta: &IncrementalTrailerMeta<'_>,
+) {
+    let xref_offset = out.len();
+    let mut entries = new_objects.clone();
+    entries.insert(xref_obj_id, (xref_offset, 0));
+
+    let final_size = meta.new_size.max(xref_obj_id.saturating_add(1));
+    let sorted_ids: Vec<(u32, usize, u16)> = entries
+        .iter()
+        .map(|(&id, &(off, gen))| (id, off, gen))
+        .collect();
+
+    let use_8byte_off = sorted_ids
+        .iter()
+        .any(|&(_, off, _)| u32::try_from(off).is_err());
+    let w1: usize = if use_8byte_off { 8 } else { 4 };
+
+    let mut index_parts: Vec<String> = Vec::new();
+    let mut stream_bytes = Vec::with_capacity(sorted_ids.len() * (1 + w1 + 2));
+    let mut idx = 0usize;
+    while idx < sorted_ids.len() {
+        let start_id = sorted_ids[idx].0;
+        let mut end = idx + 1;
+        while end < sorted_ids.len() && sorted_ids[end].0 == sorted_ids[end - 1].0 + 1 {
+            end += 1;
+        }
+        let count = end - idx;
+        index_parts.push(format!("{start_id} {count}"));
+        for &(_, off, gen) in &sorted_ids[idx..end] {
+            stream_bytes.push(1u8);
+            if use_8byte_off {
+                stream_bytes.extend_from_slice(&(off as u64).to_be_bytes());
+            } else {
+                stream_bytes.extend_from_slice(&(off as u32).to_be_bytes());
+            }
+            stream_bytes.extend_from_slice(&gen.to_be_bytes());
+        }
+        idx = end;
+    }
+
+    let index_str = index_parts.join(" ");
+    let _ = write!(
+        out,
+        "{xref_obj_id} 0 obj\n<< /Type /XRef /Size {final_size} /W [1 {w1} 2] /Index [{index_str}] /Length {} /Root {} 0 R",
+        stream_bytes.len(),
+        meta.root_num
+    );
+    if let Some(inf) = meta.info_num {
+        let _ = write!(out, " /Info {inf} 0 R");
+    }
+    if let Some(prev) = meta.prev_startxref {
+        let _ = write!(out, " /Prev {prev}");
+    }
+    if let Some(id_raw) = meta.id_array_raw {
+        out.extend_from_slice(b" /ID ");
+        out.extend_from_slice(id_raw);
+    }
+    if let Some(enc_raw) = meta.encrypt_raw {
+        out.extend_from_slice(b" /Encrypt ");
+        out.extend_from_slice(enc_raw);
+    }
+    out.extend_from_slice(b" >>\nstream\n");
+    out.extend_from_slice(&stream_bytes);
+    let _ = writeln!(out, "\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF");
 }
 
 fn append_vector_cjk_font_objects(
     out: &mut Vec<u8>,
     next_id: &mut u32,
-    offsets: &mut BTreeMap<u32, usize>,
+    offsets: &mut BTreeMap<u32, (usize, u16)>,
+    crypt: Option<&crate::doc_scanner::PdfCryptContextV18>,
 ) -> (u32, u32) {
     let f1_id = *next_id;
     *next_id += 1;
@@ -525,25 +1445,38 @@ fn append_vector_cjk_font_objects(
     let fdesc_id = *next_id;
     *next_id += 1;
 
-    offsets.insert(f1_id, out.len());
+    offsets.insert(f1_id, (out.len(), 0));
     let _ = writeln!(
         out,
         "{f1_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj"
     );
 
-    offsets.insert(f2_id, out.len());
+    offsets.insert(f2_id, (out.len(), 0));
     let _ = writeln!(
         out,
         "{f2_id} 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [{cid_id} 0 R] >>\nendobj"
     );
 
-    offsets.insert(cid_id, out.len());
+    let (reg_token, ord_token) = if let Some(ctx) = crypt {
+        let reg_enc = ctx.encrypt_bytes(cid_id, 0, b"Adobe", false);
+        let ord_enc = ctx.encrypt_bytes(cid_id, 0, b"GB1", false);
+        (
+            String::from_utf8(encode_pdf_hex_bytes(&reg_enc))
+                .unwrap_or_else(|_| "(Adobe)".to_string()),
+            String::from_utf8(encode_pdf_hex_bytes(&ord_enc))
+                .unwrap_or_else(|_| "(GB1)".to_string()),
+        )
+    } else {
+        ("(Adobe)".to_string(), "(GB1)".to_string())
+    };
+
+    offsets.insert(cid_id, (out.len(), 0));
     let _ = writeln!(
         out,
-        "{cid_id} 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor {fdesc_id} 0 R /DW 1000 >>\nendobj"
+        "{cid_id} 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry {reg_token} /Ordering {ord_token} /Supplement 4 >> /FontDescriptor {fdesc_id} 0 R /DW 1000 >>\nendobj"
     );
 
-    offsets.insert(fdesc_id, out.len());
+    offsets.insert(fdesc_id, (out.len(), 0));
     let _ = writeln!(
         out,
         "{fdesc_id} 0 obj\n<< /Type /Font /Subtype /FontDescriptor /FontName /STSong-Light /Flags 4 /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>\nendobj"
@@ -631,23 +1564,25 @@ fn build_widget_ap_form_stream(field: &PdfAcroFormField) -> String {
     s
 }
 
-/// Fills interactive PDF AcroForm fields by appending a strict ISO 32000-1 Incremental Update
-/// section after the 100% unchanged original PDF bytes: updates field/widget objects with
-/// UTF-16BE `/V`, `/AS`, newly allocated vector `/Subtype /Form` `/AP << /N apObj 0 R >>`
-/// appearance streams, `/NeedAppearances false`, new `xref` table, and `trailer << /Prev ... >>`.
-/// Preserves 100% of original vector text, fonts, hyperlinks, and bookmarks.
-pub fn fill_acroform_pdf_lossless_incremental(
+/// Fills interactive PDF AcroForm fields by appending a strict ISO 32000-1/2 Incremental Update
+/// section after the 100% unchanged original PDF bytes. Supports classic `xref`+`trailer` PDFs,
+/// PDF 1.5+ `/Type /XRef` cross-reference streams (including FlateDecode + PNG Predictor 12 and
+/// `/Type /ObjStm` compressed objects), and password-encrypted PDFs (RC4 / AESV2 / AESV3).
+/// Preserves 100% of original bytes verbatim as prefix along with vector text, fonts, and links.
+pub fn fill_acroform_pdf_lossless_incremental_v18(
     source_pdf_bytes: &[u8],
     fields: &[PdfAcroFormField],
     updates: &[PdfFormFillItem],
     add_tamper_seal: bool,
+    password: Option<&str>,
 ) -> Result<PdfIncrementalFillResult, String> {
-    let scanned = scan_raw_pdf_structure(source_pdf_bytes)?;
-    if scanned.has_encrypt {
-        return Err("加密 PDF 暂不支持无损增量表单更新，将自动回退标准导出".to_string());
-    }
-    if scanned.has_xref_stream_only {
-        return Err("纯压缩交叉引用流 PDF 将自动回退标准导出".to_string());
+    let crypt_ctx = crate::doc_scanner::derive_pdf_crypt_context_v18(
+        source_pdf_bytes,
+        password.unwrap_or(""),
+    )?;
+    let scanned = scan_raw_pdf_structure_with_crypt(source_pdf_bytes, crypt_ctx.as_ref())?;
+    if scanned.has_encrypt && crypt_ctx.is_none() {
+        return Err("无法解析该加密 PDF 的安全字典，无法执行无损增量更新".to_string());
     }
     let root_num = scanned
         .root_num
@@ -684,7 +1619,7 @@ pub fn fill_acroform_pdf_lossless_incremental(
         }
     }
 
-    // Ensure at least one field object exists in the raw PDF object table
+    // Ensure at least one field object exists in the raw PDF object table (incl. ObjStm objects)
     let has_matching_obj = merged_fields
         .iter()
         .any(|f| scanned.objects.contains_key(&f.object_num));
@@ -723,54 +1658,145 @@ pub fn fill_acroform_pdf_lossless_incremental(
     }
 
     let mut next_id = scanned.max_obj_num.saturating_add(1);
-    let mut new_offsets: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut new_offsets: BTreeMap<u32, (usize, u16)> = BTreeMap::new();
 
     // 1. Allocate vector CJK/Latin font resources for newly generated /AP streams
-    let (f1_id, f2_id) = append_vector_cjk_font_objects(&mut out, &mut next_id, &mut new_offsets);
+    let (f1_id, f2_id) = append_vector_cjk_font_objects(
+        &mut out,
+        &mut next_id,
+        &mut new_offsets,
+        crypt_ctx.as_ref(),
+    );
 
     // 2. For each field present in source PDF, allocate vector /AP Form XObject and rewrite field object
+    let mut updated_parents: HashSet<u32> = HashSet::new();
     for f in &merged_fields {
         let Some(orig_body) = scanned.objects.get(&f.object_num) else {
             continue;
         };
+        let field_gen = scanned
+            .obj_generations
+            .get(&f.object_num)
+            .copied()
+            .unwrap_or(0);
         let ap_id = next_id;
         next_id += 1;
 
         let w = (f.rect_pt[2] - f.rect_pt[0]).abs().max(10.0);
         let h = (f.rect_pt[3] - f.rect_pt[1]).abs().max(10.0);
         let ap_stream = build_widget_ap_form_stream(f);
-        let ap_bytes = ap_stream.as_bytes();
+        let ap_bytes: Vec<u8> = if let Some(ref ctx) = crypt_ctx {
+            ctx.encrypt_bytes(ap_id, 0, ap_stream.as_bytes(), true)
+        } else {
+            ap_stream.into_bytes()
+        };
 
-        new_offsets.insert(ap_id, out.len());
+        new_offsets.insert(ap_id, (out.len(), 0));
         let _ = writeln!(
             out,
             "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {w:.2} {h:.2}] /Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Length {} >>\nstream",
             ap_bytes.len()
         );
-        out.extend_from_slice(ap_bytes);
+        out.extend_from_slice(&ap_bytes);
         out.extend_from_slice(b"\nendstream\nendobj\n");
 
-        let mut updated_dict = orig_body.clone();
+        // Objects unpacked from `/Type /ObjStm` hold plaintext strings that must now be encrypted
+        // when re-emitted as top-level indirect objects in an encrypted PDF.
+        let mut updated_dict = if let Some(ref ctx) = crypt_ctx {
+            if scanned.from_obj_stm.contains(&f.object_num) {
+                encrypt_all_pdf_strings_in_body(orig_body, ctx, f.object_num, field_gen)
+            } else {
+                orig_body.clone()
+            }
+        } else {
+            orig_body.clone()
+        };
+
         match f.kind {
             PdfAcroFormFieldKind::Checkbox => {
-                let state = if f.checked { b"/Yes".as_slice() } else { b"/Off".as_slice() };
+                let state = if f.checked {
+                    b"/Yes".as_slice()
+                } else {
+                    b"/Off".as_slice()
+                };
                 updated_dict = pdf_dict_upsert(&updated_dict, b"/V", state);
                 updated_dict = pdf_dict_upsert(&updated_dict, b"/AS", state);
                 let ap_val = format!("<< /N << /Yes {ap_id} 0 R /Off {ap_id} 0 R >> >>");
                 updated_dict = pdf_dict_upsert(&updated_dict, b"/AP", ap_val.as_bytes());
             }
             PdfAcroFormFieldKind::Text | PdfAcroFormFieldKind::Choice => {
-                let v_utf16 = encode_utf16be_pdf_hex(&f.value);
-                updated_dict = pdf_dict_upsert(&updated_dict, b"/V", v_utf16.as_bytes());
+                let v_val: Vec<u8> = if let Some(ref ctx) = crypt_ctx {
+                    let raw = encode_utf16be_raw_bytes(&f.value);
+                    let enc = ctx.encrypt_bytes(f.object_num, field_gen, &raw, false);
+                    encode_pdf_hex_bytes(&enc)
+                } else {
+                    encode_utf16be_pdf_hex(&f.value).into_bytes()
+                };
+                updated_dict = pdf_dict_upsert(&updated_dict, b"/V", &v_val);
                 let ap_val = format!("<< /N {ap_id} 0 R >>");
                 updated_dict = pdf_dict_upsert(&updated_dict, b"/AP", ap_val.as_bytes());
             }
         }
 
-        new_offsets.insert(f.object_num, out.len());
-        let _ = writeln!(out, "{} 0 obj", f.object_num);
+        new_offsets.insert(f.object_num, (out.len(), field_gen));
+        let _ = writeln!(out, "{} {field_gen} obj", f.object_num);
         out.extend_from_slice(&updated_dict);
         out.extend_from_slice(b"\nendobj\n");
+
+        // When a widget inherits `/FT` from a separate `/Parent` field object, mirror `/V` there too.
+        if pdf_top_level_dict_find_entry(orig_body, b"/FT").is_none() {
+            if let Some(parent_id) = pdf_dict_parse_ref(orig_body, b"/Parent") {
+                if updated_parents.insert(parent_id) {
+                    if let Some(parent_body) = scanned.objects.get(&parent_id) {
+                        if pdf_top_level_dict_find_entry(parent_body, b"/FT").is_some() {
+                            let parent_gen = scanned
+                                .obj_generations
+                                .get(&parent_id)
+                                .copied()
+                                .unwrap_or(0);
+                            let mut p_dict = if let Some(ref ctx) = crypt_ctx {
+                                if scanned.from_obj_stm.contains(&parent_id) {
+                                    encrypt_all_pdf_strings_in_body(
+                                        parent_body,
+                                        ctx,
+                                        parent_id,
+                                        parent_gen,
+                                    )
+                                } else {
+                                    parent_body.clone()
+                                }
+                            } else {
+                                parent_body.clone()
+                            };
+                            let pv: Vec<u8> = match f.kind {
+                                PdfAcroFormFieldKind::Checkbox => {
+                                    if f.checked {
+                                        b"/Yes".to_vec()
+                                    } else {
+                                        b"/Off".to_vec()
+                                    }
+                                }
+                                PdfAcroFormFieldKind::Text | PdfAcroFormFieldKind::Choice => {
+                                    if let Some(ref ctx) = crypt_ctx {
+                                        let raw = encode_utf16be_raw_bytes(&f.value);
+                                        let enc =
+                                            ctx.encrypt_bytes(parent_id, parent_gen, &raw, false);
+                                        encode_pdf_hex_bytes(&enc)
+                                    } else {
+                                        encode_utf16be_pdf_hex(&f.value).into_bytes()
+                                    }
+                                }
+                            };
+                            p_dict = pdf_dict_upsert(&p_dict, b"/V", &pv);
+                            new_offsets.insert(parent_id, (out.len(), parent_gen));
+                            let _ = writeln!(out, "{parent_id} {parent_gen} obj");
+                            out.extend_from_slice(&p_dict);
+                            out.extend_from_slice(b"\nendobj\n");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 3. Update `/AcroForm` with `/NeedAppearances false` and `/DR` font references
@@ -778,23 +1804,44 @@ pub fn fill_acroform_pdf_lossless_incremental(
     if let Some(root_body) = scanned.objects.get(&root_num) {
         if let Some(af_num) = pdf_dict_parse_ref(root_body, b"/AcroForm") {
             if let Some(af_body) = scanned.objects.get(&af_num) {
-                let d1 = pdf_dict_upsert(af_body, b"/NeedAppearances", b"false");
+                let af_gen = scanned.obj_generations.get(&af_num).copied().unwrap_or(0);
+                let base_af = if let Some(ref ctx) = crypt_ctx {
+                    if scanned.from_obj_stm.contains(&af_num) {
+                        encrypt_all_pdf_strings_in_body(af_body, ctx, af_num, af_gen)
+                    } else {
+                        af_body.clone()
+                    }
+                } else {
+                    af_body.clone()
+                };
+                let d1 = pdf_dict_upsert(&base_af, b"/NeedAppearances", b"false");
                 let d2 = pdf_dict_upsert(&d1, b"/DR", dr_val.as_bytes());
-                new_offsets.insert(af_num, out.len());
-                let _ = writeln!(out, "{af_num} 0 obj");
+                new_offsets.insert(af_num, (out.len(), af_gen));
+                let _ = writeln!(out, "{af_num} {af_gen} obj");
                 out.extend_from_slice(&d2);
                 out.extend_from_slice(b"\nendobj\n");
             }
-        } else if let Some((_, _, vs, ve)) = pdf_top_level_dict_find_entry(root_body, b"/AcroForm")
-        {
-            let inline_af = &root_body[vs..ve];
-            let d1 = pdf_dict_upsert(inline_af, b"/NeedAppearances", b"false");
-            let d2 = pdf_dict_upsert(&d1, b"/DR", dr_val.as_bytes());
-            let new_root = pdf_dict_upsert(root_body, b"/AcroForm", &d2);
-            new_offsets.insert(root_num, out.len());
-            let _ = writeln!(out, "{root_num} 0 obj");
-            out.extend_from_slice(&new_root);
-            out.extend_from_slice(b"\nendobj\n");
+        } else if pdf_top_level_dict_find_entry(root_body, b"/AcroForm").is_some() {
+            let root_gen = scanned.obj_generations.get(&root_num).copied().unwrap_or(0);
+            let base_root = if let Some(ref ctx) = crypt_ctx {
+                if scanned.from_obj_stm.contains(&root_num) {
+                    encrypt_all_pdf_strings_in_body(root_body, ctx, root_num, root_gen)
+                } else {
+                    root_body.clone()
+                }
+            } else {
+                root_body.clone()
+            };
+            if let Some((_, _, vs, ve)) = pdf_top_level_dict_find_entry(&base_root, b"/AcroForm") {
+                let inline_af = &base_root[vs..ve];
+                let d1 = pdf_dict_upsert(inline_af, b"/NeedAppearances", b"false");
+                let d2 = pdf_dict_upsert(&d1, b"/DR", dr_val.as_bytes());
+                let new_root = pdf_dict_upsert(&base_root, b"/AcroForm", &d2);
+                new_offsets.insert(root_num, (out.len(), root_gen));
+                let _ = writeln!(out, "{root_num} {root_gen} obj");
+                out.extend_from_slice(&new_root);
+                out.extend_from_slice(b"\nendobj\n");
+            }
         }
     }
 
@@ -807,28 +1854,69 @@ pub fn fill_acroform_pdf_lossless_incremental(
             id
         });
         final_info_num = Some(info_id);
-        let subj = format!("(SHA256:{sha256_digest})");
-        let base_info = scanned
-            .objects
-            .get(&info_id)
-            .cloned()
-            .unwrap_or_else(|| b"<< /Producer (PinShot) >>".to_vec());
-        let upd_info = pdf_dict_upsert(&base_info, b"/Subject", subj.as_bytes());
-        new_offsets.insert(info_id, out.len());
-        let _ = writeln!(out, "{info_id} 0 obj");
+        let info_gen = scanned.obj_generations.get(&info_id).copied().unwrap_or(0);
+        let subj_plain = format!("SHA256:{sha256_digest}");
+        let subj_val: Vec<u8> = if let Some(ref ctx) = crypt_ctx {
+            let enc = ctx.encrypt_bytes(info_id, info_gen, subj_plain.as_bytes(), false);
+            encode_pdf_hex_bytes(&enc)
+        } else {
+            format!("({subj_plain})").into_bytes()
+        };
+        let base_info = if let Some(existing) = scanned.objects.get(&info_id) {
+            if let Some(ref ctx) = crypt_ctx {
+                if scanned.from_obj_stm.contains(&info_id) {
+                    encrypt_all_pdf_strings_in_body(existing, ctx, info_id, info_gen)
+                } else {
+                    existing.clone()
+                }
+            } else {
+                existing.clone()
+            }
+        } else if let Some(ref ctx) = crypt_ctx {
+            let prod_enc = ctx.encrypt_bytes(info_id, info_gen, b"PinShot", false);
+            let prod_hex = encode_pdf_hex_bytes(&prod_enc);
+            let mut d = b"<< /Producer ".to_vec();
+            d.extend_from_slice(&prod_hex);
+            d.extend_from_slice(b" >>");
+            d
+        } else {
+            b"<< /Producer (PinShot) >>".to_vec()
+        };
+        let upd_info = pdf_dict_upsert(&base_info, b"/Subject", &subj_val);
+        new_offsets.insert(info_id, (out.len(), info_gen));
+        let _ = writeln!(out, "{info_id} {info_gen} obj");
         out.extend_from_slice(&upd_info);
         out.extend_from_slice(b"\nendobj\n");
     }
 
-    append_incremental_xref_and_trailer(
-        &mut out,
-        &new_offsets,
-        next_id,
+    let encrypt_fallback: Option<Vec<u8>> = if scanned.encrypt_raw.is_none() {
+        crypt_ctx
+            .as_ref()
+            .and_then(|c| c.encrypt_num)
+            .map(|n| format!("{n} 0 R").into_bytes())
+    } else {
+        None
+    };
+    let encrypt_raw = scanned
+        .encrypt_raw
+        .as_deref()
+        .or(encrypt_fallback.as_deref());
+
+    let meta = IncrementalTrailerMeta {
+        new_size: next_id,
         root_num,
-        final_info_num,
-        scanned.last_startxref,
-        scanned.id_array_raw.as_deref(),
-    );
+        info_num: final_info_num,
+        prev_startxref: scanned.last_startxref,
+        id_array_raw: scanned.id_array_raw.as_deref(),
+        encrypt_raw,
+    };
+
+    if scanned.has_xref_stream_only {
+        let xref_obj_id = next_id;
+        append_incremental_xref_stream(&mut out, &new_offsets, xref_obj_id, &meta);
+    } else {
+        append_incremental_xref_and_trailer(&mut out, &new_offsets, &meta);
+    }
 
     Ok(PdfIncrementalFillResult {
         pdf_bytes: out,
@@ -837,6 +1925,483 @@ pub fn fill_acroform_pdf_lossless_incremental(
         lossless_incremental: true,
         preserved_original_bytes: source_pdf_bytes.len(),
     })
+}
+
+/// Fills interactive PDF AcroForm fields by appending a strict ISO 32000-1 Incremental Update
+/// section after the 100% unchanged original PDF bytes: updates field/widget objects with
+/// UTF-16BE `/V`, `/AS`, newly allocated vector `/Subtype /Form` `/AP << /N apObj 0 R >>`
+/// appearance streams, `/NeedAppearances false`, new cross-reference section, and `/Prev`.
+/// Preserves 100% of original vector text, fonts, hyperlinks, and bookmarks.
+pub fn fill_acroform_pdf_lossless_incremental(
+    source_pdf_bytes: &[u8],
+    fields: &[PdfAcroFormField],
+    updates: &[PdfFormFillItem],
+    add_tamper_seal: bool,
+) -> Result<PdfIncrementalFillResult, String> {
+    fill_acroform_pdf_lossless_incremental_v18(
+        source_pdf_bytes,
+        fields,
+        updates,
+        add_tamper_seal,
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests_v18_incremental {
+    use super::*;
+    use crate::doc_scanner::{
+        decrypt_pdf_14_bytes, derive_pdf_crypt_context_v18, encrypt_existing_pdf_bytes,
+        inspect_pdf_acroform_fields,
+    };
+
+    fn zlib_compress_stored_for_test(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 16);
+        out.push(0x78);
+        out.push(0x01);
+        if data.is_empty() {
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+        } else {
+            let total_chunks = data.len().div_ceil(65535);
+            for (idx, chunk) in data.chunks(65535).enumerate() {
+                let bfinal = u8::from(idx + 1 == total_chunks);
+                let len = chunk.len() as u16;
+                let nlen = !len;
+                out.push(bfinal);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        out
+    }
+
+    fn png_predictor_12_encode_for_test(rows_flat: &[u8], cols: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows_flat.len() + rows_flat.len() / cols.max(1));
+        let mut prev = vec![0u8; cols];
+        for row in rows_flat.chunks_exact(cols) {
+            out.push(2u8);
+            for (&cur, &p) in row.iter().zip(&prev) {
+                out.push(cur.wrapping_sub(p));
+            }
+            prev.copy_from_slice(row);
+        }
+        out
+    }
+
+    fn build_sample_classic_acroform_pdf_v18() -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offs = [0usize; 9];
+        offs[1] = pdf.len();
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>\nendobj\n",
+        );
+        offs[2] = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offs[3] = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Annots [7 0 R 8 0 R] >>\nendobj\n");
+        offs[4] = pdf.len();
+        let stream = b"BT /F1 14 Tf 72 760 Td (Classic Form) Tj ET";
+        let _ = writeln!(pdf, "4 0 obj\n<< /Length {} >>\nstream", stream.len());
+        pdf.extend_from_slice(stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        offs[5] = pdf.len();
+        pdf.extend_from_slice(b"5 0 obj\n<< /Type /Annot /Subtype /Link /Rect [72 750 250 780] /A << /S /URI /URI (https://fwpt.cn) >> >>\nendobj\n");
+        offs[6] = pdf.len();
+        pdf.extend_from_slice(
+            b"6 0 obj\n<< /Fields [7 0 R 8 0 R] /NeedAppearances true >>\nendobj\n",
+        );
+        offs[7] = pdf.len();
+        pdf.extend_from_slice(b"7 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (applicant) /V (OldVal) /P 3 0 R /Rect [100 500 280 524] >>\nendobj\n");
+        offs[8] = pdf.len();
+        pdf.extend_from_slice(b"8 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Btn /T (confirm) /V /Off /P 3 0 R /Rect [100 460 118 478] >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 9\n0000000000 65535 f \n");
+        for &off in offs.iter().skip(1) {
+            let _ = writeln!(pdf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            pdf,
+            "trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF"
+        );
+        pdf
+    }
+
+    fn build_sample_xref_stream_objstm_pdf_v18(
+        encrypt_pair: Option<(&crate::doc_scanner::PdfCryptContextV18, &[u8], &[u8])>,
+    ) -> Vec<u8> {
+        let compressed_objs: [(u32, &[u8]); 6] = [
+            (1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>"),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Annots [7 0 R 8 0 R] >>",
+            ),
+            (6, b"<< /Fields [7 0 R 8 0 R] /NeedAppearances true >>"),
+            (
+                7,
+                b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (applicant) /V (InitVal) /P 3 0 R /Rect [100 500 280 524] >>",
+            ),
+            (
+                8,
+                b"<< /Type /Annot /Subtype /Widget /FT /Btn /T (confirm) /V /Off /P 3 0 R /Rect [100 460 118 478] >>",
+            ),
+        ];
+
+        let mut header = String::new();
+        let mut bodies = Vec::new();
+        for &(num, body) in &compressed_objs {
+            let _ = write!(header, "{num} {} ", bodies.len());
+            bodies.extend_from_slice(body);
+            bodies.push(b' ');
+        }
+        let first = header.len();
+        let mut objstm_plain = header.into_bytes();
+        objstm_plain.extend_from_slice(&bodies);
+        let objstm_flate = zlib_compress_stored_for_test(&objstm_plain);
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n");
+
+        // Obj 4: top-level page content stream
+        let off4 = pdf.len();
+        let raw_content = b"BT /F1 12 Tf 72 760 Td (XRef Stream Page) Tj ET";
+        let content_bytes = if let Some((ctx, _, _)) = encrypt_pair {
+            ctx.encrypt_bytes(4, 0, raw_content, true)
+        } else {
+            raw_content.to_vec()
+        };
+        let _ = writeln!(pdf, "4 0 obj\n<< /Length {} >>\nstream", content_bytes.len());
+        pdf.extend_from_slice(&content_bytes);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Obj 9: `/Type /ObjStm` holding objects 1, 2, 3, 6, 7, 8
+        let off9 = pdf.len();
+        let objstm_payload = if let Some((ctx, _, _)) = encrypt_pair {
+            ctx.encrypt_bytes(9, 0, &objstm_flate, true)
+        } else {
+            objstm_flate
+        };
+        let _ = writeln!(
+            pdf,
+            "9 0 obj\n<< /Type /ObjStm /N {} /First {first} /Filter /FlateDecode /Length {} >>\nstream",
+            compressed_objs.len(),
+            objstm_payload.len()
+        );
+        pdf.extend_from_slice(&objstm_payload);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Optional Obj 10: `/Encrypt` dictionary
+        let off10 = if let Some((_, enc_dict, _)) = encrypt_pair {
+            let o = pdf.len();
+            pdf.extend_from_slice(b"10 0 obj\n");
+            pdf.extend_from_slice(enc_dict);
+            pdf.extend_from_slice(b"\nendobj\n");
+            Some(o)
+        } else {
+            None
+        };
+
+        // Obj 11: `/Type /XRef` stream with FlateDecode + PNG Predictor 12 (`/Columns 5`, `/W [1 2 2]`)
+        let off11 = pdf.len();
+        let mut xref_raw = Vec::with_capacity(12 * 5);
+        let push_entry = |buf: &mut Vec<u8>, ty: u8, f2: u16, f3: u16| {
+            buf.push(ty);
+            buf.extend_from_slice(&f2.to_be_bytes());
+            buf.extend_from_slice(&f3.to_be_bytes());
+        };
+        push_entry(&mut xref_raw, 0, 0, 65535); // 0: free
+        push_entry(&mut xref_raw, 2, 9, 0); // 1: Catalog in ObjStm 9
+        push_entry(&mut xref_raw, 2, 9, 1); // 2: Pages in ObjStm 9
+        push_entry(&mut xref_raw, 2, 9, 2); // 3: Page in ObjStm 9
+        push_entry(&mut xref_raw, 1, off4 as u16, 0); // 4: top-level stream
+        push_entry(&mut xref_raw, 0, 0, 65535); // 5: free
+        push_entry(&mut xref_raw, 2, 9, 3); // 6: AcroForm in ObjStm 9
+        push_entry(&mut xref_raw, 2, 9, 4); // 7: Text field in ObjStm 9
+        push_entry(&mut xref_raw, 2, 9, 5); // 8: Checkbox in ObjStm 9
+        push_entry(&mut xref_raw, 1, off9 as u16, 0); // 9: ObjStm
+        if let Some(o10) = off10 {
+            push_entry(&mut xref_raw, 1, o10 as u16, 0); // 10: Encrypt dict
+        } else {
+            push_entry(&mut xref_raw, 0, 0, 65535);
+        }
+        push_entry(&mut xref_raw, 1, off11 as u16, 0); // 11: XRef stream itself
+
+        let predicted = png_predictor_12_encode_for_test(&xref_raw, 5);
+        let xref_flate = zlib_compress_stored_for_test(&predicted);
+
+        let id_bytes = encrypt_pair
+            .map(|(_, _, id_raw)| id_raw)
+            .unwrap_or(b"[<0102030405060708090A0B0C0D0E0F10> <0102030405060708090A0B0C0D0E0F10>]");
+        let _ = write!(
+            pdf,
+            "11 0 obj\n<< /Type /XRef /Size 12 /W [1 2 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >> /Length {} /Root 1 0 R /ID ",
+            xref_flate.len()
+        );
+        pdf.extend_from_slice(id_bytes);
+        if off10.is_some() {
+            pdf.extend_from_slice(b" /Encrypt 10 0 R");
+        }
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(&xref_flate);
+        let _ = writeln!(pdf, "\nendstream\nendobj\nstartxref\n{off11}\n%%EOF");
+        pdf
+    }
+
+    #[test]
+    fn v18_incremental_fill_xref_stream_predictor12_objstm_and_prev_chain() {
+        let orig = build_sample_xref_stream_objstm_pdf_v18(None);
+        let fields = inspect_pdf_acroform_fields(&orig).expect("inspect xref-stream fields");
+        assert_eq!(fields.len(), 2);
+
+        let res1 = fill_acroform_pdf_lossless_incremental_v18(
+            &orig,
+            &fields,
+            &[
+                PdfFormFillItem {
+                    name: "applicant".to_string(),
+                    value: "沈知行".to_string(),
+                    checked: None,
+                },
+                PdfFormFillItem {
+                    name: "confirm".to_string(),
+                    value: String::new(),
+                    checked: Some(true),
+                },
+            ],
+            true,
+            None,
+        )
+        .expect("fill xref-stream pdf");
+
+        assert!(res1.lossless_incremental);
+        assert_eq!(res1.filled_count, 2);
+        assert_eq!(res1.preserved_original_bytes, orig.len());
+        assert!(res1.pdf_bytes.starts_with(&orig));
+
+        let tail1 = String::from_utf8_lossy(&res1.pdf_bytes[orig.len()..]);
+        assert!(tail1.contains("/Type /XRef"));
+        assert!(tail1.contains("/W [1 4 2]"));
+        assert!(tail1.contains("/Prev "));
+        assert!(tail1.contains("/NeedAppearances false"));
+        assert!(!tail1.contains("trailer\n<<"));
+
+        let re1 = inspect_pdf_acroform_fields(&res1.pdf_bytes).expect("re-inspect after fill 1");
+        assert_eq!(
+            re1.iter()
+                .find(|f| f.name == "applicant")
+                .map(|f| f.value.as_str()),
+            Some("沈知行")
+        );
+        assert_eq!(
+            re1.iter().find(|f| f.name == "confirm").map(|f| f.checked),
+            Some(true)
+        );
+
+        // Second incremental update on top of the first exercises `/Prev` XRef stream chaining
+        let res2 = fill_acroform_pdf_lossless_incremental_v18(
+            &res1.pdf_bytes,
+            &re1,
+            &[PdfFormFillItem {
+                name: "applicant".to_string(),
+                value: "二次更新".to_string(),
+                checked: None,
+            }],
+            false,
+            None,
+        )
+        .expect("second incremental fill on xref-stream pdf");
+        assert!(res2.pdf_bytes.starts_with(&res1.pdf_bytes));
+
+        let re2 = inspect_pdf_acroform_fields(&res2.pdf_bytes).expect("re-inspect after fill 2");
+        assert_eq!(
+            re2.iter()
+                .find(|f| f.name == "applicant")
+                .map(|f| f.value.as_str()),
+            Some("二次更新")
+        );
+    }
+
+    #[test]
+    fn v18_incremental_fill_encrypted_classic_pdf_preserves_prefix_and_encrypts() {
+        let plain = build_sample_classic_acroform_pdf_v18();
+        let enc_pdf = encrypt_existing_pdf_bytes(&plain, "secret123").expect("encrypt classic pdf");
+        let unlocked = decrypt_pdf_14_bytes(&enc_pdf, "secret123").expect("unlock before fill");
+        let fields = inspect_pdf_acroform_fields(&unlocked).expect("inspect unlocked fields");
+        assert_eq!(fields.len(), 2);
+
+        let updates = vec![
+            PdfFormFillItem {
+                name: "applicant".to_string(),
+                value: "机密审阅人".to_string(),
+                checked: None,
+            },
+            PdfFormFillItem {
+                name: "confirm".to_string(),
+                value: String::new(),
+                checked: Some(true),
+            },
+        ];
+
+        assert!(fill_acroform_pdf_lossless_incremental_v18(
+            &enc_pdf,
+            &fields,
+            &updates,
+            false,
+            Some("wrong-pwd"),
+        )
+        .is_err());
+
+        let filled = fill_acroform_pdf_lossless_incremental_v18(
+            &enc_pdf,
+            &fields,
+            &updates,
+            true,
+            Some("secret123"),
+        )
+        .expect("fill encrypted classic pdf");
+        assert!(filled.lossless_incremental);
+        assert!(filled.pdf_bytes.starts_with(&enc_pdf));
+        let tail = String::from_utf8_lossy(&filled.pdf_bytes[enc_pdf.len()..]);
+        assert!(tail.contains("/Encrypt "));
+        assert!(tail.contains("/Prev "));
+
+        let unlocked_after =
+            decrypt_pdf_14_bytes(&filled.pdf_bytes, "secret123").expect("unlock after fill");
+        let after_fields =
+            inspect_pdf_acroform_fields(&unlocked_after).expect("inspect after fill");
+        assert_eq!(
+            after_fields
+                .iter()
+                .find(|f| f.name == "applicant")
+                .map(|f| f.value.as_str()),
+            Some("机密审阅人")
+        );
+        assert_eq!(
+            after_fields
+                .iter()
+                .find(|f| f.name == "confirm")
+                .map(|f| f.checked),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn v18_incremental_fill_encrypted_xref_stream_objstm_pdf() {
+        let seed_plain = build_sample_classic_acroform_pdf_v18();
+        let seed_enc = encrypt_existing_pdf_bytes(&seed_plain, "p@ss").expect("encrypt seed");
+        let seed_scan = scan_raw_pdf_structure(&seed_enc).expect("scan seed");
+        let ctx = derive_pdf_crypt_context_v18(&seed_enc, "p@ss")
+            .expect("derive ctx")
+            .expect("some ctx");
+        let enc_num = ctx.encrypt_num.expect("encrypt_num");
+        let enc_dict = seed_scan
+            .objects
+            .get(&enc_num)
+            .expect("encrypt dict body");
+        let id_raw = seed_scan.id_array_raw.as_deref().expect("id raw");
+
+        let enc_xref_pdf =
+            build_sample_xref_stream_objstm_pdf_v18(Some((&ctx, enc_dict, id_raw)));
+
+        let unlocked_before =
+            decrypt_pdf_14_bytes(&enc_xref_pdf, "p@ss").expect("unlock enc xref pdf");
+        let fields = inspect_pdf_acroform_fields(&unlocked_before).expect("inspect fields");
+        assert_eq!(fields.len(), 2);
+
+        let filled = fill_acroform_pdf_lossless_incremental_v18(
+            &enc_xref_pdf,
+            &fields,
+            &[
+                PdfFormFillItem {
+                    name: "applicant".to_string(),
+                    value: "国密表单".to_string(),
+                    checked: None,
+                },
+                PdfFormFillItem {
+                    name: "confirm".to_string(),
+                    value: String::new(),
+                    checked: Some(true),
+                },
+            ],
+            true,
+            Some("p@ss"),
+        )
+        .expect("fill encrypted xref-stream pdf");
+
+        assert!(filled.pdf_bytes.starts_with(&enc_xref_pdf));
+        let tail = String::from_utf8_lossy(&filled.pdf_bytes[enc_xref_pdf.len()..]);
+        assert!(tail.contains("/Type /XRef"));
+        assert!(tail.contains("/Encrypt 10 0 R"));
+        assert!(tail.contains("/Prev "));
+
+        let unlocked_after =
+            decrypt_pdf_14_bytes(&filled.pdf_bytes, "p@ss").expect("unlock filled enc xref");
+        let after_fields =
+            inspect_pdf_acroform_fields(&unlocked_after).expect("inspect filled enc xref");
+        assert_eq!(after_fields.len(), 2);
+        assert_eq!(
+            after_fields
+                .iter()
+                .find(|f| f.name == "applicant")
+                .map(|f| f.value.as_str()),
+            Some("国密表单")
+        );
+        assert_eq!(
+            after_fields
+                .iter()
+                .find(|f| f.name == "confirm")
+                .map(|f| f.checked),
+            Some(true)
+        );
+        let unlocked_txt = String::from_utf8_lossy(&unlocked_after);
+        assert!(unlocked_txt.contains(&format!("SHA256:{}", filled.sha256_digest)));
+    }
+
+    #[test]
+    fn v18_sign_and_verify_xref_stream_only_pdf() {
+        let orig = build_sample_xref_stream_objstm_pdf_v18(None);
+        let ident = generate_self_issued_signing_identity(
+            "压缩流签章测试",
+            "星海测试",
+            "xref@example.com",
+            365,
+        )
+        .expect("generate ident");
+        let creds = extract_signing_credentials_from_pem(&ident.cert_pem, &ident.private_key_pem)
+            .expect("extract creds");
+        let signed = sign_pdf_digital_pkcs7(
+            &orig,
+            &PdfDigitalSignOptions {
+                creds,
+                reason: "XRef 流增量签章".to_string(),
+                location: "北京".to_string(),
+                visible_stamp: Some(PdfVisibleSigStamp {
+                    page_index: 0,
+                    rect_norm: [0.55, 0.75, 0.35, 0.12],
+                }),
+            },
+        )
+        .expect("sign xref-stream pdf");
+
+        assert!(signed.pdf_bytes.starts_with(&orig));
+        let tail = String::from_utf8_lossy(&signed.pdf_bytes[orig.len()..]);
+        assert!(tail.contains("/Type /XRef"));
+        assert!(tail.contains("/Prev "));
+
+        let report = verify_pdf_digital_signatures(&signed.pdf_bytes).expect("verify sig");
+        assert_eq!(report.total_signatures, 1);
+        assert!(report.all_valid);
+        assert_eq!(report.signatures[0].status, "valid");
+    }
 }
 
 // =============================================================================
@@ -1362,7 +2927,7 @@ fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
-    let iters = iterations.clamp(1, 200_000);
+    let iters = iterations.clamp(1, 1_000_000);
     let blocks = dk_len.div_ceil(32);
     let mut dk = Vec::with_capacity(blocks * 32);
     for blk in 1..=blocks {
@@ -1478,8 +3043,102 @@ fn aes_expand_key(key: &[u8]) -> Result<(Vec<[u8; 16]>, usize), String> {
     Ok((round_keys, nr))
 }
 
+/// AES block encryption (FIPS-197) over a column-major 16-byte state using expanded round keys.
+fn aes_encrypt_block_with(rks: &[[u8; 16]], nr: usize, block: &mut [u8; 16]) {
+    for (s, &k) in block.iter_mut().zip(&rks[0]) {
+        *s ^= k;
+    }
+    for (round, rk) in rks.iter().enumerate().take(nr + 1).skip(1) {
+        for s in block.iter_mut() {
+            *s = AES_SBOX[usize::from(*s)];
+        }
+        let st = *block;
+        *block = [
+            st[0], st[5], st[10], st[15], st[4], st[9], st[14], st[3], st[8], st[13], st[2],
+            st[7], st[12], st[1], st[6], st[11],
+        ];
+        if round != nr {
+            for col in 0..4 {
+                let o = col * 4;
+                let (s0, s1, s2, s3) = (block[o], block[o + 1], block[o + 2], block[o + 3]);
+                block[o] = gf_mul(s0, 2) ^ gf_mul(s1, 3) ^ s2 ^ s3;
+                block[o + 1] = s0 ^ gf_mul(s1, 2) ^ gf_mul(s2, 3) ^ s3;
+                block[o + 2] = s0 ^ s1 ^ gf_mul(s2, 2) ^ gf_mul(s3, 3);
+                block[o + 3] = gf_mul(s0, 3) ^ s1 ^ s2 ^ gf_mul(s3, 2);
+            }
+        }
+        for (s, &k) in block.iter_mut().zip(rk) {
+            *s ^= k;
+        }
+    }
+}
+
+/// AES-128/256-CBC encryption without padding (`data.len()` must be a multiple of 16).
+pub(crate) fn aes_cbc_encrypt_nopad(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    if iv.len() != 16 || !data.len().is_multiple_of(16) {
+        return Err("明文块长度或 IV 无效".to_string());
+    }
+    let (rks, nr) = aes_expand_key(key)?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    for blk in data.chunks(16) {
+        let mut st = [0u8; 16];
+        for ((s, &b), &p) in st.iter_mut().zip(blk).zip(&prev) {
+            *s = b ^ p;
+        }
+        aes_encrypt_block_with(&rks, nr, &mut st);
+        out.extend_from_slice(&st);
+        prev = st;
+    }
+    Ok(out)
+}
+
+/// AES-128/256-CBC encryption with PKCS#7 padding.
+pub(crate) fn aes_cbc_encrypt_pkcs7(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let pad = 16 - (data.len() % 16);
+    let mut buf = Vec::with_capacity(data.len() + pad);
+    buf.extend_from_slice(data);
+    buf.resize(data.len() + pad, pad as u8);
+    aes_cbc_encrypt_nopad(key, iv, &buf)
+}
+
+/// AES-128/256-CBC decryption with PKCS#7 padding removal that tolerates malformed padding
+/// (returns the raw plaintext unchanged when the padding bytes are inconsistent).
+pub(crate) fn aes_cbc_decrypt_pkcs7_lenient(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut out = aes_cbc_decrypt_nopad(key, iv, ciphertext)?;
+    let pad = usize::from(*out.last().unwrap_or(&0));
+    if pad > 0
+        && pad <= 16
+        && pad <= out.len()
+        && out[out.len() - pad..].iter().all(|&b| usize::from(b) == pad)
+    {
+        out.truncate(out.len() - pad);
+    }
+    Ok(out)
+}
+
 fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    if iv.len() != 16 || ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+    if ciphertext.is_empty() {
+        return Err("密文块长度或 IV 无效".to_string());
+    }
+    let mut out = aes_cbc_decrypt_nopad(key, iv, ciphertext)?;
+    // Strip PKCS#7 padding
+    let pad = usize::from(*out.last().unwrap_or(&0));
+    if pad == 0 || pad > 16 || pad > out.len() || !out[out.len() - pad..].iter().all(|&b| usize::from(b) == pad) {
+        return Err("PKCS#12 密码错误或加密填充校验失败".to_string());
+    }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
+/// AES-128/256-CBC decryption without padding removal (`ciphertext.len()` must be a multiple of 16).
+pub(crate) fn aes_cbc_decrypt_nopad(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    if iv.len() != 16 || !ciphertext.len().is_multiple_of(16) {
         return Err("密文块长度或 IV 无效".to_string());
     }
     let (rks, nr) = aes_expand_key(key)?;
@@ -1532,14 +3191,1473 @@ fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, 
         prev.copy_from_slice(blk);
         out.extend_from_slice(&st);
     }
+    Ok(out)
+}
 
-    // Strip PKCS#7 padding
+// =============================================================================
+// v1.18 — Pure SM3 / SM2 / ECDSA P-256 & P-384, SHA-1, DES / 3DES, RC2 & PKCS#12 KDF
+// =============================================================================
+
+type LimbsV18 = [u64; 6];
+
+const P256_P_HEX: &str = "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF";
+const P256_A_HEX: &str = "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFC";
+const P256_B_HEX: &str = "5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B";
+const P256_N_HEX: &str = "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551";
+const P256_GX_HEX: &str = "6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296";
+const P256_GY_HEX: &str = "4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5";
+
+const P384_P_HEX: &str = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF";
+const P384_A_HEX: &str = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFC";
+const P384_B_HEX: &str = "B3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF";
+const P384_N_HEX: &str = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973";
+const P384_GX_HEX: &str = "AA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A385502F25DBF55296C3A545E3872760AB7";
+const P384_GY_HEX: &str = "3617DE4A96262C6F5D9E98BF9292DC29F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F";
+
+const SM2_P_HEX: &str = "FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFF";
+const SM2_A_HEX: &str = "FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFC";
+const SM2_B_HEX: &str = "28E9FA9E9D9F5E344D5A9E4BCF6509A7F39789F515AB8F92DDBCBD414D940E93";
+const SM2_N_HEX: &str = "FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54123";
+const SM2_GX_HEX: &str = "32C4AE2C1F1981195F9904466A39C9948FE30BBFF2660BE1715A4589334C74C7";
+const SM2_GY_HEX: &str = "BC3736A2F4F6779C59BDCEE36B692153D0A9877CC62A474002DF32E52139F0A0";
+
+/// Default SM2 signer distinguishing identifier (GB/T 35276 / GM/T 0009).
+const SM2_DEFAULT_USER_ID: &[u8] = b"1234567812345678";
+
+fn hex_to_bytes_v18(hex: &str) -> Vec<u8> {
+    let nibbles: Vec<u8> = hex
+        .bytes()
+        .filter_map(|b| (b as char).to_digit(16).map(|v| v as u8))
+        .collect();
+    nibbles
+        .chunks(2)
+        .filter(|c| c.len() == 2)
+        .map(|c| (c[0] << 4) | c[1])
+        .collect()
+}
+
+fn limbs_from_be_v18(bytes: &[u8], n: usize) -> LimbsV18 {
+    let mut out = [0u64; 6];
+    let take = bytes.len().min(n * 8);
+    let src = &bytes[bytes.len() - take..];
+    for (idx, &b) in src.iter().rev().enumerate() {
+        out[idx / 8] |= u64::from(b) << ((idx % 8) * 8);
+    }
+    out
+}
+
+fn limbs_to_be_v18(a: &LimbsV18, n: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * 8);
+    for limb in a.iter().take(n).rev() {
+        out.extend_from_slice(&limb.to_be_bytes());
+    }
+    out
+}
+
+fn limbs_cmp_v18(a: &LimbsV18, b: &LimbsV18) -> std::cmp::Ordering {
+    for (x, y) in a.iter().rev().zip(b.iter().rev()) {
+        if x != y {
+            return x.cmp(y);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn limbs_is_zero_v18(a: &LimbsV18) -> bool {
+    a.iter().all(|&x| x == 0)
+}
+
+fn limbs_small_v18(v: u64) -> LimbsV18 {
+    let mut out = [0u64; 6];
+    out[0] = v;
+    out
+}
+
+fn limbs_add_v18(a: &mut LimbsV18, b: &LimbsV18) -> bool {
+    let mut carry = 0u128;
+    for (x, &y) in a.iter_mut().zip(b.iter()) {
+        let s = u128::from(*x) + u128::from(y) + carry;
+        *x = s as u64;
+        carry = s >> 64;
+    }
+    carry != 0
+}
+
+fn limbs_sub_v18(a: &mut LimbsV18, b: &LimbsV18) -> bool {
+    let mut borrow = false;
+    for (x, &y) in a.iter_mut().zip(b.iter()) {
+        let (d1, b1) = x.overflowing_sub(y);
+        let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+        *x = d2;
+        borrow = b1 || b2;
+    }
+    borrow
+}
+
+#[derive(Clone, Debug)]
+struct MontFieldV18 {
+    p: LimbsV18,
+    n: usize,
+    pinv: u64,
+    r2: LimbsV18,
+    one: LimbsV18,
+}
+
+impl MontFieldV18 {
+    fn new(p_hex: &str) -> Self {
+        let bytes = hex_to_bytes_v18(p_hex);
+        let n = bytes.len().div_ceil(8).clamp(1, 6);
+        let p = limbs_from_be_v18(&bytes, n);
+        let mut inv = 1u64;
+        for _ in 0..7 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(p[0].wrapping_mul(inv)));
+        }
+        let pinv = inv.wrapping_neg();
+        let mut x = limbs_small_v18(1);
+        let mut one = x;
+        for i in 0..(128 * n) {
+            let snapshot = x;
+            let carry = limbs_add_v18(&mut x, &snapshot);
+            if carry || limbs_cmp_v18(&x, &p) != std::cmp::Ordering::Less {
+                limbs_sub_v18(&mut x, &p);
+            }
+            if i + 1 == 64 * n {
+                one = x;
+            }
+        }
+        Self {
+            p,
+            n,
+            pinv,
+            r2: x,
+            one,
+        }
+    }
+
+    fn add(&self, a: &LimbsV18, b: &LimbsV18) -> LimbsV18 {
+        let mut r = *a;
+        let carry = limbs_add_v18(&mut r, b);
+        if carry || limbs_cmp_v18(&r, &self.p) != std::cmp::Ordering::Less {
+            limbs_sub_v18(&mut r, &self.p);
+        }
+        r
+    }
+
+    fn sub(&self, a: &LimbsV18, b: &LimbsV18) -> LimbsV18 {
+        let mut r = *a;
+        if limbs_sub_v18(&mut r, b) {
+            limbs_add_v18(&mut r, &self.p);
+        }
+        r
+    }
+
+    fn mul(&self, a: &LimbsV18, b: &LimbsV18) -> LimbsV18 {
+        let n = self.n;
+        let mut t = [0u64; 8];
+        for &bi in b.iter().take(n) {
+            let mut c = 0u128;
+            for (tj, &aj) in t.iter_mut().zip(a.iter()).take(n) {
+                let uv = u128::from(*tj) + u128::from(aj) * u128::from(bi) + c;
+                *tj = uv as u64;
+                c = uv >> 64;
+            }
+            let uv = u128::from(t[n]) + c;
+            t[n] = uv as u64;
+            t[n + 1] = (uv >> 64) as u64;
+            let m = t[0].wrapping_mul(self.pinv);
+            let uv = u128::from(t[0]) + u128::from(m) * u128::from(self.p[0]);
+            let mut c = uv >> 64;
+            for j in 1..n {
+                let uv = u128::from(t[j]) + u128::from(m) * u128::from(self.p[j]) + c;
+                t[j - 1] = uv as u64;
+                c = uv >> 64;
+            }
+            let uv = u128::from(t[n]) + c;
+            t[n - 1] = uv as u64;
+            t[n] = t[n + 1].wrapping_add((uv >> 64) as u64);
+            t[n + 1] = 0;
+        }
+        let mut r = [0u64; 6];
+        r[..n].copy_from_slice(&t[..n]);
+        let overflow = if n < 6 {
+            r[n] = t[n];
+            false
+        } else {
+            t[n] != 0
+        };
+        if overflow || limbs_cmp_v18(&r, &self.p) != std::cmp::Ordering::Less {
+            limbs_sub_v18(&mut r, &self.p);
+        }
+        r
+    }
+
+    fn to_mont(&self, a: &LimbsV18) -> LimbsV18 {
+        self.mul(a, &self.r2)
+    }
+
+    fn from_mont(&self, a: &LimbsV18) -> LimbsV18 {
+        self.mul(a, &limbs_small_v18(1))
+    }
+
+    fn reduce(&self, a: &LimbsV18) -> LimbsV18 {
+        self.from_mont(&self.to_mont(a))
+    }
+
+    fn pow(&self, base_m: &LimbsV18, exp: &LimbsV18) -> LimbsV18 {
+        let mut acc = self.one;
+        for bit in (0..self.n * 64).rev() {
+            acc = self.mul(&acc, &acc);
+            if (exp[bit / 64] >> (bit % 64)) & 1 == 1 {
+                acc = self.mul(&acc, base_m);
+            }
+        }
+        acc
+    }
+
+    fn inv(&self, a_m: &LimbsV18) -> LimbsV18 {
+        let mut e = self.p;
+        limbs_sub_v18(&mut e, &limbs_small_v18(2));
+        self.pow(a_m, &e)
+    }
+
+    fn mul_plain(&self, a: &LimbsV18, b: &LimbsV18) -> LimbsV18 {
+        self.mul(&self.mul(a, b), &self.r2)
+    }
+
+    fn inv_plain(&self, a: &LimbsV18) -> LimbsV18 {
+        self.from_mont(&self.inv(&self.to_mont(a)))
+    }
+}
+
+/// Supported elliptic curves for signing certificates and CMS signatures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EcCurveKindV18 {
+    P256,
+    P384,
+    Sm2,
+}
+
+impl EcCurveKindV18 {
+    /// Maps a named-curve OID (`1.2.840.10045.3.1.7`, `1.3.132.0.34`, `1.2.156.10197.1.301`).
+    pub fn from_oid(oid: &str) -> Option<Self> {
+        match oid {
+            "1.2.840.10045.3.1.7" => Some(Self::P256),
+            "1.3.132.0.34" => Some(Self::P384),
+            "1.2.156.10197.1.301" => Some(Self::Sm2),
+            _ => None,
+        }
+    }
+
+    pub fn oid(self) -> &'static str {
+        match self {
+            Self::P256 => "1.2.840.10045.3.1.7",
+            Self::P384 => "1.3.132.0.34",
+            Self::Sm2 => "1.2.156.10197.1.301",
+        }
+    }
+
+    fn oid_arcs(self) -> &'static [u32] {
+        match self {
+            Self::P256 => &[1, 2, 840, 10045, 3, 1, 7],
+            Self::P384 => &[1, 3, 132, 0, 34],
+            Self::Sm2 => &[1, 2, 156, 10197, 1, 301],
+        }
+    }
+
+    /// Field / scalar byte length (32 for P-256 and SM2, 48 for P-384).
+    pub fn byte_len(self) -> usize {
+        match self {
+            Self::P384 => 48,
+            Self::P256 | Self::Sm2 => 32,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JacPointV18 {
+    x: LimbsV18,
+    y: LimbsV18,
+    z: LimbsV18,
+}
+
+struct EcCurveV18 {
+    fp: MontFieldV18,
+    fnn: MontFieldV18,
+    a_m: LimbsV18,
+    b_m: LimbsV18,
+    g: JacPointV18,
+    len: usize,
+}
+
+impl EcCurveV18 {
+    fn new(kind: EcCurveKindV18) -> Self {
+        let (p, a, b, n, gx, gy) = match kind {
+            EcCurveKindV18::P256 => (
+                P256_P_HEX,
+                P256_A_HEX,
+                P256_B_HEX,
+                P256_N_HEX,
+                P256_GX_HEX,
+                P256_GY_HEX,
+            ),
+            EcCurveKindV18::P384 => (
+                P384_P_HEX,
+                P384_A_HEX,
+                P384_B_HEX,
+                P384_N_HEX,
+                P384_GX_HEX,
+                P384_GY_HEX,
+            ),
+            EcCurveKindV18::Sm2 => (
+                SM2_P_HEX, SM2_A_HEX, SM2_B_HEX, SM2_N_HEX, SM2_GX_HEX, SM2_GY_HEX,
+            ),
+        };
+        let fp = MontFieldV18::new(p);
+        let fnn = MontFieldV18::new(n);
+        let to_m = |h: &str| fp.to_mont(&limbs_from_be_v18(&hex_to_bytes_v18(h), fp.n));
+        let a_m = to_m(a);
+        let b_m = to_m(b);
+        let g = JacPointV18 {
+            x: to_m(gx),
+            y: to_m(gy),
+            z: fp.one,
+        };
+        Self {
+            fp,
+            fnn,
+            a_m,
+            b_m,
+            g,
+            len: kind.byte_len(),
+        }
+    }
+
+    fn infinity(&self) -> JacPointV18 {
+        JacPointV18 {
+            x: self.fp.one,
+            y: self.fp.one,
+            z: [0u64; 6],
+        }
+    }
+
+    fn double(&self, pt: &JacPointV18) -> JacPointV18 {
+        if limbs_is_zero_v18(&pt.z) || limbs_is_zero_v18(&pt.y) {
+            return self.infinity();
+        }
+        let f = &self.fp;
+        let xx = f.mul(&pt.x, &pt.x);
+        let yy = f.mul(&pt.y, &pt.y);
+        let yyyy = f.mul(&yy, &yy);
+        let zz = f.mul(&pt.z, &pt.z);
+        let xyy = f.mul(&pt.x, &yy);
+        let s2 = f.add(&xyy, &xyy);
+        let s = f.add(&s2, &s2);
+        let xx3 = f.add(&f.add(&xx, &xx), &xx);
+        let zzzz = f.mul(&zz, &zz);
+        let m = f.add(&xx3, &f.mul(&self.a_m, &zzzz));
+        let x3 = f.sub(&f.mul(&m, &m), &f.add(&s, &s));
+        let y2 = f.add(&yyyy, &yyyy);
+        let y4 = f.add(&y2, &y2);
+        let y8 = f.add(&y4, &y4);
+        let y3 = f.sub(&f.mul(&m, &f.sub(&s, &x3)), &y8);
+        let yz = f.mul(&pt.y, &pt.z);
+        let z3 = f.add(&yz, &yz);
+        JacPointV18 {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn add(&self, p1: &JacPointV18, p2: &JacPointV18) -> JacPointV18 {
+        if limbs_is_zero_v18(&p1.z) {
+            return *p2;
+        }
+        if limbs_is_zero_v18(&p2.z) {
+            return *p1;
+        }
+        let f = &self.fp;
+        let z1z1 = f.mul(&p1.z, &p1.z);
+        let z2z2 = f.mul(&p2.z, &p2.z);
+        let u1 = f.mul(&p1.x, &z2z2);
+        let u2 = f.mul(&p2.x, &z1z1);
+        let s1 = f.mul(&f.mul(&p1.y, &p2.z), &z2z2);
+        let s2 = f.mul(&f.mul(&p2.y, &p1.z), &z1z1);
+        let h = f.sub(&u2, &u1);
+        let r = f.sub(&s2, &s1);
+        if limbs_is_zero_v18(&h) {
+            return if limbs_is_zero_v18(&r) {
+                self.double(p1)
+            } else {
+                self.infinity()
+            };
+        }
+        let hh = f.mul(&h, &h);
+        let hhh = f.mul(&h, &hh);
+        let v = f.mul(&u1, &hh);
+        let x3 = f.sub(&f.sub(&f.mul(&r, &r), &hhh), &f.add(&v, &v));
+        let y3 = f.sub(&f.mul(&r, &f.sub(&v, &x3)), &f.mul(&s1, &hhh));
+        let z3 = f.mul(&f.mul(&p1.z, &p2.z), &h);
+        JacPointV18 {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn mul_scalar(&self, pt: &JacPointV18, k: &LimbsV18) -> JacPointV18 {
+        let mut r0 = self.infinity();
+        let mut r1 = *pt;
+        for bit in (0..self.fnn.n * 64).rev() {
+            if (k[bit / 64] >> (bit % 64)) & 1 == 1 {
+                r0 = self.add(&r0, &r1);
+                r1 = self.double(&r1);
+            } else {
+                r1 = self.add(&r0, &r1);
+                r0 = self.double(&r0);
+            }
+        }
+        r0
+    }
+
+    fn to_affine(&self, pt: &JacPointV18) -> Option<(LimbsV18, LimbsV18)> {
+        if limbs_is_zero_v18(&pt.z) {
+            return None;
+        }
+        let f = &self.fp;
+        let zi = f.inv(&pt.z);
+        let zi2 = f.mul(&zi, &zi);
+        let zi3 = f.mul(&zi2, &zi);
+        Some((
+            f.from_mont(&f.mul(&pt.x, &zi2)),
+            f.from_mont(&f.mul(&pt.y, &zi3)),
+        ))
+    }
+
+    fn curve_rhs_m(&self, xm: &LimbsV18) -> LimbsV18 {
+        let f = &self.fp;
+        let x3 = f.mul(&f.mul(xm, xm), xm);
+        f.add(&f.add(&x3, &f.mul(&self.a_m, xm)), &self.b_m)
+    }
+
+    fn point_from_affine(&self, x: &LimbsV18, y: &LimbsV18) -> Option<JacPointV18> {
+        if limbs_cmp_v18(x, &self.fp.p) != std::cmp::Ordering::Less
+            || limbs_cmp_v18(y, &self.fp.p) != std::cmp::Ordering::Less
+        {
+            return None;
+        }
+        let f = &self.fp;
+        let xm = f.to_mont(x);
+        let ym = f.to_mont(y);
+        let on_curve = f.mul(&ym, &ym) == self.curve_rhs_m(&xm);
+        on_curve.then_some(JacPointV18 {
+            x: xm,
+            y: ym,
+            z: f.one,
+        })
+    }
+
+    fn decode_point(&self, bytes: &[u8]) -> Option<JacPointV18> {
+        let len = self.len;
+        let n = self.fp.n;
+        match bytes.first().copied()? {
+            0x04 if bytes.len() == 1 + 2 * len => {
+                let x = limbs_from_be_v18(&bytes[1..1 + len], n);
+                let y = limbs_from_be_v18(&bytes[1 + len..], n);
+                self.point_from_affine(&x, &y)
+            }
+            tag @ (0x02 | 0x03) if bytes.len() == 1 + len => {
+                let x = limbs_from_be_v18(&bytes[1..], n);
+                if limbs_cmp_v18(&x, &self.fp.p) != std::cmp::Ordering::Less {
+                    return None;
+                }
+                let f = &self.fp;
+                let rhs = self.curve_rhs_m(&f.to_mont(&x));
+                // All supported primes satisfy p ≡ 3 (mod 4): (p + 1) / 4 = (p >> 2) + 1
+                let mut e = f.p;
+                let mut carry = 0u64;
+                for limb in e.iter_mut().rev() {
+                    let low = *limb & 3;
+                    *limb = (*limb >> 2) | (carry << 62);
+                    carry = low;
+                }
+                limbs_add_v18(&mut e, &limbs_small_v18(1));
+                let ym = f.pow(&rhs, &e);
+                if f.mul(&ym, &ym) != rhs {
+                    return None;
+                }
+                let mut y = f.from_mont(&ym);
+                if ((y[0] & 1) == 1) != (tag == 0x03) {
+                    y = f.sub(&[0u64; 6], &y);
+                }
+                self.point_from_affine(&x, &y)
+            }
+            _ => None,
+        }
+    }
+
+    fn encode_point(&self, x: &LimbsV18, y: &LimbsV18) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 2 * self.len);
+        out.push(0x04);
+        out.extend_from_slice(&limbs_to_be_v18(x, self.fp.n));
+        out.extend_from_slice(&limbs_to_be_v18(y, self.fp.n));
+        out
+    }
+
+    fn scalar_valid(&self, k: &LimbsV18) -> bool {
+        !limbs_is_zero_v18(k) && limbs_cmp_v18(k, &self.fnn.p) == std::cmp::Ordering::Less
+    }
+
+    fn digest_to_scalar(&self, digest: &[u8]) -> LimbsV18 {
+        let take = digest.len().min(self.len);
+        self.fnn
+            .reduce(&limbs_from_be_v18(&digest[..take], self.fnn.n))
+    }
+
+    fn derive_nonce(&self, d: &LimbsV18, digest: &[u8], attempt: u32) -> LimbsV18 {
+        let mut buf = Vec::with_capacity(64);
+        let mut block = 0u32;
+        while buf.len() < self.len {
+            let mut input = Vec::with_capacity(96 + digest.len());
+            input.extend_from_slice(b"PinShotEcNonceV18");
+            input.extend_from_slice(&limbs_to_be_v18(d, self.fnn.n));
+            input.extend_from_slice(digest);
+            input.extend_from_slice(&attempt.to_be_bytes());
+            input.extend_from_slice(&block.to_be_bytes());
+            buf.extend_from_slice(&sm3_digest_v18(&input));
+            block += 1;
+        }
+        limbs_from_be_v18(&buf[..self.len], self.fnn.n)
+    }
+}
+
+fn strip_leading_zeros_v18(raw: &[u8]) -> &[u8] {
+    let first = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
+    &raw[first..]
+}
+
+fn encode_ec_sig_der_v18(r: &[u8], s: &[u8]) -> Vec<u8> {
+    der_seq(&[&der_int_positive_bytes(r), &der_int_positive_bytes(s)])
+}
+
+fn decode_ec_sig_der_v18(der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let root = parse_der_at(der, 0)?;
+    if root.tag != 0x30 {
+        return None;
+    }
+    let kids = parse_der_children(root.value);
+    if kids.len() != 2 || kids[0].tag != 0x02 || kids[1].tag != 0x02 {
+        return None;
+    }
+    if kids[0].value.is_empty()
+        || kids[1].value.is_empty()
+        || (kids[0].value[0] & 0x80) != 0
+        || (kids[1].value[0] & 0x80) != 0
+    {
+        return None;
+    }
+    Some((kids[0].value.to_vec(), kids[1].value.to_vec()))
+}
+
+fn ec_public_point_bytes_v18(kind: EcCurveKindV18, d_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let curve = EcCurveV18::new(kind);
+    let d_trim = strip_leading_zeros_v18(d_bytes);
+    if d_trim.len() > curve.len {
+        return Err("椭圆曲线私钥长度无效".to_string());
+    }
+    let d = limbs_from_be_v18(d_trim, curve.fnn.n);
+    if !curve.scalar_valid(&d) {
+        return Err("椭圆曲线私钥数值无效".to_string());
+    }
+    let (x, y) = curve
+        .to_affine(&curve.mul_scalar(&curve.g, &d))
+        .ok_or_else(|| "椭圆曲线公钥计算失败".to_string())?;
+    Ok(curve.encode_point(&x, &y))
+}
+
+fn ec_scalar_from_seed_v18(kind: EcCurveKindV18, seed: &[u8]) -> Vec<u8> {
+    let curve = EcCurveV18::new(kind);
+    let mut n_minus_1 = curve.fnn.p;
+    limbs_sub_v18(&mut n_minus_1, &limbs_small_v18(1));
+    let mut counter = 0u32;
+    loop {
+        let mut buf = Vec::with_capacity(64);
+        let mut block = 0u32;
+        while buf.len() < curve.len {
+            let mut input = Vec::with_capacity(seed.len() + 32);
+            input.extend_from_slice(b"PinShotEcKeyV18");
+            input.extend_from_slice(seed);
+            input.extend_from_slice(&counter.to_be_bytes());
+            input.extend_from_slice(&block.to_be_bytes());
+            buf.extend_from_slice(&sm3_digest_v18(&input));
+            block += 1;
+        }
+        let k = limbs_from_be_v18(&buf[..curve.len], curve.fnn.n);
+        if curve.scalar_valid(&k) && limbs_cmp_v18(&k, &n_minus_1) == std::cmp::Ordering::Less {
+            return limbs_to_be_v18(&k, curve.fnn.n);
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+fn ecdsa_sign_digest_v18(
+    kind: EcCurveKindV18,
+    d_bytes: &[u8],
+    digest: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let curve = EcCurveV18::new(kind);
+    let fnn = &curve.fnn;
+    let d_trim = strip_leading_zeros_v18(d_bytes);
+    if d_trim.len() > curve.len {
+        return Err("椭圆曲线私钥长度无效".to_string());
+    }
+    let d = limbs_from_be_v18(d_trim, fnn.n);
+    if !curve.scalar_valid(&d) {
+        return Err("椭圆曲线私钥数值无效".to_string());
+    }
+    let e = curve.digest_to_scalar(digest);
+    for attempt in 0..64u32 {
+        let k = curve.derive_nonce(&d, digest, attempt);
+        if !curve.scalar_valid(&k) {
+            continue;
+        }
+        let Some((x1, _)) = curve.to_affine(&curve.mul_scalar(&curve.g, &k)) else {
+            continue;
+        };
+        let r = fnn.reduce(&x1);
+        if limbs_is_zero_v18(&r) {
+            continue;
+        }
+        let sum = fnn.add(&e, &fnn.mul_plain(&r, &d));
+        let s = fnn.mul_plain(&fnn.inv_plain(&k), &sum);
+        if limbs_is_zero_v18(&s) {
+            continue;
+        }
+        return Ok((limbs_to_be_v18(&r, fnn.n), limbs_to_be_v18(&s, fnn.n)));
+    }
+    Err("椭圆曲线签名计算失败".to_string())
+}
+
+fn ec_parse_sig_scalars_v18(curve: &EcCurveV18, r: &[u8], s: &[u8]) -> Option<(LimbsV18, LimbsV18)> {
+    let r_trim = strip_leading_zeros_v18(r);
+    let s_trim = strip_leading_zeros_v18(s);
+    if r_trim.len() > curve.len || s_trim.len() > curve.len {
+        return None;
+    }
+    let rv = limbs_from_be_v18(r_trim, curve.fnn.n);
+    let sv = limbs_from_be_v18(s_trim, curve.fnn.n);
+    (curve.scalar_valid(&rv) && curve.scalar_valid(&sv)).then_some((rv, sv))
+}
+
+fn ecdsa_verify_digest_v18(
+    kind: EcCurveKindV18,
+    pub_point: &[u8],
+    digest: &[u8],
+    r: &[u8],
+    s: &[u8],
+) -> bool {
+    let curve = EcCurveV18::new(kind);
+    let fnn = &curve.fnn;
+    let Some((rv, sv)) = ec_parse_sig_scalars_v18(&curve, r, s) else {
+        return false;
+    };
+    let Some(q) = curve.decode_point(pub_point) else {
+        return false;
+    };
+    let e = curve.digest_to_scalar(digest);
+    let w = fnn.inv_plain(&sv);
+    let u1 = fnn.mul_plain(&e, &w);
+    let u2 = fnn.mul_plain(&rv, &w);
+    let sum = curve.add(&curve.mul_scalar(&curve.g, &u1), &curve.mul_scalar(&q, &u2));
+    match curve.to_affine(&sum) {
+        Some((x1, _)) => fnn.reduce(&x1) == rv,
+        None => false,
+    }
+}
+
+/// Signs `msg` with ECDSA (SHA-256 for P-256, SHA-384 for P-384) or SM2-with-SM3, returning DER `SEQUENCE{r,s}`.
+pub fn ecdsa_sign_der_v18(
+    curve: EcCurveKindV18,
+    private_scalar: &[u8],
+    msg: &[u8],
+) -> Result<Vec<u8>, String> {
+    match curve {
+        EcCurveKindV18::Sm2 => sm2_sign_der_v18(private_scalar, msg),
+        EcCurveKindV18::P256 => {
+            let digest = Sha256::digest(msg);
+            let (r, s) = ecdsa_sign_digest_v18(curve, private_scalar, &digest)?;
+            Ok(encode_ec_sig_der_v18(&r, &s))
+        }
+        EcCurveKindV18::P384 => {
+            let digest = sha2::Sha384::digest(msg);
+            let (r, s) = ecdsa_sign_digest_v18(curve, private_scalar, &digest)?;
+            Ok(encode_ec_sig_der_v18(&r, &s))
+        }
+    }
+}
+
+/// Verifies a DER `SEQUENCE{r,s}` ECDSA (SHA-256 for P-256, SHA-384 for P-384) or SM2-with-SM3 signature.
+pub fn ecdsa_verify_der_v18(
+    curve: EcCurveKindV18,
+    public_point: &[u8],
+    msg: &[u8],
+    sig_der: &[u8],
+) -> bool {
+    match curve {
+        EcCurveKindV18::Sm2 => sm2_verify_der_v18(public_point, msg, sig_der),
+        EcCurveKindV18::P256 => {
+            let digest = Sha256::digest(msg);
+            decode_ec_sig_der_v18(sig_der)
+                .is_some_and(|(r, s)| ecdsa_verify_digest_v18(curve, public_point, &digest, &r, &s))
+        }
+        EcCurveKindV18::P384 => {
+            let digest = sha2::Sha384::digest(msg);
+            decode_ec_sig_der_v18(sig_der)
+                .is_some_and(|(r, s)| ecdsa_verify_digest_v18(curve, public_point, &digest, &r, &s))
+        }
+    }
+}
+
+fn sm2_compute_za_v18(pub_point: &[u8], user_id: &[u8]) -> Option<[u8; 32]> {
+    let curve = EcCurveV18::new(EcCurveKindV18::Sm2);
+    let q = curve.decode_point(pub_point)?;
+    let (x, y) = curve.to_affine(&q)?;
+    let entl = u16::try_from(user_id.len().saturating_mul(8)).ok()?;
+    let mut buf = Vec::with_capacity(2 + user_id.len() + 32 * 6);
+    buf.extend_from_slice(&entl.to_be_bytes());
+    buf.extend_from_slice(user_id);
+    for h in [SM2_A_HEX, SM2_B_HEX, SM2_GX_HEX, SM2_GY_HEX] {
+        buf.extend_from_slice(&hex_to_bytes_v18(h));
+    }
+    buf.extend_from_slice(&limbs_to_be_v18(&x, curve.fp.n));
+    buf.extend_from_slice(&limbs_to_be_v18(&y, curve.fp.n));
+    Some(sm3_digest_v18(&buf))
+}
+
+fn sm2_message_digest_v18(pub_point: &[u8], msg: &[u8]) -> Option<[u8; 32]> {
+    let za = sm2_compute_za_v18(pub_point, SM2_DEFAULT_USER_ID)?;
+    Some(sm3_digest_chunks_v18(&[&za, msg]))
+}
+
+fn sm2_sign_v18(d_bytes: &[u8], msg: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let pub_point = ec_public_point_bytes_v18(EcCurveKindV18::Sm2, d_bytes)?;
+    let digest =
+        sm2_message_digest_v18(&pub_point, msg).ok_or_else(|| "国密签名摘要计算失败".to_string())?;
+    let curve = EcCurveV18::new(EcCurveKindV18::Sm2);
+    let fnn = &curve.fnn;
+    let d = limbs_from_be_v18(strip_leading_zeros_v18(d_bytes), fnn.n);
+    let one = limbs_small_v18(1);
+    let d_plus_1 = fnn.add(&one, &d);
+    if limbs_is_zero_v18(&d_plus_1) {
+        return Err("国密私钥数值无效".to_string());
+    }
+    let d1_inv = fnn.inv_plain(&d_plus_1);
+    let e = curve.digest_to_scalar(&digest);
+    for attempt in 0..64u32 {
+        let k = curve.derive_nonce(&d, &digest, attempt);
+        if !curve.scalar_valid(&k) {
+            continue;
+        }
+        let Some((x1, _)) = curve.to_affine(&curve.mul_scalar(&curve.g, &k)) else {
+            continue;
+        };
+        let r = fnn.add(&e, &fnn.reduce(&x1));
+        if limbs_is_zero_v18(&r) || limbs_is_zero_v18(&fnn.add(&r, &k)) {
+            continue;
+        }
+        let s = fnn.mul_plain(&d1_inv, &fnn.sub(&k, &fnn.mul_plain(&r, &d)));
+        if limbs_is_zero_v18(&s) {
+            continue;
+        }
+        return Ok((limbs_to_be_v18(&r, fnn.n), limbs_to_be_v18(&s, fnn.n)));
+    }
+    Err("国密签名计算失败".to_string())
+}
+
+fn sm2_verify_v18(pub_point: &[u8], msg: &[u8], r: &[u8], s: &[u8]) -> bool {
+    let curve = EcCurveV18::new(EcCurveKindV18::Sm2);
+    let fnn = &curve.fnn;
+    let Some((rv, sv)) = ec_parse_sig_scalars_v18(&curve, r, s) else {
+        return false;
+    };
+    let Some(q) = curve.decode_point(pub_point) else {
+        return false;
+    };
+    let Some(digest) = sm2_message_digest_v18(pub_point, msg) else {
+        return false;
+    };
+    let t = fnn.add(&rv, &sv);
+    if limbs_is_zero_v18(&t) {
+        return false;
+    }
+    let sum = curve.add(&curve.mul_scalar(&curve.g, &sv), &curve.mul_scalar(&q, &t));
+    let Some((x1, _)) = curve.to_affine(&sum) else {
+        return false;
+    };
+    let e = curve.digest_to_scalar(&digest);
+    fnn.add(&e, &fnn.reduce(&x1)) == rv
+}
+
+/// SM2-with-SM3 signature encoded as ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
+pub fn sm2_sign_der_v18(private_scalar: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+    let (r, s) = sm2_sign_v18(private_scalar, msg)?;
+    Ok(encode_ec_sig_der_v18(&r, &s))
+}
+
+/// Verifies an ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` SM2-with-SM3 signature.
+pub fn sm2_verify_der_v18(public_point: &[u8], msg: &[u8], sig_der: &[u8]) -> bool {
+    decode_ec_sig_der_v18(sig_der).is_some_and(|(r, s)| sm2_verify_v18(public_point, msg, &r, &s))
+}
+
+/// SM3 cryptographic hash (GB/T 32905-2016).
+pub fn sm3_digest_v18(data: &[u8]) -> [u8; 32] {
+    sm3_digest_chunks_v18(&[data])
+}
+
+fn sm3_digest_chunks_v18(chunks: &[&[u8]]) -> [u8; 32] {
+    let mut v: [u32; 8] = [
+        0x7380_166f,
+        0x4914_b2b9,
+        0x1724_42d7,
+        0xda8a_0600,
+        0xa96f_30bc,
+        0x1631_38aa,
+        0xe38d_ee4d,
+        0xb0fb_0e4e,
+    ];
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    let mut total_bytes = 0u64;
+    for &chunk in chunks {
+        total_bytes = total_bytes.wrapping_add(chunk.len() as u64);
+        let mut slice = chunk;
+        if buf_len > 0 {
+            let take = (64 - buf_len).min(slice.len());
+            buf[buf_len..buf_len + take].copy_from_slice(&slice[..take]);
+            buf_len += take;
+            slice = &slice[take..];
+            if buf_len == 64 {
+                sm3_compress_v18(&mut v, &buf);
+                buf_len = 0;
+            }
+        }
+        while slice.len() >= 64 {
+            sm3_compress_v18(&mut v, &slice[..64]);
+            slice = &slice[64..];
+        }
+        if !slice.is_empty() {
+            buf[..slice.len()].copy_from_slice(slice);
+            buf_len = slice.len();
+        }
+    }
+    buf[buf_len] = 0x80;
+    buf_len += 1;
+    if buf_len > 56 {
+        buf[buf_len..].fill(0);
+        sm3_compress_v18(&mut v, &buf);
+        buf.fill(0);
+    } else {
+        buf[buf_len..56].fill(0);
+    }
+    buf[56..64].copy_from_slice(&total_bytes.wrapping_mul(8).to_be_bytes());
+    sm3_compress_v18(&mut v, &buf);
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.chunks_mut(4).zip(v.iter()) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sm3_compress_v18(v: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 68];
+    for (wi, chunk) in w.iter_mut().zip(block.chunks(4)) {
+        *wi = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    for j in 16..68 {
+        let x = w[j - 16] ^ w[j - 9] ^ w[j - 3].rotate_left(15);
+        let p1 = x ^ x.rotate_left(15) ^ x.rotate_left(23);
+        w[j] = p1 ^ w[j - 13].rotate_left(7) ^ w[j - 6];
+    }
+    let mut w1 = [0u32; 64];
+    for (j, slot) in w1.iter_mut().enumerate() {
+        *slot = w[j] ^ w[j + 4];
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *v;
+    for (j, (&wj, &w1j)) in w.iter().zip(w1.iter()).enumerate() {
+        let tj: u32 = if j < 16 { 0x79cc_4519 } else { 0x7a87_9d8a };
+        let a12 = a.rotate_left(12);
+        let ss1 = a12
+            .wrapping_add(e)
+            .wrapping_add(tj.rotate_left((j % 32) as u32))
+            .rotate_left(7);
+        let ss2 = ss1 ^ a12;
+        let (ff, gg) = if j < 16 {
+            (a ^ b ^ c, e ^ f ^ g)
+        } else {
+            ((a & b) | (a & c) | (b & c), (e & f) | (!e & g))
+        };
+        let tt1 = ff.wrapping_add(d).wrapping_add(ss2).wrapping_add(w1j);
+        let tt2 = gg.wrapping_add(h).wrapping_add(ss1).wrapping_add(wj);
+        d = c;
+        c = b.rotate_left(9);
+        b = a;
+        a = tt1;
+        h = g;
+        g = f.rotate_left(19);
+        f = e;
+        e = tt2 ^ tt2.rotate_left(9) ^ tt2.rotate_left(17);
+    }
+    for (slot, val) in v.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot ^= val;
+    }
+}
+
+fn sha1_digest_v18(data: &[u8]) -> [u8; 20] {
+    let mut hs: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for (wi, chunk) in w.iter_mut().zip(block.chunks(4)) {
+            *wi = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for t in 16..80 {
+            w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = hs;
+        for (t, &wt) in w.iter().enumerate() {
+            let (f, k) = match t {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wt);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (slot, val) in hs.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(val);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (chunk, word) in out.chunks_mut(4).zip(hs.iter()) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1_bytes_v18(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest_v18(key);
+        k_block[..20].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(&k_block) {
+        *ip ^= kb;
+        *op ^= kb;
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(data);
+    let inner_hash = sha1_digest_v18(&inner);
+
+    let mut outer = [0u8; 84];
+    outer[..64].copy_from_slice(&opad);
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1_digest_v18(&outer)
+}
+
+fn pbkdf2_hmac_sha1_v18(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+) -> Vec<u8> {
+    let iters = iterations.clamp(1, 1_000_000);
+    let blocks = dk_len.div_ceil(20);
+    let mut dk = Vec::with_capacity(blocks * 20);
+    for blk in 1..=blocks {
+        let mut salt_blk = Vec::with_capacity(salt.len() + 4);
+        salt_blk.extend_from_slice(salt);
+        salt_blk.extend_from_slice(&(blk as u32).to_be_bytes());
+        let mut u = hmac_sha1_bytes_v18(password, &salt_blk);
+        let mut acc = u;
+        for _ in 1..iters {
+            u = hmac_sha1_bytes_v18(password, &u);
+            for (a, &b) in acc.iter_mut().zip(&u) {
+                *a ^= b;
+            }
+        }
+        dk.extend_from_slice(&acc);
+    }
+    dk.truncate(dk_len);
+    dk
+}
+
+fn hmac_sha384_bytes_v18(key: &[u8], data: &[u8]) -> [u8; 48] {
+    let mut k_block = [0u8; 128];
+    if key.len() > 128 {
+        let hashed = sha2::Sha384::digest(key);
+        k_block[..48].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 128];
+    let mut opad = [0x5Cu8; 128];
+    for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(&k_block) {
+        *ip ^= kb;
+        *op ^= kb;
+    }
+    let mut inner = sha2::Sha384::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = sha2::Sha384::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+fn pbkdf2_hmac_sha384_v18(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+) -> Vec<u8> {
+    let iters = iterations.clamp(1, 1_000_000);
+    let blocks = dk_len.div_ceil(48);
+    let mut dk = Vec::with_capacity(blocks * 48);
+    for blk in 1..=blocks {
+        let mut salt_blk = Vec::with_capacity(salt.len() + 4);
+        salt_blk.extend_from_slice(salt);
+        salt_blk.extend_from_slice(&(blk as u32).to_be_bytes());
+        let mut u = hmac_sha384_bytes_v18(password, &salt_blk);
+        let mut acc = u;
+        for _ in 1..iters {
+            u = hmac_sha384_bytes_v18(password, &u);
+            for (a, &b) in acc.iter_mut().zip(&u) {
+                *a ^= b;
+            }
+        }
+        dk.extend_from_slice(&acc);
+    }
+    dk.truncate(dk_len);
+    dk
+}
+
+fn gather_entropy_v18(tag: &[u8]) -> [u8; 32] {
+    use std::hash::{BuildHasher, Hasher};
+    let mut buf = Vec::with_capacity(tag.len() + 96);
+    buf.extend_from_slice(tag);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    buf.extend_from_slice(&nanos.to_be_bytes());
+    buf.extend_from_slice(&std::process::id().to_be_bytes());
+    for i in 0u64..4 {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(i);
+        hasher.write_u128(nanos);
+        buf.extend_from_slice(&hasher.finish().to_be_bytes());
+    }
+    sm3_digest_v18(&buf)
+}
+
+const DES_IP_V18: [u8; 64] = [
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6,
+    64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+];
+
+const DES_FP_V18: [u8; 64] = [
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30,
+    37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+];
+
+const DES_E_V18: [u8; 48] = [
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18,
+    19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+];
+
+const DES_P_V18: [u8; 32] = [
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19,
+    13, 30, 6, 22, 11, 4, 25,
+];
+
+const DES_PC1_V18: [u8; 56] = [
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3,
+    60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37,
+    29, 21, 13, 5, 28, 20, 12, 4,
+];
+
+const DES_PC2_V18: [u8; 48] = [
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41,
+    52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+];
+
+const DES_SHIFTS_V18: [u32; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+
+const DES_SBOXES_V18: [[u8; 64]; 8] = [
+    [
+        14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12,
+        11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9,
+        1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+    ],
+    [
+        15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1,
+        10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15,
+        4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+    ],
+    [
+        10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5,
+        14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6,
+        9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
+    ],
+    [
+        7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2,
+        12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1,
+        13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
+    ],
+    [
+        2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15,
+        10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14,
+        2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+    ],
+    [
+        12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13,
+        14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5,
+        15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
+    ],
+    [
+        4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5,
+        12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4,
+        10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+    ],
+    [
+        13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6,
+        11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10,
+        8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+    ],
+];
+
+fn des_permute_v18(input: u64, in_bits: u32, table: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for &pos in table {
+        out = (out << 1) | ((input >> (in_bits - u32::from(pos))) & 1);
+    }
+    out
+}
+
+fn des_subkeys_v18(key: &[u8]) -> [u64; 16] {
+    let mut kb = [0u8; 8];
+    for (dst, &src) in kb.iter_mut().zip(key.iter()) {
+        *dst = src;
+    }
+    let cd = des_permute_v18(u64::from_be_bytes(kb), 64, &DES_PC1_V18);
+    let mut c = (cd >> 28) & 0x0FFF_FFFF;
+    let mut d = cd & 0x0FFF_FFFF;
+    let mut out = [0u64; 16];
+    for (slot, &shift) in out.iter_mut().zip(DES_SHIFTS_V18.iter()) {
+        c = ((c << shift) | (c >> (28 - shift))) & 0x0FFF_FFFF;
+        d = ((d << shift) | (d >> (28 - shift))) & 0x0FFF_FFFF;
+        *slot = des_permute_v18((c << 28) | d, 56, &DES_PC2_V18);
+    }
+    out
+}
+
+fn des_crypt_block_v18(subkeys: &[u64; 16], block: u64, decrypt: bool) -> u64 {
+    let ip = des_permute_v18(block, 64, &DES_IP_V18);
+    let mut l = ip >> 32;
+    let mut r = ip & 0xFFFF_FFFF;
+    for round in 0..16 {
+        let k = if decrypt {
+            subkeys[15 - round]
+        } else {
+            subkeys[round]
+        };
+        let er = des_permute_v18(r, 32, &DES_E_V18) ^ k;
+        let mut sout = 0u64;
+        for (i, sbox) in DES_SBOXES_V18.iter().enumerate() {
+            let six = (er >> (42 - 6 * i)) & 0x3F;
+            let row = ((six & 0x20) >> 4) | (six & 1);
+            let col = (six >> 1) & 0xF;
+            sout = (sout << 4) | u64::from(sbox[(row * 16 + col) as usize]);
+        }
+        let next_r = l ^ des_permute_v18(sout, 32, &DES_P_V18);
+        l = r;
+        r = next_r;
+    }
+    des_permute_v18((r << 32) | l, 64, &DES_FP_V18)
+}
+
+fn cbc8_decrypt_pkcs7_v18(
+    iv: &[u8],
+    ciphertext: &[u8],
+    mut decrypt_block: impl FnMut(&mut [u8; 8]),
+) -> Result<Vec<u8>, String> {
+    if iv.len() != 8 || ciphertext.is_empty() || !ciphertext.len().is_multiple_of(8) {
+        return Err("密文块长度或初始向量无效".to_string());
+    }
+    let mut prev = [0u8; 8];
+    prev.copy_from_slice(iv);
+    let mut out = Vec::with_capacity(ciphertext.len());
+    for chunk in ciphertext.chunks(8) {
+        let mut blk = [0u8; 8];
+        blk.copy_from_slice(chunk);
+        let saved = blk;
+        decrypt_block(&mut blk);
+        for (b, p) in blk.iter_mut().zip(prev.iter()) {
+            *b ^= p;
+        }
+        out.extend_from_slice(&blk);
+        prev = saved;
+    }
     let pad = usize::from(*out.last().unwrap_or(&0));
-    if pad == 0 || pad > 16 || pad > out.len() || !out[out.len() - pad..].iter().all(|&b| usize::from(b) == pad) {
-        return Err("PKCS#12 密码错误或加密填充校验失败".to_string());
+    if !(1..=8).contains(&pad)
+        || pad > out.len()
+        || !out[out.len() - pad..].iter().all(|&b| usize::from(b) == pad)
+    {
+        return Err("证书密码错误或解密填充校验失败".to_string());
     }
     out.truncate(out.len() - pad);
     Ok(out)
+}
+
+fn des3_cbc_decrypt_v18(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    let (k1, k2, k3) = match key.len() {
+        8 => (&key[..8], &key[..8], &key[..8]),
+        16 => (&key[..8], &key[8..16], &key[..8]),
+        24 => (&key[..8], &key[8..16], &key[16..24]),
+        _ => return Err("三重加密密钥长度无效".to_string()),
+    };
+    let s1 = des_subkeys_v18(k1);
+    let s2 = des_subkeys_v18(k2);
+    let s3 = des_subkeys_v18(k3);
+    cbc8_decrypt_pkcs7_v18(iv, ciphertext, |blk| {
+        let c = u64::from_be_bytes(*blk);
+        let step1 = des_crypt_block_v18(&s3, c, true);
+        let step2 = des_crypt_block_v18(&s2, step1, false);
+        *blk = des_crypt_block_v18(&s1, step2, true).to_be_bytes();
+    })
+}
+
+const RC2_PITABLE_V18: [u8; 256] = [
+    0xd9, 0x78, 0xf9, 0xc4, 0x19, 0xdd, 0xb5, 0xed, 0x28, 0xe9, 0xfd, 0x79, 0x4a, 0xa0, 0xd8, 0x9d,
+    0xc6, 0x7e, 0x37, 0x83, 0x2b, 0x76, 0x53, 0x8e, 0x62, 0x4c, 0x64, 0x88, 0x44, 0x8b, 0xfb, 0xa2,
+    0x17, 0x9a, 0x59, 0xf5, 0x87, 0xb3, 0x4f, 0x13, 0x61, 0x45, 0x6d, 0x8d, 0x09, 0x81, 0x7d, 0x32,
+    0xbd, 0x8f, 0x40, 0xeb, 0x86, 0xb7, 0x7b, 0x0b, 0xf0, 0x95, 0x21, 0x22, 0x5c, 0x6b, 0x4e, 0x82,
+    0x54, 0xd6, 0x65, 0x93, 0xce, 0x60, 0xb2, 0x1c, 0x73, 0x56, 0xc0, 0x14, 0xa7, 0x8c, 0xf1, 0xdc,
+    0x12, 0x75, 0xca, 0x1f, 0x3b, 0xbe, 0xe4, 0xd1, 0x42, 0x3d, 0xd4, 0x30, 0xa3, 0x3c, 0xb6, 0x26,
+    0x6f, 0xbf, 0x0e, 0xda, 0x46, 0x69, 0x07, 0x57, 0x27, 0xf2, 0x1d, 0x9b, 0xbc, 0x94, 0x43, 0x03,
+    0xf8, 0x11, 0xc7, 0xf6, 0x90, 0xef, 0x3e, 0xe7, 0x06, 0xc3, 0xd5, 0x2f, 0xc8, 0x66, 0x1e, 0xd7,
+    0x08, 0xe8, 0xea, 0xde, 0x80, 0x52, 0xee, 0xf7, 0x84, 0xaa, 0x72, 0xac, 0x35, 0x4d, 0x6a, 0x2a,
+    0x96, 0x1a, 0xd2, 0x71, 0x5a, 0x15, 0x49, 0x74, 0x4b, 0x9f, 0xd0, 0x5e, 0x04, 0x18, 0xa4, 0xec,
+    0xc2, 0xe0, 0x41, 0x6e, 0x0f, 0x51, 0xcb, 0xcc, 0x24, 0x91, 0xaf, 0x50, 0xa1, 0xf4, 0x70, 0x39,
+    0x99, 0x7c, 0x3a, 0x85, 0x23, 0xb8, 0xb4, 0x7a, 0xfc, 0x02, 0x36, 0x5b, 0x25, 0x55, 0x97, 0x31,
+    0x2d, 0x5d, 0xfa, 0x98, 0xe3, 0x8a, 0x92, 0xae, 0x05, 0xdf, 0x29, 0x10, 0x67, 0x6c, 0xba, 0xc9,
+    0xd3, 0x00, 0xe6, 0xcf, 0xe1, 0x9e, 0xa8, 0x2c, 0x63, 0x16, 0x01, 0x3f, 0x58, 0xe2, 0x89, 0xa9,
+    0x0d, 0x38, 0x34, 0x1b, 0xab, 0x33, 0xff, 0xb0, 0xbb, 0x48, 0x0c, 0x5f, 0xb9, 0xb1, 0xcd, 0x2e,
+    0xc5, 0xf3, 0xdb, 0x47, 0xe5, 0xa5, 0x9c, 0x77, 0x0a, 0xa6, 0x20, 0x68, 0xfe, 0x7f, 0xc1, 0xad,
+];
+
+fn rc2_expand_key_v18(key: &[u8], effective_bits: usize) -> [u16; 64] {
+    let t = key.len().min(128);
+    let mut k = [0u16; 64];
+    if t == 0 {
+        return k;
+    }
+    let mut l = [0u8; 128];
+    l[..t].copy_from_slice(&key[..t]);
+    for i in t..128 {
+        l[i] = RC2_PITABLE_V18[usize::from(l[i - 1].wrapping_add(l[i - t]))];
+    }
+    let t1 = effective_bits.clamp(1, 1024);
+    let t8 = t1.div_ceil(8);
+    let tm = (0xFFu32 >> (8 * t8 - t1)) as u8;
+    l[128 - t8] = RC2_PITABLE_V18[usize::from(l[128 - t8] & tm)];
+    for i in (0..128 - t8).rev() {
+        l[i] = RC2_PITABLE_V18[usize::from(l[i + 1] ^ l[i + t8])];
+    }
+    for (i, slot) in k.iter_mut().enumerate() {
+        *slot = u16::from(l[2 * i]) | (u16::from(l[2 * i + 1]) << 8);
+    }
+    k
+}
+
+fn rc2_crypt_block_v18(k: &[u16; 64], block: &mut [u8; 8], decrypt: bool) {
+    const ROT: [u32; 4] = [1, 2, 3, 5];
+    let mut r = [0u16; 4];
+    for (i, slot) in r.iter_mut().enumerate() {
+        *slot = u16::from_le_bytes([block[2 * i], block[2 * i + 1]]);
+    }
+    if decrypt {
+        let mut j = 64usize;
+        for round in (0..16).rev() {
+            if round == 4 || round == 10 {
+                for i in (0..4).rev() {
+                    r[i] = r[i].wrapping_sub(k[usize::from(r[(i + 3) % 4] & 63)]);
+                }
+            }
+            for i in (0..4).rev() {
+                j -= 1;
+                r[i] = r[i].rotate_right(ROT[i]);
+                let mix = r[(i + 3) % 4] & r[(i + 2) % 4];
+                let mix2 = !r[(i + 3) % 4] & r[(i + 1) % 4];
+                r[i] = r[i].wrapping_sub(k[j]).wrapping_sub(mix).wrapping_sub(mix2);
+            }
+        }
+    } else {
+        let mut j = 0usize;
+        for round in 0..16 {
+            for i in 0..4 {
+                let mix = r[(i + 3) % 4] & r[(i + 2) % 4];
+                let mix2 = !r[(i + 3) % 4] & r[(i + 1) % 4];
+                r[i] = r[i].wrapping_add(k[j]).wrapping_add(mix).wrapping_add(mix2);
+                r[i] = r[i].rotate_left(ROT[i]);
+                j += 1;
+            }
+            if round == 4 || round == 10 {
+                for i in 0..4 {
+                    r[i] = r[i].wrapping_add(k[usize::from(r[(i + 3) % 4] & 63)]);
+                }
+            }
+        }
+    }
+    for (i, word) in r.iter().enumerate() {
+        let le = word.to_le_bytes();
+        block[2 * i] = le[0];
+        block[2 * i + 1] = le[1];
+    }
+}
+
+fn rc2_cbc_decrypt_v18(
+    key: &[u8],
+    effective_bits: usize,
+    iv: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let k = rc2_expand_key_v18(key, effective_bits);
+    cbc8_decrypt_pkcs7_v18(iv, ciphertext, |blk| rc2_crypt_block_v18(&k, blk, true))
+}
+
+fn pkcs12_kdf_sha1_v18(
+    password_bmp: &[u8],
+    salt: &[u8],
+    id: u8,
+    iterations: u32,
+    out_len: usize,
+) -> Vec<u8> {
+    const U: usize = 20;
+    const V: usize = 64;
+    let fill = |src: &[u8]| -> Vec<u8> {
+        if src.is_empty() {
+            return Vec::new();
+        }
+        let len = V * src.len().div_ceil(V);
+        (0..len).map(|i| src[i % src.len()]).collect()
+    };
+    let mut i_buf = fill(salt);
+    i_buf.extend_from_slice(&fill(password_bmp));
+    let iters = iterations.clamp(1, 1_000_000);
+    let mut out = Vec::with_capacity(out_len + U);
+    while out.len() < out_len {
+        let mut input = vec![id; V];
+        input.extend_from_slice(&i_buf);
+        let mut a = sha1_digest_v18(&input);
+        for _ in 1..iters {
+            a = sha1_digest_v18(&a);
+        }
+        out.extend_from_slice(&a);
+        if out.len() >= out_len {
+            break;
+        }
+        let b: Vec<u8> = (0..V).map(|k| a[k % U]).collect();
+        for chunk in i_buf.chunks_mut(V) {
+            let mut carry = 1u16;
+            for (c, &bb) in chunk.iter_mut().zip(b.iter()).rev() {
+                let s = u16::from(*c) + u16::from(bb) + carry;
+                *c = s as u8;
+                carry = s >> 8;
+            }
+        }
+    }
+    out.truncate(out_len);
+    out
+}
+
+fn pkcs12_bmp_password_v18(password: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(password.len() * 2 + 2);
+    for unit in password.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+fn pkcs12_legacy_pbe_decrypt_v18(
+    alg_oid: &str,
+    salt: &[u8],
+    iterations: u32,
+    ciphertext: &[u8],
+    password: &str,
+) -> Result<Vec<u8>, String> {
+    let (key_len, rc2_bits) = match alg_oid {
+        "1.2.840.113549.1.12.1.3" => (24usize, 0usize),
+        "1.2.840.113549.1.12.1.4" => (16, 0),
+        "1.2.840.113549.1.12.1.5" => (16, 128),
+        "1.2.840.113549.1.12.1.6" => (5, 40),
+        other => return Err(format!("暂不支持的证书旧版加密套件：{other}")),
+    };
+    let mut candidates = vec![pkcs12_bmp_password_v18(password)];
+    if password.is_empty() {
+        candidates.push(Vec::new());
+    }
+    let mut last_err = "证书密码错误或解密失败".to_string();
+    for pw in &candidates {
+        let key = pkcs12_kdf_sha1_v18(pw, salt, 1, iterations, key_len);
+        let iv = pkcs12_kdf_sha1_v18(pw, salt, 2, iterations, 8);
+        let res = if rc2_bits == 0 {
+            des3_cbc_decrypt_v18(&key, &iv, ciphertext)
+        } else {
+            rc2_cbc_decrypt_v18(&key, rc2_bits, &iv, ciphertext)
+        };
+        match res {
+            Ok(plain) => return Ok(plain),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1565,6 +4683,8 @@ pub struct ParsedX509Cert {
     pub public_key_bytes: Vec<u8>,
     #[serde(skip)]
     pub der_bytes: Vec<u8>,
+    #[serde(skip)]
+    pub public_key_curve_oid: Option<String>,
 }
 
 pub fn parse_x509_certificate_der(der: &[u8]) -> Result<ParsedX509Cert, String> {
@@ -1610,11 +4730,19 @@ pub fn parse_x509_certificate_der(der: &[u8]) -> Result<ParsedX509Cert, String> 
     let valid_to = val_kids.get(1).map(decode_asn1_time).unwrap_or_default();
 
     let spki_kids = parse_der_children(spki_el.value);
-    let pub_oid = spki_kids
+    let spki_alg_kids = spki_kids
         .first()
-        .and_then(|alg| parse_der_children(alg.value).into_iter().next())
+        .map(|alg| parse_der_children(alg.value))
+        .unwrap_or_default();
+    let pub_oid = spki_alg_kids
+        .first()
         .map(|e| decode_oid_string(e.value))
         .unwrap_or_default();
+    let pub_curve_oid = spki_alg_kids
+        .get(1)
+        .filter(|e| e.tag == 0x06)
+        .map(|e| decode_oid_string(e.value))
+        .or_else(|| (pub_oid == "1.2.156.10197.1.301").then(|| pub_oid.clone()));
     let pub_key_bytes = spki_kids
         .get(1)
         .filter(|e| e.tag == 0x03 && !e.value.is_empty())
@@ -1648,6 +4776,7 @@ pub fn parse_x509_certificate_der(der: &[u8]) -> Result<ParsedX509Cert, String> 
         serial_der_raw: serial_el.full.to_vec(),
         public_key_bytes: pub_key_bytes,
         der_bytes: der.to_vec(),
+        public_key_curve_oid: pub_curve_oid,
     })
 }
 
@@ -1658,6 +4787,13 @@ fn oid_to_friendly_alg_name(oid: &str) -> String {
         "1.2.840.113549.1.1.12" => "RSA-SHA384".to_string(),
         "1.2.840.113549.1.1.13" => "RSA-SHA512".to_string(),
         "1.2.840.10045.4.3.2" => "ECDSA-SHA256".to_string(),
+        "1.2.840.10045.4.3.3" => "ECDSA-SHA384".to_string(),
+        "1.2.840.10045.4.3.4" => "ECDSA-SHA512".to_string(),
+        "1.2.156.10197.1.501" => "SM2-SM3".to_string(),
+        "1.2.840.10045.3.1.7" => "P-256".to_string(),
+        "1.3.132.0.34" => "P-384".to_string(),
+        "1.2.156.10197.1.301" => "SM2".to_string(),
+        "1.2.840.10045.2.1" => "EC".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "Unknown".to_string(),
     }
@@ -1667,6 +4803,9 @@ fn oid_to_friendly_alg_name(oid: &str) -> String {
 pub enum PrivateKeyMaterial {
     Ed25519([u8; 32]),
     Rsa { n: Vec<u8>, d: Vec<u8> },
+    EcP256(Vec<u8>),
+    EcP384(Vec<u8>),
+    Sm2(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
@@ -1726,7 +4865,63 @@ pub fn parse_pem_blocks(pem: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn parse_private_key_der(der: &[u8]) -> Result<PrivateKeyMaterial, String> {
+fn parse_sec1_ec_private_key_der(
+    der: &[u8],
+    curve_hint: Option<&str>,
+) -> Result<PrivateKeyMaterial, String> {
+    let (priv_raw, inner_curve_oid) = if let Some(root) = parse_der_at(der, 0) {
+        if root.tag == 0x30 {
+            let kids = parse_der_children(root.value);
+            if kids.len() < 2 || kids[0].tag != 0x02 || kids[1].tag != 0x04 {
+                return Err("椭圆曲线私钥结构不完整".to_string());
+            }
+            let inner_oid = kids[2..]
+                .iter()
+                .find(|e| e.tag == 0xA0)
+                .and_then(|e| parse_der_at(e.value, 0))
+                .filter(|e| e.tag == 0x06)
+                .map(|e| decode_oid_string(e.value));
+            (kids[1].value, inner_oid)
+        } else if root.tag == 0x04 {
+            (root.value, None)
+        } else {
+            return Err("无法解析椭圆曲线私钥数据".to_string());
+        }
+    } else if der.len() == 32 || der.len() == 48 {
+        (der, None)
+    } else {
+        return Err("无法解析椭圆曲线私钥数据".to_string());
+    };
+
+    let curve = if let Some(oid) = inner_curve_oid.as_deref().or(curve_hint) {
+        EcCurveKindV18::from_oid(oid)
+            .ok_or_else(|| format!("暂不支持该椭圆曲线参数：{oid}"))?
+    } else if priv_raw.len() == 48 {
+        EcCurveKindV18::P384
+    } else {
+        return Err("椭圆曲线私钥缺少曲线参数标识，请使用完整 PEM 或 PKCS#8 私钥".to_string());
+    };
+
+    let trimmed = strip_leading_zeros_v18(priv_raw);
+    let expected_len = curve.byte_len();
+    if trimmed.is_empty() || trimmed.len() > expected_len {
+        return Err("椭圆曲线私钥长度无效".to_string());
+    }
+    let mut padded = vec![0u8; expected_len];
+    padded[expected_len - trimmed.len()..].copy_from_slice(trimmed);
+    let _ = ec_public_point_bytes_v18(curve, &padded)?;
+
+    Ok(match curve {
+        EcCurveKindV18::P256 => PrivateKeyMaterial::EcP256(padded),
+        EcCurveKindV18::P384 => PrivateKeyMaterial::EcP384(padded),
+        EcCurveKindV18::Sm2 => PrivateKeyMaterial::Sm2(padded),
+    })
+}
+
+fn parse_private_key_der(
+    der: &[u8],
+    curve_hint: Option<&str>,
+) -> Result<PrivateKeyMaterial, String> {
     let root = parse_der_at(der, 0).ok_or_else(|| "无法解析私钥 DER 数据".to_string())?;
     if root.tag != 0x30 {
         return Err("无效的私钥 ASN.1 SEQUENCE".to_string());
@@ -1735,7 +4930,8 @@ fn parse_private_key_der(der: &[u8]) -> Result<PrivateKeyMaterial, String> {
 
     // PKCS#8 PrivateKeyInfo: SEQUENCE { version(0), AlgorithmIdentifier, OCTET STRING(privateKey) }
     if kids.len() >= 3 && kids[1].tag == 0x30 && kids[2].tag == 0x04 {
-        let alg_oid = parse_der_children(kids[1].value)
+        let alg_kids = parse_der_children(kids[1].value);
+        let alg_oid = alg_kids
             .first()
             .map(|e| decode_oid_string(e.value))
             .unwrap_or_default();
@@ -1753,6 +4949,22 @@ fn parse_private_key_der(der: &[u8]) -> Result<PrivateKeyMaterial, String> {
         if alg_oid == "1.2.840.113549.1.1.1" {
             return parse_pkcs1_rsa_private_key_der(kids[2].value);
         }
+        if alg_oid == "1.2.840.10045.2.1" || alg_oid == "1.2.156.10197.1.301" {
+            let alg_param_oid = alg_kids
+                .get(1)
+                .filter(|e| e.tag == 0x06)
+                .map(|e| decode_oid_string(e.value));
+            let effective_hint = alg_param_oid
+                .as_deref()
+                .or_else(|| (alg_oid == "1.2.156.10197.1.301").then_some("1.2.156.10197.1.301"))
+                .or(curve_hint);
+            return parse_sec1_ec_private_key_der(kids[2].value, effective_hint);
+        }
+    }
+
+    // SEC1 ECPrivateKey: SEQUENCE { version(1), privateKey OCTET STRING, [0] curve, [1] pubkey }
+    if kids.len() >= 2 && kids[0].tag == 0x02 && kids[0].value == [1] && kids[1].tag == 0x04 {
+        return parse_sec1_ec_private_key_der(der, curve_hint);
     }
 
     // Raw PKCS#1 RSAPrivateKey: SEQUENCE { version, n, e, d, p, q, ... }
@@ -1760,7 +4972,7 @@ fn parse_private_key_der(der: &[u8]) -> Result<PrivateKeyMaterial, String> {
         return parse_pkcs1_rsa_private_key_der(der);
     }
 
-    Err("暂不支持该私钥算法格式，请使用 Ed25519 或 RSA PKCS#8 / PKCS#1 私钥".to_string())
+    Err("暂不支持该私钥算法格式，请使用 Ed25519、RSA、ECDSA（P-256 / P-384）或国密 SM2 私钥".to_string())
 }
 
 fn parse_pkcs1_rsa_private_key_der(der: &[u8]) -> Result<PrivateKeyMaterial, String> {
@@ -1902,6 +5114,140 @@ pub fn generate_self_issued_signing_identity(
     })
 }
 
+/// Generates a local self-issued X.509 v3 certificate + PKCS#8 private key + unencrypted PKCS#12
+/// container using `algorithm` in `ed25519 | ecdsa_p256 | ecdsa_p384 | sm2`.
+pub fn generate_self_issued_signing_identity_v18(
+    common_name: &str,
+    organization: &str,
+    email: &str,
+    validity_days: u32,
+    algorithm: &str,
+) -> Result<GeneratedSigningIdentity, String> {
+    let curve = match algorithm.trim().to_ascii_lowercase().as_str() {
+        "" | "ed25519" => {
+            return generate_self_issued_signing_identity(
+                common_name,
+                organization,
+                email,
+                validity_days,
+            );
+        }
+        "ecdsa_p256" | "ecdsa-p256" | "p256" | "p-256" => EcCurveKindV18::P256,
+        "ecdsa_p384" | "ecdsa-p384" | "p384" | "p-384" => EcCurveKindV18::P384,
+        "sm2" | "sm2_sm3" | "sm2-sm3" => EcCurveKindV18::Sm2,
+        _ => {
+            return Err(
+                "不支持的证书签名算法，可选：ed25519、ecdsa_p256、ecdsa_p384 或 sm2".to_string(),
+            );
+        }
+    };
+
+    let cn = if common_name.trim().is_empty() {
+        "PinShot Local Signer"
+    } else {
+        common_name.trim()
+    };
+    let org = if organization.trim().is_empty() {
+        "PinShot Personal Identity"
+    } else {
+        organization.trim()
+    };
+    let days = i64::from(validity_days.clamp(30, 3650));
+    let now = Utc::now();
+    let not_before_dt = now - ChronoDuration::minutes(5);
+    let not_after_dt = now + ChronoDuration::days(days);
+
+    let entropy = gather_entropy_v18(b"PinShotX509V18Identity");
+    let mut seed_hasher = Sha256::new();
+    seed_hasher.update(b"PinShotX509V18Identity:");
+    seed_hasher.update(curve.oid().as_bytes());
+    seed_hasher.update(b"|");
+    seed_hasher.update(cn.as_bytes());
+    seed_hasher.update(b"|");
+    seed_hasher.update(org.as_bytes());
+    seed_hasher.update(b"|");
+    seed_hasher.update(email.trim().as_bytes());
+    seed_hasher.update(b"|");
+    seed_hasher.update(now.timestamp_nanos_opt().unwrap_or(0).to_be_bytes());
+    seed_hasher.update(entropy);
+    let seed_digest = seed_hasher.finalize();
+
+    let d_bytes = ec_scalar_from_seed_v18(curve, &seed_digest);
+    let pub_point = ec_public_point_bytes_v18(curve, &d_bytes)?;
+
+    let spki_alg = der_seq(&[
+        &der_oid(&[1, 2, 840, 10045, 2, 1]),
+        &der_oid(curve.oid_arcs()),
+    ]);
+    let sig_alg_der = match curve {
+        EcCurveKindV18::P256 => der_seq(&[&der_oid(&[1, 2, 840, 10045, 4, 3, 2])]),
+        EcCurveKindV18::P384 => der_seq(&[&der_oid(&[1, 2, 840, 10045, 4, 3, 3])]),
+        EcCurveKindV18::Sm2 => der_seq(&[&der_oid(&[1, 2, 156, 10197, 1, 501])]),
+    };
+
+    let v3_ver = der_ctx_explicit(0, &der_int_u64(2));
+    let mut serial_bytes = [0u8; 12];
+    serial_bytes.copy_from_slice(&seed_digest[..12]);
+    serial_bytes[0] &= 0x7F;
+    if serial_bytes[0] == 0 {
+        serial_bytes[0] = 0x11;
+    }
+    let serial_der = der_int_positive_bytes(&serial_bytes);
+    let dn_der = build_x509_dn_der(cn, org, email);
+    let nb_str = format_utc_time_asn1(not_before_dt);
+    let na_str = format_utc_time_asn1(not_after_dt);
+    let validity_der = der_seq(&[&der_utc_time(&nb_str), &der_utc_time(&na_str)]);
+    let spki_der = der_seq(&[&spki_alg, &der_bit_string(&pub_point)]);
+
+    // X.509 v3 BasicConstraints (CA=FALSE) + KeyUsage (digitalSignature, nonRepudiation)
+    let bc_val = der_seq(&[]);
+    let bc_ext = der_seq(&[&der_oid(&[2, 5, 29, 19]), &der_octet(&bc_val)]);
+    let ku_bits = der_tlv(0x03, &[0x06, 0xC0]);
+    let ku_ext = der_seq(&[&der_oid(&[2, 5, 29, 15]), &der_octet(&ku_bits)]);
+    let exts_seq = der_seq(&[&bc_ext, &ku_ext]);
+    let exts_der = der_ctx_explicit(3, &exts_seq);
+
+    let tbs_der = der_seq(&[
+        &v3_ver,
+        &serial_der,
+        &sig_alg_der,
+        &dn_der,
+        &validity_der,
+        &dn_der,
+        &spki_der,
+        &exts_der,
+    ]);
+    let sig_der = match curve {
+        EcCurveKindV18::P256 => ecdsa_sign_der_v18(EcCurveKindV18::P256, &d_bytes, &tbs_der)?,
+        EcCurveKindV18::P384 => ecdsa_sign_der_v18(EcCurveKindV18::P384, &d_bytes, &tbs_der)?,
+        EcCurveKindV18::Sm2 => sm2_sign_der_v18(&d_bytes, &tbs_der)?,
+    };
+    let cert_der = der_seq(&[&tbs_der, &sig_alg_der, &der_bit_string(&sig_der)]);
+
+    // PKCS#8 PrivateKeyInfo wrapping SEC1 ECPrivateKey
+    let ec_priv_sec1 = der_seq(&[
+        &der_int_u64(1),
+        &der_octet(&d_bytes),
+        &der_ctx_explicit(1, &der_bit_string(&pub_point)),
+    ]);
+    let pkcs8_der = der_seq(&[&der_int_u64(0), &spki_alg, &der_octet(&ec_priv_sec1)]);
+
+    let pkcs12_der = build_unencrypted_pkcs12_der(&cert_der, &pkcs8_der);
+    let parsed = parse_x509_certificate_der(&cert_der)?;
+
+    Ok(GeneratedSigningIdentity {
+        common_name: cn.to_string(),
+        organization: org.to_string(),
+        email: email.trim().to_string(),
+        cert_pem: encode_pem_block("CERTIFICATE", &cert_der),
+        private_key_pem: encode_pem_block("PRIVATE KEY", &pkcs8_der),
+        sha256_fingerprint: parsed.sha256_fingerprint,
+        valid_from: parsed.valid_from,
+        valid_to: parsed.valid_to,
+        pkcs12_der,
+    })
+}
+
 fn build_unencrypted_pkcs12_der(cert_der: &[u8], pkcs8_der: &[u8]) -> Vec<u8> {
     // certBag (1.2.840.113549.1.12.10.1.3) -> x509Certificate (1.2.840.113549.1.9.22.1)
     let x509_bag_val = der_seq(&[
@@ -1954,9 +5300,21 @@ pub fn extract_signing_credentials_from_pem(
                 .map(|(_, d)| d.as_slice())
         })
         .ok_or_else(|| "PEM 内容中未找到 PRIVATE KEY 私钥区块".to_string())?;
-    let private_key = parse_private_key_der(key_der)?;
+    let private_key = parse_private_key_der(key_der, cert.public_key_curve_oid.as_deref())?;
 
     Ok(SigningCredentials { cert, private_key })
+}
+
+fn collect_der_octet_payload_v18(el: &DerElem<'_>) -> Vec<u8> {
+    if (el.tag & 0x20) != 0 {
+        let mut out = Vec::new();
+        for child in parse_der_children(el.value) {
+            out.extend_from_slice(&collect_der_octet_payload_v18(&child));
+        }
+        out
+    } else {
+        el.value.to_vec()
+    }
 }
 
 fn decrypt_pbes2_encrypted_blob(
@@ -1969,9 +5327,27 @@ fn decrypt_pbes2_encrypted_blob(
         return Err("PKCS#12 加密算法参数不完整".to_string());
     }
     let alg_oid = decode_oid_string(kids[0].value);
+    if matches!(
+        alg_oid.as_str(),
+        "1.2.840.113549.1.12.1.3"
+            | "1.2.840.113549.1.12.1.4"
+            | "1.2.840.113549.1.12.1.5"
+            | "1.2.840.113549.1.12.1.6"
+    ) {
+        let pbe_params = parse_der_children(kids[1].value);
+        if pbe_params.len() < 2 {
+            return Err("证书旧版加密参数缺失".to_string());
+        }
+        let salt = pbe_params[0].value;
+        let mut iters = 0u32;
+        for &b in pbe_params[1].value {
+            iters = (iters << 8) | u32::from(b);
+        }
+        return pkcs12_legacy_pbe_decrypt_v18(&alg_oid, salt, iters, ciphertext, password);
+    }
     if alg_oid != "1.2.840.113549.1.5.13" {
         return Err(format!(
-            "该 PKCS#12 使用旧版加密套件（{alg_oid}），建议导出为 PBES2 AES-256 或 PEM 证书+私钥后签章"
+            "暂不支持该 PKCS#12 加密套件（{alg_oid}），请导出为标准证书容器或 PEM 证书+私钥后签章"
         ));
     }
     let pbes2_params = parse_der_children(kids[1].value);
@@ -1992,21 +5368,39 @@ fn decrypt_pbes2_encrypted_blob(
     for &b in pbkdf2_params[1].value {
         iters = (iters << 8) | u32::from(b);
     }
+    let prf_oid = pbkdf2_params
+        .iter()
+        .skip(2)
+        .find(|e| e.tag == 0x30)
+        .and_then(|e| parse_der_children(e.value).into_iter().next())
+        .filter(|e| e.tag == 0x06)
+        .map(|e| decode_oid_string(e.value))
+        .unwrap_or_else(|| "1.2.840.113549.2.7".to_string());
 
-    // Encryption scheme (AES-128-CBC or AES-256-CBC)
+    // Encryption scheme (AES-128-CBC, AES-256-CBC, or des-EDE3-CBC)
     let enc_kids = parse_der_children(pbes2_params[1].value);
     if enc_kids.len() < 2 {
         return Err("PBES2 对称加密参数缺失".to_string());
     }
     let enc_oid = decode_oid_string(enc_kids[0].value);
-    let key_len = match enc_oid.as_str() {
-        "2.16.840.1.101.3.4.1.2" => 16usize,  // aes128-CBC
-        "2.16.840.1.101.3.4.1.42" => 32usize, // aes256-CBC
+    let (key_len, is_3des) = match enc_oid.as_str() {
+        "2.16.840.1.101.3.4.1.2" => (16usize, false),  // aes128-CBC
+        "2.16.840.1.101.3.4.1.42" => (32usize, false), // aes256-CBC
+        "1.2.840.113549.3.7" => (24usize, true),       // des-EDE3-CBC
         _ => return Err(format!("暂不支持的 PBES2 对称加密算法：{enc_oid}")),
     };
     let iv = enc_kids[1].value;
-    let derived = pbkdf2_hmac_sha256(password.as_bytes(), salt, iters, key_len);
-    aes_cbc_decrypt(&derived, iv, ciphertext)
+    let derived = match prf_oid.as_str() {
+        "1.2.840.113549.2.7" => pbkdf2_hmac_sha1_v18(password.as_bytes(), salt, iters, key_len),
+        "1.2.840.113549.2.9" => pbkdf2_hmac_sha256(password.as_bytes(), salt, iters, key_len),
+        "1.2.840.113549.2.10" => pbkdf2_hmac_sha384_v18(password.as_bytes(), salt, iters, key_len),
+        other => return Err(format!("暂不支持的 PBKDF2 摘要算法：{other}")),
+    };
+    if is_3des {
+        des3_cbc_decrypt_v18(&derived, iv, ciphertext)
+    } else {
+        aes_cbc_decrypt(&derived, iv, ciphertext)
+    }
 }
 
 fn collect_pkcs12_safe_bags(
@@ -2014,6 +5408,7 @@ fn collect_pkcs12_safe_bags(
     password: &str,
     cert_out: &mut Option<ParsedX509Cert>,
     key_out: &mut Option<PrivateKeyMaterial>,
+    last_enc_err: &mut Option<String>,
 ) {
     let Some(seq) = parse_der_at(safe_contents_der, 0) else {
         return;
@@ -2044,7 +5439,10 @@ fn collect_pkcs12_safe_bags(
             }
             // keyBag (unencrypted PKCS#8)
             "1.2.840.113549.1.12.10.1.1" if key_out.is_none() => {
-                if let Ok(pk) = parse_private_key_der(bag_val) {
+                let hint = cert_out
+                    .as_ref()
+                    .and_then(|c| c.public_key_curve_oid.as_deref());
+                if let Ok(pk) = parse_private_key_der(bag_val, hint) {
                     *key_out = Some(pk);
                 }
             }
@@ -2053,12 +5451,17 @@ fn collect_pkcs12_safe_bags(
                 if let Some(epki) = parse_der_at(bag_val, 0) {
                     let ekids = parse_der_children(epki.value);
                     if ekids.len() >= 2 {
-                        if let Ok(plain) =
-                            decrypt_pbes2_encrypted_blob(&ekids[0], ekids[1].value, password)
-                        {
-                            if let Ok(pk) = parse_private_key_der(&plain) {
-                                *key_out = Some(pk);
+                        let ct = collect_der_octet_payload_v18(&ekids[1]);
+                        match decrypt_pbes2_encrypted_blob(&ekids[0], &ct, password) {
+                            Ok(plain) => {
+                                let hint = cert_out
+                                    .as_ref()
+                                    .and_then(|c| c.public_key_curve_oid.as_deref());
+                                if let Ok(pk) = parse_private_key_der(&plain, hint) {
+                                    *key_out = Some(pk);
+                                }
                             }
+                            Err(e) => *last_enc_err = Some(e),
                         }
                     }
                 }
@@ -2083,7 +5486,8 @@ pub fn extract_signing_credentials_from_pkcs12(
     }
     let auth_safe_oct = parse_der_at(auth_safe_kids[1].value, 0)
         .ok_or_else(|| "PKCS#12 authSafe 数据格式无效".to_string())?;
-    let content_infos_seq = parse_der_at(auth_safe_oct.value, 0)
+    let auth_safe_payload = collect_der_octet_payload_v18(&auth_safe_oct);
+    let content_infos_seq = parse_der_at(&auth_safe_payload, 0)
         .ok_or_else(|| "PKCS#12 AuthenticatedSafe 列表无效".to_string())?;
 
     let mut cert_out = None;
@@ -2099,7 +5503,14 @@ pub fn extract_signing_credentials_from_pkcs12(
         if oid == "1.2.840.113549.1.7.1" {
             // Unencrypted Data
             if let Some(oct) = parse_der_at(ci_kids[1].value, 0) {
-                collect_pkcs12_safe_bags(oct.value, password, &mut cert_out, &mut key_out);
+                let payload = collect_der_octet_payload_v18(&oct);
+                collect_pkcs12_safe_bags(
+                    &payload,
+                    password,
+                    &mut cert_out,
+                    &mut key_out,
+                    &mut last_enc_err,
+                );
             }
         } else if oid == "1.2.840.113549.1.7.6" {
             // EncryptedData
@@ -2108,14 +5519,15 @@ pub fn extract_signing_credentials_from_pkcs12(
                 if let Some(eci) = ed_kids.get(1) {
                     let eci_kids = parse_der_children(eci.value);
                     if eci_kids.len() >= 3 {
-                        match decrypt_pbes2_encrypted_blob(&eci_kids[1], eci_kids[2].value, password)
-                        {
+                        let ct = collect_der_octet_payload_v18(&eci_kids[2]);
+                        match decrypt_pbes2_encrypted_blob(&eci_kids[1], &ct, password) {
                             Ok(plain) => {
                                 collect_pkcs12_safe_bags(
                                     &plain,
                                     password,
                                     &mut cert_out,
                                     &mut key_out,
+                                    &mut last_enc_err,
                                 );
                             }
                             Err(e) => last_enc_err = Some(e),
@@ -2176,6 +5588,21 @@ pub fn build_cms_pkcs7_detached_signed_data(
         PrivateKeyMaterial::Rsa { n, d } => {
             let sig = rsa_sign_sha256(&signed_attrs_set, n, d)?;
             let alg = der_seq(&[&der_oid(&[1, 2, 840, 113549, 1, 1, 11]), &der_null()]);
+            (alg, sig)
+        }
+        PrivateKeyMaterial::EcP256(d) => {
+            let sig = ecdsa_sign_der_v18(EcCurveKindV18::P256, d, &signed_attrs_set)?;
+            let alg = der_seq(&[&der_oid(&[1, 2, 840, 10045, 4, 3, 2])]);
+            (alg, sig)
+        }
+        PrivateKeyMaterial::EcP384(d) => {
+            let sig = ecdsa_sign_der_v18(EcCurveKindV18::P384, d, &signed_attrs_set)?;
+            let alg = der_seq(&[&der_oid(&[1, 2, 840, 10045, 4, 3, 3])]);
+            (alg, sig)
+        }
+        PrivateKeyMaterial::Sm2(d) => {
+            let sig = sm2_sign_der_v18(d, &signed_attrs_set)?;
+            let alg = der_seq(&[&der_oid(&[1, 2, 156, 10197, 1, 501])]);
             (alg, sig)
         }
     };
@@ -2325,9 +5752,6 @@ pub fn sign_pdf_digital_pkcs7(
     if scanned.has_encrypt {
         return Err("已加密的 PDF 请先解锁后再执行数字签章".to_string());
     }
-    if scanned.has_xref_stream_only {
-        return Err("该 PDF 使用压缩交叉引用流，请先经 PDF 工具箱保存标准版后再执行数字签章".to_string());
-    }
     let root_num = scanned
         .root_num
         .ok_or_else(|| "无法定位 PDF 文档 /Root 根目录对象".to_string())?;
@@ -2367,7 +5791,7 @@ pub fn sign_pdf_digital_pkcs7(
     }
 
     let mut next_id = scanned.max_obj_num.saturating_add(1);
-    let mut new_offsets: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut new_offsets: BTreeMap<u32, (usize, u16)> = BTreeMap::new();
 
     let sig_obj_id = next_id;
     next_id += 1;
@@ -2392,7 +5816,7 @@ pub fn sign_pdf_digital_pkcs7(
         let box_h = (ry1 - ry0).max(32.0);
 
         let (f1_id, f2_id) =
-            append_vector_cjk_font_objects(&mut out, &mut next_id, &mut new_offsets);
+            append_vector_cjk_font_objects(&mut out, &mut next_id, &mut new_offsets, None);
         let ap_id = next_id;
         next_id += 1;
         let stream_txt = build_visible_sig_stamp_stream(
@@ -2403,7 +5827,7 @@ pub fn sign_pdf_digital_pkcs7(
             &human_time,
         );
         let sb = stream_txt.as_bytes();
-        new_offsets.insert(ap_id, out.len());
+        new_offsets.insert(ap_id, (out.len(), 0));
         let _ = writeln!(
             out,
             "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {box_w:.2} {box_h:.2}] /Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Length {} >>\nstream",
@@ -2431,7 +5855,7 @@ pub fn sign_pdf_digital_pkcs7(
         options.location.trim()
     });
 
-    new_offsets.insert(sig_obj_id, out.len());
+    new_offsets.insert(sig_obj_id, (out.len(), 0));
     let _ = write!(
         out,
         "{sig_obj_id} 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name {name_enc} /Reason {reason_enc} /Location {loc_enc} /M ({pdf_date}) /ByteRange "
@@ -2453,7 +5877,7 @@ pub fn sign_pdf_digital_pkcs7(
     let ap_fragment = ap_obj_opt
         .map(|aid| format!(" /AP << /N {aid} 0 R >>"))
         .unwrap_or_default();
-    new_offsets.insert(sig_widget_id, out.len());
+    new_offsets.insert(sig_widget_id, (out.len(), 0));
     let _ = writeln!(
         out,
         "{sig_widget_id} 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Sig /T ({sig_field_name}) /V {sig_obj_id} 0 R /F 132 /P {page_obj_id} 0 R /Rect [{:.2} {:.2} {:.2} {:.2}]{ap_fragment} >>\nendobj",
@@ -2462,6 +5886,7 @@ pub fn sign_pdf_digital_pkcs7(
 
     // Update Page object `/Annots`
     if let Some(page_body) = scanned.objects.get(&page_obj_id) {
+        let page_gen = scanned.obj_generations.get(&page_obj_id).copied().unwrap_or(0);
         let mut annots = pdf_dict_parse_refs_array(page_body, b"/Annots");
         annots.push(sig_widget_id);
         let annots_str = format!(
@@ -2473,15 +5898,17 @@ pub fn sign_pdf_digital_pkcs7(
                 .join(" ")
         );
         let upd_page = pdf_dict_upsert(page_body, b"/Annots", annots_str.as_bytes());
-        new_offsets.insert(page_obj_id, out.len());
-        let _ = writeln!(out, "{page_obj_id} 0 obj");
+        new_offsets.insert(page_obj_id, (out.len(), page_gen));
+        let _ = writeln!(out, "{page_obj_id} {page_gen} obj");
         out.extend_from_slice(&upd_page);
         out.extend_from_slice(b"\nendobj\n");
     }
 
     // Update `/AcroForm` (or create one and update `/Root`) with `/SigFlags 3` and `/Fields`
     if let Some(root_body) = scanned.objects.get(&root_num) {
+        let root_gen = scanned.obj_generations.get(&root_num).copied().unwrap_or(0);
         if let Some(af_num) = pdf_dict_parse_ref(root_body, b"/AcroForm") {
+            let af_gen = scanned.obj_generations.get(&af_num).copied().unwrap_or(0);
             let af_body = scanned
                 .objects
                 .get(&af_num)
@@ -2498,36 +5925,60 @@ pub fn sign_pdf_digital_pkcs7(
             );
             let d1 = pdf_dict_upsert(&af_body, b"/Fields", fields_str.as_bytes());
             let d2 = pdf_dict_upsert(&d1, b"/SigFlags", b"3");
-            new_offsets.insert(af_num, out.len());
-            let _ = writeln!(out, "{af_num} 0 obj");
+            new_offsets.insert(af_num, (out.len(), af_gen));
+            let _ = writeln!(out, "{af_num} {af_gen} obj");
             out.extend_from_slice(&d2);
+            out.extend_from_slice(b"\nendobj\n");
+        } else if let Some((_, _, vs, ve)) = pdf_top_level_dict_find_entry(root_body, b"/AcroForm")
+        {
+            let inline_af = &root_body[vs..ve];
+            let mut fids = pdf_dict_parse_refs_array(inline_af, b"/Fields");
+            fids.push(sig_widget_id);
+            let fields_str = format!(
+                "[{}]",
+                fids.iter()
+                    .map(|id| format!("{id} 0 R"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            let d1 = pdf_dict_upsert(inline_af, b"/Fields", fields_str.as_bytes());
+            let d2 = pdf_dict_upsert(&d1, b"/SigFlags", b"3");
+            let upd_root = pdf_dict_upsert(root_body, b"/AcroForm", &d2);
+            new_offsets.insert(root_num, (out.len(), root_gen));
+            let _ = writeln!(out, "{root_num} {root_gen} obj");
+            out.extend_from_slice(&upd_root);
             out.extend_from_slice(b"\nendobj\n");
         } else {
             let af_num = next_id;
             next_id += 1;
-            new_offsets.insert(af_num, out.len());
+            new_offsets.insert(af_num, (out.len(), 0));
             let _ = writeln!(
                 out,
                 "{af_num} 0 obj\n<< /Fields [{sig_widget_id} 0 R] /SigFlags 3 >>\nendobj"
             );
             let af_ref = format!("{af_num} 0 R");
             let upd_root = pdf_dict_upsert(root_body, b"/AcroForm", af_ref.as_bytes());
-            new_offsets.insert(root_num, out.len());
-            let _ = writeln!(out, "{root_num} 0 obj");
+            new_offsets.insert(root_num, (out.len(), root_gen));
+            let _ = writeln!(out, "{root_num} {root_gen} obj");
             out.extend_from_slice(&upd_root);
             out.extend_from_slice(b"\nendobj\n");
         }
     }
 
-    append_incremental_xref_and_trailer(
-        &mut out,
-        &new_offsets,
-        next_id,
+    let meta = IncrementalTrailerMeta {
+        new_size: next_id,
         root_num,
-        scanned.info_num,
-        scanned.last_startxref,
-        scanned.id_array_raw.as_deref(),
-    );
+        info_num: scanned.info_num,
+        prev_startxref: scanned.last_startxref,
+        id_array_raw: scanned.id_array_raw.as_deref(),
+        encrypt_raw: None,
+    };
+    if scanned.has_xref_stream_only {
+        let xref_obj_id = next_id;
+        append_incremental_xref_stream(&mut out, &new_offsets, xref_obj_id, &meta);
+    } else {
+        append_incremental_xref_and_trailer(&mut out, &new_offsets, &meta);
+    }
 
     // Patch exact `/ByteRange [0 b1 b2 b3]` in-place without shifting any offsets!
     let b1 = contents_lt_pos;
@@ -2665,6 +6116,7 @@ fn parse_rsa_spki_modulus_and_exp(pub_key_bytes: &[u8]) -> Option<(Vec<u8>, Vec<
 struct ParsedCmsVerification {
     cert: Option<ParsedX509Cert>,
     embedded_message_digest: Option<Vec<u8>>,
+    digest_alg_oid: String,
     signing_time: String,
     crypto_valid: bool,
 }
@@ -2697,6 +6149,7 @@ fn parse_and_verify_cms_pkcs7(cms_der: &[u8]) -> Result<ParsedCmsVerification, S
     }
 
     let mut embedded_digest: Option<Vec<u8>> = None;
+    let mut digest_alg_oid = String::new();
     let mut signing_time = String::new();
     let mut crypto_valid = false;
 
@@ -2734,15 +6187,33 @@ fn parse_and_verify_cms_pkcs7(cms_der: &[u8]) -> Result<ParsedCmsVerification, S
                         }
                     }
                 } else if el.tag == 0x30 {
-                    // Track later AlgorithmIdentifiers (signatureAlgorithm comes after digestAlgorithm)
+                    // Track AlgorithmIdentifiers (digestAlgorithm precedes signatureAlgorithm)
                     if let Some(oid_el) = parse_der_children(el.value).first() {
                         if oid_el.tag == 0x06 {
                             let oid = decode_oid_string(oid_el.value);
                             if matches!(
                                 oid.as_str(),
+                                "2.16.840.1.101.3.4.2.1"
+                                    | "2.16.840.1.101.3.4.2.2"
+                                    | "2.16.840.1.101.3.4.2.3"
+                                    | "1.2.156.10197.1.401"
+                                    | "1.3.14.3.2.26"
+                            ) && digest_alg_oid.is_empty()
+                            {
+                                digest_alg_oid = oid;
+                            } else if matches!(
+                                oid.as_str(),
                                 "1.3.101.112"
                                     | "1.2.840.113549.1.1.11"
+                                    | "1.2.840.113549.1.1.12"
+                                    | "1.2.840.113549.1.1.13"
                                     | "1.2.840.113549.1.1.1"
+                                    | "1.2.840.10045.4.3.2"
+                                    | "1.2.840.10045.4.3.3"
+                                    | "1.2.840.10045.4.3.4"
+                                    | "1.2.840.10045.2.1"
+                                    | "1.2.156.10197.1.501"
+                                    | "1.2.156.10197.1.301"
                             ) {
                                 sig_alg_oid = oid;
                             }
@@ -2771,6 +6242,70 @@ fn parse_and_verify_cms_pkcs7(cms_der: &[u8]) -> Result<ParsedCmsVerification, S
                     if let Some((n, e)) = parse_rsa_spki_modulus_and_exp(&cert.public_key_bytes) {
                         crypto_valid = rsa_verify_sha256(attrs_set, sig_raw, &n, &e);
                     }
+                } else if cert.public_key_algorithm == "1.2.840.10045.2.1"
+                    || cert.public_key_algorithm == "1.2.156.10197.1.301"
+                    || matches!(
+                        sig_alg_oid.as_str(),
+                        "1.2.840.10045.4.3.2"
+                            | "1.2.840.10045.4.3.3"
+                            | "1.2.840.10045.4.3.4"
+                            | "1.2.156.10197.1.501"
+                    )
+                {
+                    let curve_opt = cert
+                        .public_key_curve_oid
+                        .as_deref()
+                        .and_then(EcCurveKindV18::from_oid)
+                        .or_else(|| match sig_alg_oid.as_str() {
+                            "1.2.156.10197.1.501" | "1.2.156.10197.1.301" => {
+                                Some(EcCurveKindV18::Sm2)
+                            }
+                            "1.2.840.10045.4.3.3" => Some(EcCurveKindV18::P384),
+                            "1.2.840.10045.4.3.2" => Some(EcCurveKindV18::P256),
+                            _ => None,
+                        });
+                    if let Some(curve) = curve_opt {
+                        crypto_valid = match curve {
+                            EcCurveKindV18::Sm2 => {
+                                sm2_verify_der_v18(&cert.public_key_bytes, attrs_set, sig_raw)
+                                    || (sig_raw.len() == 64
+                                        && sm2_verify_v18(
+                                            &cert.public_key_bytes,
+                                            attrs_set,
+                                            &sig_raw[..32],
+                                            &sig_raw[32..],
+                                        ))
+                            }
+                            EcCurveKindV18::P256 | EcCurveKindV18::P384 => {
+                                let hash_oid = match sig_alg_oid.as_str() {
+                                    "1.2.840.10045.4.3.2" => "2.16.840.1.101.3.4.2.1",
+                                    "1.2.840.10045.4.3.3" => "2.16.840.1.101.3.4.2.2",
+                                    "1.2.840.10045.4.3.4" => "2.16.840.1.101.3.4.2.3",
+                                    _ if !digest_alg_oid.is_empty() => digest_alg_oid.as_str(),
+                                    _ if curve == EcCurveKindV18::P384 => "2.16.840.1.101.3.4.2.2",
+                                    _ => "2.16.840.1.101.3.4.2.1",
+                                };
+                                let digest: Vec<u8> = match hash_oid {
+                                    "2.16.840.1.101.3.4.2.2" => {
+                                        sha2::Sha384::digest(attrs_set).to_vec()
+                                    }
+                                    "2.16.840.1.101.3.4.2.3" => {
+                                        sha2::Sha512::digest(attrs_set).to_vec()
+                                    }
+                                    _ => Sha256::digest(attrs_set).to_vec(),
+                                };
+                                decode_ec_sig_der_v18(sig_raw).is_some_and(|(r, s)| {
+                                    ecdsa_verify_digest_v18(
+                                        curve,
+                                        &cert.public_key_bytes,
+                                        &digest,
+                                        &r,
+                                        &s,
+                                    )
+                                })
+                            }
+                        };
+                    }
                 }
             }
         }
@@ -2779,6 +6314,7 @@ fn parse_and_verify_cms_pkcs7(cms_der: &[u8]) -> Result<ParsedCmsVerification, S
     Ok(ParsedCmsVerification {
         cert: cert_opt,
         embedded_message_digest: embedded_digest,
+        digest_alg_oid,
         signing_time,
         crypto_valid,
     })
@@ -2861,16 +6397,38 @@ pub fn verify_pdf_digital_signatures(
         let has_post_signing_modifications =
             range_ok && byte_range[2] + byte_range[3] < pdf_bytes.len();
 
-        let recomputed_sha256 = if range_ok {
-            let mut h = Sha256::new();
-            h.update(&pdf_bytes[byte_range[0]..byte_range[0] + byte_range[1]]);
-            h.update(&pdf_bytes[byte_range[2]..byte_range[2] + byte_range[3]]);
-            Some(h.finalize().to_vec())
+        let cms_res = parse_and_verify_cms_pkcs7(&contents_bytes);
+        let recomputed_digest = if range_ok {
+            let part1 = &pdf_bytes[byte_range[0]..byte_range[0] + byte_range[1]];
+            let part2 = &pdf_bytes[byte_range[2]..byte_range[2] + byte_range[3]];
+            let digest_oid = cms_res
+                .as_ref()
+                .map(|p| p.digest_alg_oid.as_str())
+                .unwrap_or("");
+            match digest_oid {
+                "2.16.840.1.101.3.4.2.2" => {
+                    let mut h = sha2::Sha384::new();
+                    h.update(part1);
+                    h.update(part2);
+                    Some(h.finalize().to_vec())
+                }
+                "2.16.840.1.101.3.4.2.3" => {
+                    let mut h = sha2::Sha512::new();
+                    h.update(part1);
+                    h.update(part2);
+                    Some(h.finalize().to_vec())
+                }
+                "1.2.156.10197.1.401" => Some(sm3_digest_chunks_v18(&[part1, part2]).to_vec()),
+                _ => {
+                    let mut h = Sha256::new();
+                    h.update(part1);
+                    h.update(part2);
+                    Some(h.finalize().to_vec())
+                }
+            }
         } else {
             None
         };
-
-        let cms_res = parse_and_verify_cms_pkcs7(&contents_bytes);
         let (
             signer_cn,
             signer_org,
@@ -2884,7 +6442,7 @@ pub fn verify_pdf_digital_signatures(
             crypto_signature_valid,
         ) = match cms_res {
             Ok(parsed) => {
-                let dm = match (&recomputed_sha256, &parsed.embedded_message_digest) {
+                let dm = match (&recomputed_digest, &parsed.embedded_message_digest) {
                     (Some(rec), Some(emb)) => rec == emb,
                     _ => false,
                 };
@@ -5525,5 +9083,206 @@ mod tests {
         assert_eq!(reorder.sorted_indices, vec![2, 1, 0]);
         assert_eq!(reorder.missing_arabic_pages, vec![2]);
         assert!(!reorder.already_ordered);
+    }
+}
+
+#[cfg(test)]
+mod tests_v18_crypto {
+    use super::*;
+
+    fn sample_minimal_pdf_v18() -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offs = [0usize; 5];
+        offs[1] = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offs[2] = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offs[3] = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n");
+        offs[4] = pdf.len();
+        let stream = b"BT /F1 12 Tf 72 760 Td (Crypto V18 PDF) Tj ET";
+        let _ = writeln!(pdf, "4 0 obj\n<< /Length {} >>\nstream", stream.len());
+        pdf.extend_from_slice(stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for &off in offs.iter().skip(1) {
+            let _ = writeln!(pdf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            pdf,
+            "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF"
+        );
+        pdf
+    }
+
+    #[test]
+    fn v18_sm3_and_sha1_known_answer_vectors() {
+        assert_eq!(
+            sm3_digest_v18(b"abc").as_slice(),
+            &hex_to_bytes_v18("66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0")
+        );
+        assert_eq!(
+            sm3_digest_v18(b"abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd")
+                .as_slice(),
+            &hex_to_bytes_v18("debe9ff92275b8a138604889c18e5a4d6fdb70e5387e5765293dcba39c0c5732")
+        );
+        // Streaming multi-chunk SM3 equals single-shot SM3
+        assert_eq!(
+            sm3_digest_chunks_v18(&[b"ab", b"c"]),
+            sm3_digest_v18(b"abc")
+        );
+        assert_eq!(
+            sha1_digest_v18(b"abc").as_slice(),
+            &hex_to_bytes_v18("a9993e364706816aba3e25717850c26c9cd0d89d")
+        );
+    }
+
+    #[test]
+    fn v18_ecdsa_p256_p384_and_sm2_sign_verify_roundtrip_and_tamper() {
+        let msg = b"PinShot v1.18 cryptographic test payload";
+        let tampered = b"PinShot v1.18 cryptographic test payloaX";
+        for kind in [EcCurveKindV18::P256, EcCurveKindV18::P384, EcCurveKindV18::Sm2] {
+            let d = ec_scalar_from_seed_v18(kind, b"deterministic-unit-test-seed");
+            let pub_pt = ec_public_point_bytes_v18(kind, &d).expect("derive pub");
+            let sig = ecdsa_sign_der_v18(kind, &d, msg).expect("sign");
+            assert!(ecdsa_verify_der_v18(kind, &pub_pt, msg, &sig));
+            assert!(!ecdsa_verify_der_v18(kind, &pub_pt, tampered, &sig));
+            let mut bad_sig = sig.clone();
+            let last = bad_sig.len() - 1;
+            bad_sig[last] ^= 0x01;
+            assert!(!ecdsa_verify_der_v18(kind, &pub_pt, msg, &bad_sig));
+        }
+    }
+
+    #[test]
+    fn v18_sec1_ec_key_and_self_issued_certs_sign_verify_pdf() {
+        let pdf = sample_minimal_pdf_v18();
+        for (alg, expected_sig_alg) in [
+            ("ed25519", "Ed25519"),
+            ("ecdsa_p256", "ECDSA-SHA256"),
+            ("ecdsa_p384", "ECDSA-SHA384"),
+            ("sm2", "SM2-SM3"),
+        ] {
+            let ident = generate_self_issued_signing_identity_v18(
+                "测试签章人",
+                "测试机构",
+                "sign@example.com",
+                365,
+                alg,
+            )
+            .expect("generate identity");
+
+            let creds_pem =
+                extract_signing_credentials_from_pem(&ident.cert_pem, &ident.private_key_pem)
+                    .expect("pem creds");
+            assert_eq!(creds_pem.cert.signature_algorithm, expected_sig_alg);
+
+            let creds_p12 = extract_signing_credentials_from_pkcs12(&ident.pkcs12_der, "")
+                .expect("p12 creds");
+            assert_eq!(creds_p12.cert.sha256_fingerprint, ident.sha256_fingerprint);
+
+            let signed = sign_pdf_digital_pkcs7(
+                &pdf,
+                &PdfDigitalSignOptions {
+                    creds: creds_pem,
+                    reason: format!("测试算法 {alg}"),
+                    location: "上海".to_string(),
+                    visible_stamp: None,
+                },
+            )
+            .expect("sign pdf");
+            let report = verify_pdf_digital_signatures(&signed.pdf_bytes).expect("verify pdf");
+            assert!(report.all_valid, "failed verification for {alg}");
+            assert_eq!(report.signatures[0].status, "valid");
+
+            let mut tampered = signed.pdf_bytes;
+            tampered[18] ^= 0x01;
+            let bad = verify_pdf_digital_signatures(&tampered).expect("verify tampered");
+            assert!(!bad.all_valid, "tamper not detected for {alg}");
+            assert_eq!(bad.signatures[0].status, "tampered");
+        }
+
+        // Verify raw SEC1 `EC PRIVATE KEY` DER parsing with [0] namedCurve OID
+        let d_sm2 = ec_scalar_from_seed_v18(EcCurveKindV18::Sm2, b"sec1-sm2-seed");
+        let sec1_der = der_seq(&[
+            &der_int_u64(1),
+            &der_octet(&d_sm2),
+            &der_ctx_explicit(0, &der_oid(EcCurveKindV18::Sm2.oid_arcs())),
+        ]);
+        match parse_private_key_der(&sec1_der, None).expect("parse sec1 sm2") {
+            PrivateKeyMaterial::Sm2(parsed_d) => assert_eq!(parsed_d, d_sm2),
+            other => panic!("unexpected key material: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v18_legacy_3des_rc2_and_pbes1_pkcs12_decrypt() {
+        // 3DES-CBC vector verified against OpenSSL
+        let k3 = hex_to_bytes_v18("0123456789abcdef23456789abcdef01456789abcdef0123");
+        let iv = hex_to_bytes_v18("1234567890abcdef");
+        let ct3 = hex_to_bytes_v18(
+            "d2f098e358f39537e5fe2e72ca3b7a1aff821ee23c67708cd0df6a975c238b26",
+        );
+        assert_eq!(
+            des3_cbc_decrypt_v18(&k3, &iv, &ct3).expect("3des cbc"),
+            b"Hello PinShot 3DES-CBC test!"
+        );
+
+        // RC2 RFC 2268 effective-key-bits vectors (63-bit, 64-bit, 128-bit)
+        let rc2_key = hex_to_bytes_v18("88bca90e90875a7f0f79c384627bafb2");
+        let rk128 = rc2_expand_key_v18(&rc2_key, 128);
+        let mut blk = [0u8; 8];
+        rc2_crypt_block_v18(&rk128, &mut blk, false);
+        assert_eq!(blk.as_slice(), &hex_to_bytes_v18("2269552ab0f85ca6"));
+        rc2_crypt_block_v18(&rk128, &mut blk, true);
+        assert_eq!(blk, [0u8; 8]);
+
+        // RC2-40 roundtrip via PKCS#12 KDF (pbeWithSHAAnd40BitRC2-CBC)
+        let salt = hex_to_bytes_v18("0102030405060708");
+        let pw_bmp = pkcs12_bmp_password_v18("legacy40");
+        let key40 = pkcs12_kdf_sha1_v18(&pw_bmp, &salt, 1, 1024, 5);
+        let iv40 = pkcs12_kdf_sha1_v18(&pw_bmp, &salt, 2, 1024, 8);
+        let rk40 = rc2_expand_key_v18(&key40, 40);
+        let plain_msg = b"RC2-40 PKCS12!";
+        let pad = 8 - (plain_msg.len() % 8);
+        let mut padded = plain_msg.to_vec();
+        padded.resize(plain_msg.len() + pad, pad as u8);
+        let mut prev = [0u8; 8];
+        prev.copy_from_slice(&iv40);
+        let mut ct40 = Vec::new();
+        for chunk in padded.chunks(8) {
+            let mut b = [0u8; 8];
+            for ((dst, &p), &pv) in b.iter_mut().zip(chunk).zip(&prev) {
+                *dst = p ^ pv;
+            }
+            rc2_crypt_block_v18(&rk40, &mut b, false);
+            ct40.extend_from_slice(&b);
+            prev = b;
+        }
+        let dec40 = pkcs12_legacy_pbe_decrypt_v18(
+            "1.2.840.113549.1.12.1.6",
+            &salt,
+            1024,
+            &ct40,
+            "legacy40",
+        )
+        .expect("decrypt rc2-40");
+        assert_eq!(dec40, plain_msg);
+
+        // Real OpenSSL PBESv1SHA1And3KeyTripleDESCBC PKCS#12 (.p12) extraction
+        let real_p12 = hex_to_bytes_v18(
+            "3082035f0201033082032506092a864886f70d010701a0820316048203123082030e308201e706092a864886f70d010706a08201d8308201d4020100308201cd06092a864886f70d010701301c060a2a864886f70d010c0103300e04083f8bdd885a58f8de02020800808201a0b7e353960f258278b498c62e88375b2e35b635a049f6e360697d7f0e3b4deb83249481f321f3984974cd4481ebeea0cf35bcfca6ee9c1665301c85b7767f11162ce98b3ab2107dce38fa5fcf52616f64e1dd31482484136feddf97e44107c0f78c255ed1d56940ad29aa3dc64378aee4672c2ac82b6f46a6413d657f3280512c6e4e7a041cc7d0e4c142b62ae86a3f069e9dfc3e563e92f6dae3bba245ade55348adaffbad7574a744f8f7695543488222c7ec657ef33e4eff467e23eae2cd623cc2fc880e889221f5cf1d5b05c84fcace5659f1882e05f801c02175e2a121b13cb9c6ebfccb3780eb397c35aa25255bfeb2fb7cf9cf059673f5d6a5f6afcf85e374f62993335f9d7db5b631e474650357e4c2132c3493e75e1de7a561ed58f21b9ac771ff18188a502faabea4c0156742046afff8de4ec3dc3bfaca36749a3fc96d8a03b00983ca2b8515451851076eea2cab93a8b867a921d6b8ab7f00279314e4d2cb7fa34827ee49f6f0d49159a6e4c66a868ec372c9843187f361c154fc793976372f3f1d8a4fdbc4f74871b9a1f27d30225c57502698ce6ba02f05100c3082011f06092a864886f70d010701a08201100482010c3082010830820104060b2a864886f70d010c0a0102a081b43081b1301c060a2a864886f70d010c0103300e0408618690206b00c6e702020800048190e5dd869c6150c8aa54009a69fb45dc49833ddd045e491721cd64fcf90f1a7cee4a64ff520b2b82ae28288632a839f5f024713356c2f748a49b08b772b2b12760fdf522506e53bb00d24529f668c011acb3541a8be0814f6815abcd089019837dee40b4dd187c44b69ff70a8751bc995380932ce7cc54dfbc7242b3bce89b2322e1b44b8668dbb023cc237dffbb1cf0a1313e301706092a864886f70d010914310a1e080074006500730074302306092a864886f70d0109153116041401694170c357d9665d16b1d64859fc389801bc0e30313021300906052b0e03021a05000414df3d20184fbde6b48db66eab569dd8271985bb420408046e45eadce9089902020800",
+        );
+        assert!(extract_signing_credentials_from_pkcs12(&real_p12, "wrong").is_err());
+        let creds = extract_signing_credentials_from_pkcs12(&real_p12, "secret123")
+            .expect("extract legacy 3des p12");
+        assert_eq!(creds.cert.subject_cn, "Legacy Test");
+        assert_eq!(
+            creds.cert.public_key_curve_oid.as_deref(),
+            Some("1.2.840.10045.3.1.7")
+        );
+        assert!(matches!(creds.private_key, PrivateKeyMaterial::EcP256(_)));
     }
 }

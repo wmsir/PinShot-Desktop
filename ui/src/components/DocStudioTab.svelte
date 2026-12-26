@@ -1,5 +1,460 @@
+<script module lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
+  import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
+  import type {
+    GeneratedSigningIdentity,
+    PdfDigitalSignRequest,
+    PdfDigitalSignResponse,
+  } from '../lib/apiDocV17';
+  import type { MediaSourcePreset } from '../lib/types';
+
+  // 1. PDF -> EPUB / HTML / RTF
+  export type RichDocFormat = 'epub' | 'html' | 'rtf';
+
+  export interface RichDocFormatMeta {
+    id: RichDocFormat;
+    label: string;
+    filterName: string;
+    extensions: string[];
+  }
+
+  export const RICH_DOC_FORMATS: RichDocFormatMeta[] = [
+    { id: 'epub', label: '电子书 EPUB (.epub)', filterName: 'EPUB 电子书 (.epub)', extensions: ['epub'] },
+    { id: 'html', label: '网页 HTML (.html)', filterName: 'HTML 网页 (.html)', extensions: ['html', 'htm'] },
+    { id: 'rtf', label: '富文本 RTF (.rtf)', filterName: 'RTF 富文本 (.rtf)', extensions: ['rtf'] },
+  ];
+
+  export function pathBaseName(path: string): string {
+    const parts = (path ?? '').split(/[\\/]/);
+    return parts[parts.length - 1] ?? '';
+  }
+
+  export function fileExtLower(path: string): string {
+    const base = pathBaseName(path);
+    const dot = base.lastIndexOf('.');
+    return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
+  }
+
+  export function richDocFormatFilters(
+    format: RichDocFormat
+  ): { name: string; extensions: string[] } {
+    const meta = RICH_DOC_FORMATS.find((f) => f.id === format) ?? RICH_DOC_FORMATS[0];
+    return { name: meta.filterName, extensions: [...meta.extensions] };
+  }
+
+  export function richDocDefaultName(
+    pdfPath: string,
+    format: RichDocFormat,
+    tag = ''
+  ): string {
+    const base = pathBaseName(pdfPath).replace(/\.pdf$/i, '') || '转换文档';
+    const ext = richDocFormatFilters(format).extensions[0];
+    return `${base}${tag ? `_${tag}` : ''}.${ext}`;
+  }
+
+  export interface ConvertPdfToRichDocParams {
+    pdfPath: string;
+    password: string | null;
+    format: RichDocFormat;
+    targetPath: string;
+  }
+
+  export function docConvertPdfToRichDocV18(
+    params: ConvertPdfToRichDocParams
+  ): Promise<string> {
+    return invoke<string>('convert_pdf_to_rich_doc_v18', {
+      pdfPath: params.pdfPath,
+      password: params.password && params.password.trim() ? params.password : null,
+      format: params.format,
+      targetPath: params.targetPath,
+    });
+  }
+
+  // 2. Book page dewarp & finger removal
+  export interface BookDewarpRequestV18 {
+    filePath: string;
+    dewarp: boolean;
+    removeFingers: boolean;
+    targetPath?: string | null;
+  }
+
+  export interface BookDewarpResponseV18 {
+    frameId: string;
+    width: number;
+    height: number;
+    dewarpApplied: boolean;
+    fingersRemoved: number;
+    savedPath: string;
+  }
+
+  export function docBookDewarpV18(
+    request: BookDewarpRequestV18
+  ): Promise<BookDewarpResponseV18> {
+    return invoke<BookDewarpResponseV18>('doc_book_dewarp_v18', {
+      request: { ...request, targetPath: request.targetPath ?? null },
+    });
+  }
+
+  export function describeBookDewarpResult(res: BookDewarpResponseV18): string {
+    const parts: string[] = [];
+    parts.push(res.dewarpApplied ? '已展平书页曲面' : '未检测到明显曲面');
+    if (res.fingersRemoved > 0) parts.push(`已消除 ${res.fingersRemoved} 处手指`);
+    return parts.join('，');
+  }
+
+  // 3. Merge multiple recognized tables into one .xlsx
+  export interface DocMergedCellRangeV18 {
+    startRow: number;
+    startCol: number;
+    rowSpan: number;
+    colSpan: number;
+  }
+
+  export interface DocRecognizedTableV18 {
+    rows: string[][];
+    columnCount: number;
+    mergedCells?: DocMergedCellRangeV18[];
+  }
+
+  export type MergedTablesMode = 'multi_sheet' | 'append_same_header';
+
+  export const MERGED_TABLE_MODES: Array<{ id: MergedTablesMode; label: string }> = [
+    { id: 'multi_sheet', label: '每表一个工作表' },
+    { id: 'append_same_header', label: '同表头纵向追加' },
+  ];
+
+  export interface ExportMergedTablesRequestV18 {
+    tables: DocRecognizedTableV18[];
+    mode: MergedTablesMode;
+    sheetNames?: string[] | null;
+    targetPath: string;
+  }
+
+  export interface ExportMergedTablesResponseV18 {
+    savedPath: string;
+    sheetCount: number;
+    totalRows: number;
+    dedupedHeaderRows: number;
+  }
+
+  const SHEET_FORBIDDEN = /[\\/?*[\]:]/g;
+
+  export function sanitizeSheetName(name: string, fallback: string): string {
+    const cleaned = (name ?? '')
+      .replace(SHEET_FORBIDDEN, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^'+|'+$/g, '');
+    const base = cleaned || fallback;
+    return Array.from(base).slice(0, 31).join('');
+  }
+
+  function normalizeTableV18(t: DocRecognizedTableV18): DocRecognizedTableV18 | null {
+    const rows = (t.rows ?? []).filter(
+      (r) => Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== '')
+    );
+    if (rows.length === 0) return null;
+    const cols = Math.max(1, t.columnCount || 0, ...rows.map((r) => r.length));
+    return {
+      rows: rows.map((r) => Array.from({ length: cols }, (_, i) => String(r[i] ?? ''))),
+      columnCount: cols,
+      mergedCells: t.mergedCells ?? [],
+    };
+  }
+
+  export function buildMergedTablePayload(
+    tables: DocRecognizedTableV18[],
+    mode: MergedTablesMode,
+    targetPath: string,
+    sheetNames?: string[] | null,
+    baseName = '表格'
+  ): ExportMergedTablesRequestV18 {
+    const kept: DocRecognizedTableV18[] = [];
+    const keptNames: string[] = [];
+    tables.forEach((t, i) => {
+      const n = normalizeTableV18(t);
+      if (!n) return;
+      kept.push(n);
+      keptNames.push(sheetNames?.[i] ?? '');
+    });
+    if (mode !== 'multi_sheet') {
+      return { tables: kept, mode, sheetNames: null, targetPath };
+    }
+    const used = new Set<string>();
+    const names = keptNames.map((raw, i) => {
+      let name = sanitizeSheetName(raw, `${baseName}${i + 1}`);
+      let k = 2;
+      while (used.has(name.toLowerCase())) {
+        const suffix = `_${k++}`;
+        name = `${Array.from(name)
+          .slice(0, 31 - suffix.length)
+          .join('')}${suffix}`;
+      }
+      used.add(name.toLowerCase());
+      return name;
+    });
+    return { tables: kept, mode, sheetNames: names, targetPath };
+  }
+
+  export function countRepeatedHeaders(tables: DocRecognizedTableV18[]): number {
+    const norm = tables
+      .map(normalizeTableV18)
+      .filter((t): t is DocRecognizedTableV18 => t !== null);
+    if (norm.length < 2) return 0;
+    const key = (r: string[]) => r.map((c) => c.trim().replace(/\s+/g, '')).join('\u0001');
+    const head = key(norm[0].rows[0]);
+    return norm.slice(1).filter((t) => key(t.rows[0]) === head).length;
+  }
+
+  export function docExportMergedTablesXlsxV18(
+    request: ExportMergedTablesRequestV18
+  ): Promise<ExportMergedTablesResponseV18> {
+    return invoke<ExportMergedTablesResponseV18>('doc_export_merged_tables_xlsx_v18', {
+      request: { ...request, sheetNames: request.sheetNames ?? null },
+    });
+  }
+
+  // 4. Office / e-book / web page -> PDF accepted inputs
+  export const OFFICE_TO_PDF_EXTS = [
+    'docx',
+    'doc',
+    'wps',
+    'xlsx',
+    'xls',
+    'et',
+    'csv',
+    'pptx',
+    'ppt',
+    'dps',
+    'rtf',
+    'epub',
+    'html',
+    'htm',
+    'xhtml',
+    'md',
+    'txt',
+  ] as const;
+
+  export const OFFICE_TO_PDF_HINT =
+    '支持 Word（.docx/.doc/.wps）、表格（.xlsx/.xls/.et/.csv）、演示（.pptx/.ppt/.dps）、RTF、EPUB 电子书、网页（.html/.htm/.xhtml）、Markdown 与纯文本';
+
+  export function isOfficeToPdfSupported(path: string): boolean {
+    return (OFFICE_TO_PDF_EXTS as readonly string[]).includes(fileExtLower(path));
+  }
+
+  export async function pickOfficeToPdfSourcePath(
+    title = '选择要转为 PDF 的文档'
+  ): Promise<string | null> {
+    const selected = await openFileDialog({
+      title,
+      multiple: false,
+      directory: false,
+      filters: [
+        { name: '可转 PDF 的文档', extensions: [...OFFICE_TO_PDF_EXTS] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    return typeof selected === 'string' && selected.trim() ? selected : null;
+  }
+
+  // 5. Digital signature algorithms
+  export type SigningAlgorithmV18 = 'ed25519' | 'ecdsa_p256' | 'ecdsa_p384' | 'sm2';
+
+  export const SIGNING_ALGORITHMS: Array<{ id: SigningAlgorithmV18; label: string }> = [
+    { id: 'ed25519', label: 'Ed25519（默认）' },
+    { id: 'ecdsa_p256', label: 'ECDSA P-256' },
+    { id: 'ecdsa_p384', label: 'ECDSA P-384' },
+    { id: 'sm2', label: '国密 SM2/SM3' },
+  ];
+
+  export interface GenerateSigningCertRequestV18 {
+    commonName: string;
+    organization: string;
+    email: string;
+    validityDays: number;
+    algorithm: SigningAlgorithmV18;
+  }
+
+  export interface PdfDigitalSignRequestV18 extends PdfDigitalSignRequest {
+    algorithm?: SigningAlgorithmV18;
+  }
+
+  export function normalizeSigningAlgorithm(
+    v: string | null | undefined
+  ): SigningAlgorithmV18 {
+    return SIGNING_ALGORITHMS.some((a) => a.id === v)
+      ? (v as SigningAlgorithmV18)
+      : 'ed25519';
+  }
+
+  export function docPdfGenerateSigningCertV18(
+    request: GenerateSigningCertRequestV18
+  ): Promise<GeneratedSigningIdentity> {
+    return invoke<GeneratedSigningIdentity>('doc_pdf_generate_signing_cert_v18', {
+      request: {
+        ...request,
+        algorithm: normalizeSigningAlgorithm(request.algorithm),
+        validityDays: Math.max(1, Math.min(3650 * 3, Math.round(request.validityDays || 365))),
+      },
+    });
+  }
+
+  export function withSigningAlgorithm<T extends { mode: string }>(
+    request: T,
+    algorithm: SigningAlgorithmV18
+  ): T & { algorithm?: SigningAlgorithmV18 } {
+    if (request.mode !== 'self_issued') return { ...request };
+    return { ...request, algorithm: normalizeSigningAlgorithm(algorithm) };
+  }
+
+  export function docPdfSignDigitalV18(
+    request: PdfDigitalSignRequestV18
+  ): Promise<PdfDigitalSignResponse> {
+    const payload = request.algorithm
+      ? withSigningAlgorithm(request, request.algorithm)
+      : request;
+    return invoke<PdfDigitalSignResponse>('doc_pdf_sign_digital', {
+      request: payload,
+    });
+  }
+
+  // 6. Cloud sources (4 new presets use kind: 'cloud_alist' + presetId per backend enum)
+  export type CloudOauthProviderV18 =
+    | 'aliyun_drive'
+    | 'baidu_netdisk'
+    | 'onedrive'
+    | 'quark_drive'
+    | 'tianyi_cloud'
+    | 'drive115'
+    | 'google_drive'
+    | 'dropbox';
+
+  export const CLOUD_SOURCE_PRESETS_V18: MediaSourcePreset[] = [
+    {
+      id: 'tianyi_cloud',
+      name: '天翼云盘（WebDAV 网关 / 令牌）',
+      kind: 'cloud_alist',
+      category: 'cloud',
+      endpointPlaceholder: 'https://cloud.189.cn 或自建 WebDAV 网关地址',
+      rootPathDefault: '/',
+      accountLabel: '账号 / 网关用户名（可选）',
+      secretLabel: '访问令牌 / 密码',
+      hint: '天翼云盘可通过 WebDAV 网关地址接入，或在令牌栏填写网页版登录凭据；亦支持开放平台授权。',
+    },
+    {
+      id: 'drive115',
+      name: '115 网盘（开放授权 / 令牌）',
+      kind: 'cloud_alist',
+      category: 'cloud',
+      endpointPlaceholder: 'https://proapi.115.com',
+      rootPathDefault: '/',
+      accountLabel: '账号标识（可选）',
+      secretLabel: '访问令牌 / 凭据',
+      hint: '支持 115 开放平台浏览器一键安全授权，或直接填入访问令牌。',
+    },
+    {
+      id: 'google_drive',
+      name: 'Google Drive（浏览器授权）',
+      kind: 'cloud_alist',
+      category: 'cloud',
+      endpointPlaceholder: 'https://www.googleapis.com/drive/v3',
+      rootPathDefault: '/',
+      accountLabel: '账号邮箱（可选）',
+      secretLabel: 'Access Token（可授权自动获取）',
+      hint: '支持浏览器一键安全授权与令牌续期，直接浏览与下载云端文档及 PDF。',
+    },
+    {
+      id: 'dropbox',
+      name: 'Dropbox（浏览器授权）',
+      kind: 'cloud_alist',
+      category: 'cloud',
+      endpointPlaceholder: 'https://api.dropboxapi.com',
+      rootPathDefault: '/',
+      accountLabel: '账号邮箱（可选）',
+      secretLabel: 'Access Token（可授权自动获取）',
+      hint: '支持浏览器一键安全授权，同步、浏览与下载云端各类文档。',
+    },
+  ];
+
+  export function mergeCloudPresetsV18(existing: MediaSourcePreset[]): MediaSourcePreset[] {
+    const merged: MediaSourcePreset[] = existing.map((p) => ({ ...p }));
+    const seenIds = new Set(merged.map((p) => String(p.id).toLowerCase()));
+    for (const extra of CLOUD_SOURCE_PRESETS_V18) {
+      if (!seenIds.has(String(extra.id).toLowerCase())) {
+        merged.push(extra);
+        seenIds.add(String(extra.id).toLowerCase());
+      }
+    }
+    return merged;
+  }
+
+  export function defaultEndpointForCloudPreset(preset: { id: string; kind: string }): string {
+    const id = String(preset.id || '').toLowerCase();
+    const kind = String(preset.kind || '').toLowerCase();
+    for (const key of [id, kind]) {
+      switch (key) {
+        case 'aliyun_drive':
+          return 'https://openapi.alipan.com';
+        case 'baidu_netdisk':
+          return 'https://pan.baidu.com';
+        case 'drive115':
+          return 'https://proapi.115.com';
+        case 'google_drive':
+          return 'https://www.googleapis.com/drive/v3';
+        case 'dropbox':
+          return 'https://api.dropboxapi.com';
+        case 'tianyi_cloud':
+          return 'https://cloud.189.cn';
+        case 'one_drive':
+        case 'onedrive':
+          return 'https://graph.microsoft.com/v1.0';
+      }
+    }
+    return '';
+  }
+
+  const OAUTH_PROVIDER_MAP: Record<string, CloudOauthProviderV18> = {
+    aliyun_drive: 'aliyun_drive',
+    aliyun: 'aliyun_drive',
+    baidu_netdisk: 'baidu_netdisk',
+    baidu: 'baidu_netdisk',
+    one_drive: 'onedrive',
+    onedrive: 'onedrive',
+    quark_drive: 'quark_drive',
+    tianyi_cloud: 'tianyi_cloud',
+    drive115: 'drive115',
+    '115': 'drive115',
+    google_drive: 'google_drive',
+    dropbox: 'dropbox',
+  };
+
+  export function oauthProviderForSource(
+    presetIdOrKind: string | null | undefined,
+    fallbackKind?: string | null
+  ): CloudOauthProviderV18 | null {
+    for (const raw of [presetIdOrKind, fallbackKind]) {
+      const mapped = OAUTH_PROVIDER_MAP[String(raw ?? '').toLowerCase()];
+      if (mapped) return mapped;
+    }
+    return null;
+  }
+
+  export function cloudTokenOnlyHint(
+    presetIdOrKind: string | null | undefined,
+    fallbackKind?: string | null
+  ): string | null {
+    for (const raw of [presetIdOrKind, fallbackKind]) {
+      const k = String(raw ?? '').toLowerCase();
+      if (k === 'quark_drive' || k === 'tianyi_cloud') {
+        return '提示：该网盘推荐使用 WebDAV 网关地址接入，或在「访问令牌 / 密码」中直接填入网页版登录令牌；若已申请开放平台应用，亦可使用下方浏览器一键授权。';
+      }
+    }
+    return null;
+  }
+</script>
+
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
   import PdfVisualEditorModal from './PdfVisualEditorModal.svelte';
@@ -14,7 +469,15 @@
     docExtractTablesProV17,
     docRecognizeHandwrittenV17,
   } from '../lib/apiDocV17';
-  import type { MediaSourceConfig, MediaSourcePreset } from '../lib/types';
+  import type { MediaSourceConfig } from '../lib/types';
+  import {
+    computeCenteredScroll,
+    normalizeLtrbBox,
+    orderBlocksReadingOrder,
+    replaceLineInText,
+    stepLineIndex,
+    type NormRect,
+  } from '../views/OcrResultView.svelte';
   import {
     docAutoCountObjects,
     docAutoDetectQuad,
@@ -33,6 +496,7 @@
     docExportEncryptedPdf,
     docExportPptxRich,
     docExportXlsx,
+    docLoadImagePreviewFrame,
     docOcrTableExtract,
     docOfficeToPdf,
     docPdfCompressWatermark,
@@ -426,6 +890,9 @@
   let bookDecurveSpine = $state(true);
   let bookEraseFingers = $state(true);
   let bookScanResult = $state<DocBookScanResponse | null>(null);
+  let bookV18Dewarp = $state(true);
+  let bookV18RemoveFingers = $state(true);
+  let bookDewarpResult = $state<BookDewarpResponseV18 | null>(null);
 
   // Item 15: Hands-Free Page-Turn Stillness Auto-Shutter Camera State
   let showAutoShutterPanel = $state(false);
@@ -512,6 +979,21 @@
   let recognizedFormulas = $state<RecognizedFormulaItem[]>([]);
   let manualFormulaInput = $state('');
 
+  // v1.18: multi-table merged export + line-by-line proofreading click-sync
+  let proTables = $state<DocRecognizedTableV18[]>([]);
+  let mergedTablesMode = $state<MergedTablesMode>('multi_sheet');
+  let proofPageIdx = $state(0);
+  let proofPageFrame = $state<DocFrameResult | null>(null);
+  let proofActiveKey = $state<string | null>(null);
+  let proofLineEdits = $state<Record<string, string>>({});
+  let proofLineOffsets: Record<string, number> = {};
+  let proofStageEl = $state<HTMLDivElement | null>(null);
+  let proofImgEl = $state<HTMLImageElement | null>(null);
+  let proofStageW = $state(0);
+  let proofZoom = $state(1);
+  let proofSuppressScroll = false;
+  let proofLoadToken = 0;
+
   // =========================================================================
   // Sub-tab 3: PDF Full Toolkit, Visual Page Editor & Reverse Office -> PDF
   // =========================================================================
@@ -531,6 +1013,17 @@
   let showProjectorBookModal = $state(false);
   let projectorBookInitialTab = $state<'projector' | 'book'>('projector');
   let officeToPdfSourcePath = $state('');
+  let richDocFormat = $state<RichDocFormat>('epub');
+
+  // v1.18: Digital signing certificate & PDF signature algorithm panel
+  let signAlgorithm = $state<SigningAlgorithmV18>('ed25519');
+  let signCommonName = $state('');
+  let signOrg = $state('');
+  let signEmail = $state('');
+  let signValidityDays = $state(365);
+  let signReason = $state('确认文档内容完整有效');
+  let signLocation = $state('');
+  let generatedCertV18 = $state<GeneratedSigningIdentity | null>(null);
 
   // =========================================================================
   // Sub-tab 5 (专项工具): 5 Vertical Pro Tools State
@@ -650,13 +1143,39 @@
       .join('\r\n');
   });
 
-  const docCloudSources = $derived.by(() =>
-    cloudSources.filter((s) => s.kind !== 'emby' && s.kind !== 'jellyfin')
+  const docCloudSources = $derived.by(() => cloudSources);
+
+  const docCloudPresets = $derived.by(() => mergeCloudPresetsV18(cloudPresets));
+
+  const proofPageCount = $derived(ocrResult?.pageBoxes?.length ?? 0);
+
+  const proofLines = $derived.by(() => {
+    const boxes = ocrResult?.pageBoxes?.[proofPageIdx] ?? [];
+    const frame = proofPageFrame;
+    if (!frame || boxes.length === 0) return [];
+    const items: Array<{ key: string; text: string; rect: NormRect }> = boxes
+      .map((b, i) => ({
+        key: `${proofPageIdx}:${i}`,
+        text: b.text ?? '',
+        rect: normalizeLtrbBox(b, frame.width, frame.height),
+      }))
+      .filter((it) => it.text.trim().length > 0);
+    return orderBlocksReadingOrder(items, (it) => it.rect, Boolean(ocrResult?.twoColumn));
+  });
+
+  const proofEditedCount = $derived(
+    Object.keys(proofLineEdits).filter((k) => {
+      const line = proofLines.find((l) => l.key === k);
+      return line ? proofLineEdits[k] !== line.text : false;
+    }).length
   );
 
-  const docCloudPresets = $derived.by(() =>
-    cloudPresets.filter((p) => p.kind !== 'emby' && p.kind !== 'jellyfin')
-  );
+  const mergedRepeatedHeaders = $derived(countRepeatedHeaders(proTables));
+
+  $effect(() => {
+    const path = ocrResult ? ocrPaths[proofPageIdx] : undefined;
+    void loadProofPageFrame(path);
+  });
 
   const selectedQuickPreset = $derived(
     docCloudPresets.find((p) => p.id === newCloudPresetId) ?? docCloudPresets[0] ?? null
@@ -836,12 +1355,12 @@
       const [sources, presets] = await Promise.all([listMediaSources(), getMediaSourcePresets()]);
       cloudSources = sources;
       cloudPresets = presets;
-      const validDocs = sources.filter((s) => s.kind !== 'emby' && s.kind !== 'jellyfin');
+      const validDocs = sources;
       if (validDocs.length > 0 && !validDocs.some((s) => s.id === activeCloudSourceId)) {
         activeCloudSourceId = validDocs[0].id;
         cloudDirStack = [{ label: '根目录', path: validDocs[0].rootPath || '/' }];
       }
-      const validPresets = presets.filter((p) => p.kind !== 'emby' && p.kind !== 'jellyfin');
+      const validPresets = mergeCloudPresetsV18(presets);
       if (validPresets.length > 0 && !validPresets.some((p) => p.id === newCloudPresetId)) {
         applyQuickPresetDefaults(validPresets[0]);
       }
@@ -1275,6 +1794,7 @@
     try {
       const res = await docOcrTableExtract(ocrPaths);
       ocrResult = res;
+      resetProofState();
       editableOcrText = res.formattedText || res.rawText;
       recognizedFormulas = res.formulas ?? [];
       if (res.table && res.table.rows.length > 0) {
@@ -1295,6 +1815,261 @@
       );
     } catch (e) {
       notify(`识字与表格提取失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  function resetProofState(): void {
+    proofPageIdx = 0;
+    proofActiveKey = null;
+    proofLineEdits = {};
+    proofLineOffsets = {};
+    proofZoom = 1;
+    proofPageFrame = null;
+  }
+
+  async function loadProofPageFrame(path: string | undefined): Promise<void> {
+    const token = ++proofLoadToken;
+    if (!path || !isTauriRuntime()) {
+      proofPageFrame = null;
+      return;
+    }
+    try {
+      const preview = await docLoadImagePreviewFrame(path);
+      if (token !== proofLoadToken) return;
+      proofPageFrame = {
+        frameId: preview.frameId,
+        width: preview.width,
+        height: preview.height,
+      };
+    } catch {
+      if (token === proofLoadToken) {
+        proofPageFrame = null;
+      }
+    }
+  }
+
+  function proofScrollBehavior(): ScrollBehavior {
+    return typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ? 'auto'
+      : 'smooth';
+  }
+
+  function centerProofBoxInStage(key: string): void {
+    const line = proofLines.find((l) => l.key === key);
+    if (!line || !proofStageEl || !proofImgEl) return;
+    const sr = proofStageEl.getBoundingClientRect();
+    const ir = proofImgEl.getBoundingClientRect();
+    const target = computeCenteredScroll(
+      line.rect,
+      {
+        left: ir.left - sr.left - proofStageEl.clientLeft,
+        top: ir.top - sr.top - proofStageEl.clientTop,
+        width: ir.width,
+        height: ir.height,
+      },
+      {
+        width: proofStageEl.clientWidth,
+        height: proofStageEl.clientHeight,
+        scrollWidth: proofStageEl.scrollWidth,
+        scrollHeight: proofStageEl.scrollHeight,
+      },
+      { left: proofStageEl.scrollLeft, top: proofStageEl.scrollTop }
+    );
+    if (target.left === proofStageEl.scrollLeft && target.top === proofStageEl.scrollTop) return;
+    proofStageEl.scrollTo({ left: target.left, top: target.top, behavior: proofScrollBehavior() });
+  }
+
+  function selectProofLine(key: string): void {
+    proofActiveKey = key;
+    if (proofSuppressScroll) return;
+    centerProofBoxInStage(key);
+  }
+
+  async function locateProofLineFromBox(key: string): Promise<void> {
+    proofActiveKey = key;
+    await tick();
+    const input = document.querySelector<HTMLInputElement>(
+      `input[data-doc-proof-key="${CSS.escape(key)}"]`
+    );
+    if (!input) return;
+    proofSuppressScroll = true;
+    try {
+      input.focus({ preventScroll: true });
+    } finally {
+      proofSuppressScroll = false;
+    }
+    input.scrollIntoView({ block: 'center', behavior: proofScrollBehavior() });
+  }
+
+  function updateProofLineText(key: string, origText: string, nextVal: string): void {
+    const prevVal = proofLineEdits[key] ?? origText;
+    proofLineEdits = { ...proofLineEdits, [key]: nextVal };
+    const hint = proofLineOffsets[key] ?? null;
+    const replaced = replaceLineInText(editableOcrText, prevVal, nextVal, hint);
+    if (replaced.index >= 0) {
+      editableOcrText = replaced.text;
+      proofLineOffsets[key] = replaced.index;
+    }
+  }
+
+  function handleDocProofKeydown(e: KeyboardEvent, idx: number): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    let delta = 0;
+    if (e.key === 'ArrowDown' || e.key === 'Enter') delta = 1;
+    else if (e.key === 'ArrowUp') delta = -1;
+    if (delta === 0) return;
+    const next = stepLineIndex(idx, delta, proofLines.length);
+    if (next < 0 || next === idx) return;
+    e.preventDefault();
+    const input = document.querySelector<HTMLInputElement>(
+      `input[data-doc-proof-key="${CSS.escape(proofLines[next].key)}"]`
+    );
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ block: 'nearest', behavior: proofScrollBehavior() });
+  }
+
+  function queueCurrentTableForMerge(): void {
+    if (editableTableRows.length === 0) {
+      notify('当前没有可加入合并队列的表格数据', true);
+      return;
+    }
+    const cols = Math.max(1, editableColCount);
+    const snapshot: DocRecognizedTableV18 = {
+      rows: editableTableRows.map((r) => Array.from({ length: cols }, (_, i) => r[i] ?? '')),
+      columnCount: cols,
+      mergedCells: [],
+    };
+    proTables = [...proTables, snapshot];
+    notify(`已加入合并队列，当前共 ${proTables.length} 张表格`);
+  }
+
+  async function runExportMergedTablesXlsxV18(): Promise<void> {
+    if (proTables.length === 0) {
+      notify('请先识别多张表格或将表格加入合并队列', true);
+      return;
+    }
+    const baseName = xlsxSheetName.trim() || '合并表格';
+    const target = await pickSaveFilePath(
+      `${baseName}_${timestampTag()}.xlsx`,
+      'Excel 电子表格 (.xlsx)',
+      ['xlsx']
+    );
+    if (!target) return;
+    const payload = buildMergedTablePayload(
+      proTables,
+      mergedTablesMode,
+      target,
+      proTables.map((_, i) => `${baseName}${i + 1}`),
+      baseName
+    );
+    if (payload.tables.length === 0) {
+      notify('所选表格均为空白，无法导出', true);
+      return;
+    }
+    busyMessage = '正在合并导出多表 Excel 电子表格 (.xlsx)…';
+    try {
+      const res = await docExportMergedTablesXlsxV18(payload);
+      const dedupHint =
+        res.dedupedHeaderRows > 0 ? `，自动去重 ${res.dedupedHeaderRows} 行重复表头` : '';
+      notify(
+        `合并导出成功：共 ${res.sheetCount} 个工作表、${res.totalRows} 行数据${dedupHint}（${res.savedPath}）`
+      );
+    } catch (e) {
+      notify(`合并导出 Excel 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runConvertPdfToRichDocV18(): Promise<void> {
+    if (!pdfSourcePath) {
+      notify('请先选择一份待转换的 PDF 文档', true);
+      return;
+    }
+    const filter = richDocFormatFilters(richDocFormat);
+    const defaultName = richDocDefaultName(pdfSourcePath, richDocFormat, timestampTag());
+    const target = await pickSaveFilePath(defaultName, filter.name, filter.extensions);
+    if (!target) return;
+    busyMessage = `正在将 PDF 转换为 ${richDocFormat.toUpperCase()} 文档…`;
+    try {
+      const saved = await docConvertPdfToRichDocV18({
+        pdfPath: pdfSourcePath,
+        password: pdfUnlockPwd.trim() || null,
+        format: richDocFormat,
+        targetPath: target,
+      });
+      notify(`PDF 已成功导出为 ${richDocFormat.toUpperCase()}：${saved}`);
+    } catch (e) {
+      notify(`PDF 转 ${richDocFormat.toUpperCase()} 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runGenerateSigningCertV18(): Promise<void> {
+    const cn = signCommonName.trim();
+    if (!cn) {
+      notify('请先填写签章人姓名或单位名称（CN）', true);
+      return;
+    }
+    busyMessage = '正在离线生成数字签章证书与私钥…';
+    try {
+      const cert = await docPdfGenerateSigningCertV18({
+        commonName: cn,
+        organization: signOrg.trim(),
+        email: signEmail.trim(),
+        validityDays: Math.max(1, Number(signValidityDays) || 365),
+        algorithm: signAlgorithm,
+      });
+      generatedCertV18 = cert;
+      const algoLabel =
+        SIGNING_ALGORITHMS.find((a) => a.id === signAlgorithm)?.label ?? signAlgorithm;
+      notify(`已生成 ${algoLabel} 签章证书（${cert.commonName} · 指纹 ${cert.sha256Fingerprint.slice(0, 12)}…）`);
+    } catch (e) {
+      notify(`生成签章证书失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runSignPdfDigitalV18(): Promise<void> {
+    if (!pdfSourcePath) {
+      notify('请先选择一份待签章的 PDF 文档', true);
+      return;
+    }
+    const cn = signCommonName.trim() || generatedCertV18?.commonName || '';
+    if (!cn) {
+      notify('请先填写签章人姓名或单位名称', true);
+      return;
+    }
+    const stem = fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '') || '已签章文档';
+    const target = await pickSaveFilePath(
+      `${stem}_数字签章_${timestampTag()}.pdf`,
+      'PDF 文档 (.pdf)',
+      ['pdf']
+    );
+    if (!target) return;
+    busyMessage = '正在为 PDF 写入数字签名与完整性校验摘要…';
+    try {
+      const res = await docPdfSignDigitalV18({
+        pdfPath: pdfSourcePath,
+        password: pdfUnlockPwd.trim() || null,
+        mode: 'self_issued',
+        signerName: cn,
+        organization: signOrg.trim() || null,
+        email: signEmail.trim() || null,
+        reason: signReason.trim() || null,
+        location: signLocation.trim() || null,
+        algorithm: signAlgorithm,
+        targetPath: target,
+      });
+      notify(`数字签章完成（签章人：${res.signerCn}）：${res.savedPath}`);
+    } catch (e) {
+      notify(`PDF 数字签章失败：${String(e)}`, true);
     } finally {
       busyMessage = '';
     }
@@ -1706,12 +2481,7 @@
     newCloudPresetId = preset.id;
     newCloudName = preset.name.split('（')[0].trim();
     newCloudRoot = preset.rootPathDefault || '/';
-    newCloudEndpoint =
-      preset.id === 'aliyun_drive'
-        ? 'https://openapi.alipan.com'
-        : preset.id === 'baidu_netdisk'
-          ? 'https://pan.baidu.com'
-          : '';
+    newCloudEndpoint = defaultEndpointForCloudPreset(preset);
     newCloudUser = '';
     newCloudSecret = '';
   }
@@ -1895,6 +2665,35 @@
     }
   }
 
+  async function runBookDewarpV18(dewarp: boolean, removeFingers: boolean): Promise<void> {
+    if (!scanSourcePath) {
+      notify('请先选择一张书籍拍摄照片', true);
+      return;
+    }
+    busyMessage =
+      dewarp && removeFingers
+        ? '正在展平书页曲面并自动消除按压手指…'
+        : dewarp
+          ? '正在展平书页曲面与书脊阴影…'
+          : '正在自动识别并消除书页边缘的手指…';
+    try {
+      const res = await docBookDewarpV18({
+        filePath: scanSourcePath,
+        dewarp,
+        removeFingers,
+        targetPath: null,
+      });
+      bookDewarpResult = res;
+      notify(
+        `${describeBookDewarpResult(res)}${res.savedPath ? `，已保存：${res.savedPath}` : ''}`
+      );
+    } catch (e) {
+      notify(`书页处理失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
   async function runManualOrImageFormulaParse(): Promise<void> {
     const manual = manualFormulaInput.trim();
     if (!manual && ocrPaths.length === 0) {
@@ -1925,21 +2724,32 @@
   }
 
   async function pickOfficeFileForPdfConvert(): Promise<void> {
-    const picked = await pickLocalDocumentPath('选择要转为 PDF 的 Word / Excel / PPT 文档');
+    if (!isTauriRuntime()) return;
+    const picked = await pickOfficeToPdfSourcePath(
+      '选择要转为 PDF 的 Word / WPS / Excel / PPT / RTF / EPUB / 网页文档'
+    );
     if (picked) {
+      if (!isOfficeToPdfSupported(picked)) {
+        notify(`暂不支持该文件类型。${OFFICE_TO_PDF_HINT}`, true);
+        return;
+      }
       officeToPdfSourcePath = picked;
     }
   }
 
   async function runReverseOfficeToPdf(): Promise<void> {
     if (!officeToPdfSourcePath) {
-      notify('请先选择一份 Word (.docx)、Excel (.xlsx) 或 PPT (.pptx) 文件', true);
+      notify(`请先选择要转换的文档（${OFFICE_TO_PDF_HINT}）`, true);
+      return;
+    }
+    if (!isOfficeToPdfSupported(officeToPdfSourcePath)) {
+      notify(`暂不支持该文件类型。${OFFICE_TO_PDF_HINT}`, true);
       return;
     }
     const stem = fileBaseName(officeToPdfSourcePath).replace(/\.[^.]+$/, '') || '转换文档';
     const target = await pickSaveFilePath(`${stem}_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
     if (!target) return;
-    busyMessage = '正在离线解析办公文档版式并排版导出为标准 PDF…';
+    busyMessage = '正在离线解析文档版式并排版导出为标准 PDF…';
     try {
       const saved = await docOfficeToPdf(officeToPdfSourcePath, target);
       notify(`已将办公文档转换为标准 PDF：${saved}`);
@@ -1962,6 +2772,7 @@
         sheetName: xlsxSheetName.trim() || '智能提取表格',
         exportXlsxPath: null,
       });
+      proTables = (res.tables ?? []).filter((t) => t.rows.length > 0);
       if (res.table && res.table.rows.length > 0) {
         editableTableRows = res.table.rows.map((r) => [...r]);
         const styleName =
@@ -2066,7 +2877,23 @@
     }
     const sid = targetSourceId ?? activeCloudSourceId;
     const activeSrc = docCloudSources.find((s) => s.id === sid);
-    const provider = providerHint ?? activeSrc?.kind ?? selectedQuickPreset?.kind ?? 'aliyun_drive';
+    const primaryHint =
+      providerHint ??
+      activeSrc?.presetId ??
+      activeSrc?.kind ??
+      selectedQuickPreset?.id ??
+      selectedQuickPreset?.kind ??
+      'aliyun_drive';
+    const fallbackKind = activeSrc?.kind ?? selectedQuickPreset?.kind;
+    const provider = oauthProviderForSource(primaryHint, fallbackKind);
+    if (!provider) {
+      notify(
+        cloudTokenOnlyHint(primaryHint, fallbackKind) ??
+          '该连接类型无需网页授权，请直接填写服务地址与凭据',
+        true
+      );
+      return;
+    }
     busyMessage = '已唤起系统浏览器进行安全授权，请在浏览器页面确认同意…';
     try {
       const res = await docCloudOauthAuthorize({
@@ -3436,6 +4263,122 @@
               <span>执行拆页展平</span>
             </button>
           </div>
+          <div class="inline-wm-bar book-mode-bar v18-dewarp-bar">
+            <Icon name="sparkles" size={14} />
+            <strong>单页精修展平：</strong>
+            <label class="checkbox-row">
+              <input
+                type="checkbox"
+                aria-label="开启书籍曲面展平"
+                bind:checked={bookV18Dewarp}
+              />
+              <span>书籍曲面展平</span>
+            </label>
+            <label class="checkbox-row">
+              <input
+                type="checkbox"
+                aria-label="开启自动消除手指"
+                bind:checked={bookV18RemoveFingers}
+              />
+              <span>自动消除手指</span>
+            </label>
+            <button
+              type="button"
+              class="btn btn-soft btn-sm"
+              aria-label="执行书籍曲面展平与自动消除手指"
+              disabled={(!bookV18Dewarp && !bookV18RemoveFingers) || Boolean(busyMessage)}
+              onclick={() => runBookDewarpV18(bookV18Dewarp, bookV18RemoveFingers)}
+            >
+              <Icon name="sparkles" size={13} />
+              <span>应用展平 / 消手指</span>
+            </button>
+          </div>
+        {/if}
+
+        {#if bookDewarpResult}
+          <div class="card stage-card">
+            <div class="stage-card-head">
+              <strong>
+                书页展平预览（{describeBookDewarpResult(bookDewarpResult)}）
+              </strong>
+              <div class="batch-head-actions">
+                <span class="stage-meta mono">
+                  {bookDewarpResult.width} × {bookDewarpResult.height} px
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="复制书页展平预览到剪贴板"
+                  onclick={() =>
+                    copyFrameResult(
+                      bookDewarpResult
+                        ? {
+                            frameId: bookDewarpResult.frameId,
+                            width: bookDewarpResult.width,
+                            height: bookDewarpResult.height,
+                          }
+                        : null
+                    )}
+                >
+                  复制
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  aria-label="保存书页展平结果为 PNG"
+                  onclick={() =>
+                    saveFrameAs(
+                      bookDewarpResult
+                        ? {
+                            frameId: bookDewarpResult.frameId,
+                            width: bookDewarpResult.width,
+                            height: bookDewarpResult.height,
+                          }
+                        : null,
+                      'png',
+                      'PinShot_Dewarp'
+                    )}
+                >
+                  保存 PNG
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-soft btn-sm"
+                  aria-label="保存书页展平结果为 PDF"
+                  onclick={() =>
+                    saveFrameAs(
+                      bookDewarpResult
+                        ? {
+                            frameId: bookDewarpResult.frameId,
+                            width: bookDewarpResult.width,
+                            height: bookDewarpResult.height,
+                          }
+                        : null,
+                      'pdf',
+                      'PinShot_Dewarp'
+                    )}
+                >
+                  保存 PDF
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  aria-label="关闭书页展平预览"
+                  onclick={() => (bookDewarpResult = null)}
+                >
+                  收起
+                </button>
+              </div>
+            </div>
+            <div class="result-stage">
+              <img
+                src={frameUrl(bookDewarpResult.frameId)}
+                alt="书籍曲面展平与自动消除手指处理预览"
+                class="stage-image"
+                draggable="false"
+              />
+            </div>
+          </div>
         {/if}
 
         {#if bookScanResult && bookScanResult.pages.length > 0}
@@ -3766,6 +4709,8 @@
                 ocrResult = null;
                 editableTableRows = [];
                 editableOcrText = '';
+                proTables = [];
+                resetProofState();
               }}
             >
               <Icon name="trash" size={13} />
@@ -4023,8 +4968,55 @@
                   <Icon name="copy" size={12} />
                   <span>CSV</span>
                 </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="将当前表格加入多表合并导出队列"
+                  disabled={editableTableRows.length === 0}
+                  onclick={queueCurrentTableForMerge}
+                >
+                  <Icon name="plus" size={12} />
+                  <span>加入合并（{proTables.length}）</span>
+                </button>
               </div>
             </div>
+
+            {#if proTables.length > 1}
+              <div class="v18-merge-bar">
+                <span class="field-label">
+                  已就绪 {proTables.length} 张表格{mergedRepeatedHeaders > 0
+                    ? `（检测到 ${mergedRepeatedHeaders} 处重复表头）`
+                    : ''}：
+                </span>
+                <select
+                  class="studio-select studio-select-xs"
+                  aria-label="选择多表合并导出 Excel 模式"
+                  bind:value={mergedTablesMode}
+                >
+                  {#each MERGED_TABLE_MODES as m (m.id)}
+                    <option value={m.id}>{m.label}</option>
+                  {/each}
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  aria-label="将多张识别表格合并导出为一个 Excel 文件"
+                  disabled={Boolean(busyMessage)}
+                  onclick={runExportMergedTablesXlsxV18}
+                >
+                  <Icon name="download" size={12} />
+                  <span>合并导出 Excel</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  aria-label="清空多表合并导出队列"
+                  onclick={() => (proTables = [])}
+                >
+                  清空队列
+                </button>
+              </div>
+            {/if}
 
             {#if editableTableRows.length === 0}
               <div class="batch-empty">
@@ -4161,6 +5153,159 @@
             ></textarea>
           </div>
         </div>
+
+        {#if ocrResult && proofPageCount > 0}
+          <div class="card sub-card doc-proof-card">
+            <div class="studio-section-head">
+              <h3 class="studio-section-title">
+                <span class="sec-icon"><Icon name="scan-text" size={15} /></span>
+                <span>图文对照逐行校对（点击双向联动定位）</span>
+                <span class="studio-count-pill">{proofLines.length} 行</span>
+                {#if proofEditedCount > 0}
+                  <span class="meta-pill pill-ok">已改 {proofEditedCount} 行</span>
+                {/if}
+              </h3>
+              <div class="batch-head-actions">
+                {#if proofPageCount > 1}
+                  <div class="doc-proof-pages" role="tablist" aria-label="切换逐行校对页码">
+                    {#each Array.from({ length: proofPageCount }, (_, i) => i) as pIdx (pIdx)}
+                      <button
+                        type="button"
+                        class={`btn btn-sm ${proofPageIdx === pIdx ? 'btn-soft' : 'btn-secondary'}`}
+                        aria-label={`查看第 ${pIdx + 1} 页图文校对`}
+                        onclick={() => {
+                          proofPageIdx = pIdx;
+                          proofActiveKey = null;
+                        }}
+                      >
+                        P{pIdx + 1}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+                <select
+                  class="studio-select studio-select-xs"
+                  aria-label="调整原图校对缩放比例"
+                  bind:value={proofZoom}
+                >
+                  <option value={1}>原图适应窗口</option>
+                  <option value={1.5}>放大 150%</option>
+                  <option value={2}>放大 200%</option>
+                  <option value={3}>放大 300%</option>
+                </select>
+                {#if proofEditedCount > 0}
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    aria-label="撤销逐行校对修改并恢复识别原文"
+                    onclick={() => {
+                      proofLineEdits = {};
+                      proofLineOffsets = {};
+                      if (ocrResult) {
+                        editableOcrText = ocrResult.formattedText || ocrResult.rawText;
+                      }
+                      notify('已恢复本次识别原始正文');
+                    }}
+                  >
+                    撤销修改
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            <div class="doc-proof-split">
+              <div
+                class="doc-proof-stage"
+                class:zoomed={proofZoom > 1}
+                bind:this={proofStageEl}
+                bind:clientWidth={proofStageW}
+              >
+                {#if proofPageFrame}
+                  <div
+                    class="doc-proof-wrap"
+                    style:width={proofZoom > 1
+                      ? `${Math.max(160, Math.round((proofStageW - 16) * proofZoom))}px`
+                      : null}
+                  >
+                    <img
+                      bind:this={proofImgEl}
+                      src={frameUrl(proofPageFrame.frameId)}
+                      alt={`第 ${proofPageIdx + 1} 页识别原图`}
+                      class="doc-proof-img"
+                      draggable="false"
+                    />
+                    {#each proofLines as line (line.key)}
+                      <button
+                        type="button"
+                        class="doc-proof-box"
+                        class:active={proofActiveKey === line.key}
+                        style:left={`${line.rect.x * 100}%`}
+                        style:top={`${line.rect.y * 100}%`}
+                        style:width={`${line.rect.w * 100}%`}
+                        style:height={`${line.rect.h * 100}%`}
+                        title={`${proofLineEdits[line.key] ?? line.text}（单击定位校对行，双击复制）`}
+                        aria-label={`定位识别行：${proofLineEdits[line.key] ?? line.text}`}
+                        onclick={() => locateProofLineFromBox(line.key)}
+                        ondblclick={() =>
+                          copyPlainText(proofLineEdits[line.key] ?? line.text, '单行文本')}
+                      ></button>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="batch-empty">
+                    <p>正在载入第 {proofPageIdx + 1} 页原图预览…</p>
+                  </div>
+                {/if}
+              </div>
+
+              <div class="doc-proof-list" role="list" aria-label="逐行识别校对输入框列表">
+                {#if proofLines.length === 0}
+                  <div class="batch-empty">
+                    <p>当前页未包含可定位的识别文字行。</p>
+                  </div>
+                {:else}
+                  {#each proofLines as line, idx (line.key)}
+                    <div
+                      class="doc-proof-row"
+                      class:active={proofActiveKey === line.key}
+                      class:edited={proofLineEdits[line.key] !== undefined &&
+                        proofLineEdits[line.key] !== line.text}
+                      role="listitem"
+                    >
+                      <span class="doc-proof-no mono">{idx + 1}</span>
+                      <input
+                        type="text"
+                        class="doc-proof-input"
+                        data-doc-proof-key={line.key}
+                        value={proofLineEdits[line.key] ?? line.text}
+                        aria-label={`校对第 ${idx + 1} 行：${line.text.slice(0, 18)}`}
+                        onfocus={() => selectProofLine(line.key)}
+                        onclick={() => selectProofLine(line.key)}
+                        oninput={(e) =>
+                          updateProofLineText(
+                            line.key,
+                            line.text,
+                            (e.currentTarget as HTMLInputElement).value
+                          )}
+                        onkeydown={(e) => handleDocProofKeydown(e, idx)}
+                      />
+                      <button
+                        type="button"
+                        class="doc-proof-copy"
+                        title="复制本行"
+                        aria-label={`复制第 ${idx + 1} 行识别文本`}
+                        onclick={() =>
+                          copyPlainText(proofLineEdits[line.key] ?? line.text, `第 ${idx + 1} 行`)}
+                      >
+                        <Icon name="copy" size={12} />
+                      </button>
+                    </div>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/if}
       {/if}
     </section>
   {/if}
@@ -4409,21 +5554,51 @@
             </div>
           </div>
 
-          <!-- 5b. Reverse Office -> PDF (.docx / .xlsx / .pptx -> .pdf) -->
+          <!-- 5a. PDF -> EPUB / HTML / RTF -->
+          <div class="tool-tile tool-tile-wide">
+            <div class="tool-tile-head">
+              <Icon name="book-open" size={15} />
+              <strong>PDF 转 EPUB / HTML / RTF（电子书阅读器、网页发布与富文本编辑直出）</strong>
+            </div>
+            <div class="tool-inline-row wrap-row">
+              <select
+                class="studio-select"
+                aria-label="选择 PDF 导出富文本或电子书格式"
+                bind:value={richDocFormat}
+              >
+                {#each RICH_DOC_FORMATS as rf (rf.id)}
+                  <option value={rf.id}>{rf.label}</option>
+                {/each}
+              </select>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="将 PDF 转换为所选 EPUB、HTML 或 RTF 文档"
+                disabled={!pdfSourcePath || Boolean(busyMessage)}
+                onclick={runConvertPdfToRichDocV18}
+              >
+                <Icon name="download" size={13} />
+                <span>导出 EPUB / HTML / RTF</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 5b. Reverse Office / E-Book / Web -> PDF -->
           <div class="tool-tile tool-tile-wide">
             <div class="tool-tile-head">
               <Icon name="repeat" size={15} />
-              <strong>办公文档反向转标准 PDF（Word / Excel / PPT 离线直转 PDF）</strong>
+              <strong>办公文档 / 电子书 / 网页反向转标准 PDF</strong>
             </div>
+            <p class="tool-tile-desc">{OFFICE_TO_PDF_HINT}</p>
             <div class="tool-inline-row wrap-row">
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
-                aria-label="选择要转为 PDF 的办公文档"
+                aria-label="选择要转为 PDF 的办公文档、电子书或网页文件"
                 onclick={pickOfficeFileForPdfConvert}
               >
                 <Icon name="folder" size={13} />
-                <span>{officeToPdfSourcePath ? '更换办公文档' : '选择 Word / Excel / PPT'}</span>
+                <span>{officeToPdfSourcePath ? '更换待转换文档' : '选择文档 / 电子书 / 网页'}</span>
               </button>
               {#if officeToPdfSourcePath}
                 <span class="file-chip mono" title={officeToPdfSourcePath}>
@@ -4433,7 +5608,7 @@
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                aria-label="离线将办公文档转换为标准 PDF"
+                aria-label="离线将所选文档转换为标准 PDF"
                 disabled={!officeToPdfSourcePath || Boolean(busyMessage)}
                 onclick={runReverseOfficeToPdf}
               >
@@ -4441,6 +5616,101 @@
                 <span>立即导出标准 PDF</span>
               </button>
             </div>
+          </div>
+
+          <!-- 5b2. PDF Digital Signature & Certificate Generation (Multi-Algorithm / SM2) -->
+          <div class="tool-tile tool-tile-wide">
+            <div class="tool-tile-head">
+              <Icon name="shield-check" size={15} />
+              <strong>PDF 数字签章与证书签发（支持 Ed25519 / ECDSA / 国密 SM2/SM3）</strong>
+            </div>
+            <p class="tool-tile-desc">
+              选择签名算法快速生成签章证书或直接签署当前 PDF；可视化编辑器中的无损交互表单填写同样完整支持加密文档与压缩结构 PDF（自动沿用上方解锁密码）。
+            </p>
+            <div class="tool-inline-row wrap-row">
+              <select
+                class="studio-select"
+                aria-label="选择数字签章密码算法"
+                bind:value={signAlgorithm}
+              >
+                {#each SIGNING_ALGORITHMS as alg (alg.id)}
+                  <option value={alg.id}>{alg.label}</option>
+                {/each}
+              </select>
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="签章人姓名 / 单位名称"
+                aria-label="签章人姓名或单位名称"
+                bind:value={signCommonName}
+              />
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="所属机构（选填）"
+                aria-label="签章人所属机构"
+                bind:value={signOrg}
+              />
+              <input
+                type="email"
+                class="studio-input studio-input-sm"
+                placeholder="联系邮箱（选填）"
+                aria-label="签章人联系邮箱"
+                bind:value={signEmail}
+              />
+              <input
+                type="number"
+                min="1"
+                max="10950"
+                class="studio-input studio-input-xs"
+                placeholder="有效天数"
+                aria-label="签章证书有效天数"
+                bind:value={signValidityDays}
+              />
+            </div>
+            <div class="tool-inline-row wrap-row">
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="签章理由（如：审核确认）"
+                aria-label="数字签章理由"
+                bind:value={signReason}
+              />
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="签章地点（选填）"
+                aria-label="数字签章地点"
+                bind:value={signLocation}
+              />
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="按所选算法生成自签发数字签章证书"
+                disabled={!signCommonName.trim() || Boolean(busyMessage)}
+                onclick={runGenerateSigningCertV18}
+              >
+                <Icon name="shield-check" size={13} />
+                <span>生成签章证书</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="使用所选算法对当前 PDF 执行数字签章"
+                disabled={!pdfSourcePath || (!signCommonName.trim() && !generatedCertV18) || Boolean(busyMessage)}
+                onclick={runSignPdfDigitalV18}
+              >
+                <Icon name="edit" size={13} />
+                <span>使用所选算法签章 PDF</span>
+              </button>
+            </div>
+            {#if generatedCertV18}
+              <div class="v18-cert-summary mono">
+                <span>证书：{generatedCertV18.commonName}</span>
+                <span>有效期：{generatedCertV18.validFrom} ~ {generatedCertV18.validTo}</span>
+                <span>指纹：{generatedCertV18.sha256Fingerprint.slice(0, 20)}…</span>
+              </div>
+            {/if}
           </div>
 
           <!-- 5c. Item 13: Multi-Page PDF / Batch Scan Full-Document Layout & Bilingual Translation -->
@@ -6153,7 +7423,14 @@
               </button>
             </div>
 
-            {#if selectedQuickPreset && (selectedQuickPreset.kind === 'aliyun_drive' || selectedQuickPreset.kind === 'baidu_netdisk' || selectedQuickPreset.kind === 'one_drive')}
+            {#if selectedQuickPreset && cloudTokenOnlyHint(selectedQuickPreset.id, selectedQuickPreset.kind)}
+              <div class="v18-token-hint">
+                <Icon name="info" size={13} />
+                <span>{cloudTokenOnlyHint(selectedQuickPreset.id, selectedQuickPreset.kind)}</span>
+              </div>
+            {/if}
+
+            {#if selectedQuickPreset && oauthProviderForSource(selectedQuickPreset.id, selectedQuickPreset.kind)}
               <div class="oauth-inline-box">
                 <span class="field-label">开放平台网页一键授权（支持后台令牌自动续期）：</span>
                 <div class="tool-inline-row wrap-row">
@@ -6176,7 +7453,11 @@
                     class="btn btn-soft btn-sm"
                     aria-label="在系统浏览器打开网盘一键安全授权"
                     disabled={!oauthClientId.trim() || Boolean(busyMessage)}
-                    onclick={() => runCloudOauthBrowserLogin(activeCloudSourceId, selectedQuickPreset?.kind)}
+                    onclick={() =>
+                      runCloudOauthBrowserLogin(
+                        activeCloudSourceId,
+                        selectedQuickPreset?.id || selectedQuickPreset?.kind
+                      )}
                   >
                     <Icon name="external-link" size={13} />
                     <span>浏览器一键安全授权</span>
@@ -8269,5 +9550,206 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 8px;
+  }
+
+  /* v1.18: Book dewarp bar, merged tables bar, cert summary, token hint & proofread click-sync */
+  .v18-dewarp-bar {
+    margin-top: 6px;
+  }
+
+  .v18-merge-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .v18-token-hint {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px dashed var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .v18-cert-summary {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .studio-input-xs {
+    width: 96px;
+  }
+
+  .doc-proof-card {
+    margin-top: 12px;
+  }
+
+  .doc-proof-pages {
+    display: inline-flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .doc-proof-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 12px;
+    min-height: 360px;
+  }
+
+  @media (max-width: 860px) {
+    .doc-proof-split {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .doc-proof-stage {
+    max-height: 460px;
+    min-height: 320px;
+    overflow: auto;
+    border-radius: var(--radius-sm);
+    background: var(--bg-stage);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+  }
+
+  .doc-proof-stage.zoomed {
+    justify-content: flex-start;
+    align-items: flex-start;
+  }
+
+  .doc-proof-wrap {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+  }
+
+  .doc-proof-stage.zoomed .doc-proof-wrap {
+    max-width: none;
+    flex-shrink: 0;
+    margin: auto;
+  }
+
+  .doc-proof-img {
+    display: block;
+    max-width: 100%;
+    max-height: 440px;
+    object-fit: contain;
+  }
+
+  .doc-proof-stage.zoomed .doc-proof-img {
+    width: 100%;
+    max-width: none;
+    max-height: none;
+  }
+
+  .doc-proof-box {
+    position: absolute;
+    border: 1.5px solid rgba(56, 189, 248, 0.78);
+    background: rgba(56, 189, 248, 0.12);
+    padding: 0;
+    border-radius: 2px;
+    cursor: pointer;
+  }
+
+  .doc-proof-box:hover,
+  .doc-proof-box.active {
+    border-color: #fbbf24;
+    background: rgba(251, 191, 36, 0.25);
+  }
+
+  .doc-proof-box.active {
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.55);
+    z-index: 3;
+  }
+
+  .doc-proof-list {
+    max-height: 460px;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-right: 2px;
+  }
+
+  .doc-proof-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-input);
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+
+  .doc-proof-row.active {
+    border-color: #fbbf24;
+    background: rgba(251, 191, 36, 0.12);
+  }
+
+  .doc-proof-row.edited .doc-proof-no {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .doc-proof-no {
+    flex: 0 0 auto;
+    min-width: 26px;
+    text-align: center;
+    font-size: 10.5px;
+    padding: 1px 4px;
+    border-radius: 99px;
+    color: var(--text-muted);
+  }
+
+  .doc-proof-input {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 12.5px;
+  }
+
+  .doc-proof-copy {
+    flex: 0 0 auto;
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .doc-proof-copy:hover {
+    background: var(--bg-card);
+    color: var(--brand-text);
   }
 </style>

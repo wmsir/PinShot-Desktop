@@ -296,20 +296,187 @@ object AndroidPhotoViewerBridge {
         val raw = uri?.let { u ->
             runCatching { context.contentResolver.openInputStream(u)?.use { it.readBytes() } }.getOrNull()
         }
-        if (raw != null && raw.size >= 4 &&
-            (raw[0].toInt() and 0xFF) == 0xFF &&
-            (raw[1].toInt() and 0xFF) == 0xD8
-        ) {
-            val cleanJpeg = PhotoViewerAlgorithms.stripJpegExifLossless(raw)
-            val fname = "PinShot_CleanLossless_$stamp.jpg"
-            StudioBitmapEngine.saveImageToGallery(context, cleanJpeg, fname, "image/jpeg").getOrThrow()
-            Pair(fname, true)
-        } else {
-            val bmp = fallbackBitmap ?: error("没有可导出的图片画面")
-            val bytes = StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, 94)
-            val fname = "PinShot_Clean_$stamp.jpg"
-            StudioBitmapEngine.saveImageToGallery(context, bytes, fname, "image/jpeg").getOrThrow()
-            Pair(fname, false)
+        if (raw != null && raw.size >= 8) {
+            val container = PhotoUltimateV18Engine.detectImageContainer(raw)
+            if (container != LosslessImageContainer.UNKNOWN) {
+                val stripped = PhotoUltimateV18Engine.losslessStripPrivacyMetadataV18(raw).getOrThrow()
+                val fname = "PinShot_CleanLossless_$stamp.${container.ext}"
+                StudioBitmapEngine.saveImageToGallery(context, stripped.bytes, fname, container.mime).getOrThrow()
+                return@runCatching Pair(fname, stripped.wasLossless)
+            }
+        }
+        val bmp = fallbackBitmap ?: error("没有可导出的图片画面")
+        val bytes = StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, 94)
+        val fname = "PinShot_Clean_$stamp.jpg"
+        StudioBitmapEngine.saveImageToGallery(context, bytes, fname, "image/jpeg").getOrThrow()
+        Pair(fname, false)
+    }
+
+    fun exportLosslessRotatedPhotoV18(
+        context: Context,
+        uri: Uri,
+        quarterTurnsCW: Int
+    ): Result<Pair<String, String>> = runCatching {
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("无法读取源图片字节")
+        val res = PhotoUltimateV18Engine.losslessRotateImageV18(raw, quarterTurnsCW).getOrThrow()
+        val fname = "PinShot_RotLossless_${System.currentTimeMillis() / 1000L}.${res.container.ext}"
+        StudioBitmapEngine.saveImageToGallery(context, res.bytes, fname, res.container.mime).getOrThrow()
+        fname to res.summary
+    }
+
+    fun exportLosslessTimestampEditedPhotoV18(
+        context: Context,
+        uri: Uri,
+        exifTimestamp: String
+    ): Result<Pair<String, String>> = runCatching {
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("无法读取源图片字节")
+        val res = PhotoUltimateV18Engine.losslessEditCaptureTimestampV18(raw, exifTimestamp).getOrThrow()
+        val fname = "PinShot_TimeEdit_${System.currentTimeMillis() / 1000L}.${res.container.ext}"
+        StudioBitmapEngine.saveImageToGallery(context, res.bytes, fname, res.container.mime).getOrThrow()
+        fname to res.summary
+    }
+
+    fun exportMultiSizeIcoFromBitmapV18(
+        context: Context,
+        bitmap: Bitmap,
+        sizes: List<Int> = listOf(16, 32, 48, 64, 128, 256)
+    ): Result<String> = runCatching {
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(bitmap)
+        val icoBytes = PhotoUltimateV18Engine.packMultiSizeIco(RgbaImageBuffer(rgba, bitmap.width, bitmap.height), sizes).getOrThrow()
+        val fname = "PinShot_Icon_${System.currentTimeMillis() / 1000L}.ico"
+        StudioBitmapEngine.saveFileToDownloads(context, icoBytes, fname, "image/x-icon").getOrThrow()
+        fname
+    }
+
+    fun exportSmartLongImagePagesV18(
+        context: Context,
+        bitmap: Bitmap,
+        preset: LongImageAspectPreset = LongImageAspectPreset.PORTRAIT_3_4
+    ): AndroidBatchResult {
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(bitmap)
+        val pages = PhotoUltimateV18Engine.sliceLongImageSmartPagesV18(rgba, bitmap.width, bitmap.height, preset)
+        val stamp = System.currentTimeMillis() / 1000L
+        var ok = 0; var fail = 0
+        for (p in pages) {
+            val bmp = StudioBitmapEngine.rgbaBytesToBitmap(p.rgba, p.width, p.height)
+            val png = StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.PNG, 100)
+            bmp.recycle()
+            val fname = "PinShot_LongPage_${stamp}_P${p.pageIndex + 1}.png"
+            if (StudioBitmapEngine.saveImageToGallery(context, png, fname, "image/png").isSuccess) ok++ else fail++
+        }
+        return AndroidBatchResult(ok, fail, "智能避文字防截断切图完成：共导出 $ok 张分页图至相册")
+    }
+
+    fun exportCustomGridV18(
+        context: Context,
+        bitmap: Bitmap,
+        rows: Int,
+        cols: Int,
+        cornerRadiusPx: Int = 0,
+        paddingPx: Int = 0
+    ): AndroidBatchResult {
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(bitmap)
+        val tiles = PhotoUltimateV18Engine.sliceCustomGridV18(rgba, bitmap.width, bitmap.height, rows, cols, cornerRadiusPx, paddingPx)
+        val stamp = System.currentTimeMillis() / 1000L
+        var ok = 0; var fail = 0
+        for (t in tiles) {
+            val bmp = StudioBitmapEngine.rgbaBytesToBitmap(t.rgba, t.width, t.height)
+            val png = StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.PNG, 100)
+            bmp.recycle()
+            val fname = "PinShot_Grid_${rows}x${cols}_${stamp}_${t.index + 1}.png"
+            if (StudioBitmapEngine.saveImageToGallery(context, png, fname, "image/png").isSuccess) ok++ else fail++
+        }
+        return AndroidBatchResult(ok, fail, "自定义 ${rows}×${cols} 切图完成：共导出 $ok 张切片至相册")
+    }
+
+    /**
+     * Decodes any compressed audio/video URI (MP3/FLAC/M4A/AAC/OGG/OPUS/MP4/MKV) to 16-bit stereo PCM
+     * via Android hardware MediaExtractor + MediaCodec for universal vocal/accompaniment isolation (#21).
+     */
+    fun decodeCompressedAudioToStereoWav16(
+        context: Context,
+        uri: Uri,
+        maxDurationSec: Int = 180
+    ): Result<ByteArray> = runCatching {
+        val extractor = android.media.MediaExtractor()
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: error("无法读取音频文件")
+        pfd.use { fd ->
+            extractor.setDataSource(fd.fileDescriptor)
+            var audioTrack = -1
+            var format: android.media.MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(android.media.MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrack = i; format = fmt; break
+                }
+            }
+            require(audioTrack >= 0 && format != null) { "文件中未检测到音频轨道" }
+            extractor.selectTrack(audioTrack)
+            val mime = format!!.getString(android.media.MediaFormat.KEY_MIME)!!
+            val sampleRate = if (format!!.containsKey(android.media.MediaFormat.KEY_SAMPLE_RATE)) format!!.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) else 44100
+            val channels = if (format!!.containsKey(android.media.MediaFormat.KEY_CHANNEL_COUNT)) format!!.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) else 2
+            val maxSamples = sampleRate * 2 * maxDurationSec.coerceIn(5, 600)
+
+            val codec = android.media.MediaCodec.createDecoderByType(mime)
+            val pcmOut = ByteArrayOutputStream(min(maxSamples * 2, 2 * 1024 * 1024))
+            try {
+                codec.configure(format, null, null, 0)
+                codec.start()
+                val info = android.media.MediaCodec.BufferInfo()
+                var eosIn = false
+                var eosOut = false
+                while (!eosOut && pcmOut.size() < maxSamples * 2) {
+                    if (!eosIn) {
+                        val inIdx = codec.dequeueInputBuffer(10_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val read = extractor.readSampleData(inBuf, 0)
+                                if (read < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0L, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    eosIn = true
+                                } else {
+                                    codec.queueInputBuffer(inIdx, 0, read, extractor.sampleTime, 0)
+                                    extractor.advance()
+                                }
+                            }
+                        }
+                    }
+                    val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                    if (outIdx >= 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            val chunk = ByteArray(info.size)
+                            outBuf.position(info.offset)
+                            outBuf.get(chunk)
+                            if (channels == 1) {
+                                // Duplicate mono 16-bit samples to stereo
+                                var k = 0
+                                while (k + 1 < chunk.size) {
+                                    pcmOut.write(chunk[k].toInt()); pcmOut.write(chunk[k + 1].toInt())
+                                    pcmOut.write(chunk[k].toInt()); pcmOut.write(chunk[k + 1].toInt())
+                                    k += 2
+                                }
+                            } else {
+                                pcmOut.write(chunk)
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eosOut = true
+                    }
+                }
+            } finally {
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+                runCatching { extractor.release() }
+            }
+            val raw = pcmOut.toByteArray()
+            val bb = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val shorts = ShortArray(raw.size / 2) { bb.short }
+            VocalIsolationDspEngine.encodeStereoWav16(shorts, sampleRate)
         }
     }
 

@@ -296,6 +296,13 @@ object PhotoUltimateV17Engine {
     }
 
     fun inspectUniversalArchive(bytes: ByteArray, archiveName: String): Result<UniversalArchiveInspection> = runCatching {
+        val low = archiveName.lowercase(Locale.ROOT)
+        if (low.endsWith(".tar.gz") || low.endsWith(".tgz") || low.endsWith(".tar") || low.endsWith(".epub") ||
+            (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) ||
+            PhotoUltimateV18Engine.isTarArchive(bytes)
+        ) {
+            return@runCatching PhotoUltimateV18Engine.inspectExtendedImageArchive(bytes, archiveName).getOrThrow()
+        }
         when (detectArchiveKind(bytes)) {
             ArchiveContainerKind.SEVEN_Z -> inspect7z(bytes, archiveName)
             ArchiveContainerKind.RAR5 -> inspectRar5(bytes, archiveName)
@@ -591,6 +598,10 @@ object PhotoUltimateV17Engine {
             methodId.size == 1 && methodId[0] == 0x00.toByte() -> "Copy"
             methodId.size == 1 && methodId[0] == 0x21.toByte() -> "LZMA2"
             methodId.size == 3 && methodId[0] == 0x03.toByte() && methodId[1] == 0x01.toByte() && methodId[2] == 0x01.toByte() -> "LZMA"
+            methodId.size == 3 && methodId[0] == 0x04.toByte() && methodId[1] == 0x02.toByte() && methodId[2] == 0x02.toByte() -> "BZip2"
+            methodId.size == 3 && methodId[0] == 0x03.toByte() && methodId[1] == 0x04.toByte() && methodId[2] == 0x01.toByte() -> "PPMd"
+            methodId.size == 4 && methodId[0] == 0x03.toByte() && methodId[1] == 0x03.toByte() && methodId[2] == 0x01.toByte() && methodId[3] == 0x03.toByte() -> "BCJ"
+            methodId.size == 4 && methodId[0] == 0x03.toByte() && methodId[1] == 0x03.toByte() && methodId[2] == 0x01.toByte() && methodId[3] == 0x1B.toByte() -> "BCJ2"
             else -> "7z-Codec"
         }
         return Parsed7zHeader(
@@ -645,6 +656,9 @@ object PhotoUltimateV17Engine {
             "Copy" -> packedStream
             "LZMA2" -> decodeLzma2Stream(packedStream, parsed.unpackSizes.sum().toInt().coerceAtLeast(packedStream.size))
             "LZMA" -> decodeLzma1Raw(packedStream, parsed.methodProps, parsed.unpackSizes.sum().toInt())
+            "BZip2" -> PhotoUltimateV18Engine.decodeBZip2Stream(packedStream)
+            "PPMd" -> PhotoUltimateV18Engine.decode7zPpmdStream(packedStream, parsed.unpackSizes.sum().toInt().coerceAtLeast(packedStream.size))
+            "BCJ", "BCJ2" -> PhotoUltimateV18Engine.decode7zBcjX86Filter(packedStream)
             else -> error("暂不支持的 7z 压缩算法: ${parsed.methodLabel}")
         }
 
@@ -1308,6 +1322,10 @@ object PhotoUltimateV17Engine {
                     e.method == 99 -> "WinZip-AES256"
                     e.encrypted -> "ZipCrypto"
                     e.method == 8 -> "Deflate"
+                    e.method == 9 -> "Deflate64"
+                    e.method == 12 -> "BZip2"
+                    e.method == 14 -> "LZMA"
+                    e.method == 93 -> "Zstd"
                     else -> "Store"
                 },
                 isEncrypted = e.encrypted,
@@ -1407,7 +1425,7 @@ object PhotoUltimateV17Engine {
             val payload = lc.readBytes(entry.compSize)
 
             if (!entry.encrypted) {
-                unlocked[entry.name] = inflateZipMethod(payload, entry.method)
+                unlocked[entry.name] = inflateZipMethod(payload, entry.method, entry.uncompSize)
                 continue
             }
 
@@ -1441,7 +1459,7 @@ object PhotoUltimateV17Engine {
                     error("AES 认证摘要校验失败，密码错误或文件已损坏")
                 }
                 val decrypted = winZipAesCtrTransform(cipherData, encKey)
-                unlocked[entry.name] = inflateZipMethod(decrypted, aesInfo.actualMethod)
+                unlocked[entry.name] = inflateZipMethod(decrypted, aesInfo.actualMethod, entry.uncompSize)
             } else {
                 schemeLabel = "ZipCrypto"
                 require(payload.size >= 12) { "ZipCrypto 加密头长度不足" }
@@ -1462,7 +1480,7 @@ object PhotoUltimateV17Engine {
                 for (i in 12 until payload.size) {
                     decrypted[i - 12] = st.decrypt(payload[i].toInt() and 0xFF).toByte()
                 }
-                val plain = inflateZipMethod(decrypted, entry.method)
+                val plain = inflateZipMethod(decrypted, entry.method, entry.uncompSize)
                 if (entry.crc32 != 0L && crc32Value(plain) != entry.crc32) {
                     error("密码校验未通过（CRC32 不匹配）")
                 }
@@ -1528,7 +1546,7 @@ object PhotoUltimateV17Engine {
         return out
     }
 
-    private fun inflateZipMethod(raw: ByteArray, method: Int): ByteArray = when (method) {
+    private fun inflateZipMethod(raw: ByteArray, method: Int, expectedUncompSize: Int = 0): ByteArray = when (method) {
         0 -> raw
         8 -> {
             val inf = Inflater(true)
@@ -1549,6 +1567,16 @@ object PhotoUltimateV17Engine {
             }
             out.toByteArray()
         }
+        9 -> PhotoUltimateV18Engine.decodeDeflate64Stream(raw)
+        12 -> PhotoUltimateV18Engine.decodeBZip2Stream(raw)
+        14 -> {
+            require(raw.size >= 9) { "ZIP LZMA 压缩数据头损坏" }
+            val propSize = (raw[2].toInt() and 0xFF) or ((raw[3].toInt() and 0xFF) shl 8)
+            val props = raw.copyOfRange(4, min(raw.size, 4 + propSize))
+            val stream = raw.copyOfRange(min(raw.size, 4 + propSize), raw.size)
+            decodeLzma1Raw(stream, props, expectedUncompSize.coerceAtLeast(stream.size))
+        }
+        93 -> PhotoUltimateV18Engine.decodeZstdStream(raw)
         else -> error("不支持的 ZIP 压缩方法: $method")
     }
 

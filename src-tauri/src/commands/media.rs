@@ -2485,9 +2485,177 @@ fn resolve_target_video_path(
     Ok(session.video_path)
 }
 
+fn resolve_effective_ffmpeg_download_plan() -> pinshot_media::OfficialFfmpegDownloadPlan {
+    let mut plan = current_official_ffmpeg_download_plan();
+    #[cfg(target_os = "linux")]
+    {
+        if !plan.guide.auto_download_supported || plan.primary_zip_url.is_empty() {
+            let (arch_slug, tar_url) = if cfg!(target_arch = "aarch64") {
+                (
+                    "arm64",
+                    "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz",
+                )
+            } else {
+                (
+                    "amd64",
+                    "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
+                )
+            };
+            plan.guide.auto_download_supported = true;
+            plan.guide.platform_label = format!("Linux ({arch_slug} · 官方正式版静态包 · 含 ffmpeg 与 ffprobe)");
+            plan.guide.estimated_size_label = "约 40–65 MB".to_string();
+            plan.primary_zip_url = tar_url.to_string();
+        }
+    }
+    plan
+}
+
+fn linux_ffmpeg_static_tar_xz_fallback_url() -> Option<&'static str> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz")
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        None
+    }
+}
+
+fn find_extracted_file_recursive(root: &Path, target_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 6 {
+        return None;
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let Ok(sm) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if sm.file_type().is_symlink() {
+            continue;
+        }
+        if sm.is_file() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == target_name)
+            {
+                return Some(p);
+            }
+        } else if sm.is_dir() {
+            if let Some(found) = find_extracted_file_recursive(&p, target_name, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn install_ffmpeg_from_tar_xz_archive(
+    st: &AppState,
+    archive_path: &Path,
+) -> Result<FfmpegPluginStatus, String> {
+    if !archive_path.is_file() {
+        return Err("已下载的 Linux FFmpeg tar.xz 静态包不存在".to_string());
+    }
+    let list_out = Command::new("tar")
+        .args(["-tJf"])
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("校验 tar.xz 压缩包清单失败: {e}"))?;
+    if !list_out.status.success() {
+        return Err("tar.xz 静态包格式无效或系统缺少 xz 解压支持".to_string());
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.split('/').any(|seg| seg == "..")
+        {
+            return Err("压缩包包含不安全路径，已拒绝解压".to_string());
+        }
+    }
+
+    let staging_dir = st
+        .app_data_dir
+        .join("transcode_tmp")
+        .join(format!("ffmpeg_tar_stage_{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+
+    struct DirCleanupGuard(PathBuf);
+    impl Drop for DirCleanupGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _dir_guard = DirCleanupGuard(staging_dir.clone());
+
+    let extract_status = Command::new("tar")
+        .args(["-xJf"])
+        .arg(archive_path)
+        .arg("-C")
+        .arg(&staging_dir)
+        .args(["--no-same-owner", "--no-same-permissions"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("解压 Linux FFmpeg tar.xz 静态包失败: {e}"))?;
+    if !extract_status.success() {
+        return Err("解压 Linux FFmpeg tar.xz 静态包失败".to_string());
+    }
+
+    let extracted_ffmpeg = find_extracted_file_recursive(&staging_dir, "ffmpeg", 0)
+        .ok_or_else(|| "静态包中未找到可执行的 ffmpeg 文件".to_string())?;
+    let extracted_ffprobe = find_extracted_file_recursive(&staging_dir, "ffprobe", 0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&extracted_ffmpeg, fs::Permissions::from_mode(0o755));
+        if let Some(ref probe) = extracted_ffprobe {
+            let _ = fs::set_permissions(probe, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let sha256 = pinshot_media::compute_file_sha256(&extracted_ffmpeg).map_err(|e| e.to_string())?;
+    let status = st
+        .media_manager
+        .install_ffmpeg_plugin(&extracted_ffmpeg, &sha256)
+        .map_err(|e| e.to_string())?;
+
+    if let Some(probe_src) = extracted_ffprobe {
+        if let Some(parent) = Path::new(&status.binary_path).parent() {
+            let probe_dst = parent.join("ffprobe");
+            if fs::copy(&probe_src, &probe_dst).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&probe_dst, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+
+    st.media_stream_server
+        .update_ffmpeg_binary(st.media_manager.verified_ffmpeg_binary());
+    Ok(status)
+}
+
 #[tauri::command]
 pub fn get_ffmpeg_download_guide() -> FfmpegDownloadGuide {
-    current_official_ffmpeg_download_plan().guide
+    resolve_effective_ffmpeg_download_plan().guide
 }
 
 #[tauri::command]
@@ -2672,7 +2840,7 @@ pub async fn download_official_ffmpeg(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<FfmpegPluginStatus, String> {
-    let plan = current_official_ffmpeg_download_plan();
+    let plan = resolve_effective_ffmpeg_download_plan();
     if !plan.guide.auto_download_supported || plan.primary_zip_url.is_empty() {
         return Err("当前系统暂不支持一键下载，请展开高级选项手动导入本地扩展组件".to_string());
     }
@@ -2761,10 +2929,12 @@ pub async fn download_official_ffmpeg(
     let tmp_dir = state.app_data_dir.join("transcode_tmp");
     let _ = fs::create_dir_all(&tmp_dir);
     let dl_id = uuid::Uuid::new_v4().simple().to_string();
-    let primary_zip_path = tmp_dir.join(format!("ffmpeg_official_{dl_id}.zip"));
+    let primary_is_tar_xz = plan.primary_zip_url.to_ascii_lowercase().ends_with(".tar.xz");
+    let primary_ext = if primary_is_tar_xz { "tar.xz" } else { "zip" };
+    let primary_zip_path = tmp_dir.join(format!("ffmpeg_official_{dl_id}.{primary_ext}"));
     let _primary_guard = TempFileGuard::new(Some(primary_zip_path.clone()));
 
-    let has_separate_ffprobe = plan.ffprobe_zip_url.is_some();
+    let has_separate_ffprobe = !primary_is_tar_xz && plan.ffprobe_zip_url.is_some();
     let primary_span = if has_separate_ffprobe { 50.0 } else { 82.0 };
     emit_ffmpeg_progress(
         &app,
@@ -2774,7 +2944,7 @@ pub async fn download_official_ffmpeg(
         4.0,
         "正在连接下载全格式影音扩展包…",
     );
-    let primary_bytes = download_url_to_temp_file(
+    let primary_dl_res = download_url_to_temp_file(
         &client,
         &cancel_flag,
         &app,
@@ -2787,29 +2957,82 @@ pub async fn download_official_ffmpeg(
             pct_span: primary_span,
         },
     )
-    .await?;
+    .await;
 
-    let mut ffprobe_zip_path_opt: Option<PathBuf> = None;
-    let mut _ffprobe_guard = TempFileGuard::new(None);
-    if let Some(ref probe_url) = plan.ffprobe_zip_url {
-        let p = tmp_dir.join(format!("ffprobe_official_{dl_id}.zip"));
-        _ffprobe_guard = TempFileGuard::new(Some(p.clone()));
-        let _ = download_url_to_temp_file(
-            &client,
-            &cancel_flag,
-            &app,
-            FfmpegDownloadTarget {
-                url: probe_url,
-                dst_path: &p,
-                max_bytes: plan.max_archive_bytes,
-                label: "影音信息解析组件",
-                pct_start: 54.0,
-                pct_span: 32.0,
-            },
-        )
-        .await?;
-        ffprobe_zip_path_opt = Some(p);
-    }
+    let (primary_bytes, use_tar_xz_archive, active_archive_path, ffprobe_zip_path_opt, _fallback_guard, _ffprobe_guard) =
+        match primary_dl_res {
+            Ok(bytes) => {
+                let mut probe_opt: Option<PathBuf> = None;
+                let mut probe_guard = TempFileGuard::new(None);
+                if has_separate_ffprobe {
+                    if let Some(ref probe_url) = plan.ffprobe_zip_url {
+                        let p = tmp_dir.join(format!("ffprobe_official_{dl_id}.zip"));
+                        probe_guard = TempFileGuard::new(Some(p.clone()));
+                        if download_url_to_temp_file(
+                            &client,
+                            &cancel_flag,
+                            &app,
+                            FfmpegDownloadTarget {
+                                url: probe_url,
+                                dst_path: &p,
+                                max_bytes: plan.max_archive_bytes,
+                                label: "影音信息解析组件",
+                                pct_start: 54.0,
+                                pct_span: 32.0,
+                            },
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            probe_opt = Some(p);
+                        }
+                    }
+                }
+                (
+                    bytes,
+                    primary_is_tar_xz,
+                    primary_zip_path.clone(),
+                    probe_opt,
+                    TempFileGuard::new(None),
+                    probe_guard,
+                )
+            }
+            Err(primary_err) => {
+                if let Some(fallback_url) = linux_ffmpeg_static_tar_xz_fallback_url() {
+                    if !cancel_flag.load(Ordering::SeqCst) && fallback_url != plan.primary_zip_url {
+                        let fb_path = tmp_dir.join(format!("ffmpeg_linux_static_{dl_id}.tar.xz"));
+                        let fb_guard = TempFileGuard::new(Some(fb_path.clone()));
+                        emit_ffmpeg_progress(
+                            &app,
+                            "downloading",
+                            0,
+                            0,
+                            8.0,
+                            "主线路不可用，正在切换 Linux 官方静态包源下载…",
+                        );
+                        let fb_bytes = download_url_to_temp_file(
+                            &client,
+                            &cancel_flag,
+                            &app,
+                            FfmpegDownloadTarget {
+                                url: fallback_url,
+                                dst_path: &fb_path,
+                                max_bytes: plan.max_archive_bytes,
+                                label: "Linux 全格式影音静态包",
+                                pct_start: 8.0,
+                                pct_span: 78.0,
+                            },
+                        )
+                        .await?;
+                        (fb_bytes, true, fb_path, None, fb_guard, TempFileGuard::new(None))
+                    } else {
+                        return Err(primary_err);
+                    }
+                } else {
+                    return Err(primary_err);
+                }
+            }
+        };
 
     emit_ffmpeg_progress(
         &app,
@@ -2821,15 +3044,27 @@ pub async fn download_official_ffmpeg(
     );
 
     let app_bg = app.clone();
-    let p_zip = primary_zip_path.clone();
-    let f_zip = ffprobe_zip_path_opt.clone();
+    let p_archive = active_archive_path;
+    let f_zip = ffprobe_zip_path_opt;
     let sha_opt = expected_zip_sha256.clone();
     let status = tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let out = st
-            .media_manager
-            .install_ffmpeg_from_archives(&p_zip, sha_opt.as_deref(), f_zip.as_deref())
-            .map_err(|e| e.to_string())?;
+        let out = if use_tar_xz_archive {
+            install_ffmpeg_from_tar_xz_archive(&st, &p_archive)?
+        } else {
+            let installed = st
+                .media_manager
+                .install_ffmpeg_from_archives(&p_archive, sha_opt.as_deref(), f_zip.as_deref())
+                .map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if !installed.binary_path.is_empty() {
+                    let _ = fs::set_permissions(&installed.binary_path, fs::Permissions::from_mode(0o755));
+                }
+            }
+            installed
+        };
         st.media_stream_server
             .update_ffmpeg_binary(st.media_manager.verified_ffmpeg_binary());
         Ok::<FfmpegPluginStatus, String>(out)
@@ -4509,13 +4744,17 @@ fn load_decoded_bitmap_subtitle_cues(
     Err("仅支持 Blu-ray PGS (.sup) 或 DVD VobSub (.idx/.sub) 图形字幕格式".to_string())
 }
 
-/// Runs the PCM16 Mid/Side vocal isolation pre-filter on a local WAV or media file, outputting
-/// a 16-bit mono vocal-isolated WAV for cleaner speech-to-lyrics recognition or offline vocal export.
+/// Runs the universal Mid/Side vocal & accompaniment isolation DSP engine on any WAV (8/16/24/32-bit
+/// PCM or 32-bit IEEE Float) or compressed audio/video file (`.mp3`, `.flac`, `.m4a`, `.aac`, `.ogg`,
+/// `.opus`, `.ape`, `.wv`, `.mp4`, `.mkv`, `.webm`, `.mov`) by automatically transcoding compressed
+/// inputs to a temporary 16-bit stereo WAV via the FFmpeg plugin (auto-cleaned via guard).
 #[tauri::command]
 pub async fn isolate_audio_vocals_wav(
     app: AppHandle,
     input_path: String,
     output_path: Option<String>,
+    accompaniment_output_path: Option<String>,
+    mode: Option<String>,
 ) -> Result<pinshot_media::VocalIsolationReport, String> {
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -4524,33 +4763,57 @@ pub async fn isolate_audio_vocals_wav(
         if !in_p.is_file() {
             return Err("未找到待提纯的音频文件".to_string());
         }
+        let tmp_dir = st.app_data_dir.join("transcode_tmp");
+        let _ = fs::create_dir_all(&tmp_dir);
+
         let out_p = match output_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => crate::state::validate_export_target_path(
                 explicit,
                 &["wav"],
                 &st.app_data_dir,
             )?,
-            None => {
-                let tmp_dir = st.app_data_dir.join("transcode_tmp");
-                let _ = fs::create_dir_all(&tmp_dir);
-                tmp_dir.join(format!("vocal_iso_{}.wav", uuid::Uuid::new_v4().simple()))
-            }
+            None => tmp_dir.join(format!("vocal_iso_{}.wav", uuid::Uuid::new_v4().simple())),
         };
 
-        let is_wav = in_p
+        let mode_lower = mode
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let acc_out_p: Option<PathBuf> = match accompaniment_output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => Some(crate::state::validate_export_target_path(
+                explicit,
+                &["wav"],
+                &st.app_data_dir,
+            )?),
+            None if matches!(mode_lower.as_str(), "both" | "accompaniment") => Some(
+                tmp_dir.join(format!("accompaniment_iso_{}.wav", uuid::Uuid::new_v4().simple())),
+            ),
+            None => None,
+        };
+
+        let ext_lower = in_p
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-        if is_wav {
-            return pinshot_media::isolate_vocals_pcm16_wav_file(&in_p, &out_p);
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        if ext_lower == "wav" || ext_lower == "wave" {
+            return pinshot_media::karaoke_pgs_tags::isolate_vocals_and_accompaniment_files(
+                &in_p,
+                &out_p,
+                acc_out_p.as_deref(),
+            );
         }
 
-        let ff = st
-            .media_manager
-            .verified_ffmpeg_binary()
-            .ok_or_else(|| "处理非 WAV 格式音频需要先启用全格式影音扩展包".to_string())?;
-        let tmp_dir = st.app_data_dir.join("transcode_tmp");
-        let _ = fs::create_dir_all(&tmp_dir);
+        let ff = st.media_manager.verified_ffmpeg_binary().ok_or_else(|| {
+            "处理 MP3/FLAC/M4A/AAC/OGG/OPUS/MP4/MKV/WebM 等压缩音视频需要先启用全格式影音扩展包"
+                .to_string()
+        })?;
         let raw_stereo = tmp_dir.join(format!(
             "vocal_src_{}.wav",
             uuid::Uuid::new_v4().simple()
@@ -4573,7 +4836,7 @@ pub async fn isolate_audio_vocals_wav(
                 "-i",
             ])
             .arg(&in_p)
-            .args(["-vn", "-ac", "2", "-ar", "16000", "-c:a", "pcm_s16le"])
+            .args(["-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le"])
             .arg(&raw_stereo)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -4581,9 +4844,13 @@ pub async fn isolate_audio_vocals_wav(
             .status()
             .map_err(|e| format!("解码立体声 WAV 失败: {e}"))?;
         if !status.success() || !raw_stereo.is_file() {
-            return Err("无法解码该音频文件进行人声提纯".to_string());
+            return Err("无法解码该音视频文件进行人声与伴奏分离".to_string());
         }
-        let mut rep = pinshot_media::isolate_vocals_pcm16_wav_file(&raw_stereo, &out_p)?;
+        let mut rep = pinshot_media::karaoke_pgs_tags::isolate_vocals_and_accompaniment_files(
+            &raw_stereo,
+            &out_p,
+            acc_out_p.as_deref(),
+        )?;
         rep.input_path = in_p.to_string_lossy().into_owned();
         Ok(rep)
     })

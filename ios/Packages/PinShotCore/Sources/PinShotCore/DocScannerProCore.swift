@@ -2810,12 +2810,22 @@ public enum CloudOAuthProvider: String, CaseIterable, Codable, Sendable {
     case aliyunDrive = "aliyun_drive"
     case baiduNetdisk = "baidu_netdisk"
     case oneDrive = "one_drive"
+    case quarkDrive = "quark_drive"
+    case tianyiCloud = "tianyi_cloud"
+    case drive115 = "drive_115"
+    case googleDrive = "google_drive"
+    case dropbox = "dropbox"
 
     public var label: String {
         switch self {
         case .aliyunDrive: return "阿里云盘"
         case .baiduNetdisk: return "百度网盘"
         case .oneDrive: return "OneDrive"
+        case .quarkDrive: return "夸克网盘"
+        case .tianyiCloud: return "天翼云盘"
+        case .drive115: return "115网盘"
+        case .googleDrive: return "Google Drive"
+        case .dropbox: return "Dropbox"
         }
     }
 
@@ -2824,6 +2834,11 @@ public enum CloudOAuthProvider: String, CaseIterable, Codable, Sendable {
         case .aliyunDrive: return .aliyunDrive
         case .baiduNetdisk: return .baiduNetdisk
         case .oneDrive: return .oneDrive
+        case .quarkDrive: return .quarkDrive
+        case .tianyiCloud: return .tianyiCloud
+        case .drive115: return .drive115
+        case .googleDrive: return .googleDrive
+        case .dropbox: return .dropbox
         default: return nil
         }
     }
@@ -3044,6 +3059,71 @@ public enum CloudOAuthPkceCodec {
                 URLQueryItem(name: "code_challenge_method", value: "S256")
             ]
             return comps.url
+
+        case .quarkDrive:
+            guard var comps = URLComponents(string: "https://pan.quark.cn/oauth/authorize") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "client_id", value: cid),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "redirect_uri", value: redir),
+                URLQueryItem(name: "scope", value: "drive:read,drive:write"),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "code_challenge", value: codeChallenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256")
+            ]
+            return comps.url
+
+        case .tianyiCloud:
+            guard var comps = URLComponents(string: "https://open.e.189.cn/api/logbox/oauth2/authorize.do") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "client_id", value: cid),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "redirect_uri", value: redir),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "code_challenge", value: codeChallenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256")
+            ]
+            return comps.url
+
+        case .drive115:
+            guard var comps = URLComponents(string: "https://passportapi.115.com/open/authorize") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "client_id", value: cid),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "redirect_uri", value: redir),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "code_challenge", value: codeChallenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256")
+            ]
+            return comps.url
+
+        case .googleDrive:
+            guard var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "client_id", value: cid),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "redirect_uri", value: redir),
+                URLQueryItem(name: "access_type", value: "offline"),
+                URLQueryItem(name: "prompt", value: "consent"),
+                URLQueryItem(name: "scope", value: "https://www.googleapis.com/auth/drive"),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "code_challenge", value: codeChallenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256")
+            ]
+            return comps.url
+
+        case .dropbox:
+            guard var comps = URLComponents(string: "https://www.dropbox.com/oauth2/authorize") else { return nil }
+            comps.queryItems = [
+                URLQueryItem(name: "client_id", value: cid),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "token_access_type", value: "offline"),
+                URLQueryItem(name: "redirect_uri", value: redir),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "code_challenge", value: codeChallenge),
+                URLQueryItem(name: "code_challenge_method", value: "S256")
+            ]
+            return comps.url
         }
     }
 
@@ -3126,6 +3206,71 @@ public enum CloudOAuthPkceCodec {
             if !sec.isEmpty { pairs.append(("client_secret", sec)) }
             let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
             return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .quarkDrive:
+            guard let url = URL(string: "https://pan.quark.cn/oauth/token") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "authorization_code"),
+                ("code", cleanCode),
+                ("redirect_uri", redirectUri),
+                ("code_verifier", codeVerifier)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .tianyiCloud:
+            guard let url = URL(string: "https://open.e.189.cn/api/logbox/oauth2/accessToken.do") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "authorization_code"),
+                ("code", cleanCode),
+                ("redirect_uri", redirectUri),
+                ("code_verifier", codeVerifier)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .drive115:
+            guard let url = URL(string: "https://passportapi.115.com/open/authCodeToToken") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "authorization_code"),
+                ("code", cleanCode),
+                ("redirect_uri", redirectUri),
+                ("code_verifier", codeVerifier)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .googleDrive:
+            guard let url = URL(string: "https://oauth2.googleapis.com/token") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "authorization_code"),
+                ("code", cleanCode),
+                ("redirect_uri", redirectUri),
+                ("code_verifier", codeVerifier)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .dropbox:
+            guard let url = URL(string: "https://api.dropboxapi.com/oauth2/token") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "authorization_code"),
+                ("code", cleanCode),
+                ("redirect_uri", redirectUri),
+                ("code_verifier", codeVerifier)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
         }
     }
 
@@ -3171,6 +3316,61 @@ public enum CloudOAuthPkceCodec {
                 ("grant_type", "refresh_token"),
                 ("refresh_token", rt),
                 ("scope", "offline_access Files.ReadWrite User.Read")
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .quarkDrive:
+            guard let url = URL(string: "https://pan.quark.cn/oauth/token") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .tianyiCloud:
+            guard let url = URL(string: "https://open.e.189.cn/api/logbox/oauth2/accessToken.do") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .drive115:
+            guard let url = URL(string: "https://passportapi.115.com/open/refreshToken") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .googleDrive:
+            guard let url = URL(string: "https://oauth2.googleapis.com/token") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt)
+            ]
+            if !sec.isEmpty { pairs.append(("client_secret", sec)) }
+            let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)
+            return OAuthHttpRequestSpec(url: url, method: "POST", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: body)
+
+        case .dropbox:
+            guard let url = URL(string: "https://api.dropboxapi.com/oauth2/token") else { return nil }
+            var pairs: [(String, String)] = [
+                ("client_id", cid),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt)
             ]
             if !sec.isEmpty { pairs.append(("client_secret", sec)) }
             let body = CloudDriveOpenApiCodec.buildFormURLEncodedBody(pairs)

@@ -2035,13 +2035,13 @@ fun PinShotMobileApp(
                 initialLyricsOffsetMs = lyricsOffsetMs,
                 initialHdrMode = hdrTransferMode,
                 initialToneCurve = toneCurvePreset,
-                onApply = { vm, off, hm, tc, tagTitle, _ ->
+                onApply = { vm, off, hm, tc, tagTitle, tagLyrics ->
                     vocalIsolationMode = vm
                     lyricsOffsetMs = off
                     hdrTransferMode = hm
                     toneCurvePreset = tc
                     showMediaKaraokeV17Dialog = false
-                    val tagNote = if (tagTitle.isNotBlank()) " · 标签「$tagTitle」已就绪" else ""
+                    val tagNote = if (tagTitle.isNotBlank() || tagLyrics.isNotBlank()) " · 全格式音频标签/歌词已就绪" else ""
                     statusBanner = "已应用 ${vm.label} · 歌词偏移 ${KaraokeWordSweepEngine.formatOffsetBadge(off)} · ${hm.label}$tagNote"
                 },
                 onDismiss = { showMediaKaraokeV17Dialog = false }

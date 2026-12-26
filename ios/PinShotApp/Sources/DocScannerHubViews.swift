@@ -1206,22 +1206,26 @@ private struct DocScanTabView: View {
         let idx = selectedIndex
         let src = pages[idx].processedImage
         let isRight = (idx % 2 == 1)
-        busyMessage = "正在执行书脊曲面字行拉直与边缘手指擦除…"
+        busyMessage = "正在执行 3D 书籍曲面网格展平与边缘手指智能擦除…"
         Task {
-            let cleaned = await Task.detached(priority: .userInitiated) {
-                DocScannerNativeEngine.decurveAndCleanBookPage(
-                    image: src,
+            let (cleaned, fingerPx) = await Task.detached(priority: .userInitiated) { () -> (UIImage, Int) in
+                let dewarped = DocScannerNativeEngine.dewarpBookCurveImage(src).image
+                let fingerRes = DocScannerNativeEngine.removeEdgeFingersFromImage(dewarped)
+                let polished = DocScannerNativeEngine.decurveAndCleanBookPage(
+                    image: fingerRes.image,
                     isRightPage: isRight,
                     eraseFingers: true,
                     filter: .bookCurveClean
                 )
+                return (polished, fingerRes.removedPixels)
             }.value
             busyMessage = ""
             if idx < pages.count {
                 pages[idx].originalImage = cleaned
                 pages[idx].processedImage = cleaned
                 pages[idx].quad = .full
-                onNotify("已完成书页曲面展平、书脊去阴影与边缘手指清除")
+                let fingerHint = fingerPx > 0 ? "（已自动修复 \(fingerPx) 像素边缘手指遮挡）" : ""
+                onNotify("已完成 3D 书页曲面展平与去阴影\(fingerHint)")
             }
         }
     }
@@ -1533,6 +1537,10 @@ private struct OcrTableTabView: View {
     @State private var recognizedFormulas: [RecognizedFormula] = []
     @State private var detectedTwoColumn: Bool = false
     @State private var extractedFields: [StructuredDocField] = []
+    @State private var syncLinesV18: [ProofreadSyncLineV18] = []
+    @State private var selectedSyncLineId: String? = nil
+    @State private var multiTablesBucketV18: [NamedTableInputV18] = []
+    @State private var xlsxMergeModeV18: XlsxTableMergeModeV18 = .multiSheet
     @State private var busyMessage: String = ""
 
     @State private var showSinglePicker: Bool = false
@@ -1559,6 +1567,17 @@ private struct OcrTableTabView: View {
 
                 if !busyMessage.isEmpty {
                     busyStatusBar(busyMessage)
+                }
+
+                if let firstImg = sourceImages.first, !syncLinesV18.isEmpty {
+                    ImageTextSyncProofreadCardV18(
+                        sourceImage: firstImg,
+                        lines: $syncLinesV18,
+                        selectedId: $selectedSyncLineId,
+                        onTextEdited: {
+                            editableText = syncLinesV18.map(\.text).joined(separator: "\n")
+                        }
+                    )
                 }
 
                 proofreadEditorCard
@@ -1965,11 +1984,75 @@ private struct OcrTableTabView: View {
                     }
                     .buttonStyle(.bordered)
                 }
+
+                multiTableXlsxMergeBar
             }
         }
         .padding(12)
         .background(StudioTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var multiTableXlsxMergeBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().overlay(StudioTheme.border)
+            HStack {
+                Text("多表合并导出单个 Excel 工作簿（队列 \(multiTablesBucketV18.count) 表）")
+                    .font(.caption2.bold())
+                    .foregroundStyle(StudioTheme.brandText)
+                Spacer()
+                Button("+ 加入当前表") {
+                    if !editableRows.isEmpty {
+                        multiTablesBucketV18.append(NamedTableInputV18(
+                            sheetName: "表格\(multiTablesBucketV18.count + 1)",
+                            rows: editableRows
+                        ))
+                        onNotify("已加入多表合并队列（共 \(multiTablesBucketV18.count) 张表）")
+                    }
+                }
+                .font(.caption2)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            Picker("合并模式", selection: $xlsxMergeModeV18) {
+                ForEach(XlsxTableMergeModeV18.allCases, id: \.rawValue) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+            Button {
+                exportMergedTablesXlsxV18()
+            } label: {
+                Label("导出多表合并工作簿 (.xlsx)", systemImage: "tablecells.badge.ellipsis")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(multiTablesBucketV18.isEmpty && editableRows.isEmpty)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+    }
+
+    private func exportMergedTablesXlsxV18() {
+        let tablesToMerge = multiTablesBucketV18.isEmpty
+            ? [NamedTableInputV18(sheetName: "Sheet1", rows: editableRows)]
+            : multiTablesBucketV18
+        switch DocUltimateV18Core.exportMergedTablesToXlsxV18(tables: tablesToMerge, mode: xlsxMergeModeV18) {
+        case .success(let xlsxData):
+            let fname = "PinShot_MergedTables_\(docHubTimestampTag()).xlsx"
+            let rec = DocScannerNativeEngine.saveExportedFile(
+                studio: studio,
+                data: xlsxData,
+                fileName: fname,
+                format: "xlsx",
+                sourceTag: xlsxMergeModeV18.rawValue
+            )
+            convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+            onNotify("已导出合并工作簿 \(fname)（\(xlsxMergeModeV18.rawValue)）")
+            onShareURL(URL(fileURLWithPath: rec.filePath))
+        case .failure(let err):
+            onNotify("合并导出失败：\(err.localizedDescription)")
+        }
     }
 
     private var structuredFieldsCard: some View {
@@ -2048,6 +2131,24 @@ private struct OcrTableTabView: View {
             detectedTwoColumn = parsed.isTwoColumnLayout
             extractedFields = parsed.extractedFields
             translatedText = ""
+            syncLinesV18 = parsed.lines.enumerated().map { idx, box in
+                ProofreadSyncLineV18(
+                    id: "sync_\(idx)",
+                    pageIndex: max(0, Int(floor(box.top))),
+                    text: box.text,
+                    left: box.left,
+                    top: box.top - floor(box.top),
+                    right: box.right,
+                    bottom: box.bottom - floor(box.top)
+                )
+            }
+            selectedSyncLineId = syncLinesV18.first?.id
+            if let tbl = parsed.table, !tbl.rows.isEmpty {
+                multiTablesBucketV18.append(NamedTableInputV18(
+                    sheetName: "表格\(multiTablesBucketV18.count + 1)",
+                    rows: tbl.rows
+                ))
+            }
             let tblHint = parsed.table.map { "，检测到 \($0.rows.count) 行表格" } ?? ""
             let fmlHint = parsed.formulas.isEmpty ? "" : "，解析 \(parsed.formulas.count) 条公式"
             onNotify("识别完成：共 \(parsed.charCount) 字\(tblHint)\(fmlHint)")
@@ -2242,10 +2343,15 @@ private struct PdfConverterTabView: View {
     @State private var showMultiImagePicker: Bool = false
     @State private var multiImageItems: [PhotosPickerItem] = []
     @State private var showTextToDocSheet: Bool = false
+    @State private var showDocUltimateV18Sheet: Bool = false
+    @State private var showV18UnlockPdfImporter: Bool = false
+    @State private var showV18PdfToRichImporter: Bool = false
+    @State private var pendingV18UnlockPassword: String = ""
+    @State private var pendingV18RichTarget: RichDocTargetFormatV18 = .epub
 
     private var officeAllowedTypes: [UTType] {
         var list: [UTType] = []
-        for ext in ["docx", "xlsx", "pptx"] {
+        for ext in ["docx", "xlsx", "pptx", "doc", "wps", "xls", "et", "ppt", "dps", "rtf", "epub", "html", "htm"] {
             if let t = UTType(filenameExtension: ext) { list.append(t) }
         }
         list.append(contentsOf: [.data, .item])
@@ -2310,8 +2416,41 @@ private struct PdfConverterTabView: View {
                             handleOfficeToPdfSelection(url)
                         }
                     }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fileImporter(
+                        isPresented: $showV18UnlockPdfImporter,
+                        allowedContentTypes: [.pdf],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let url = urls.first {
+                            handleV18ModernPdfUnlock(url)
+                        }
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fileImporter(
+                        isPresented: $showV18PdfToRichImporter,
+                        allowedContentTypes: [.pdf],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let url = urls.first {
+                            handleV18PdfToRichDoc(url)
+                        }
+                    }
             }
         )
+        .sheet(isPresented: $showDocUltimateV18Sheet) {
+            DocUltimateV18SheetView(
+                onRunAction: { act in
+                    showDocUltimateV18Sheet = false
+                    handleDocUltimateV18Action(act)
+                },
+                onDismiss: { showDocUltimateV18Sheet = false }
+            )
+        }
         .fullScreenCover(item: $visualEditSession) { target in
             VisualPdfPageEditorSheet(
                 sourceURL: target.url,
@@ -2392,8 +2531,11 @@ private struct PdfConverterTabView: View {
                     pendingSingleAction = .fullDocumentTranslation
                     showSinglePdfImporter = true
                 }
-                converterTile("Word/Excel/PPT 转 PDF", "离线排版生成高清多页 PDF", "arrow.uturn.backward.square") {
+                converterTile("全系办公/富文本转 PDF", "doc/wps/xls/ppt/rtf/epub/html", "arrow.uturn.backward.square") {
                     showOfficeToPdfImporter = true
+                }
+                converterTile("PDF 2.0解锁 · 国密签章", "AES-256·SM2/SM3·PDF转EPUB", "lock.shield.fill") {
+                    showDocUltimateV18Sheet = true
                 }
             }
         }
@@ -2991,8 +3133,34 @@ private struct PdfConverterTabView: View {
         }
         let stem = docHubSafeFileStem(url.deletingPathExtension().lastPathComponent, fallback: "Office_\(docHubTimestampTag())")
         let origExt = url.pathExtension.uppercased()
+        let lowerExt = url.pathExtension.lowercased()
+        let isLegacyOrRich = ["doc", "wps", "xls", "et", "ppt", "dps", "rtf", "epub", "html", "htm"].contains(lowerExt)
         busyMessage = "正在离线解析 \(origExt) 并排版生成高清多页 PDF…"
         Task {
+            if isLegacyOrRich {
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.convertLegacyOrRichDocumentToPdf(url: localURL)
+                }.value
+                switch res {
+                case .success(let pdfBytes):
+                    let fname = "\(stem).pdf"
+                    let rec = DocScannerNativeEngine.saveExportedFile(
+                        studio: studio,
+                        data: pdfBytes,
+                        fileName: fname,
+                        format: "pdf",
+                        sourceTag: "\(origExt) 转 PDF"
+                    )
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    busyMessage = ""
+                    onNotify("\(origExt) 转换 PDF 完成（\(docHubFormatBytes(rec.sizeBytes))）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    busyMessage = ""
+                    onNotify("\(origExt) 转 PDF 失败：\(err.localizedDescription)")
+                }
+                return
+            }
             let res = await Task.detached(priority: .userInitiated) {
                 DocScannerNativeEngine.convertOfficeFileToPdf(url: localURL, titleOverride: stem)
             }.value
@@ -3153,6 +3321,107 @@ private struct PdfConverterTabView: View {
             convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
             onNotify("文本已导出为 Word：\(fname)")
             onShareURL(URL(fileURLWithPath: rec.filePath))
+        }
+    }
+
+    private func handleDocUltimateV18Action(_ act: String) {
+        if act.hasPrefix("unlock_pdf:") {
+            pendingV18UnlockPassword = String(act.dropFirst("unlock_pdf:".count))
+            showV18UnlockPdfImporter = true
+        } else if act.hasPrefix("xref_acroform_probe:") {
+            let xrefPdf = DocUltimateV18Core.buildSyntheticXRefStreamPdfV18(sampleText: "XRef Probe")
+            if case .success(let updated) = DocUltimateV18Core.appendLosslessAcroFormUpdateV18(
+                originalPdf: xrefPdf,
+                fields: [IncrementalAcroFieldSpecV17(fieldName: "status", value: "Verified")]
+            ) {
+                onNotify("压缩 XRef 流无损增量 AcroForm 填表校验通过（\(updated.count) B）")
+            }
+        } else if act == "legacy_to_pdf" {
+            showOfficeToPdfImporter = true
+        } else if act.hasPrefix("pdf_to_rich:") {
+            let rawFmt = String(act.dropFirst("pdf_to_rich:".count))
+            pendingV18RichTarget = RichDocTargetFormatV18(rawValue: rawFmt) ?? .epub
+            showV18PdfToRichImporter = true
+        } else if act.hasPrefix("seal_sign_verify:") {
+            let parts = String(act.dropFirst("seal_sign_verify:".count)).components(separatedBy: "|")
+            let alg = PdfSignAlgorithmV18(rawValue: parts.first ?? "") ?? .sm2Sm3
+            let cn = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "瞬贴电子章"
+            let basePdf = DocUltimateV18Core.buildVectorTextPdfV18(title: cn, pages: [["PinShot Seal Verification"]])
+            let identity = DocUltimateV18Core.createSealSignerIdentityV18(algorithm: alg, commonName: cn)
+            if case .success(let signed) = DocUltimateV18Core.signPdfSealV18(originalPdf: basePdf, signer: identity) {
+                let ver = DocUltimateV18Core.verifyPdfSealV18(signed)
+                onNotify(ver.summary)
+            }
+        } else if act == "p12_pbes1_probe" {
+            let salt = Data([1, 2, 3, 4, 5, 6, 7, 8])
+            let enc = DocUltimateV18Core.encryptLegacyP12PayloadV18(plaintext: Data("P12-OK".utf8), password: "test", salt: salt, iterations: 64, cipher: .pbeSha13DesCbc)
+            if case .success = DocUltimateV18Core.decryptLegacyP12PayloadV18(ciphertext: enc.ciphertext, password: "test", salt: salt, iterations: 64, cipher: .pbeSha13DesCbc, explicitIv: enc.iv) {
+                onNotify("传统 .p12 PBES1（3DES-CBC / 40位·128位 RC2-CBC）解密通道校验通过")
+            }
+        }
+    }
+
+    private func handleV18ModernPdfUnlock(_ url: URL) {
+        guard let localURL = copySecurityScopedFileToTemp(url) else {
+            onNotify("无法读取加密 PDF 文件")
+            return
+        }
+        let pwd = pendingV18UnlockPassword
+        let stem = docHubSafeFileStem(url.deletingPathExtension().lastPathComponent, fallback: "Unlocked_\(docHubTimestampTag())")
+        busyMessage = "正在执行 PDF 1.6/1.7/2.0 密码解锁…"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.unlockModernPdfFile(url: localURL, password: pwd)
+            }.value
+            busyMessage = ""
+            switch res {
+            case .success(let unlocked):
+                let fname = "\(stem)_unlocked.pdf"
+                let rec = DocScannerNativeEngine.saveExportedFile(
+                    studio: studio,
+                    data: unlocked.decryptedPdfData,
+                    fileName: fname,
+                    format: "pdf",
+                    sourceTag: "PDF 现代解锁"
+                )
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                onNotify("解锁成功（\(unlocked.encryptionInfo.cipher.rawValue)，已解密 \(unlocked.decryptedObjectCount) 个对象）")
+                onShareURL(URL(fileURLWithPath: rec.filePath))
+            case .failure(let err):
+                onNotify("解锁失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private func handleV18PdfToRichDoc(_ url: URL) {
+        guard let localURL = copySecurityScopedFileToTemp(url) else {
+            onNotify("无法读取 PDF 文件")
+            return
+        }
+        let target = pendingV18RichTarget
+        let stem = docHubSafeFileStem(url.deletingPathExtension().lastPathComponent, fallback: "Export_\(docHubTimestampTag())")
+        busyMessage = "正在将 PDF 转换为 \(target.label)…"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.convertPdfFileToRichDoc(url: localURL, target: target)
+            }.value
+            busyMessage = ""
+            switch res {
+            case .success(let data):
+                let fname = "\(stem).\(target.rawValue)"
+                let rec = DocScannerNativeEngine.saveExportedFile(
+                    studio: studio,
+                    data: data,
+                    fileName: fname,
+                    format: target.rawValue,
+                    sourceTag: "PDF 转 \(target.rawValue.uppercased())"
+                )
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                onNotify("已导出 \(fname)（\(docHubFormatBytes(rec.sizeBytes))）")
+                onShareURL(URL(fileURLWithPath: rec.filePath))
+            case .failure(let err):
+                onNotify("导出失败：\(err.localizedDescription)")
+            }
         }
     }
 
@@ -3529,6 +3798,10 @@ private struct CloudDocsTabView: View {
         case .baiduNetdisk: return "externaldrive.badge.icloud"
         case .oneDrive: return "icloud.circle.fill"
         case .quarkDrive: return "sparkles"
+        case .tianyiCloud: return "cloud.bolt.fill"
+        case .drive115: return "tray.full.fill"
+        case .googleDrive: return "globe.americas.fill"
+        case .dropbox: return "shippingbox.fill"
         case .webDav: return "server.rack"
         case .smb: return "network"
         case .cloudAlist: return "square.stack.3d.up"
@@ -4968,7 +5241,39 @@ private struct QuickCloudSourceSheet: View {
                 validationError = "请完成安全登录授权或填写 OneDrive 访问令牌"
                 return
             }
-        case .quarkDrive, .webDav, .cloudAlist:
+        case .quarkDrive:
+            if resolvedEndpoint.isEmpty {
+                resolvedEndpoint = "https://drive-pc.quark.cn"
+            }
+            if DocUltimateV18Core.isQuarkNativeRestEndpoint(resolvedEndpoint) && trimmedSecret.isEmpty {
+                validationError = "请完成夸克网盘授权或填写访问令牌 / Cookie"
+                return
+            }
+        case .tianyiCloud:
+            if resolvedEndpoint.isEmpty { resolvedEndpoint = "https://api.cloud.189.cn" }
+            if trimmedSecret.isEmpty {
+                validationError = "请完成天翼云盘授权或填写访问令牌"
+                return
+            }
+        case .drive115:
+            if resolvedEndpoint.isEmpty { resolvedEndpoint = "https://proapi.115.com" }
+            if trimmedSecret.isEmpty {
+                validationError = "请完成 115 网盘授权或填写访问令牌"
+                return
+            }
+        case .googleDrive:
+            if resolvedEndpoint.isEmpty { resolvedEndpoint = "https://www.googleapis.com/drive/v3" }
+            if trimmedSecret.isEmpty {
+                validationError = "请完成 Google Drive 授权或填写访问令牌"
+                return
+            }
+        case .dropbox:
+            if resolvedEndpoint.isEmpty { resolvedEndpoint = "https://api.dropboxapi.com/2" }
+            if trimmedSecret.isEmpty {
+                validationError = "请完成 Dropbox 授权或填写访问令牌"
+                return
+            }
+        case .webDav, .cloudAlist:
             guard let url = URL(string: resolvedEndpoint),
                   let scheme = url.scheme?.lowercased(),
                   scheme == "http" || scheme == "https" else {
@@ -5381,4 +5686,109 @@ private struct DocHubShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - v1.18 Side-by-Side Image <-> Text Click-Sync Proofreading Card (#16)
+
+private struct ImageTextSyncProofreadCardV18: View {
+    let sourceImage: UIImage
+    @Binding var lines: [ProofreadSyncLineV18]
+    @Binding var selectedId: String?
+    let onTextEdited: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("图文点击联动校对（共 \(lines.count) 行）")
+                    .font(.caption.bold())
+                    .foregroundStyle(StudioTheme.brandText)
+                Spacer()
+                Text("点击左图框选或右侧行文本双向定位")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textMuted)
+            }
+
+            HStack(alignment: .top, spacing: 8) {
+                syncImagePane
+                    .frame(maxWidth: .infinity)
+                syncLinesPane
+                    .frame(maxWidth: .infinity)
+            }
+            .frame(height: 210)
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var syncImagePane: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                Image(uiImage: sourceImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .background(StudioTheme.stage)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                ForEach(lines.filter { $0.pageIndex == 0 }) { line in
+                    let isSel = (selectedId == line.id)
+                    let rx = CGFloat(max(0, min(1, line.left))) * geo.size.width
+                    let ry = CGFloat(max(0, min(1, line.top))) * geo.size.height
+                    let rw = max(16, CGFloat(max(0.02, line.right - line.left)) * geo.size.width)
+                    let rh = max(12, CGFloat(max(0.02, line.bottom - line.top)) * geo.size.height)
+                    Rectangle()
+                        .stroke(isSel ? Color.yellow : StudioTheme.brandText.opacity(0.65), lineWidth: isSel ? 2.0 : 1.0)
+                        .background(isSel ? Color.yellow.opacity(0.22) : Color.clear)
+                        .frame(width: rw, height: rh)
+                        .position(x: rx + rw * 0.5, y: ry + rh * 0.5)
+                        .onTapGesture {
+                            selectedId = line.id
+                        }
+                }
+            }
+        }
+    }
+
+    private var syncLinesPane: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: 4) {
+                    ForEach(lines.indices, id: \.self) { idx in
+                        let item = lines[idx]
+                        let isSel = (selectedId == item.id)
+                        TextField("", text: Binding(
+                            get: { idx < lines.count ? lines[idx].text : "" },
+                            set: { newVal in
+                                if idx < lines.count {
+                                    lines[idx].text = newVal
+                                    onTextEdited()
+                                }
+                            }
+                        ))
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
+                        .background(isSel ? StudioTheme.brandPrimary.opacity(0.28) : StudioTheme.stage)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isSel ? Color.yellow : StudioTheme.border, lineWidth: isSel ? 1.4 : 0.8)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .id(item.id)
+                        .onTapGesture {
+                            selectedId = item.id
+                        }
+                    }
+                }
+            }
+            .onChange(of: selectedId) { newId in
+                if let target = newId {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
 }

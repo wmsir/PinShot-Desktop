@@ -5,6 +5,7 @@
     addItemToSplitDock,
     clearSplitDockItems,
     closeSplitDock,
+    copyRenderedPng,
     copySplitDockItem,
     copyTextToClipboard,
     fitActiveWindowBesideDock,
@@ -12,7 +13,9 @@
     getAppSettings,
     getSplitDockState,
     listDisplays,
+    mediaUrl,
     openSplitCompare,
+    pickLocalMediaFile,
     popDockItemToPin,
     removeSplitDockItem,
     reorderSplitDockItem,
@@ -34,6 +37,19 @@
   } from '../lib/types';
 
   const WIDTH_PRESETS = [320, 380, 460, 560] as const;
+  const SPLIT_VIDEO_PREFIX = 'pinshot-media::';
+
+  interface SplitDockVideoInfo {
+    mediaId: string;
+    filePath: string;
+    src: string;
+  }
+
+  interface VideoCardControlState {
+    playing: boolean;
+    loop: boolean;
+    muted: boolean;
+  }
 
   let dock = $state<SplitDockState>(createDefaultSplitDockState());
   let displays = $state<DisplayTargetInfo[]>([]);
@@ -46,6 +62,132 @@
   let statusNotice = $state('');
   let busy = $state(false);
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let videoControlMap = $state<Record<string, VideoCardControlState>>({});
+  const videoElMap = new Map<string, HTMLVideoElement>();
+
+  function isVideoPath(path: string): boolean {
+    return /\.(mp4|webm|mov)$/i.test(path.trim());
+  }
+
+  function resolveDockVideoInfo(item: SplitDockItem): SplitDockVideoInfo | null {
+    if (item.kind === 'text') return null;
+    const raw = (item.textContent || '').trim();
+    if (raw.startsWith(SPLIT_VIDEO_PREFIX)) {
+      const rest = raw.slice(SPLIT_VIDEO_PREFIX.length);
+      const sep = rest.indexOf('::');
+      if (sep > 0) {
+        const mediaId = rest.slice(0, sep).trim();
+        const filePath = rest.slice(sep + 2).trim();
+        if (mediaId && isVideoPath(filePath)) {
+          return { mediaId, filePath, src: mediaUrl(mediaId) };
+        }
+      }
+    }
+    if (raw && isVideoPath(raw)) {
+      return { mediaId: '', filePath: raw, src: raw };
+    }
+    return null;
+  }
+
+  function getVideoControlState(itemId: string): VideoCardControlState {
+    return videoControlMap[itemId] ?? { playing: false, loop: true, muted: true };
+  }
+
+  function patchVideoControlState(itemId: string, patch: Partial<VideoCardControlState>): void {
+    const cur = getVideoControlState(itemId);
+    videoControlMap = {
+      ...videoControlMap,
+      [itemId]: { ...cur, ...patch },
+    };
+  }
+
+  function bindVideoElement(node: HTMLVideoElement, itemId: string) {
+    videoElMap.set(itemId, node);
+    return {
+      destroy() {
+        if (videoElMap.get(itemId) === node) {
+          videoElMap.delete(itemId);
+        }
+      },
+    };
+  }
+
+  function handleToggleVideoPlay(itemId: string): void {
+    const el = videoElMap.get(itemId);
+    if (!el) return;
+    if (el.paused) {
+      void el.play().catch(() => {});
+      patchVideoControlState(itemId, { playing: true });
+    } else {
+      el.pause();
+      patchVideoControlState(itemId, { playing: false });
+    }
+  }
+
+  function handleToggleVideoLoop(itemId: string): void {
+    const cur = getVideoControlState(itemId);
+    const next = !cur.loop;
+    patchVideoControlState(itemId, { loop: next });
+    const el = videoElMap.get(itemId);
+    if (el) el.loop = next;
+  }
+
+  function handleToggleVideoMute(itemId: string): void {
+    const cur = getVideoControlState(itemId);
+    const next = !cur.muted;
+    patchVideoControlState(itemId, { muted: next });
+    const el = videoElMap.get(itemId);
+    if (el) el.muted = next;
+  }
+
+  async function handleCaptureVideoFrameCopy(item: SplitDockItem): Promise<void> {
+    const el = videoElMap.get(item.id);
+    if (!el || el.videoWidth <= 0 || el.videoHeight <= 0) {
+      await handleCopyImage(item);
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = el.videoWidth;
+    canvas.height = el.videoHeight;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        await handleCopyImage(item);
+        return;
+      }
+      ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) {
+        await handleCopyImage(item);
+        return;
+      }
+      const png = new Uint8Array(await blob.arrayBuffer());
+      await copyRenderedPng(png);
+      flashStatus('已截取当前视频帧并复制到剪贴板');
+    } catch (err) {
+      flashStatus(`截取当前帧失败：${String(err)}`);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  async function handleAddLocalVideoOrMedia(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try {
+      const picked = await pickLocalMediaFile();
+      if (!picked) return;
+      dock = await addItemToSplitDock({ sourceKind: 'file', sourceId: picked });
+      flashStatus('已加入本地视频/媒体参考卡');
+    } catch (err) {
+      flashStatus(String(err));
+    } finally {
+      busy = false;
+    }
+  }
 
   const focusedItem = $derived.by<SplitDockItem | null>(() => {
     if (!focusedItemId) return null;
@@ -585,6 +727,16 @@
           type="button"
           class="act-btn"
           disabled={busy}
+          title="载入本地视频或动图到侧边参考栏边播边对照"
+          aria-label="添加本地视频或动图到分屏停靠栏"
+          onclick={handleAddLocalVideoOrMedia}
+        >
+          + 视频
+        </button>
+        <button
+          type="button"
+          class="act-btn"
+          disabled={busy}
           title="把桌面零散悬浮贴图一键收拢进侧边栏"
           aria-label="收拢当前全部桌面悬浮贴图到分屏停靠栏"
           onclick={handleAbsorbAllPins}
@@ -732,14 +884,70 @@
 
           <div class="card-stack">
             {#each dock.items as item, idx (item.id)}
+              {@const videoInfo = resolveDockVideoInfo(item)}
+              {@const videoCtrl = getVideoControlState(item.id)}
               <article class="ref-card">
                 <div class="card-head">
                   <span class="card-title" title={item.title}>{item.title}</span>
-                  <span class="card-dim mono">{item.width}×{item.height}</span>
+                  <span class="card-dim mono">
+                    {#if videoInfo}视频 · {/if}{item.width}×{item.height}
+                  </span>
                 </div>
 
                 {#if item.kind === 'text' && item.textContent}
                   <pre class="text-preview">{item.textContent}</pre>
+                {:else if videoInfo}
+                  <div class="video-card-wrap">
+                    <video
+                      use:bindVideoElement={item.id}
+                      src={videoInfo.src}
+                      poster={frameUrl(item.frameId)}
+                      crossorigin="anonymous"
+                      class="thumb-video"
+                      loop={videoCtrl.loop}
+                      muted={videoCtrl.muted}
+                      playsinline
+                      onplay={() => patchVideoControlState(item.id, { playing: true })}
+                      onpause={() => patchVideoControlState(item.id, { playing: false })}
+                    ></video>
+                    <div class="video-controls" role="toolbar" aria-label={`视频 ${item.title} 播放控制`}>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        aria-label={videoCtrl.playing ? `暂停视频 ${item.title}` : `播放视频 ${item.title}`}
+                        onclick={() => handleToggleVideoPlay(item.id)}
+                      >
+                        {videoCtrl.playing ? '⏸ 暂停' : '▶ 播放'}
+                      </button>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        class:preset-on={videoCtrl.loop}
+                        aria-label={videoCtrl.loop ? `关闭循环播放 ${item.title}` : `开启循环播放 ${item.title}`}
+                        aria-pressed={videoCtrl.loop}
+                        onclick={() => handleToggleVideoLoop(item.id)}
+                      >
+                        循环
+                      </button>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        aria-label={videoCtrl.muted ? `取消静音 ${item.title}` : `静音播放 ${item.title}`}
+                        aria-pressed={videoCtrl.muted}
+                        onclick={() => handleToggleVideoMute(item.id)}
+                      >
+                        {videoCtrl.muted ? '🔇 静音' : '🔊 有声'}
+                      </button>
+                      <button
+                        type="button"
+                        class="mini-btn primary-mini"
+                        aria-label={`截取视频 ${item.title} 当前帧并复制到剪贴板`}
+                        onclick={() => void handleCaptureVideoFrameCopy(item)}
+                      >
+                        截取当前帧复制
+                      </button>
+                    </div>
+                  </div>
                 {:else}
                   <button
                     type="button"
@@ -864,6 +1072,34 @@
   .mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+  }
+
+  .video-card-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .thumb-video {
+    width: 100%;
+    max-height: 220px;
+    border-radius: 6px;
+    background: var(--bg-canvas);
+    object-fit: contain;
+  }
+
+  .video-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .primary-mini {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    border-color: color-mix(in srgb, var(--brand-primary) 35%, transparent);
+    font-weight: 600;
   }
 
   .collapsed-strip {

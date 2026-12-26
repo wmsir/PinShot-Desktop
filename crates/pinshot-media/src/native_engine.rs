@@ -87,7 +87,7 @@ pub fn compute_pcm16_bytes_rms_level(pcm_bytes: &[u8]) -> f32 {
     ((sum_sq / (chunks.len() as f64)).sqrt() as f32).clamp(0.0, 1.0)
 }
 
-/// Enumerates real OS audio input devices (Windows WASAPI / macOS AVFoundation / Linux empty fallback).
+/// Enumerates real OS audio input devices (Windows WASAPI / macOS AVFoundation / Linux PulseAudio/PipeWire).
 pub fn list_audio_input_devices_native() -> Vec<AudioInputDeviceInfo> {
     #[cfg(target_os = "windows")]
     {
@@ -97,7 +97,11 @@ pub fn list_audio_input_devices_native() -> Vec<AudioInputDeviceInfo> {
     {
         macos_impl::list_audio_input_devices()
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::list_audio_input_devices()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         Vec::new()
     }
@@ -904,7 +908,30 @@ fn run_native_recording_loop(
             init_tx,
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::record_loop(
+            config,
+            locked_display,
+            out_w,
+            out_h,
+            fps,
+            bitrate,
+            use_hevc,
+            output_path,
+            stop_flag,
+            paused_flag,
+            mic_muted,
+            recording_active,
+            countdown_rem,
+            elapsed_ms,
+            mic_level_bits,
+            system_level_bits,
+            markers,
+            init_tx,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (
             config,
@@ -927,7 +954,7 @@ fn run_native_recording_loop(
             init_tx,
         );
         Err(MediaError::Recording(
-            "当前系统暂不支持内置硬件录屏，请使用 Windows 或 macOS 客户端".to_string(),
+            "当前系统暂不支持内置硬件录屏，请使用 Windows、macOS 或 Linux 客户端".to_string(),
         ))
     }
 }
@@ -945,7 +972,11 @@ pub fn probe_video_native(input_path: &Path) -> MediaResult<VideoProbeInfo> {
     {
         windows_impl::probe_video(input_path, file_size_bytes)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::probe_video(input_path, file_size_bytes)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Ok(VideoProbeInfo {
             path: input_path.to_path_buf(),
@@ -988,12 +1019,652 @@ pub fn transcode_mp4_native(
         )?;
         probe_video_native(output_path)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::transcode_mp4(
+            input_path,
+            output_path,
+            spec.width,
+            spec.height,
+            spec.bitrate,
+            spec.use_hevc,
+        )?;
+        probe_video_native(output_path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (spec, output_path);
         Err(MediaError::Transcode(
-            "Linux 平台请安装可选 FFmpeg 插件进行硬件转码".to_string(),
+            "当前系统暂不支持本地视频转码".to_string(),
         ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::{MediaError, MediaResult, VideoProbeInfo};
+    use pinshot_core::types::{AudioInputDeviceInfo, RecordingConfig};
+    use pinshot_core::{RecordingMarker, RecordingTargetKind};
+    use pinshot_platform::{get_window_bounds_by_id, list_displays};
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn find_bin(name: &str) -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn is_wayland_session() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var("XDG_SESSION_TYPE")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+    }
+
+    fn ensure_even_dim(v: u32) -> u32 {
+        (v & !1).max(2)
+    }
+
+    fn query_default_pulse_monitor_source() -> Option<String> {
+        let out = Command::new("pactl")
+            .args(["get-default-sink"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if sink.is_empty() {
+            None
+        } else {
+            Some(format!("{sink}.monitor"))
+        }
+    }
+
+    pub fn list_audio_input_devices() -> Vec<AudioInputDeviceInfo> {
+        let default_source = Command::new("pactl")
+            .args(["get-default-source"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let Ok(out) = Command::new("pactl")
+            .args(["list", "short", "sources"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let mut devices = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 2 {
+                continue;
+            }
+            let name = cols[1].trim();
+            if name.is_empty() || name.ends_with(".monitor") {
+                continue;
+            }
+            devices.push(AudioInputDeviceInfo {
+                id: name.to_string(),
+                name: name.to_string(),
+                is_default: !default_source.is_empty() && name == default_source,
+            });
+        }
+        devices
+    }
+
+    fn resolve_capture_rect(
+        config: &RecordingConfig,
+        locked_display: Option<u32>,
+        out_w: u32,
+        out_h: u32,
+    ) -> (i32, i32, u32, u32) {
+        if let Some((wx, wy, ww, wh)) = (config.target_kind == RecordingTargetKind::Window)
+            .then_some(config.target_window_id)
+            .flatten()
+            .and_then(get_window_bounds_by_id)
+        {
+            return (wx.max(0), wy.max(0), ensure_even_dim(ww), ensure_even_dim(wh));
+        }
+        if let Ok(displays) = list_displays() {
+            let disp = locked_display
+                .and_then(|id| displays.iter().find(|d| d.display_id == id))
+                .or_else(|| displays.iter().find(|d| d.is_default))
+                .or_else(|| displays.first());
+            if let Some(d) = disp {
+                if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
+                    let rx = d.x.saturating_add(config.region.x).max(0);
+                    let ry = d.y.saturating_add(config.region.y).max(0);
+                    let rw = ensure_even_dim(config.region.width.min(d.width_px));
+                    let rh = ensure_even_dim(config.region.height.min(d.height_px));
+                    return (rx, ry, rw, rh);
+                }
+                return (
+                    d.x.max(0),
+                    d.y.max(0),
+                    ensure_even_dim(d.width_px),
+                    ensure_even_dim(d.height_px),
+                );
+            }
+        }
+        (0, 0, ensure_even_dim(out_w), ensure_even_dim(out_h))
+    }
+
+    enum RecorderBackend {
+        FfmpegStdin(Child),
+        SignalInt(Child),
+    }
+
+    impl RecorderBackend {
+        fn pid(&self) -> u32 {
+            match self {
+                Self::FfmpegStdin(c) | Self::SignalInt(c) => c.id(),
+            }
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            match self {
+                Self::FfmpegStdin(c) | Self::SignalInt(c) => c.try_wait(),
+            }
+        }
+
+        fn stop_gracefully(self, was_paused: bool) {
+            let pid = self.pid();
+            if was_paused {
+                let _ = Command::new("kill")
+                    .args(["-CONT", &pid.to_string()])
+                    .status();
+            }
+            let mut child = match self {
+                Self::FfmpegStdin(mut c) => {
+                    if let Some(mut stdin) = c.stdin.take() {
+                        let _ = stdin.write_all(b"q\n");
+                        let _ = stdin.flush();
+                    }
+                    c
+                }
+                Self::SignalInt(c) => {
+                    let _ = Command::new("kill")
+                        .args(["-INT", &pid.to_string()])
+                        .status();
+                    c
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_ffmpeg_recorder(
+        ffmpeg: &Path,
+        input_kind: &str,
+        x: i32,
+        y: i32,
+        cap_w: u32,
+        cap_h: u32,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        bitrate: u32,
+        use_hevc: bool,
+        config: &RecordingConfig,
+        output_path: &Path,
+    ) -> MediaResult<RecorderBackend> {
+        let mut args: Vec<String> = vec![
+            "-y".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+        ];
+
+        if input_kind == "pipewire" {
+            args.extend([
+                "-f".to_string(),
+                "pipewire".to_string(),
+                "-framerate".to_string(),
+                fps.to_string(),
+                "-i".to_string(),
+                "default".to_string(),
+            ]);
+        } else {
+            let display_env = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+            args.extend([
+                "-f".to_string(),
+                "x11grab".to_string(),
+                "-framerate".to_string(),
+                fps.to_string(),
+                "-video_size".to_string(),
+                format!("{cap_w}x{cap_h}"),
+                "-i".to_string(),
+                format!("{display_env}+{x},{y}"),
+            ]);
+        }
+
+        let pulse_available = find_bin("pactl").is_some();
+        let mut audio_inputs = 0u32;
+        if pulse_available && config.record_microphone {
+            let mic = config
+                .microphone_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            args.extend([
+                "-f".to_string(),
+                "pulse".to_string(),
+                "-i".to_string(),
+                mic.to_string(),
+            ]);
+            audio_inputs += 1;
+        }
+        if let Some(mon) = (pulse_available && config.record_system_audio)
+            .then(query_default_pulse_monitor_source)
+            .flatten()
+        {
+            args.extend(["-f".to_string(), "pulse".to_string(), "-i".to_string(), mon]);
+            audio_inputs += 1;
+        }
+
+        if audio_inputs == 2 {
+            args.extend([
+                "-filter_complex".to_string(),
+                "[1:a][2:a]amix=inputs=2:duration=longest[aout]".to_string(),
+                "-map".to_string(),
+                "0:v".to_string(),
+                "-map".to_string(),
+                "[aout]".to_string(),
+            ]);
+        }
+
+        let safe_w = ensure_even_dim(out_w);
+        let safe_h = ensure_even_dim(out_h);
+        args.extend([
+            "-vf".to_string(),
+            format!("scale={safe_w}:{safe_h}"),
+            "-c:v".to_string(),
+            if use_hevc { "libx265" } else { "libx264" }.to_string(),
+            "-preset".to_string(),
+            "veryfast".to_string(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+            "-b:v".to_string(),
+            format!("{}", bitrate.max(800_000)),
+        ]);
+
+        if audio_inputs > 0 {
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "128k".to_string(),
+            ]);
+        }
+        args.extend([
+            "-movflags".to_string(),
+            "+faststart".to_string(),
+            output_path.to_string_lossy().into_owned(),
+        ]);
+
+        let child = Command::new(ffmpeg)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| MediaError::Recording(format!("启动录屏编码进程失败: {e}")))?;
+        Ok(RecorderBackend::FfmpegStdin(child))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_loop(
+        config: RecordingConfig,
+        locked_display: Option<u32>,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        bitrate: u32,
+        use_hevc: bool,
+        output_path: PathBuf,
+        stop_flag: Arc<AtomicBool>,
+        paused_flag: Arc<AtomicBool>,
+        _mic_muted: Arc<AtomicBool>,
+        recording_active: Arc<AtomicBool>,
+        countdown_rem: Arc<AtomicU32>,
+        elapsed_ms: Arc<AtomicU64>,
+        _mic_level_bits: Arc<AtomicU32>,
+        _system_level_bits: Arc<AtomicU32>,
+        _markers: Arc<Mutex<Vec<RecordingMarker>>>,
+        init_tx: mpsc::SyncSender<()>,
+    ) -> MediaResult<VideoProbeInfo> {
+        let (cap_x, cap_y, cap_w, cap_h) =
+            resolve_capture_rect(&config, locked_display, out_w, out_h);
+
+        let wayland = is_wayland_session();
+        let ffmpeg_bin = find_bin("ffmpeg");
+        let wl_screenrec = find_bin("wl-screenrec");
+        let wf_recorder = find_bin("wf-recorder");
+
+        if ffmpeg_bin.is_none() && wl_screenrec.is_none() && wf_recorder.is_none() {
+            return Err(MediaError::Recording(
+                "未检测到 Linux 系统录屏组件，请先安装 ffmpeg（X11/PipeWire）或 wl-screenrec（Wayland）后重试".to_string(),
+            ));
+        }
+
+        // Countdown before recording begins
+        let countdown = config.countdown_seconds.min(10);
+        if countdown > 0 {
+            for rem in (1..=countdown).rev() {
+                countdown_rem.store(rem, Ordering::SeqCst);
+                let step_start = Instant::now();
+                while step_start.elapsed() < Duration::from_secs(1) {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        countdown_rem.store(0, Ordering::SeqCst);
+                        return Err(MediaError::Recording("录屏在倒计时阶段已取消".to_string()));
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+            }
+            countdown_rem.store(0, Ordering::SeqCst);
+        }
+
+        let mut backend: RecorderBackend = if wayland {
+            if let Some(wls) = wl_screenrec {
+                let mut cmd = Command::new(wls);
+                cmd.args([
+                    "-g",
+                    &format!("{cap_x},{cap_y} {cap_w}x{cap_h}"),
+                    "-f",
+                    &output_path.to_string_lossy(),
+                ]);
+                if config.record_microphone || config.record_system_audio {
+                    cmd.arg("--audio");
+                }
+                let child = cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| MediaError::Recording(format!("启动 Wayland 录屏组件失败: {e}")))?;
+                RecorderBackend::SignalInt(child)
+            } else if let Some(ff) = ffmpeg_bin.as_deref() {
+                let has_pipewire_input = Command::new(ff)
+                    .args(["-hide_banner", "-devices"])
+                    .output()
+                    .ok()
+                    .is_some_and(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .to_ascii_lowercase()
+                            .contains("pipewire")
+                    });
+                let input_kind = if has_pipewire_input {
+                    "pipewire"
+                } else {
+                    "x11grab"
+                };
+                spawn_ffmpeg_recorder(
+                    ff,
+                    input_kind,
+                    cap_x,
+                    cap_y,
+                    cap_w,
+                    cap_h,
+                    out_w,
+                    out_h,
+                    fps,
+                    bitrate,
+                    use_hevc,
+                    &config,
+                    &output_path,
+                )?
+            } else if let Some(wfr) = wf_recorder {
+                let mut cmd = Command::new(wfr);
+                cmd.args([
+                    "-g",
+                    &format!("{cap_x},{cap_y} {cap_w}x{cap_h}"),
+                    "-f",
+                    &output_path.to_string_lossy(),
+                ]);
+                if config.record_microphone || config.record_system_audio {
+                    cmd.arg("-a");
+                }
+                let child = cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| MediaError::Recording(format!("启动 Wayland 录屏组件失败: {e}")))?;
+                RecorderBackend::SignalInt(child)
+            } else {
+                return Err(MediaError::Recording(
+                    "Wayland 会话未检测到 wl-screenrec、wf-recorder 或 ffmpeg".to_string(),
+                ));
+            }
+        } else if let Some(ff) = ffmpeg_bin.as_deref() {
+            spawn_ffmpeg_recorder(
+                ff,
+                "x11grab",
+                cap_x,
+                cap_y,
+                cap_w,
+                cap_h,
+                out_w,
+                out_h,
+                fps,
+                bitrate,
+                use_hevc,
+                &config,
+                &output_path,
+            )?
+        } else {
+            return Err(MediaError::Recording(
+                "X11 录屏需要安装系统 ffmpeg 组件".to_string(),
+            ));
+        };
+
+        recording_active.store(true, Ordering::SeqCst);
+        let _ = init_tx.send(());
+
+        let started = Instant::now();
+        let mut paused_accum = Duration::ZERO;
+        let mut pause_started: Option<Instant> = None;
+        let mut process_paused = false;
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            let want_pause = paused_flag.load(Ordering::SeqCst);
+            if want_pause && !process_paused {
+                let _ = Command::new("kill")
+                    .args(["-STOP", &backend.pid().to_string()])
+                    .status();
+                process_paused = true;
+                pause_started = Some(Instant::now());
+            } else if !want_pause && process_paused {
+                let _ = Command::new("kill")
+                    .args(["-CONT", &backend.pid().to_string()])
+                    .status();
+                process_paused = false;
+                if let Some(ps) = pause_started.take() {
+                    paused_accum = paused_accum.saturating_add(ps.elapsed());
+                }
+            }
+
+            if !process_paused {
+                let ms = started
+                    .elapsed()
+                    .saturating_sub(paused_accum)
+                    .as_millis() as u64;
+                elapsed_ms.store(ms, Ordering::Relaxed);
+            }
+
+            if backend.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        if let Some(ps) = pause_started.take() {
+            paused_accum = paused_accum.saturating_add(ps.elapsed());
+        }
+        recording_active.store(false, Ordering::SeqCst);
+        backend.stop_gracefully(process_paused);
+
+        let final_elapsed = started
+            .elapsed()
+            .saturating_sub(paused_accum)
+            .as_millis() as u64;
+        elapsed_ms.store(final_elapsed, Ordering::SeqCst);
+
+        let file_size_bytes = fs::metadata(&output_path)
+            .map(|m| m.len())
+            .map_err(|e| MediaError::Recording(format!("录屏文件未生成或无法读取: {e}")))?;
+        if file_size_bytes == 0 {
+            return Err(MediaError::Recording("录屏输出文件为空".to_string()));
+        }
+
+        let mut probed = probe_video(&output_path, file_size_bytes)?;
+        if probed.duration_ms == 0 {
+            probed.duration_ms = final_elapsed;
+        }
+        if probed.width == 0 {
+            probed.width = ensure_even_dim(out_w);
+        }
+        if probed.height == 0 {
+            probed.height = ensure_even_dim(out_h);
+        }
+        Ok(probed)
+    }
+
+    pub fn probe_video(input_path: &Path, file_size_bytes: u64) -> MediaResult<VideoProbeInfo> {
+        let mut info = VideoProbeInfo {
+            path: input_path.to_path_buf(),
+            duration_ms: 0,
+            width: 0,
+            height: 0,
+            file_size_bytes,
+            has_audio: false,
+        };
+        let Some(ffprobe) = find_bin("ffprobe") else {
+            return Ok(info);
+        };
+        let Ok(out) = Command::new(ffprobe)
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(input_path)
+            .output()
+        else {
+            return Ok(info);
+        };
+        if !out.status.success() {
+            return Ok(info);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            if let Some(sec) = val
+                .pointer("/format/duration")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|sec| sec.is_finite() && *sec > 0.0)
+            {
+                info.duration_ms = (sec * 1000.0).round() as u64;
+            }
+            if let Some(streams) = val.get("streams").and_then(serde_json::Value::as_array) {
+                for s in streams {
+                    let codec_type = s
+                        .get("codec_type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if codec_type == "video" && info.width == 0 {
+                        info.width = s
+                            .get("width")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        info.height = s
+                            .get("height")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as u32;
+                    } else if codec_type == "audio" {
+                        info.has_audio = true;
+                    }
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    pub fn transcode_mp4(
+        input_path: &Path,
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        bitrate: u32,
+        use_hevc: bool,
+    ) -> MediaResult<()> {
+        let ffmpeg = find_bin("ffmpeg").ok_or_else(|| {
+            MediaError::Transcode("未检测到系统 ffmpeg 组件，无法执行视频转码".to_string())
+        })?;
+        let safe_w = ensure_even_dim(width);
+        let safe_h = ensure_even_dim(height);
+        let status = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                &input_path.to_string_lossy(),
+                "-vf",
+                &format!("scale={safe_w}:{safe_h}"),
+                "-c:v",
+                if use_hevc { "libx265" } else { "libx264" },
+                "-preset",
+                "medium",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                &format!("{}", bitrate.max(500_000)),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(output_path)
+            .status()
+            .map_err(|e| MediaError::Transcode(format!("启动视频转码进程失败: {e}")))?;
+        if !status.success() {
+            return Err(MediaError::Transcode("视频转码未能正常完成".to_string()));
+        }
+        Ok(())
     }
 }
 

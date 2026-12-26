@@ -21,6 +21,119 @@ export type AnimPlaybackSpeed = (typeof ANIM_SPEED_PRESETS)[number];
 
 export type AnimatedExportFormatV17 = 'gif' | 'apng' | 'webp';
 
+export const ICO_SIZE_PRESETS = [16, 32, 48, 64, 128, 256] as const;
+export type IcoSizePreset = (typeof ICO_SIZE_PRESETS)[number];
+
+export const EXTENDED_ARCHIVE_EXTENSIONS_V18 = [
+  'zip',
+  'cbz',
+  '7z',
+  'rar',
+  'cbr',
+  'epub',
+  'tar',
+  'tgz',
+  'gz',
+  'zst',
+  'tzst',
+] as const;
+
+export type LongPageAspectPreset = '3:4' | '9:16' | '1:1' | 'A4' | 'custom';
+
+export const LONG_PAGE_ASPECT_PRESETS: ReadonlyArray<{
+  id: LongPageAspectPreset;
+  label: string;
+  desc: string;
+}> = [
+  { id: '3:4', label: '3:4 笔记长图', desc: '适配图文社区竖版卡片比例' },
+  { id: '9:16', label: '9:16 手机全屏', desc: '适配移动端竖屏动态与快拍' },
+  { id: '1:1', label: '1:1 方形图组', desc: '适配社交九宫格与方形轮播' },
+  { id: 'A4', label: 'A4 纸张打印', desc: '按 1:1.414 标准 A4 纵横比自动分页' },
+];
+
+export const LOSSLESS_METADATA_FORMATS_V18 = [
+  'jpg',
+  'jpeg',
+  'jpe',
+  'jfif',
+  'png',
+  'webp',
+  'tif',
+  'tiff',
+  'heic',
+  'heif',
+  'hif',
+  'avif',
+] as const;
+
+export function isExtendedArchivePathV18(filePath: string | null | undefined): boolean {
+  if (!filePath) return false;
+  const lower = filePath.trim().toLowerCase();
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tar.zst')) return true;
+  const dot = lower.lastIndexOf('.');
+  if (dot < 0) return false;
+  const ext = lower.slice(dot + 1);
+  return (
+    ext === 'zip' ||
+    ext === 'cbz' ||
+    ext === '7z' ||
+    ext === 'rar' ||
+    ext === 'cbr' ||
+    ext === 'epub' ||
+    ext === 'tar' ||
+    ext === 'tgz' ||
+    ext === 'tzst'
+  );
+}
+
+export function isLosslessMetadataFormatV18(formatOrExt: string | null | undefined): boolean {
+  if (!formatOrExt) return false;
+  const clean = formatOrExt.trim().replace(/^\./, '').toLowerCase();
+  return (LOSSLESS_METADATA_FORMATS_V18 as readonly string[]).includes(clean);
+}
+
+export function normalizeIcoSizesV18(sizes: readonly number[]): number[] {
+  const unique = new Set<number>();
+  for (const s of sizes) {
+    if (Number.isFinite(s)) {
+      const n = Math.round(s);
+      if (n >= 1 && n <= 256) unique.add(n);
+    }
+  }
+  if (unique.size === 0) return [...ICO_SIZE_PRESETS];
+  return [...unique].sort((a, b) => a - b);
+}
+
+export function clampCustomGridDimsV18(
+  rows: number,
+  cols: number
+): { rows: number; cols: number } {
+  const safeRows = Number.isFinite(rows) ? Math.min(12, Math.max(1, Math.round(rows))) : 3;
+  const safeCols = Number.isFinite(cols) ? Math.min(12, Math.max(1, Math.round(cols))) : 3;
+  return { rows: safeRows, cols: safeCols };
+}
+
+export function computeSmartLongPageIdealHeight(
+  width: number,
+  preset: LongPageAspectPreset,
+  customHeight?: number
+): number {
+  const safeW = Math.max(16, Math.round(width));
+  switch (preset) {
+    case '9:16':
+      return Math.max(64, Math.round((safeW * 16) / 9));
+    case '1:1':
+      return Math.max(64, safeW);
+    case 'A4':
+      return Math.max(64, Math.round(safeW * Math.SQRT2));
+    case 'custom':
+      return Math.max(64, Math.round(customHeight ?? (safeW * 4) / 3));
+    case '3:4':
+    default:
+      return Math.max(64, Math.round((safeW * 4) / 3));
+  }
+}
+
 // ============================================================================
 // 1. CAD Expanded Vector Scene v1.17 Types
 // ============================================================================
@@ -107,6 +220,39 @@ export interface CadVectorSceneV17 {
   splinesSampled: number;
   ellipsesSampled: number;
   dimensionsParsed: number;
+  layouts?: string[];
+  entityLayouts?: string[];
+  textLayouts?: string[];
+  hatchLayouts?: string[];
+}
+
+export function filterCadSceneByLayoutAndLayers(
+  scene: CadVectorSceneV17,
+  activeLayout: string,
+  layerVisibility: Record<string, boolean>
+): {
+  entities: CadEntityV17[];
+  texts: CadTextItemV17[];
+  hatches: CadHatchRegionV17[];
+} {
+  const targetLay = activeLayout.trim().toLowerCase();
+  const matchAll = !targetLay || targetLay === 'all';
+  const matchLayout = (arr: string[] | undefined, idx: number): boolean => {
+    if (matchAll) return true;
+    const actual = (arr?.[idx] ?? 'Model').trim().toLowerCase();
+    return actual === targetLay;
+  };
+  return {
+    entities: scene.entities.filter(
+      (e, idx) => layerVisibility[e.layer] !== false && matchLayout(scene.entityLayouts, idx)
+    ),
+    texts: scene.texts.filter(
+      (t, idx) => layerVisibility[t.layer] !== false && matchLayout(scene.textLayouts, idx)
+    ),
+    hatches: (scene.hatches ?? []).filter(
+      (h, idx) => layerVisibility[h.layer] !== false && matchLayout(scene.hatchLayouts, idx)
+    ),
+  };
 }
 
 // ============================================================================
@@ -250,6 +396,7 @@ export interface AnimationTimelineFrameDto {
   index: number;
   delayMs: number;
   pngDataUrl: string;
+  label?: string;
 }
 
 export interface AnimationTimelineResponse {
@@ -396,6 +543,164 @@ export async function pickAnimatedSavePathV17(
   const picked = await saveFileDialog({
     defaultPath,
     filters: [filter],
+  });
+  return typeof picked === 'string' && picked.length > 0 ? picked : null;
+}
+
+// ============================================================================
+// v1.18.0 Deep Format & CAD / Grid Studio Parity IPC Wrappers
+// ============================================================================
+
+export interface ExportMultiSizeIcoRequest {
+  sourcePath?: string | null;
+  frameId?: string | null;
+  sizes: number[];
+  targetPath: string;
+}
+
+export interface ExportMultiSizeIcoResult {
+  savedPath: string;
+  sizes: number[];
+  layerCount: number;
+  fileSizeBytes: number;
+}
+
+export interface SliceCustomGridV18Request {
+  sourcePath?: string | null;
+  frameId?: string | null;
+  rows: number;
+  cols: number;
+  squareCells?: boolean;
+  cornerRadiusPx?: number;
+  outerPaddingPx?: number;
+  gapPx?: number;
+  backgroundHex?: string;
+  outputFormat?: 'png' | 'jpg';
+  quality?: number;
+  filePrefix?: string | null;
+  targetDir: string;
+}
+
+export interface SliceLongImagePagesRequest {
+  sourcePath?: string | null;
+  frameId?: string | null;
+  aspectPreset: LongPageAspectPreset;
+  customPageHeight?: number | null;
+  searchBandPct?: number;
+  cornerRadiusPx?: number;
+  outerPaddingPx?: number;
+  backgroundHex?: string;
+  outputFormat?: 'png' | 'jpg';
+  quality?: number;
+  filePrefix?: string | null;
+  targetDir: string;
+}
+
+export interface SliceLongImagePagesResult {
+  targetDir: string;
+  aspectPreset: string;
+  pageCount: number;
+  cutYs: number[];
+  savedPaths: string[];
+  previewTiles: string[];
+}
+
+export interface ExportCadVectorRequest {
+  filePath: string;
+  outputFormat: 'svg' | 'pdf';
+  activeLayout?: string | null;
+  visibleLayers?: string[] | null;
+  lightPaper?: boolean;
+  targetPath: string;
+}
+
+export interface ExportCadVectorResult {
+  savedPath: string;
+  format: 'SVG' | 'PDF';
+  bytesWritten: number;
+}
+
+export async function exportPhotoMultiSizeIco(
+  request: ExportMultiSizeIcoRequest
+): Promise<ExportMultiSizeIcoResult> {
+  return invoke<ExportMultiSizeIcoResult>('export_photo_multi_size_ico', {
+    request: {
+      ...request,
+      sizes: normalizeIcoSizesV18(request.sizes),
+    },
+  });
+}
+
+export async function photoSliceCustomGridV18(
+  request: SliceCustomGridV18Request
+): Promise<{
+  targetDir: string;
+  rows: number;
+  cols: number;
+  cellWidth: number;
+  cellHeight: number;
+  savedPaths: string[];
+  previewTiles: string[];
+}> {
+  const { rows, cols } = clampCustomGridDimsV18(request.rows, request.cols);
+  return invoke('photo_slice_social_grid', {
+    request: {
+      ...request,
+      rows,
+      cols,
+    },
+  });
+}
+
+export async function photoSliceLongImageSmartPages(
+  request: SliceLongImagePagesRequest
+): Promise<SliceLongImagePagesResult> {
+  return invoke<SliceLongImagePagesResult>('photo_slice_long_image_smart_pages', { request });
+}
+
+export async function exportPhotoCadVector(
+  request: ExportCadVectorRequest
+): Promise<ExportCadVectorResult> {
+  return invoke<ExportCadVectorResult>('export_photo_cad_vector', { request });
+}
+
+export async function pickIcoSavePathV18(defaultPath: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const picked = await saveFileDialog({
+    defaultPath,
+    filters: [{ name: '多尺寸 ICO 图标文件', extensions: ['ico'] }],
+  });
+  return typeof picked === 'string' && picked.length > 0 ? picked : null;
+}
+
+export async function pickCadVectorSavePathV18(
+  format: 'svg' | 'pdf',
+  defaultPath: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const filter =
+    format === 'pdf'
+      ? { name: '无损矢量 PDF 图纸', extensions: ['pdf'] }
+      : { name: '无损矢量 SVG 图纸', extensions: ['svg'] };
+  const picked = await saveFileDialog({
+    defaultPath,
+    filters: [filter],
+  });
+  return typeof picked === 'string' && picked.length > 0 ? picked : null;
+}
+
+export async function pickExtendedArchivePathV18(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const picked = await open({
+    multiple: false,
+    title: '选择漫画包、电子书或归档图包直接看图',
+    filters: [
+      {
+        name: '图包 / 漫画 / 电子书归档',
+        extensions: [...EXTENDED_ARCHIVE_EXTENSIONS_V18],
+      },
+    ],
   });
   return typeof picked === 'string' && picked.length > 0 ? picked : null;
 }

@@ -1733,14 +1733,93 @@ struct OfficialShareApiUploadResp {
 }
 
 fn normalize_official_share_mime(raw_mime: &str, file_path: Option<&Path>) -> Result<&'static str, String> {
-    let lower = raw_mime.trim().to_ascii_lowercase();
+    let lower = raw_mime
+        .trim()
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match lower.as_str() {
+        // Archives
+        "application/zip" | "application/x-zip-compressed" | "zip" => return Ok("application/zip"),
+        "application/x-7z-compressed" | "7z" => return Ok("application/x-7z-compressed"),
+        "application/vnd.rar" | "application/x-rar-compressed" | "rar" => {
+            return Ok("application/vnd.rar")
+        }
+        "application/x-tar" | "tar" => return Ok("application/x-tar"),
+        "application/gzip" | "application/x-gzip" | "gz" | "tgz" => return Ok("application/gzip"),
+        // Design / CAD / RAW / Photo
         "image/png" | "png" => return Ok("image/png"),
         "image/jpeg" | "image/jpg" | "jpg" | "jpeg" => return Ok("image/jpeg"),
         "image/webp" | "webp" => return Ok("image/webp"),
         "image/gif" | "gif" => return Ok("image/gif"),
-        "video/mp4" | "mp4" => return Ok("video/mp4"),
+        "image/vnd.adobe.photoshop" | "image/x-photoshop" | "psd" => {
+            return Ok("image/vnd.adobe.photoshop")
+        }
+        "application/x-photoshop-large" | "psb" => return Ok("application/x-photoshop-large"),
+        "image/vnd.dwg" | "application/acad" | "dwg" => return Ok("image/vnd.dwg"),
+        "image/vnd.dxf" | "application/dxf" | "dxf" => return Ok("image/vnd.dxf"),
+        "image/heic" | "heic" => return Ok("image/heic"),
+        "image/heif" | "heif" => return Ok("image/heif"),
+        "image/avif" | "avif" => return Ok("image/avif"),
+        "image/jxl" | "jxl" => return Ok("image/jxl"),
+        "image/svg+xml" | "svg" => return Ok("image/svg+xml"),
+        "image/x-icon" | "image/vnd.microsoft.icon" | "ico" => return Ok("image/x-icon"),
+        "image/tiff" | "tiff" | "tif" => return Ok("image/tiff"),
+        "image/bmp" | "bmp" => return Ok("image/bmp"),
+        "image/x-exr" | "exr" => return Ok("image/x-exr"),
+        "image/vnd.radiance" | "hdr" => return Ok("image/vnd.radiance"),
+        "image/x-adobe-dng" | "dng" => return Ok("image/x-adobe-dng"),
+        "image/x-canon-cr2" | "cr2" => return Ok("image/x-canon-cr2"),
+        "image/x-canon-cr3" | "cr3" => return Ok("image/x-canon-cr3"),
+        "image/x-nikon-nef" | "nef" => return Ok("image/x-nikon-nef"),
+        "image/x-sony-arw" | "arw" => return Ok("image/x-sony-arw"),
+        "image/x-olympus-orf" | "orf" => return Ok("image/x-olympus-orf"),
+        "image/x-panasonic-rw2" | "rw2" => return Ok("image/x-panasonic-rw2"),
+        "image/x-fuji-raf" | "raf" => return Ok("image/x-fuji-raf"),
+        // Docs / Books
         "application/pdf" | "pdf" => return Ok("application/pdf"),
+        "application/ofd" | "ofd" => return Ok("application/ofd"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" | "docx" => {
+            return Ok("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "xlsx" => {
+            return Ok("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" | "pptx" => {
+            return Ok("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        }
+        "application/msword" | "doc" => return Ok("application/msword"),
+        "application/vnd.ms-excel" | "xls" => return Ok("application/vnd.ms-excel"),
+        "application/vnd.ms-powerpoint" | "ppt" => return Ok("application/vnd.ms-powerpoint"),
+        "application/vnd.ms-works" | "application/vnd.wps-office.wps" | "application/kswps" | "wps" => {
+            return Ok("application/vnd.ms-works")
+        }
+        "application/vnd.ms-excel.et" | "application/vnd.wps-office.et" | "application/kset" | "et" => {
+            return Ok("application/vnd.ms-excel.et")
+        }
+        "application/vnd.ms-powerpoint.dps" | "application/vnd.wps-office.dps" | "application/ksdps" | "dps" => {
+            return Ok("application/vnd.ms-powerpoint.dps")
+        }
+        "application/rtf" | "text/rtf" | "rtf" => return Ok("application/rtf"),
+        "application/epub+zip" | "epub" => return Ok("application/epub+zip"),
+        "text/html" | "html" => return Ok("text/html; charset=utf-8"),
+        "text/plain" | "txt" => return Ok("text/plain; charset=utf-8"),
+        "text/markdown" | "md" => return Ok("text/markdown; charset=utf-8"),
+        "text/csv" | "csv" => return Ok("text/csv; charset=utf-8"),
+        "text/vcard" | "vcf" => return Ok("text/vcard; charset=utf-8"),
+        // Audio / Video
+        "audio/mpeg" | "mp3" => return Ok("audio/mpeg"),
+        "audio/flac" | "audio/x-flac" | "flac" => return Ok("audio/flac"),
+        "audio/mp4" | "audio/x-m4a" | "m4a" => return Ok("audio/mp4"),
+        "audio/wav" | "audio/x-wav" | "wav" => return Ok("audio/wav"),
+        "audio/ogg" | "ogg" => return Ok("audio/ogg"),
+        "audio/opus" | "opus" => return Ok("audio/opus"),
+        "video/mp4" | "mp4" => return Ok("video/mp4"),
+        "video/webm" | "webm" => return Ok("video/webm"),
+        "video/quicktime" | "mov" => return Ok("video/quicktime"),
+        "video/x-matroska" | "mkv" => return Ok("video/x-matroska"),
         _ => {}
     }
     if let Some(ext) = file_path
@@ -1749,19 +1828,72 @@ fn normalize_official_share_mime(raw_mime: &str, file_path: Option<&Path>) -> Re
         .map(|s| s.to_ascii_lowercase())
     {
         return match ext.as_str() {
+            "zip" => Ok("application/zip"),
+            "7z" => Ok("application/x-7z-compressed"),
+            "rar" => Ok("application/vnd.rar"),
+            "tar" => Ok("application/x-tar"),
+            "gz" | "tgz" => Ok("application/gzip"),
             "png" => Ok("image/png"),
             "jpg" | "jpeg" => Ok("image/jpeg"),
             "webp" => Ok("image/webp"),
             "gif" => Ok("image/gif"),
-            "mp4" => Ok("video/mp4"),
+            "psd" => Ok("image/vnd.adobe.photoshop"),
+            "psb" => Ok("application/x-photoshop-large"),
+            "dwg" => Ok("image/vnd.dwg"),
+            "dxf" => Ok("image/vnd.dxf"),
+            "heic" => Ok("image/heic"),
+            "heif" => Ok("image/heif"),
+            "avif" => Ok("image/avif"),
+            "jxl" => Ok("image/jxl"),
+            "svg" => Ok("image/svg+xml"),
+            "ico" => Ok("image/x-icon"),
+            "tiff" | "tif" => Ok("image/tiff"),
+            "bmp" => Ok("image/bmp"),
+            "exr" => Ok("image/x-exr"),
+            "hdr" => Ok("image/vnd.radiance"),
+            "dng" => Ok("image/x-adobe-dng"),
+            "cr2" => Ok("image/x-canon-cr2"),
+            "cr3" => Ok("image/x-canon-cr3"),
+            "nef" => Ok("image/x-nikon-nef"),
+            "arw" => Ok("image/x-sony-arw"),
+            "orf" => Ok("image/x-olympus-orf"),
+            "rw2" => Ok("image/x-panasonic-rw2"),
+            "raf" => Ok("image/x-fuji-raf"),
             "pdf" => Ok("application/pdf"),
-            _ => Err("官方云分享仅支持 PNG、JPEG、WebP、GIF、MP4 视频与 PDF 文档".to_string()),
+            "ofd" => Ok("application/ofd"),
+            "docx" => Ok("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            "xlsx" => Ok("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            "pptx" => Ok("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+            "doc" => Ok("application/msword"),
+            "xls" => Ok("application/vnd.ms-excel"),
+            "ppt" => Ok("application/vnd.ms-powerpoint"),
+            "wps" => Ok("application/vnd.ms-works"),
+            "et" => Ok("application/vnd.ms-excel.et"),
+            "dps" => Ok("application/vnd.ms-powerpoint.dps"),
+            "rtf" => Ok("application/rtf"),
+            "epub" => Ok("application/epub+zip"),
+            "html" => Ok("text/html; charset=utf-8"),
+            "txt" => Ok("text/plain; charset=utf-8"),
+            "md" => Ok("text/markdown; charset=utf-8"),
+            "csv" => Ok("text/csv; charset=utf-8"),
+            "vcf" => Ok("text/vcard; charset=utf-8"),
+            "mp3" => Ok("audio/mpeg"),
+            "flac" => Ok("audio/flac"),
+            "m4a" => Ok("audio/mp4"),
+            "wav" => Ok("audio/wav"),
+            "ogg" => Ok("audio/ogg"),
+            "opus" => Ok("audio/opus"),
+            "mp4" => Ok("video/mp4"),
+            "webm" => Ok("video/webm"),
+            "mov" => Ok("video/quicktime"),
+            "mkv" => Ok("video/x-matroska"),
+            _ => Err("不支持的分享文件格式，已禁止可执行程序或脚本，请使用常见图片、设计/CAD/RAW、文档、音视频或压缩包".to_string()),
         };
     }
     if lower.is_empty() {
         Ok("image/png")
     } else {
-        Err("官方云分享仅支持 PNG、JPEG、WebP、GIF、MP4 视频与 PDF 文档".to_string())
+        Err("不支持的分享文件格式，已禁止可执行程序或脚本，请使用常见图片、设计/CAD/RAW、文档、音视频或压缩包".to_string())
     }
 }
 
@@ -2008,7 +2140,7 @@ pub async fn upload_official_cloud_share_binary(
                 .map(str::trim)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let is_passthrough_file = matches!(mime, "video/mp4" | "application/pdf" | "image/gif")
+            let is_passthrough_file = !matches!(mime, "image/png" | "image/jpeg" | "image/webp")
                 || pix_fmt == "raw_file"
                 || (matches!(pix_fmt.as_str(), "png" | "jpeg" | "jpg" | "webp")
                     && meta.beautify.as_ref().is_none_or(|b| !b.enabled));
@@ -2317,7 +2449,28 @@ mod tests {
             normalize_official_share_mime("", Some(Path::new("report.PDF"))),
             Ok("application/pdf")
         );
-        assert!(normalize_official_share_mime("text/html", None).is_err());
-        assert!(normalize_official_share_mime("image/svg+xml", None).is_err());
+        assert_eq!(
+            normalize_official_share_mime("text/html", None),
+            Ok("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            normalize_official_share_mime("image/svg+xml", None),
+            Ok("image/svg+xml")
+        );
+        assert_eq!(
+            normalize_official_share_mime("", Some(Path::new("blueprint.dxf"))),
+            Ok("image/vnd.dxf")
+        );
+        assert_eq!(
+            normalize_official_share_mime("", Some(Path::new("archive.7z"))),
+            Ok("application/x-7z-compressed")
+        );
+        assert_eq!(
+            normalize_official_share_mime("", Some(Path::new("track.flac"))),
+            Ok("audio/flac")
+        );
+        assert!(normalize_official_share_mime("application/x-msdownload", None).is_err());
+        assert!(normalize_official_share_mime("application/javascript", None).is_err());
+        assert!(normalize_official_share_mime("", Some(Path::new("payload.exe"))).is_err());
     }
 }

@@ -5,15 +5,15 @@
 //! and 4 Vertical Pro Tools (Batch Invoice `.xlsx`, Contract Myers Diff, AI Object Counter, Business Card `.vcf`).
 
 use super::{
-    apply_signature_and_watermark_rgba, bilinear_sample_rgba, build_pdf_from_jpegs, clamp01_f32,
-    clamp_u8, draw_antialiased_segment_rgba, encode_rgba_to_jpeg, escape_xml,
-    extract_jpegs_with_dims_from_pdf, glyph_5x7, md5_digest, DocMergedCellRange, DocOcrLineBox,
-    DocPoint, DocRecognizedTable, LocalPaperBg, A4_150_DPI_HEIGHT_PX, A4_150_DPI_WIDTH_PX,
-    MAX_DOC_EXPORT_PAGES,
+    apply_signature_and_watermark_rgba, bilinear_sample_rgba, build_pdf_from_jpegs,
+    build_stored_zip, clamp01_f32, clamp_u8, draw_antialiased_segment_rgba, encode_rgba_to_jpeg,
+    escape_xml, extract_jpegs_with_dims_from_pdf, glyph_5x7, md5_digest, DocMergedCellRange,
+    DocOcrLineBox, DocPoint, DocRecognizedTable, LocalPaperBg, StoredZipEntry,
+    A4_150_DPI_HEIGHT_PX, A4_150_DPI_WIDTH_PX, MAX_DOC_EXPORT_PAGES,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -2566,7 +2566,7 @@ fn fixed_huffman_decoders() -> Result<(HuffmanDecoder, HuffmanDecoder), String> 
     ))
 }
 
-fn inflate_raw_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn inflate_raw_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     const LEN_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -4092,20 +4092,2690 @@ fn render_pptx_slides_to_widescreen_pdf(slides: &[ParsedPptxSlide]) -> Result<Ve
     build_searchable_pdf_from_rendered_pages(&rendered, 841.89, 473.56)
 }
 
-/// Offline pure-Rust reverse Office -> PDF 1.4 converter supporting `.docx`, `.xlsx`, and `.pptx`
-/// (accepts either raw archive bytes OR a UTF-8 file path slice).
+// =============================================================================
+// 3B. Legacy Office (OLE2 CFB: .doc/.wps/.xls/.et/.ppt/.dps), RTF, EPUB, HTML
+//     Parsers & PDF-to-Rich-Document Exporter (EPUB3 / HTML5 / RTF)
+// =============================================================================
+
+const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const CFB_MAX_REG_SECT: u32 = 0xFFFF_FFFA;
+const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+const CFB_MAX_STREAM_BYTES: usize = 32 * 1024 * 1024;
+const CFB_MAX_FAT_SECTORS: usize = 16_384;
+const CFB_MAX_DIR_ENTRIES: usize = 16_384;
+
+fn le_u16(data: &[u8], off: usize) -> Option<u16> {
+    let b: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(b))
+}
+
+fn le_u32(data: &[u8], off: usize) -> Option<u32> {
+    let b: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn le_u64(data: &[u8], off: usize) -> Option<u64> {
+    let b: [u8; 8] = data.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn le_f64(data: &[u8], off: usize) -> Option<f64> {
+    let b: [u8; 8] = data.get(off..off + 8)?.try_into().ok()?;
+    Some(f64::from_le_bytes(b))
+}
+
+fn cp1252_byte_to_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        _ => char::from(b),
+    }
+}
+
+fn decode_cp1252_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| cp1252_byte_to_char(b)).collect()
+}
+
+fn decode_utf16le_bytes(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn decode_utf16be_bytes(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x3000..=0x303F).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFF00..=0xFFEF).contains(&cp)
+}
+
+struct CfbDirEntry {
+    name: String,
+    obj_type: u8,
+    start_sector: u32,
+    stream_size: u64,
+}
+
+struct CfbArchive<'a> {
+    bytes: &'a [u8],
+    sector_size: usize,
+    mini_sector_size: usize,
+    mini_stream_cutoff: u64,
+    fat: Vec<u32>,
+    minifat: Vec<u32>,
+    mini_stream: Vec<u8>,
+    entries: Vec<CfbDirEntry>,
+}
+
+fn read_cfb_regular_chain(
+    bytes: &[u8],
+    fat: &[u32],
+    start_sec: u32,
+    sector_size: usize,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let cap = max_bytes.min(CFB_MAX_STREAM_BYTES);
+    if cap == 0 || sector_size == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start_sec;
+    let max_steps = cap.div_ceil(sector_size).saturating_add(1);
+    let mut steps = 0usize;
+
+    while cur <= CFB_MAX_REG_SECT && out.len() < cap && steps < max_steps {
+        if !visited.insert(cur) {
+            break;
+        }
+        steps += 1;
+        let Some(off) = (cur as usize)
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(sector_size))
+        else {
+            break;
+        };
+        if off >= bytes.len() {
+            break;
+        }
+        let avail = (bytes.len() - off).min(sector_size);
+        let take = avail.min(cap - out.len());
+        out.extend_from_slice(&bytes[off..off + take]);
+        cur = fat.get(cur as usize).copied().unwrap_or(CFB_END_OF_CHAIN);
+    }
+    out
+}
+
+impl<'a> CfbArchive<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() < 512 || !bytes.starts_with(&CFB_MAGIC) {
+            return None;
+        }
+        let major_version = le_u16(bytes, 26)?;
+        let sector_shift = le_u16(bytes, 30)?;
+        if !(9..=12).contains(&sector_shift) {
+            return None;
+        }
+        let sector_size = 1usize << sector_shift;
+        let mini_sector_shift = le_u16(bytes, 32)?;
+        if !(3..=sector_shift).contains(&mini_sector_shift) {
+            return None;
+        }
+        let mini_sector_size = 1usize << mini_sector_shift;
+        let num_fat_sectors = le_u32(bytes, 44)? as usize;
+        let first_dir_sector = le_u32(bytes, 48)?;
+        let mini_stream_cutoff = u64::from(le_u32(bytes, 56)?);
+        let first_minifat_sector = le_u32(bytes, 60)?;
+        let num_minifat_sectors = le_u32(bytes, 64)? as usize;
+        let first_difat_sector = le_u32(bytes, 68)?;
+        let num_difat_sectors = le_u32(bytes, 72)? as usize;
+
+        let target_fat = if num_fat_sectors == 0 {
+            109
+        } else {
+            num_fat_sectors.min(CFB_MAX_FAT_SECTORS)
+        };
+        let mut fat_sectors = Vec::with_capacity(target_fat.min(1024));
+        for chunk in bytes[76..512].chunks_exact(4) {
+            if fat_sectors.len() >= target_fat {
+                break;
+            }
+            let sec = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if sec <= CFB_MAX_REG_SECT {
+                fat_sectors.push(sec);
+            }
+        }
+
+        let entries_per_difat = (sector_size / 4).saturating_sub(1);
+        let mut difat_sec = first_difat_sector;
+        let mut visited_difat = HashSet::new();
+        let mut difat_steps = 0usize;
+        let max_difat_steps = num_difat_sectors.min(4096);
+        while fat_sectors.len() < target_fat
+            && difat_sec <= CFB_MAX_REG_SECT
+            && difat_steps < max_difat_steps
+        {
+            if !visited_difat.insert(difat_sec) {
+                break;
+            }
+            difat_steps += 1;
+            let Some(off) = (difat_sec as usize)
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(sector_size))
+            else {
+                break;
+            };
+            if off.saturating_add(sector_size) > bytes.len() {
+                break;
+            }
+            for j in 0..entries_per_difat {
+                if fat_sectors.len() >= target_fat {
+                    break;
+                }
+                if let Some(sec) = le_u32(bytes, off + j * 4).filter(|&s| s <= CFB_MAX_REG_SECT) {
+                    fat_sectors.push(sec);
+                }
+            }
+            difat_sec = le_u32(bytes, off + entries_per_difat * 4).unwrap_or(CFB_END_OF_CHAIN);
+        }
+
+        let entries_per_sec = sector_size / 4;
+        let max_fat_entries = 4 * 1024 * 1024;
+        let mut fat = Vec::with_capacity(
+            fat_sectors
+                .len()
+                .saturating_mul(entries_per_sec)
+                .min(max_fat_entries),
+        );
+        for fat_sec in fat_sectors {
+            let Some(off) = (fat_sec as usize)
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(sector_size))
+            else {
+                continue;
+            };
+            let end = off.saturating_add(sector_size).min(bytes.len());
+            if off >= end {
+                continue;
+            }
+            for chunk in bytes[off..end].chunks_exact(4) {
+                if fat.len() >= max_fat_entries {
+                    break;
+                }
+                fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+
+        let dir_bytes = read_cfb_regular_chain(
+            bytes,
+            &fat,
+            first_dir_sector,
+            sector_size,
+            16 * 1024 * 1024,
+        );
+        let mut entries = Vec::new();
+        for chunk in dir_bytes.chunks_exact(128).take(CFB_MAX_DIR_ENTRIES) {
+            let obj_type = chunk[66];
+            if obj_type == 0 {
+                continue;
+            }
+            let name_byte_len = usize::from(le_u16(chunk, 64).unwrap_or(0)).min(64);
+            let name = decode_utf16le_bytes(&chunk[..name_byte_len])
+                .trim_end_matches('\0')
+                .to_string();
+            let start_sector = le_u32(chunk, 116).unwrap_or(CFB_END_OF_CHAIN);
+            let raw_size = le_u64(chunk, 120).unwrap_or(0);
+            let stream_size = if major_version <= 3 {
+                raw_size & 0xFFFF_FFFF
+            } else {
+                raw_size
+            };
+            entries.push(CfbDirEntry {
+                name,
+                obj_type,
+                start_sector,
+                stream_size,
+            });
+        }
+
+        let minifat_max = num_minifat_sectors
+            .saturating_mul(sector_size)
+            .min(16 * 1024 * 1024);
+        let minifat_bytes = if first_minifat_sector <= CFB_MAX_REG_SECT && minifat_max > 0 {
+            read_cfb_regular_chain(bytes, &fat, first_minifat_sector, sector_size, minifat_max)
+        } else {
+            Vec::new()
+        };
+        let minifat: Vec<u32> = minifat_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        let mini_stream = entries
+            .iter()
+            .find(|e| e.obj_type == 5)
+            .map(|root| {
+                let sz = usize::try_from(root.stream_size)
+                    .unwrap_or(CFB_MAX_STREAM_BYTES)
+                    .min(CFB_MAX_STREAM_BYTES);
+                if root.start_sector <= CFB_MAX_REG_SECT && sz > 0 {
+                    read_cfb_regular_chain(bytes, &fat, root.start_sector, sector_size, sz)
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+
+        Some(Self {
+            bytes,
+            sector_size,
+            mini_sector_size,
+            mini_stream_cutoff,
+            fat,
+            minifat,
+            mini_stream,
+            entries,
+        })
+    }
+
+    fn read_stream(&self, name: &str) -> Option<Vec<u8>> {
+        let target = name.trim_start_matches('/');
+        let leaf = target.rsplit('/').next().unwrap_or(target);
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.obj_type == 2 && (e.name == target || e.name == leaf))
+            .or_else(|| {
+                self.entries.iter().find(|e| {
+                    e.obj_type == 2
+                        && (e.name.eq_ignore_ascii_case(target)
+                            || e.name.eq_ignore_ascii_case(leaf))
+                })
+            })?;
+
+        if entry.stream_size == 0 {
+            return Some(Vec::new());
+        }
+        let wanted = usize::try_from(entry.stream_size)
+            .unwrap_or(CFB_MAX_STREAM_BYTES)
+            .min(CFB_MAX_STREAM_BYTES);
+
+        if entry.stream_size < self.mini_stream_cutoff
+            && !self.mini_stream.is_empty()
+            && !self.minifat.is_empty()
+        {
+            let mut out = Vec::with_capacity(wanted.min(65_536));
+            let mut visited = HashSet::new();
+            let mut cur = entry.start_sector;
+            let max_steps = wanted.div_ceil(self.mini_sector_size).saturating_add(1);
+            let mut steps = 0usize;
+            while cur <= CFB_MAX_REG_SECT && out.len() < wanted && steps < max_steps {
+                if !visited.insert(cur) {
+                    break;
+                }
+                steps += 1;
+                let Some(off) = (cur as usize).checked_mul(self.mini_sector_size) else {
+                    break;
+                };
+                if off >= self.mini_stream.len() {
+                    break;
+                }
+                let avail = (self.mini_stream.len() - off).min(self.mini_sector_size);
+                let take = avail.min(wanted - out.len());
+                out.extend_from_slice(&self.mini_stream[off..off + take]);
+                cur = self
+                    .minifat
+                    .get(cur as usize)
+                    .copied()
+                    .unwrap_or(CFB_END_OF_CHAIN);
+            }
+            Some(out)
+        } else {
+            Some(read_cfb_regular_chain(
+                self.bytes,
+                &self.fat,
+                entry.start_sector,
+                self.sector_size,
+                wanted,
+            ))
+        }
+    }
+}
+
+/// Reads a named stream from an OLE2 Compound File Binary container
+/// (`.doc` / `.wps` / `.xls` / `.et` / `.ppt` / `.dps`) with cycle and size guards.
+pub fn read_cfb_stream(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+    let archive = CfbArchive::parse(bytes)?;
+    archive.read_stream(name)
+}
+
+// -----------------------------------------------------------------------------
+// Legacy Word (.doc / .wps) Binary Parser
+// -----------------------------------------------------------------------------
+
+fn decode_doc_plcpcd_pieces(
+    plc: &[u8],
+    piece_count: usize,
+    word_doc: &[u8],
+    cp_limit: Option<u32>,
+) -> String {
+    const MAX_DOC_CHARS: usize = 2_000_000;
+    let mut out = String::new();
+    let pcd_base = (piece_count + 1) * 4;
+    for i in 0..piece_count {
+        let Some(cp_start) = le_u32(plc, i * 4) else {
+            break;
+        };
+        let Some(cp_end_raw) = le_u32(plc, (i + 1) * 4) else {
+            break;
+        };
+        let cp_end = match cp_limit {
+            Some(lim) if lim > 0 => cp_end_raw.min(lim),
+            _ => cp_end_raw,
+        };
+        if cp_end <= cp_start {
+            continue;
+        }
+        let char_count = (cp_end - cp_start) as usize;
+        let pcd_off = pcd_base + i * 8;
+        let Some(fc_raw) = le_u32(plc, pcd_off + 2) else {
+            break;
+        };
+        let compressed = (fc_raw & 0x4000_0000) != 0;
+        let fc_val = (fc_raw & 0x3FFF_FFFF) as usize;
+        let remaining_cap = MAX_DOC_CHARS.saturating_sub(out.len());
+        let take_chars = char_count.min(remaining_cap);
+        if take_chars == 0 {
+            break;
+        }
+        if compressed {
+            let byte_off = fc_val / 2;
+            if byte_off < word_doc.len() {
+                let end = byte_off.saturating_add(take_chars).min(word_doc.len());
+                out.push_str(&decode_cp1252_bytes(&word_doc[byte_off..end]));
+            }
+        } else if fc_val < word_doc.len() {
+            let end = fc_val
+                .saturating_add(take_chars.saturating_mul(2))
+                .min(word_doc.len());
+            out.push_str(&decode_utf16le_bytes(&word_doc[fc_val..end]));
+        }
+    }
+    out
+}
+
+fn extract_doc_text_via_clx(archive: &CfbArchive<'_>, word_doc: &[u8]) -> Option<String> {
+    let flags = le_u16(word_doc, 10)?;
+    let (primary_tbl, fallback_tbl) = if (flags & 0x0200) != 0 {
+        ("1Table", "0Table")
+    } else {
+        ("0Table", "1Table")
+    };
+    let table_stream = archive
+        .read_stream(primary_tbl)
+        .or_else(|| archive.read_stream(fallback_tbl))?;
+
+    let csw = usize::from(le_u16(word_doc, 0x20)?);
+    let off_cslw = 0x22usize.checked_add(csw.checked_mul(2)?)?;
+    let cslw = usize::from(le_u16(word_doc, off_cslw)?);
+    let ccp_text = if cslw >= 4 {
+        le_u32(word_doc, off_cslw + 2 + 12).unwrap_or(0)
+    } else {
+        0
+    };
+    let off_cb_rg = off_cslw.checked_add(2)?.checked_add(cslw.checked_mul(4)?)?;
+    let cb_rg_fc_lcb = usize::from(le_u16(word_doc, off_cb_rg)?);
+    let off_clx = if cb_rg_fc_lcb >= 34 {
+        off_cb_rg.checked_add(2)?.checked_add(33 * 8)?
+    } else {
+        0x01A2
+    };
+    let fc_clx = le_u32(word_doc, off_clx)? as usize;
+    let lcb_clx = le_u32(word_doc, off_clx + 4)? as usize;
+    if lcb_clx == 0 || fc_clx >= table_stream.len() {
+        return None;
+    }
+    let clx_end = fc_clx.saturating_add(lcb_clx).min(table_stream.len());
+    let clx = &table_stream[fc_clx..clx_end];
+
+    let mut pos = 0usize;
+    let mut plc_pcd: Option<&[u8]> = None;
+    while pos < clx.len() {
+        let clxt = clx[pos];
+        pos += 1;
+        if clxt == 0x01 {
+            let cb = usize::from(le_u16(clx, pos)?);
+            pos = pos.checked_add(2)?.checked_add(cb)?;
+        } else if clxt == 0x02 {
+            let lcb = le_u32(clx, pos)? as usize;
+            pos += 4;
+            let end = pos.saturating_add(lcb).min(clx.len());
+            plc_pcd = Some(&clx[pos..end]);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let plc = plc_pcd?;
+    if plc.len() < 16 {
+        return None;
+    }
+    let piece_count = (plc.len() - 4) / 12;
+    if piece_count == 0 {
+        return None;
+    }
+    let primary = decode_doc_plcpcd_pieces(plc, piece_count, word_doc, Some(ccp_text));
+    if !primary.trim().is_empty() {
+        return Some(primary);
+    }
+    let full = decode_doc_plcpcd_pieces(plc, piece_count, word_doc, None);
+    if full.trim().is_empty() {
+        None
+    } else {
+        Some(full)
+    }
+}
+
+fn is_doc_printable_u16(u: u16) -> bool {
+    (0x0020..=0x007E).contains(&u)
+        || matches!(u, 0x0009 | 0x000A | 0x000D)
+        || (0x00A0..=0x024F).contains(&u)
+        || (0x3000..=0x303F).contains(&u)
+        || (0x4E00..=0x9FFF).contains(&u)
+        || (0xFF00..=0xFFEF).contains(&u)
+}
+
+fn heuristic_scan_doc_text(word_doc: &[u8]) -> String {
+    let start = if word_doc.len() > 0x200 { 0x200 } else { 0 };
+    let scan_end = word_doc.len().min(start + 4 * 1024 * 1024);
+    let slice = &word_doc[start..scan_end];
+    let mut chunks = Vec::new();
+    let mut run: Vec<u16> = Vec::new();
+
+    for pair in slice.chunks_exact(2) {
+        let u = u16::from_le_bytes([pair[0], pair[1]]);
+        if is_doc_printable_u16(u) {
+            run.push(u);
+        } else {
+            let has_cjk = run.iter().any(|&c| (0x4E00..=0x9FFF).contains(&c));
+            if run.len() >= 4 || (has_cjk && run.len() >= 2) {
+                let s = String::from_utf16_lossy(&run).trim().to_string();
+                if !s.is_empty() {
+                    chunks.push(s);
+                    if chunks.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+            run.clear();
+        }
+    }
+    let has_cjk = run.iter().any(|&c| (0x4E00..=0x9FFF).contains(&c));
+    if (run.len() >= 4 || (has_cjk && run.len() >= 2)) && chunks.len() < 2000 {
+        let s = String::from_utf16_lossy(&run).trim().to_string();
+        if !s.is_empty() {
+            chunks.push(s);
+        }
+    }
+
+    if chunks.is_empty() {
+        let mut ascii_run = Vec::new();
+        for &b in slice {
+            if (0x20..=0x7E).contains(&b) || matches!(b, b'\t' | b'\r' | b'\n') {
+                ascii_run.push(b);
+            } else {
+                if ascii_run.len() >= 6 {
+                    let s = decode_cp1252_bytes(&ascii_run).trim().to_string();
+                    if !s.is_empty() {
+                        chunks.push(s);
+                        if chunks.len() >= 2000 {
+                            break;
+                        }
+                    }
+                }
+                ascii_run.clear();
+            }
+        }
+        if ascii_run.len() >= 6 && chunks.len() < 2000 {
+            let s = decode_cp1252_bytes(&ascii_run).trim().to_string();
+            if !s.is_empty() {
+                chunks.push(s);
+            }
+        }
+    }
+    chunks.join("\r")
+}
+
+fn normalize_table_rows(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).clamp(1, 32);
+    for row in &mut rows {
+        if row.len() < cols {
+            row.resize(cols, String::new());
+        } else if row.len() > cols {
+            row.truncate(cols);
+        }
+    }
+    rows
+}
+
+fn doc_raw_text_to_blocks(raw: &str) -> Vec<OfficeRenderBlock> {
+    let mut field_visible: Vec<bool> = Vec::new();
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\u{0013}' => field_visible.push(false),
+            '\u{0014}' => {
+                if let Some(last) = field_visible.last_mut() {
+                    *last = true;
+                }
+            }
+            '\u{0015}' => {
+                let _ = field_visible.pop();
+            }
+            _ => {
+                if !field_visible.contains(&false) {
+                    cleaned.push(ch);
+                }
+            }
+        }
+    }
+
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut blocks = Vec::new();
+    let mut pending_table: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut buf = String::new();
+
+    let flush_table = |blocks: &mut Vec<OfficeRenderBlock>, table: &mut Vec<Vec<String>>| {
+        if !table.is_empty() {
+            let norm = normalize_table_rows(std::mem::take(table));
+            blocks.push(OfficeRenderBlock::Table(norm));
+        }
+    };
+    let flush_para = |blocks: &mut Vec<OfficeRenderBlock>, text_buf: &mut String| {
+        let trimmed = text_buf.trim().to_string();
+        text_buf.clear();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(lvl) = infer_heading_level(&trimmed) {
+            let clean_h = trimmed.trim_start_matches('#').trim().to_string();
+            blocks.push(OfficeRenderBlock::Heading(clean_h, lvl));
+        } else {
+            blocks.push(OfficeRenderBlock::Paragraph(trimmed));
+        }
+    };
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '\u{0007}' => {
+                if buf.trim().is_empty() && !cur_row.is_empty() {
+                    pending_table.push(std::mem::take(&mut cur_row));
+                    buf.clear();
+                } else {
+                    cur_row.push(std::mem::take(&mut buf).trim().to_string());
+                }
+            }
+            '\r' => {
+                if !cur_row.is_empty() {
+                    let look_end = (idx + 257).min(chars.len());
+                    let next_slice = &chars[idx + 1..look_end];
+                    let has_cell_soon = next_slice
+                        .iter()
+                        .take_while(|&&c| c != '\r')
+                        .any(|&c| c == '\u{0007}');
+                    if has_cell_soon {
+                        if !buf.is_empty() && !buf.ends_with(' ') {
+                            buf.push(' ');
+                        }
+                    } else {
+                        if !buf.trim().is_empty() {
+                            cur_row.push(std::mem::take(&mut buf).trim().to_string());
+                        }
+                        pending_table.push(std::mem::take(&mut cur_row));
+                        flush_table(&mut blocks, &mut pending_table);
+                    }
+                } else {
+                    flush_table(&mut blocks, &mut pending_table);
+                    flush_para(&mut blocks, &mut buf);
+                }
+            }
+            '\u{000C}' => {
+                if !cur_row.is_empty() {
+                    if !buf.trim().is_empty() {
+                        cur_row.push(std::mem::take(&mut buf).trim().to_string());
+                    }
+                    pending_table.push(std::mem::take(&mut cur_row));
+                }
+                flush_table(&mut blocks, &mut pending_table);
+                flush_para(&mut blocks, &mut buf);
+                blocks.push(OfficeRenderBlock::PageBreak);
+            }
+            '\u{000B}' | '\n' => {
+                if !buf.is_empty() && !buf.ends_with('\n') {
+                    buf.push('\n');
+                }
+            }
+            '\t' => buf.push('\t'),
+            '\u{001E}' => buf.push('-'),
+            c if (c as u32) < 0x20 => {}
+            c => buf.push(c),
+        }
+    }
+
+    if !cur_row.is_empty() {
+        if !buf.trim().is_empty() {
+            cur_row.push(std::mem::take(&mut buf).trim().to_string());
+        }
+        pending_table.push(std::mem::take(&mut cur_row));
+    }
+    flush_table(&mut blocks, &mut pending_table);
+    flush_para(&mut blocks, &mut buf);
+
+    if blocks.is_empty() {
+        blocks.push(OfficeRenderBlock::Paragraph("（空白文档）".to_string()));
+    }
+    blocks
+}
+
+fn parse_legacy_doc_blocks(bytes: &[u8]) -> Result<Vec<OfficeRenderBlock>, String> {
+    let archive = CfbArchive::parse(bytes)
+        .ok_or_else(|| "无法解析旧版 Word/WPS 复合文档结构".to_string())?;
+    let word_doc = archive
+        .read_stream("WordDocument")
+        .ok_or_else(|| "文档缺少 WordDocument 主数据流".to_string())?;
+    if word_doc.len() >= 12 {
+        let flags = le_u16(&word_doc, 10).unwrap_or(0);
+        if (flags & 0x0100) != 0 {
+            return Err("文档已加密保护，请先解除密码后再转换".to_string());
+        }
+    }
+    let raw_text = extract_doc_text_via_clx(&archive, &word_doc)
+        .unwrap_or_else(|| heuristic_scan_doc_text(&word_doc));
+    Ok(doc_raw_text_to_blocks(&raw_text))
+}
+
+// -----------------------------------------------------------------------------
+// Legacy Excel (.xls / .et) BIFF8 Binary Parser
+// -----------------------------------------------------------------------------
+
+fn format_excel_number(val: f64) -> String {
+    if !val.is_finite() {
+        return String::new();
+    }
+    if val == 0.0 {
+        return "0".to_string();
+    }
+    if val.fract() == 0.0 && val.abs() < 1e15 {
+        format!("{}", val as i64)
+    } else if val.abs() < 1e-6 {
+        format!("{val}")
+    } else {
+        let s = format!("{val:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn decode_biff_rk(rk: u32) -> f64 {
+    let is_div100 = (rk & 0x01) != 0;
+    let is_int = (rk & 0x02) != 0;
+    let val = if is_int {
+        f64::from((rk as i32) >> 2)
+    } else {
+        f64::from_bits(u64::from(rk & 0xFFFF_FFFC) << 32)
+    };
+    if is_div100 { val / 100.0 } else { val }
+}
+
+fn biff_error_str(code: u8) -> &'static str {
+    match code {
+        0x00 => "#NULL!",
+        0x07 => "#DIV/0!",
+        0x0F => "#VALUE!",
+        0x17 => "#REF!",
+        0x1D => "#NAME?",
+        0x24 => "#NUM!",
+        0x2A => "#N/A",
+        _ => "#ERR",
+    }
+}
+
+fn decode_biff_xl_string(payload: &[u8], off: usize, is_biff8: bool) -> String {
+    let Some(cch) = le_u16(payload, off).map(usize::from) else {
+        return String::new();
+    };
+    if is_biff8 {
+        let flags = payload.get(off + 2).copied().unwrap_or(0);
+        let is_utf16 = (flags & 0x01) != 0;
+        let has_ext = (flags & 0x04) != 0;
+        let has_rich = (flags & 0x08) != 0;
+        let mut cur = off + 3;
+        if has_rich {
+            cur = cur.saturating_add(2);
+        }
+        if has_ext {
+            cur = cur.saturating_add(4);
+        }
+        if cur >= payload.len() {
+            return String::new();
+        }
+        if is_utf16 {
+            let end = cur.saturating_add(cch.saturating_mul(2)).min(payload.len());
+            decode_utf16le_bytes(&payload[cur..end])
+        } else {
+            let end = cur.saturating_add(cch).min(payload.len());
+            decode_cp1252_bytes(&payload[cur..end])
+        }
+    } else {
+        let cur = off + 2;
+        if cur >= payload.len() {
+            return String::new();
+        }
+        let end = cur.saturating_add(cch).min(payload.len());
+        decode_cp1252_bytes(&payload[cur..end])
+    }
+}
+
+struct BiffSstCursor<'a> {
+    chunks: &'a [&'a [u8]],
+    ci: usize,
+    off: usize,
+}
+
+impl<'a> BiffSstCursor<'a> {
+    fn advance_if_empty(&mut self) {
+        while self.ci < self.chunks.len() && self.off >= self.chunks[self.ci].len() {
+            self.ci += 1;
+            self.off = 0;
+        }
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        self.advance_if_empty();
+        if self.ci >= self.chunks.len() {
+            return None;
+        }
+        let b = self.chunks[self.ci][self.off];
+        self.off += 1;
+        Some(b)
+    }
+
+    fn read_u16(&mut self) -> Option<u16> {
+        let b0 = self.read_u8()?;
+        let b1 = self.read_u8()?;
+        Some(u16::from_le_bytes([b0, b1]))
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b0 = self.read_u8()?;
+        let b1 = self.read_u8()?;
+        let b2 = self.read_u8()?;
+        let b3 = self.read_u8()?;
+        Some(u32::from_le_bytes([b0, b1, b2, b3]))
+    }
+
+    fn skip_raw(&mut self, mut count: usize) {
+        while count > 0 {
+            self.advance_if_empty();
+            if self.ci >= self.chunks.len() {
+                break;
+            }
+            let take = count.min(self.chunks[self.ci].len() - self.off);
+            self.off += take;
+            count -= take;
+        }
+    }
+}
+
+fn parse_biff8_sst(chunks: &[&[u8]], unique_count: usize) -> Vec<String> {
+    let mut cur = BiffSstCursor {
+        chunks,
+        ci: 0,
+        off: 0,
+    };
+    let mut out = Vec::with_capacity(unique_count.min(4096));
+    for _ in 0..unique_count {
+        let Some(cch) = cur.read_u16() else {
+            break;
+        };
+        let Some(flags) = cur.read_u8() else {
+            break;
+        };
+        let mut is_utf16 = (flags & 0x01) != 0;
+        let has_ext = (flags & 0x04) != 0;
+        let has_rich = (flags & 0x08) != 0;
+        let c_run = if has_rich {
+            usize::from(cur.read_u16().unwrap_or(0))
+        } else {
+            0
+        };
+        let cb_ext = if has_ext {
+            cur.read_u32().unwrap_or(0) as usize
+        } else {
+            0
+        };
+
+        let mut rem = usize::from(cch);
+        let mut text = String::with_capacity(rem.min(1024));
+        while rem > 0 {
+            if cur.ci >= cur.chunks.len() {
+                break;
+            }
+            if cur.off >= cur.chunks[cur.ci].len() {
+                cur.ci += 1;
+                cur.off = 0;
+                while cur.ci < cur.chunks.len() && cur.chunks[cur.ci].is_empty() {
+                    cur.ci += 1;
+                }
+                if cur.ci >= cur.chunks.len() {
+                    break;
+                }
+                let cont_flags = cur.chunks[cur.ci][0];
+                cur.off = 1;
+                is_utf16 = (cont_flags & 0x01) != 0;
+            }
+            let avail_bytes = cur.chunks[cur.ci].len().saturating_sub(cur.off);
+            if is_utf16 {
+                let avail_chars = avail_bytes / 2;
+                if avail_chars == 0 {
+                    cur.off = cur.chunks[cur.ci].len();
+                    continue;
+                }
+                let take = rem.min(avail_chars);
+                text.push_str(&decode_utf16le_bytes(
+                    &cur.chunks[cur.ci][cur.off..cur.off + take * 2],
+                ));
+                cur.off += take * 2;
+                rem -= take;
+            } else {
+                if avail_bytes == 0 {
+                    continue;
+                }
+                let take = rem.min(avail_bytes);
+                text.push_str(&decode_cp1252_bytes(
+                    &cur.chunks[cur.ci][cur.off..cur.off + take],
+                ));
+                cur.off += take;
+                rem -= take;
+            }
+        }
+        cur.skip_raw(c_run.saturating_mul(4).saturating_add(cb_ext));
+        out.push(text);
+    }
+    out
+}
+
+fn parse_legacy_xls_blocks(bytes: &[u8]) -> Result<Vec<OfficeRenderBlock>, String> {
+    let archive = CfbArchive::parse(bytes)
+        .ok_or_else(|| "无法解析旧版 Excel/ET 复合表格结构".to_string())?;
+    let wb = archive
+        .read_stream("Workbook")
+        .or_else(|| archive.read_stream("Book"))
+        .ok_or_else(|| "表格文档缺少 Workbook 主数据流".to_string())?;
+
+    let mut is_biff8 = true;
+    let mut sheets: Vec<(String, usize, u8)> = Vec::new();
+    let mut sst: Vec<String> = Vec::new();
+
+    // Pass 1: Workbook globals
+    let mut pos = 0usize;
+    while pos + 4 <= wb.len() {
+        let rec_id = le_u16(&wb, pos).unwrap_or(0);
+        let rec_len = usize::from(le_u16(&wb, pos + 2).unwrap_or(0));
+        let p_start = pos + 4;
+        let p_end = p_start.saturating_add(rec_len).min(wb.len());
+        let payload = &wb[p_start..p_end];
+        pos = p_end;
+
+        match rec_id {
+            0x0809 => {
+                if let Some(vers) = le_u16(payload, 0) {
+                    is_biff8 = vers >= 0x0600;
+                }
+            }
+            0x0085 => {
+                if let Some(lb_ply_pos) = le_u32(payload, 0).map(|v| v as usize) {
+                    let dt = payload.get(5).copied().unwrap_or(0);
+                    let cch = usize::from(payload.get(6).copied().unwrap_or(0));
+                    let name = if is_biff8 {
+                        let flags = payload.get(7).copied().unwrap_or(0);
+                        let is_utf16 = (flags & 0x01) != 0;
+                        let s_off = 8usize;
+                        if s_off < payload.len() {
+                            if is_utf16 {
+                                let end = s_off
+                                    .saturating_add(cch.saturating_mul(2))
+                                    .min(payload.len());
+                                decode_utf16le_bytes(&payload[s_off..end])
+                            } else {
+                                let end = s_off.saturating_add(cch).min(payload.len());
+                                decode_cp1252_bytes(&payload[s_off..end])
+                            }
+                        } else {
+                            String::new()
+                        }
+                    } else if payload.len() > 7 {
+                        let end = 7usize.saturating_add(cch).min(payload.len());
+                        decode_cp1252_bytes(&payload[7..end])
+                    } else {
+                        String::new()
+                    };
+                    let display = if name.trim().is_empty() {
+                        format!("Sheet{}", sheets.len() + 1)
+                    } else {
+                        name
+                    };
+                    sheets.push((display, lb_ply_pos, dt));
+                }
+            }
+            0x00FC => {
+                if payload.len() >= 8 {
+                    let unique_cnt = le_u32(payload, 4).unwrap_or(0).min(500_000) as usize;
+                    let mut chunks: Vec<&[u8]> = vec![&payload[8..]];
+                    while pos + 4 <= wb.len() {
+                        let next_id = le_u16(&wb, pos).unwrap_or(0);
+                        if next_id != 0x003C {
+                            break;
+                        }
+                        let next_len = usize::from(le_u16(&wb, pos + 2).unwrap_or(0));
+                        let c_start = pos + 4;
+                        let c_end = c_start.saturating_add(next_len).min(wb.len());
+                        chunks.push(&wb[c_start..c_end]);
+                        pos = c_end;
+                    }
+                    sst = parse_biff8_sst(&chunks, unique_cnt);
+                }
+            }
+            0x000A => break,
+            _ => {}
+        }
+    }
+
+    let target_sheets: Vec<(String, usize)> = {
+        let worksheets: Vec<(String, usize)> = sheets
+            .iter()
+            .filter(|(_, _, dt)| *dt == 0)
+            .map(|(n, off, _)| (n.clone(), *off))
+            .collect();
+        if !worksheets.is_empty() {
+            worksheets
+        } else if !sheets.is_empty() {
+            sheets.into_iter().map(|(n, off, _)| (n, off)).collect()
+        } else {
+            vec![("Sheet1".to_string(), 0usize)]
+        }
+    };
+
+    let mut blocks = Vec::new();
+    for (sheet_name, start_off) in target_sheets {
+        if start_off >= wb.len() {
+            continue;
+        }
+        let mut cells: BTreeMap<(usize, usize), String> = BTreeMap::new();
+        let mut cur_pos = start_off;
+        let mut bof_depth = 0usize;
+        let mut pending_formula_cell: Option<(usize, usize)> = None;
+
+        while cur_pos + 4 <= wb.len() {
+            let rec_id = le_u16(&wb, cur_pos).unwrap_or(0);
+            let rec_len = usize::from(le_u16(&wb, cur_pos + 2).unwrap_or(0));
+            let p_start = cur_pos + 4;
+            let p_end = p_start.saturating_add(rec_len).min(wb.len());
+            let payload = &wb[p_start..p_end];
+            cur_pos = p_end;
+
+            if rec_id == 0x0809 {
+                bof_depth += 1;
+                continue;
+            }
+            if rec_id == 0x000A {
+                if bof_depth <= 1 {
+                    break;
+                }
+                bof_depth -= 1;
+                continue;
+            }
+            if bof_depth > 1 {
+                continue;
+            }
+            if !matches!(rec_id, 0x0207 | 0x04BC | 0x0221) {
+                pending_formula_cell = None;
+            }
+
+            match rec_id {
+                0x00FD => {
+                    if let (Some(rw), Some(col), Some(isst)) = (
+                        le_u16(payload, 0).map(usize::from),
+                        le_u16(payload, 2).map(usize::from),
+                        le_u32(payload, 6).map(|v| v as usize),
+                    ) {
+                        if let Some(s) = sst.get(isst).filter(|s| !s.is_empty()) {
+                            cells.insert((rw, col), s.clone());
+                        }
+                    }
+                }
+                0x0204 | 0x00D6 => {
+                    if let (Some(rw), Some(col)) = (
+                        le_u16(payload, 0).map(usize::from),
+                        le_u16(payload, 2).map(usize::from),
+                    ) {
+                        let s = decode_biff_xl_string(payload, 6, is_biff8);
+                        if !s.is_empty() {
+                            cells.insert((rw, col), s);
+                        }
+                    }
+                }
+                0x0203 => {
+                    if let (Some(rw), Some(col), Some(num)) = (
+                        le_u16(payload, 0).map(usize::from),
+                        le_u16(payload, 2).map(usize::from),
+                        le_f64(payload, 6),
+                    ) {
+                        let s = format_excel_number(num);
+                        if !s.is_empty() {
+                            cells.insert((rw, col), s);
+                        }
+                    }
+                }
+                0x027E => {
+                    if let (Some(rw), Some(col), Some(rk)) = (
+                        le_u16(payload, 0).map(usize::from),
+                        le_u16(payload, 2).map(usize::from),
+                        le_u32(payload, 6),
+                    ) {
+                        let s = format_excel_number(decode_biff_rk(rk));
+                        if !s.is_empty() {
+                            cells.insert((rw, col), s);
+                        }
+                    }
+                }
+                0x00BD => {
+                    if payload.len() >= 12 {
+                        if let (Some(rw), Some(col_first)) = (
+                            le_u16(payload, 0).map(usize::from),
+                            le_u16(payload, 2).map(usize::from),
+                        ) {
+                            let rk_count = (payload.len() - 6) / 6;
+                            for i in 0..rk_count {
+                                if let Some(rk) = le_u32(payload, 4 + i * 6 + 2) {
+                                    let s = format_excel_number(decode_biff_rk(rk));
+                                    if !s.is_empty() {
+                                        cells.insert((rw, col_first + i), s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                0x0205 => {
+                    if payload.len() >= 8 {
+                        if let (Some(rw), Some(col)) = (
+                            le_u16(payload, 0).map(usize::from),
+                            le_u16(payload, 2).map(usize::from),
+                        ) {
+                            let val = payload[6];
+                            let is_err = payload[7] != 0;
+                            let text = if is_err {
+                                biff_error_str(val).to_string()
+                            } else if val != 0 {
+                                "TRUE".to_string()
+                            } else {
+                                "FALSE".to_string()
+                            };
+                            cells.insert((rw, col), text);
+                        }
+                    }
+                }
+                0x0006 => {
+                    if payload.len() >= 14 {
+                        if let (Some(rw), Some(col)) = (
+                            le_u16(payload, 0).map(usize::from),
+                            le_u16(payload, 2).map(usize::from),
+                        ) {
+                            if payload[12] == 0xFF && payload[13] == 0xFF {
+                                match payload[6] {
+                                    0x00 => pending_formula_cell = Some((rw, col)),
+                                    0x01 => {
+                                        let b = if payload[8] != 0 { "TRUE" } else { "FALSE" };
+                                        cells.insert((rw, col), b.to_string());
+                                    }
+                                    0x02 => {
+                                        cells.insert(
+                                            (rw, col),
+                                            biff_error_str(payload[8]).to_string(),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            } else if let Some(num) = le_f64(payload, 6) {
+                                let s = format_excel_number(num);
+                                if !s.is_empty() {
+                                    cells.insert((rw, col), s);
+                                }
+                            }
+                        }
+                    }
+                }
+                0x0207 => {
+                    if let Some((rw, col)) = pending_formula_cell.take() {
+                        let s = decode_biff_xl_string(payload, 0, is_biff8);
+                        if !s.is_empty() {
+                            cells.insert((rw, col), s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if cells.is_empty() {
+            continue;
+        }
+        let max_r = cells.keys().map(|(r, _)| *r + 1).max().unwrap_or(1);
+        let max_c = cells.keys().map(|(_, c)| *c + 1).max().unwrap_or(1);
+        let cols_n = max_c.clamp(1, 32);
+        let matrix = if max_r <= 500 {
+            let mut m = vec![vec![String::new(); cols_n]; max_r];
+            for ((r, c), v) in cells {
+                if r < max_r && c < cols_n {
+                    m[r][c] = v;
+                }
+            }
+            m
+        } else {
+            let mut by_row: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+            for ((r, c), v) in cells {
+                if c < cols_n {
+                    by_row.entry(r).or_default().push((c, v));
+                }
+            }
+            by_row
+                .into_values()
+                .take(500)
+                .map(|row_cells| {
+                    let mut row = vec![String::new(); cols_n];
+                    for (c, v) in row_cells {
+                        row[c] = v;
+                    }
+                    row
+                })
+                .collect()
+        };
+
+        if !blocks.is_empty() {
+            blocks.push(OfficeRenderBlock::PageBreak);
+        }
+        blocks.push(OfficeRenderBlock::Heading(sheet_name, 1));
+        blocks.push(OfficeRenderBlock::Table(matrix));
+    }
+
+    if blocks.is_empty() {
+        blocks.push(OfficeRenderBlock::Paragraph("（空白工作表）".to_string()));
+    }
+    Ok(blocks)
+}
+
+// -----------------------------------------------------------------------------
+// Legacy PowerPoint (.ppt / .dps) Binary Parser
+// -----------------------------------------------------------------------------
+
+const PPT_RT_SLIDE: u16 = 0x03EE;
+const PPT_RT_NOTES: u16 = 0x03F0;
+const PPT_RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3;
+const PPT_RT_MAIN_MASTER: u16 = 0x03F8;
+const PPT_RT_TEXT_CHARS_ATOM: u16 = 0x0FA0;
+const PPT_RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
+const PPT_RT_SLIDE_LIST_WITH_TEXT: u16 = 0x0FF0;
+
+fn clean_ppt_text(raw: String) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\u{000B}' => out.push('\n'),
+            '\n' | '\t' => out.push(ch),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn collect_ppt_text_atoms_recursive(data: &[u8], depth: usize, out: &mut Vec<String>) {
+    if depth > 32 {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let ver_inst = le_u16(data, pos).unwrap_or(0);
+        let rec_type = le_u16(data, pos + 2).unwrap_or(0);
+        let rec_len = le_u32(data, pos + 4).unwrap_or(0) as usize;
+        let p_start = pos + 8;
+        let p_end = p_start.saturating_add(rec_len).min(data.len());
+        let payload = &data[p_start..p_end];
+        pos = p_end;
+
+        let rec_ver = ver_inst & 0x000F;
+        if rec_ver == 0x000F {
+            collect_ppt_text_atoms_recursive(payload, depth + 1, out);
+        } else if rec_type == PPT_RT_TEXT_CHARS_ATOM {
+            if let Some(t) = clean_ppt_text(decode_utf16le_bytes(payload)) {
+                out.push(t);
+            }
+        } else if rec_type == PPT_RT_TEXT_BYTES_ATOM {
+            if let Some(t) = clean_ppt_text(decode_cp1252_bytes(payload)) {
+                out.push(t);
+            }
+        }
+    }
+}
+
+fn walk_ppt_records(
+    data: &[u8],
+    depth: usize,
+    slwt_slides: &mut Vec<Vec<String>>,
+    container_slides: &mut Vec<Vec<String>>,
+) {
+    if depth > 32 {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let ver_inst = le_u16(data, pos).unwrap_or(0);
+        let rec_type = le_u16(data, pos + 2).unwrap_or(0);
+        let rec_len = le_u32(data, pos + 4).unwrap_or(0) as usize;
+        let p_start = pos + 8;
+        let p_end = p_start.saturating_add(rec_len).min(data.len());
+        let payload = &data[p_start..p_end];
+        pos = p_end;
+
+        let rec_ver = ver_inst & 0x000F;
+        let rec_inst = ver_inst >> 4;
+        if rec_ver != 0x000F {
+            continue;
+        }
+        match rec_type {
+            PPT_RT_SLIDE_LIST_WITH_TEXT if rec_inst == 0 => {
+                let mut child_pos = 0usize;
+                let mut cur_slide: Vec<String> = Vec::new();
+                let mut started = false;
+                while child_pos + 8 <= payload.len() {
+                    let c_type = le_u16(payload, child_pos + 2).unwrap_or(0);
+                    let c_len = le_u32(payload, child_pos + 4).unwrap_or(0) as usize;
+                    let c_start = child_pos + 8;
+                    let c_end = c_start.saturating_add(c_len).min(payload.len());
+                    let c_pay = &payload[c_start..c_end];
+                    child_pos = c_end;
+
+                    match c_type {
+                        PPT_RT_SLIDE_PERSIST_ATOM => {
+                            if started {
+                                slwt_slides.push(std::mem::take(&mut cur_slide));
+                            }
+                            started = true;
+                        }
+                        PPT_RT_TEXT_CHARS_ATOM => {
+                            if let Some(t) = clean_ppt_text(decode_utf16le_bytes(c_pay)) {
+                                started = true;
+                                cur_slide.push(t);
+                            }
+                        }
+                        PPT_RT_TEXT_BYTES_ATOM => {
+                            if let Some(t) = clean_ppt_text(decode_cp1252_bytes(c_pay)) {
+                                started = true;
+                                cur_slide.push(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if started {
+                    slwt_slides.push(cur_slide);
+                }
+            }
+            PPT_RT_SLIDE => {
+                let mut texts = Vec::new();
+                collect_ppt_text_atoms_recursive(payload, depth + 1, &mut texts);
+                container_slides.push(texts);
+            }
+            PPT_RT_MAIN_MASTER | PPT_RT_NOTES => {}
+            _ => walk_ppt_records(payload, depth + 1, slwt_slides, container_slides),
+        }
+    }
+}
+
+fn parse_legacy_ppt_slides(bytes: &[u8]) -> Result<Vec<ParsedPptxSlide>, String> {
+    let archive = CfbArchive::parse(bytes)
+        .ok_or_else(|| "无法解析旧版演示文稿复合文档结构".to_string())?;
+    let ppt_stream = archive
+        .read_stream("PowerPoint Document")
+        .ok_or_else(|| "旧版演示文稿缺少 PowerPoint Document 主数据流".to_string())?;
+
+    let mut slwt_slides = Vec::new();
+    let mut container_slides = Vec::new();
+    walk_ppt_records(&ppt_stream, 0, &mut slwt_slides, &mut container_slides);
+
+    let slide_count = slwt_slides.len().max(container_slides.len());
+    let mut merged: Vec<Vec<String>> = Vec::with_capacity(slide_count);
+    for idx in 0..slide_count {
+        let mut items = slwt_slides.get(idx).cloned().unwrap_or_default();
+        if let Some(extra) = container_slides.get(idx) {
+            for txt in extra {
+                if !items.contains(txt) {
+                    items.push(txt.clone());
+                }
+            }
+        }
+        if !items.is_empty() {
+            merged.push(items);
+        }
+    }
+
+    if merged.is_empty() {
+        let mut fallback = Vec::new();
+        collect_ppt_text_atoms_recursive(&ppt_stream, 0, &mut fallback);
+        if !fallback.is_empty() {
+            merged.push(fallback);
+        }
+    }
+    if merged.is_empty() {
+        merged.push(vec!["（空白演示文稿）".to_string()]);
+    }
+
+    let mut slides = Vec::with_capacity(merged.len());
+    for items in merged.into_iter().take(MAX_DOC_EXPORT_PAGES) {
+        let mut texts = Vec::new();
+        if items.len() == 1 && items[0].chars().count() > 100 {
+            texts.push((items[0].clone(), 0.06, 0.08, 0.88, 0.84, 22.0));
+        } else {
+            texts.push((items[0].clone(), 0.06, 0.07, 0.88, 0.16, 32.0));
+            let rest = &items[1..];
+            if !rest.is_empty() {
+                let slot_h = (0.68 / rest.len() as f32).clamp(0.10, 0.34);
+                for (i, txt) in rest.iter().enumerate() {
+                    let ny = 0.25 + (i as f32) * slot_h;
+                    if ny >= 0.92 {
+                        break;
+                    }
+                    let nh = slot_h.min(0.94 - ny);
+                    texts.push((txt.clone(), 0.06, ny, 0.88, nh, 20.0));
+                }
+            }
+        }
+        slides.push(ParsedPptxSlide {
+            images: Vec::new(),
+            texts,
+        });
+    }
+    Ok(slides)
+}
+
+// -----------------------------------------------------------------------------
+// RTF Parser
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct RtfGroupState {
+    uc: usize,
+    skip: bool,
+    bold: bool,
+    font_size: u16,
+}
+
+impl Default for RtfGroupState {
+    fn default() -> Self {
+        Self {
+            uc: 1,
+            skip: false,
+            bold: false,
+            font_size: 24,
+        }
+    }
+}
+
+fn is_rtf_skip_destination(word: &str) -> bool {
+    matches!(
+        word,
+        "fonttbl"
+            | "colortbl"
+            | "stylesheet"
+            | "info"
+            | "pict"
+            | "object"
+            | "header"
+            | "headerl"
+            | "headerr"
+            | "headerf"
+            | "footer"
+            | "footerl"
+            | "footerr"
+            | "footerf"
+            | "footnote"
+            | "listtable"
+            | "listoverridetable"
+            | "revtbl"
+            | "rsidtbl"
+            | "generator"
+            | "mmathPr"
+            | "xmlnstbl"
+            | "themedata"
+            | "colorschememapping"
+            | "latentstyles"
+            | "datastore"
+            | "fldinst"
+            | "xe"
+            | "tc"
+            | "rxe"
+            | "bkmkstart"
+            | "bkmkend"
+            | "nonshppict"
+            | "blipuid"
+            | "panose"
+            | "falt"
+            | "pgdsctbl"
+            | "defchp"
+            | "defpap"
+            | "pgptbl"
+            | "aftncn"
+            | "aftnsep"
+            | "aftnsepc"
+            | "annotation"
+            | "atnauthor"
+            | "atndate"
+            | "atnicn"
+            | "atnid"
+            | "atnparent"
+            | "atnref"
+            | "atntime"
+            | "atrfend"
+            | "atrfstart"
+            | "author"
+            | "background"
+            | "buptim"
+            | "category"
+            | "company"
+            | "creatim"
+            | "datafield"
+            | "doccomm"
+            | "docvar"
+            | "filetbl"
+            | "fname"
+            | "fontemb"
+            | "fontfile"
+    )
+}
+
+fn parse_rtf_blocks(bytes: &[u8]) -> Result<Vec<OfficeRenderBlock>, String> {
+    let first_non_ws = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    if bytes.get(first_non_ws) != Some(&b'{') {
+        return Err("不是有效的 RTF 富文本文档".to_string());
+    }
+
+    let mut stack = vec![RtfGroupState::default()];
+    let mut blocks: Vec<OfficeRenderBlock> = Vec::new();
+    let mut pending_table: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_cell = String::new();
+    let mut cur_para = String::new();
+    let mut in_table_row = false;
+    let mut para_has_text = false;
+    let mut para_all_bold = false;
+    let mut para_max_fs = 24u16;
+    let mut skip_ansi_chars = 0usize;
+    let mut just_opened_group = false;
+    let mut pending_surrogate: Option<u16> = None;
+
+    let flush_table = |blocks: &mut Vec<OfficeRenderBlock>, table: &mut Vec<Vec<String>>| {
+        if !table.is_empty() {
+            let norm = normalize_table_rows(std::mem::take(table));
+            blocks.push(OfficeRenderBlock::Table(norm));
+        }
+    };
+
+    let flush_para = |blocks: &mut Vec<OfficeRenderBlock>,
+                      table: &mut Vec<Vec<String>>,
+                      para: &mut String,
+                      has_text: &mut bool,
+                      all_bold: &mut bool,
+                      max_fs: &mut u16| {
+        let trimmed = para.trim().to_string();
+        para.clear();
+        let was_bold = *all_bold;
+        let peak_fs = *max_fs;
+        *has_text = false;
+        *all_bold = false;
+        *max_fs = 24;
+        if trimmed.is_empty() {
+            return;
+        }
+        flush_table(blocks, table);
+        if (was_bold || peak_fs >= 32) && trimmed.chars().count() <= 80 {
+            let lvl = if peak_fs >= 36 { 1 } else { 2 };
+            blocks.push(OfficeRenderBlock::Heading(trimmed, lvl));
+        } else {
+            blocks.push(OfficeRenderBlock::Paragraph(trimmed));
+        }
+    };
+
+    let mut pos = first_non_ws;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        match b {
+            b'{' => {
+                if stack.len() < 256 {
+                    let top = *stack.last().unwrap_or(&RtfGroupState::default());
+                    stack.push(top);
+                }
+                just_opened_group = true;
+                pos += 1;
+            }
+            b'}' => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                skip_ansi_chars = 0;
+                just_opened_group = false;
+                pending_surrogate = None;
+                pos += 1;
+            }
+            b'\r' | b'\n' => {
+                pos += 1;
+            }
+            b'\\' => {
+                pos += 1;
+                if pos >= bytes.len() {
+                    break;
+                }
+                let next = bytes[pos];
+                if next.is_ascii_alphabetic() {
+                    let word_start = pos;
+                    while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+                        pos += 1;
+                    }
+                    let word = std::str::from_utf8(&bytes[word_start..pos]).unwrap_or("");
+                    let mut param: Option<i32> = None;
+                    if pos < bytes.len() && (bytes[pos] == b'-' || bytes[pos].is_ascii_digit()) {
+                        let num_start = pos;
+                        if bytes[pos] == b'-' {
+                            pos += 1;
+                        }
+                        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                        if let Ok(v) = std::str::from_utf8(&bytes[num_start..pos])
+                            .unwrap_or("")
+                            .parse::<i32>()
+                        {
+                            param = Some(v);
+                        }
+                    }
+                    if pos < bytes.len() && bytes[pos] == b' ' {
+                        pos += 1;
+                    }
+
+                    if just_opened_group && is_rtf_skip_destination(word) {
+                        if let Some(st) = stack.last_mut() {
+                            st.skip = true;
+                        }
+                    }
+                    just_opened_group = false;
+
+                    if word == "bin" {
+                        if let Some(n) = param.filter(|&n| n > 0) {
+                            pos = pos.saturating_add(n as usize).min(bytes.len());
+                        }
+                        continue;
+                    }
+
+                    let cur_state = *stack.last().unwrap_or(&RtfGroupState::default());
+                    if word == "uc" {
+                        if let Some(st) = stack.last_mut() {
+                            st.uc = param.unwrap_or(1).clamp(0, 16) as usize;
+                        }
+                        continue;
+                    }
+                    if cur_state.skip {
+                        continue;
+                    }
+
+                    match word {
+                        "u" => {
+                            if let Some(n) = param {
+                                let u16_val = if n < 0 {
+                                    (n.saturating_add(65536)) as u16
+                                } else {
+                                    n as u16
+                                };
+                                let decoded_ch = if (0xD800..=0xDBFF).contains(&u16_val) {
+                                    pending_surrogate = Some(u16_val);
+                                    None
+                                } else if (0xDC00..=0xDFFF).contains(&u16_val) {
+                                    pending_surrogate.take().and_then(|hi| {
+                                        let cp = 0x10000
+                                            + ((u32::from(hi - 0xD800) << 10)
+                                                | u32::from(u16_val - 0xDC00));
+                                        char::from_u32(cp)
+                                    })
+                                } else {
+                                    pending_surrogate = None;
+                                    char::from_u32(u32::from(u16_val))
+                                };
+                                if let Some(ch) = decoded_ch {
+                                    if in_table_row {
+                                        cur_cell.push(ch);
+                                    } else {
+                                        if !ch.is_whitespace() {
+                                            if !para_has_text {
+                                                para_has_text = true;
+                                                para_all_bold = cur_state.bold;
+                                                para_max_fs = cur_state.font_size;
+                                            } else {
+                                                para_all_bold &= cur_state.bold;
+                                                para_max_fs = para_max_fs.max(cur_state.font_size);
+                                            }
+                                        }
+                                        cur_para.push(ch);
+                                    }
+                                }
+                                skip_ansi_chars = cur_state.uc;
+                            }
+                        }
+                        "par" => {
+                            pending_surrogate = None;
+                            if in_table_row {
+                                if !cur_cell.is_empty() && !cur_cell.ends_with('\n') {
+                                    cur_cell.push(' ');
+                                }
+                            } else {
+                                flush_para(
+                                    &mut blocks,
+                                    &mut pending_table,
+                                    &mut cur_para,
+                                    &mut para_has_text,
+                                    &mut para_all_bold,
+                                    &mut para_max_fs,
+                                );
+                            }
+                        }
+                        "line" => {
+                            if in_table_row {
+                                cur_cell.push('\n');
+                            } else {
+                                cur_para.push('\n');
+                            }
+                        }
+                        "tab" => {
+                            if in_table_row {
+                                cur_cell.push(' ');
+                            } else {
+                                cur_para.push('\t');
+                            }
+                        }
+                        "page" => {
+                            flush_para(
+                                &mut blocks,
+                                &mut pending_table,
+                                &mut cur_para,
+                                &mut para_has_text,
+                                &mut para_all_bold,
+                                &mut para_max_fs,
+                            );
+                            flush_table(&mut blocks, &mut pending_table);
+                            blocks.push(OfficeRenderBlock::PageBreak);
+                        }
+                        "trowd" => {
+                            if !cur_para.trim().is_empty() {
+                                flush_para(
+                                    &mut blocks,
+                                    &mut pending_table,
+                                    &mut cur_para,
+                                    &mut para_has_text,
+                                    &mut para_all_bold,
+                                    &mut para_max_fs,
+                                );
+                            }
+                            in_table_row = true;
+                        }
+                        "intbl" => {
+                            in_table_row = true;
+                        }
+                        "pard" => {
+                            in_table_row = false;
+                        }
+                        "cell" => {
+                            in_table_row = true;
+                            if !cur_para.is_empty() && cur_cell.is_empty() {
+                                cur_cell = std::mem::take(&mut cur_para);
+                                para_has_text = false;
+                            }
+                            cur_row.push(std::mem::take(&mut cur_cell).trim().to_string());
+                        }
+                        "row" => {
+                            if !cur_cell.trim().is_empty() {
+                                cur_row.push(std::mem::take(&mut cur_cell).trim().to_string());
+                            }
+                            if !cur_row.is_empty() {
+                                pending_table.push(std::mem::take(&mut cur_row));
+                            }
+                            in_table_row = false;
+                        }
+                        "b" => {
+                            if let Some(st) = stack.last_mut() {
+                                st.bold = param.unwrap_or(1) != 0;
+                            }
+                        }
+                        "fs" => {
+                            if let (Some(v), Some(st)) = (param.filter(|&v| v > 0), stack.last_mut())
+                            {
+                                st.font_size = v.min(200) as u16;
+                            }
+                        }
+                        "plain" => {
+                            if let Some(st) = stack.last_mut() {
+                                st.bold = false;
+                                st.font_size = 24;
+                            }
+                        }
+                        "emdash" => {
+                            if in_table_row {
+                                cur_cell.push('—');
+                            } else {
+                                cur_para.push('—');
+                            }
+                        }
+                        "endash" => {
+                            if in_table_row {
+                                cur_cell.push('–');
+                            } else {
+                                cur_para.push('–');
+                            }
+                        }
+                        "lquote" => {
+                            if in_table_row {
+                                cur_cell.push('‘');
+                            } else {
+                                cur_para.push('‘');
+                            }
+                        }
+                        "rquote" => {
+                            if in_table_row {
+                                cur_cell.push('’');
+                            } else {
+                                cur_para.push('’');
+                            }
+                        }
+                        "ldblquote" => {
+                            if in_table_row {
+                                cur_cell.push('“');
+                            } else {
+                                cur_para.push('“');
+                            }
+                        }
+                        "rdblquote" => {
+                            if in_table_row {
+                                cur_cell.push('”');
+                            } else {
+                                cur_para.push('”');
+                            }
+                        }
+                        "bullet" => {
+                            if in_table_row {
+                                cur_cell.push('•');
+                            } else {
+                                cur_para.push('•');
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    just_opened_group = false;
+                    match next {
+                        b'*' => {
+                            if let Some(st) = stack.last_mut() {
+                                st.skip = true;
+                            }
+                            pos += 1;
+                        }
+                        b'\'' => {
+                            pos += 1;
+                            if pos + 2 <= bytes.len() {
+                                if let (Some(hi), Some(lo)) =
+                                    (hex_nibble(bytes[pos]), hex_nibble(bytes[pos + 1]))
+                                {
+                                    let byte_val = (hi << 4) | lo;
+                                    pos += 2;
+                                    if skip_ansi_chars > 0 {
+                                        skip_ansi_chars -= 1;
+                                    } else {
+                                        let cur_state =
+                                            *stack.last().unwrap_or(&RtfGroupState::default());
+                                        if !cur_state.skip {
+                                            let ch = cp1252_byte_to_char(byte_val);
+                                            if in_table_row {
+                                                cur_cell.push(ch);
+                                            } else {
+                                                if !ch.is_whitespace() {
+                                                    if !para_has_text {
+                                                        para_has_text = true;
+                                                        para_all_bold = cur_state.bold;
+                                                        para_max_fs = cur_state.font_size;
+                                                    } else {
+                                                        para_all_bold &= cur_state.bold;
+                                                        para_max_fs =
+                                                            para_max_fs.max(cur_state.font_size);
+                                                    }
+                                                }
+                                                cur_para.push(ch);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        b'\\' | b'{' | b'}' | b'~' | b'_' => {
+                            pos += 1;
+                            let ch = match next {
+                                b'~' => ' ',
+                                b'_' => '-',
+                                _ => char::from(next),
+                            };
+                            if skip_ansi_chars > 0 {
+                                skip_ansi_chars -= 1;
+                            } else {
+                                let cur_state =
+                                    *stack.last().unwrap_or(&RtfGroupState::default());
+                                if !cur_state.skip {
+                                    if in_table_row {
+                                        cur_cell.push(ch);
+                                    } else {
+                                        cur_para.push(ch);
+                                    }
+                                }
+                            }
+                        }
+                        b'\r' | b'\n' => {
+                            pos += 1;
+                            let cur_state = *stack.last().unwrap_or(&RtfGroupState::default());
+                            if !cur_state.skip && !in_table_row {
+                                flush_para(
+                                    &mut blocks,
+                                    &mut pending_table,
+                                    &mut cur_para,
+                                    &mut para_has_text,
+                                    &mut para_all_bold,
+                                    &mut para_max_fs,
+                                );
+                            }
+                        }
+                        _ => {
+                            pos += 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                just_opened_group = false;
+                if skip_ansi_chars > 0 {
+                    skip_ansi_chars -= 1;
+                    pos += 1;
+                    continue;
+                }
+                let cur_state = *stack.last().unwrap_or(&RtfGroupState::default());
+                if cur_state.skip {
+                    pos += 1;
+                    continue;
+                }
+                let (ch, step) = if b < 0x80 {
+                    (char::from(b), 1usize)
+                } else {
+                    let mut decoded = None;
+                    for len in 2..=4 {
+                        if pos + len <= bytes.len() {
+                            if let Ok(s) = std::str::from_utf8(&bytes[pos..pos + len]) {
+                                if let Some(c) = s.chars().next() {
+                                    decoded = Some((c, len));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    decoded.unwrap_or((cp1252_byte_to_char(b), 1))
+                };
+                pos += step;
+                if in_table_row {
+                    cur_cell.push(ch);
+                } else {
+                    if !ch.is_whitespace() {
+                        if !para_has_text {
+                            para_has_text = true;
+                            para_all_bold = cur_state.bold;
+                            para_max_fs = cur_state.font_size;
+                        } else {
+                            para_all_bold &= cur_state.bold;
+                            para_max_fs = para_max_fs.max(cur_state.font_size);
+                        }
+                    }
+                    cur_para.push(ch);
+                }
+            }
+        }
+    }
+
+    if !cur_cell.trim().is_empty() {
+        cur_row.push(std::mem::take(&mut cur_cell).trim().to_string());
+    }
+    if !cur_row.is_empty() {
+        pending_table.push(std::mem::take(&mut cur_row));
+    }
+    flush_para(
+        &mut blocks,
+        &mut pending_table,
+        &mut cur_para,
+        &mut para_has_text,
+        &mut para_all_bold,
+        &mut para_max_fs,
+    );
+    flush_table(&mut blocks, &mut pending_table);
+
+    if blocks.is_empty() {
+        blocks.push(OfficeRenderBlock::Paragraph("（空白文档）".to_string()));
+    }
+    Ok(blocks)
+}
+
+// -----------------------------------------------------------------------------
+// HTML / XHTML & EPUB Parsers
+// -----------------------------------------------------------------------------
+
+fn decode_html_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(&bytes[3..]).into_owned()
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        decode_utf16le_bytes(&bytes[2..])
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        decode_utf16be_bytes(&bytes[2..])
+    } else if let Ok(s) = std::str::from_utf8(bytes) {
+        s.to_string()
+    } else {
+        decode_cp1252_bytes(bytes)
+    }
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while let Some(rel) = raw[pos..].find('&') {
+        let abs = pos + rel;
+        out.push_str(&raw[pos..abs]);
+        let tail = &raw[abs + 1..];
+        let mut matched = false;
+        if let Some(semi) = tail.find(';').filter(|&s| (1..=12).contains(&s)) {
+            let entity = &tail[..semi];
+            let decoded_char = if let Some(num) = entity.strip_prefix('#') {
+                let cp_opt = if let Some(hex) =
+                    num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    num.parse::<u32>().ok()
+                };
+                cp_opt.and_then(|cp| {
+                    if (0x80..=0x9F).contains(&cp) {
+                        Some(cp1252_byte_to_char(cp as u8))
+                    } else {
+                        char::from_u32(cp)
+                    }
+                })
+            } else {
+                match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
+                    "mdash" => Some('—'),
+                    "ndash" => Some('–'),
+                    "hellip" => Some('…'),
+                    "copy" => Some('©'),
+                    "reg" => Some('®'),
+                    "trade" => Some('™'),
+                    "lsquo" => Some('‘'),
+                    "rsquo" => Some('’'),
+                    "ldquo" => Some('“'),
+                    "rdquo" => Some('”'),
+                    "bull" => Some('•'),
+                    "middot" => Some('·'),
+                    "times" => Some('×'),
+                    "divide" => Some('÷'),
+                    "plusmn" => Some('±'),
+                    "deg" => Some('°'),
+                    "yen" => Some('¥'),
+                    "euro" => Some('€'),
+                    "pound" => Some('£'),
+                    "laquo" => Some('«'),
+                    "raquo" => Some('»'),
+                    "rarr" => Some('→'),
+                    "larr" => Some('←'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                pos = abs + 1 + semi + 1;
+                matched = true;
+            }
+        }
+        if !matched {
+            out.push('&');
+            pos = abs + 1;
+        }
+    }
+    out.push_str(&raw[pos..]);
+    out
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_archive_relative_path(base_dir: &str, href: &str) -> String {
+    let clean = href
+        .split('#')
+        .next()
+        .unwrap_or(href)
+        .split('?')
+        .next()
+        .unwrap_or(href);
+    let decoded = percent_decode_path(clean).replace('\\', "/");
+    let combined = if decoded.starts_with('/') || base_dir.is_empty() {
+        decoded.trim_start_matches('/').to_string()
+    } else {
+        format!("{}/{}", base_dir.trim_end_matches('/'), decoded)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn extract_html_attr(tag_header: &str, attr_name: &str) -> Option<String> {
+    let lower_hdr = tag_header.to_ascii_lowercase();
+    let lower_attr = attr_name.to_ascii_lowercase();
+    let hdr_bytes = tag_header.as_bytes();
+    let lower_bytes = lower_hdr.as_bytes();
+    let mut search = 0usize;
+
+    while let Some(rel) = lower_hdr[search..].find(&lower_attr) {
+        let abs = search + rel;
+        search = abs + lower_attr.len();
+        if abs > 0 && !lower_bytes[abs - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let mut cur = abs + lower_attr.len();
+        while cur < hdr_bytes.len() && hdr_bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if hdr_bytes.get(cur) != Some(&b'=') {
+            continue;
+        }
+        cur += 1;
+        while cur < hdr_bytes.len() && hdr_bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= hdr_bytes.len() {
+            return None;
+        }
+        let val = if hdr_bytes[cur] == b'"' || hdr_bytes[cur] == b'\'' {
+            let quote = hdr_bytes[cur];
+            cur += 1;
+            let start = cur;
+            while cur < hdr_bytes.len() && hdr_bytes[cur] != quote {
+                cur += 1;
+            }
+            &tag_header[start..cur]
+        } else {
+            let start = cur;
+            while cur < hdr_bytes.len()
+                && !hdr_bytes[cur].is_ascii_whitespace()
+                && hdr_bytes[cur] != b'>'
+                && hdr_bytes[cur] != b'/'
+            {
+                cur += 1;
+            }
+            &tag_header[start..cur]
+        };
+        return Some(decode_html_entities(val));
+    }
+    None
+}
+
+fn strip_html_ignored_blocks(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0usize;
+    let bytes = html.as_bytes();
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = html[pos..].find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        out.push_str(&html[pos..lt]);
+
+        if let Some(comment_rest) = html[lt..].strip_prefix("<!--") {
+            if let Some(end_rel) = comment_rest.find("-->") {
+                pos = lt + 4 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        let Some(gt_rel) = html[lt..].find('>') else {
+            break;
+        };
+        let tag_end = lt + gt_rel + 1;
+        let inner = html[lt + 1..lt + gt_rel].trim_start();
+        let tag_name: String = inner
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-')
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        if matches!(
+            tag_name.as_str(),
+            "script" | "style" | "noscript" | "template" | "title"
+        ) && !html[lt..tag_end].trim_end_matches('>').ends_with('/')
+        {
+            let close_pat = format!("</{tag_name}");
+            let rest_lower = html[tag_end..].to_ascii_lowercase();
+            if let Some(close_rel) = rest_lower.find(&close_pat) {
+                let after_close = tag_end + close_rel + close_pat.len();
+                if let Some(cgt) = html[after_close..].find('>') {
+                    pos = after_close + cgt + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        out.push_str(&html[lt..tag_end]);
+        pos = tag_end;
+    }
+    out
+}
+
+fn collapse_html_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch == '\n' {
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            prev_space = false;
+        } else if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn lookup_archive_entry<'a>(
+    entries: &'a HashMap<String, Vec<u8>>,
+    path: &str,
+) -> Option<&'a Vec<u8>> {
+    entries.get(path).or_else(|| {
+        entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(path))
+            .map(|(_, v)| v)
+    })
+}
+
+fn parse_html_to_office_blocks(
+    html: &str,
+    archive_entries: Option<&HashMap<String, Vec<u8>>>,
+    base_dir: &str,
+) -> Vec<OfficeRenderBlock> {
+    let cleaned = strip_html_ignored_blocks(html);
+    let mut blocks: Vec<OfficeRenderBlock> = Vec::new();
+    let mut cur_text = String::new();
+    let mut heading_level: Option<u8> = None;
+    let mut in_pre = false;
+    let mut in_table = false;
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_cell = String::new();
+    let mut in_cell = false;
+
+    let flush_text = |blocks: &mut Vec<OfficeRenderBlock>,
+                      text: &mut String,
+                      h_lvl: &mut Option<u8>,
+                      preserve_ws: bool| {
+        let final_txt = if preserve_ws {
+            text.trim().to_string()
+        } else {
+            collapse_html_whitespace(text)
+        };
+        text.clear();
+        let lvl = *h_lvl;
+        if final_txt.is_empty() {
+            return;
+        }
+        if let Some(level) = lvl {
+            blocks.push(OfficeRenderBlock::Heading(final_txt, level));
+        } else {
+            blocks.push(OfficeRenderBlock::Paragraph(final_txt));
+        }
+    };
+
+    let mut pos = 0usize;
+    while pos < cleaned.len() {
+        let Some(rel_lt) = cleaned[pos..].find('<') else {
+            let chunk = decode_html_entities(&cleaned[pos..]);
+            if in_table && in_cell {
+                cur_cell.push_str(&chunk);
+            } else {
+                cur_text.push_str(&chunk);
+            }
+            break;
+        };
+        if rel_lt > 0 {
+            let chunk = decode_html_entities(&cleaned[pos..pos + rel_lt]);
+            if in_table && in_cell {
+                cur_cell.push_str(&chunk);
+            } else {
+                cur_text.push_str(&chunk);
+            }
+        }
+        let lt = pos + rel_lt;
+        let Some(gt_rel) = cleaned[lt..].find('>') else {
+            break;
+        };
+        let tag_hdr = &cleaned[lt..lt + gt_rel + 1];
+        pos = lt + gt_rel + 1;
+
+        let inner = tag_hdr[1..tag_hdr.len() - 1].trim();
+        if inner.is_empty() || inner.starts_with('!') || inner.starts_with('?') {
+            continue;
+        }
+        let (is_close, name_src) = if let Some(rest) = inner.strip_prefix('/') {
+            (true, rest.trim_start())
+        } else {
+            (false, inner)
+        };
+        let tag_name: String = name_src
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-')
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        match tag_name.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if !in_table {
+                    let lvl = match tag_name.as_str() {
+                        "h1" => 1u8,
+                        "h2" => 2u8,
+                        _ => 3u8,
+                    };
+                    if is_close {
+                        flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+                        heading_level = None;
+                    } else {
+                        flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+                        heading_level = Some(lvl);
+                    }
+                }
+            }
+            "p" | "div" | "section" | "article" | "blockquote" | "header" | "footer" | "main"
+            | "aside" | "figure" | "figcaption" | "dt" | "dd" | "hr" => {
+                if !in_table {
+                    flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+                } else if in_cell && !cur_cell.is_empty() && !cur_cell.ends_with(' ') {
+                    cur_cell.push(' ');
+                }
+            }
+            "li" => {
+                if !in_table {
+                    flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+                    if !is_close {
+                        cur_text.push_str("• ");
+                    }
+                }
+            }
+            "pre" => {
+                if !in_table {
+                    flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+                    in_pre = !is_close;
+                }
+            }
+            "br" => {
+                if in_table && in_cell {
+                    cur_cell.push('\n');
+                } else {
+                    cur_text.push('\n');
+                }
+            }
+            "table" => {
+                if !is_close {
+                    flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+                    if in_table && !table_rows.is_empty() {
+                        let norm = normalize_table_rows(std::mem::take(&mut table_rows));
+                        blocks.push(OfficeRenderBlock::Table(norm));
+                    }
+                    in_table = true;
+                    table_rows.clear();
+                    cur_row.clear();
+                    cur_cell.clear();
+                    in_cell = false;
+                } else if in_table {
+                    if in_cell {
+                        cur_row.push(collapse_html_whitespace(&cur_cell));
+                        cur_cell.clear();
+                        in_cell = false;
+                    }
+                    if !cur_row.is_empty() {
+                        table_rows.push(std::mem::take(&mut cur_row));
+                    }
+                    if !table_rows.is_empty() {
+                        let norm = normalize_table_rows(std::mem::take(&mut table_rows));
+                        blocks.push(OfficeRenderBlock::Table(norm));
+                    }
+                    in_table = false;
+                }
+            }
+            "tr" if in_table => {
+                if in_cell {
+                    cur_row.push(collapse_html_whitespace(&cur_cell));
+                    cur_cell.clear();
+                    in_cell = false;
+                }
+                if !cur_row.is_empty() {
+                    table_rows.push(std::mem::take(&mut cur_row));
+                }
+            }
+            "td" | "th" if in_table => {
+                if is_close {
+                    if in_cell {
+                        cur_row.push(collapse_html_whitespace(&cur_cell));
+                        cur_cell.clear();
+                        in_cell = false;
+                    }
+                } else {
+                    if in_cell {
+                        cur_row.push(collapse_html_whitespace(&cur_cell));
+                        cur_cell.clear();
+                    }
+                    in_cell = true;
+                }
+            }
+            "img" | "image" if !is_close => {
+                let src_opt = if tag_name == "img" {
+                    extract_html_attr(tag_hdr, "src")
+                } else {
+                    extract_html_attr(tag_hdr, "xlink:href")
+                        .or_else(|| extract_html_attr(tag_hdr, "href"))
+                };
+                if let Some(src) = src_opt {
+                    let img_bytes = if let Some(rest) = src.strip_prefix("data:image/") {
+                        rest.find(";base64,")
+                            .and_then(|bp| BASE64_STD.decode(rest[bp + 8..].trim()).ok())
+                    } else if let Some(entries) = archive_entries {
+                        let resolved = resolve_archive_relative_path(base_dir, &src);
+                        lookup_archive_entry(entries, &resolved)
+                            .filter(|b| !b.is_empty() && b.len() <= 16 * 1024 * 1024)
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(raw_img) = img_bytes {
+                        flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+                        blocks.push(OfficeRenderBlock::Image(raw_img));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if in_table {
+        if in_cell {
+            cur_row.push(collapse_html_whitespace(&cur_cell));
+        }
+        if !cur_row.is_empty() {
+            table_rows.push(cur_row);
+        }
+        if !table_rows.is_empty() {
+            let norm = normalize_table_rows(table_rows);
+            blocks.push(OfficeRenderBlock::Table(norm));
+        }
+    }
+    flush_text(&mut blocks, &mut cur_text, &mut heading_level, in_pre);
+    blocks
+}
+
+fn parse_epub_blocks(entries: &HashMap<String, Vec<u8>>) -> Result<Vec<OfficeRenderBlock>, String> {
+    let opf_path = lookup_archive_entry(entries, "META-INF/container.xml")
+        .and_then(|raw| {
+            let xml = decode_html_bytes(raw);
+            let mut pos = 0usize;
+            while let Some(rel) = xml[pos..].find("<rootfile") {
+                let abs = pos + rel;
+                let gt = xml[abs..].find('>')?;
+                let hdr = &xml[abs..abs + gt + 1];
+                pos = abs + gt + 1;
+                if let Some(fp) = extract_html_attr(hdr, "full-path") {
+                    return Some(fp.trim_start_matches('/').to_string());
+                }
+            }
+            None
+        })
+        .or_else(|| {
+            entries
+                .keys()
+                .find(|k| k.to_ascii_lowercase().ends_with(".opf"))
+                .cloned()
+        })
+        .ok_or_else(|| "电子书缺少 OPF 清单文件".to_string())?;
+
+    let opf_bytes = lookup_archive_entry(entries, &opf_path)
+        .ok_or_else(|| "无法读取电子书 OPF 目录文件".to_string())?;
+    let opf_xml = decode_html_bytes(opf_bytes);
+    let opf_dir = opf_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+
+    let mut manifest: HashMap<String, String> = HashMap::new();
+    let mut pos = 0usize;
+    while let Some(rel) = opf_xml[pos..].find("<item") {
+        let abs = pos + rel;
+        let Some(gt) = opf_xml[abs..].find('>') else {
+            break;
+        };
+        let next_ch = opf_xml.as_bytes().get(abs + 5).copied().unwrap_or(b' ');
+        let hdr = &opf_xml[abs..abs + gt + 1];
+        pos = abs + gt + 1;
+        if !next_ch.is_ascii_whitespace() {
+            continue;
+        }
+        if let (Some(id), Some(href)) = (
+            extract_html_attr(hdr, "id"),
+            extract_html_attr(hdr, "href"),
+        ) {
+            let resolved = resolve_archive_relative_path(opf_dir, &href);
+            manifest.insert(id, resolved);
+        }
+    }
+
+    let mut spine_paths: Vec<String> = Vec::new();
+    let mut spos = 0usize;
+    while let Some(rel) = opf_xml[spos..].find("<itemref") {
+        let abs = spos + rel;
+        let Some(gt) = opf_xml[abs..].find('>') else {
+            break;
+        };
+        let hdr = &opf_xml[abs..abs + gt + 1];
+        spos = abs + gt + 1;
+        if let Some(path) = extract_html_attr(hdr, "idref").and_then(|id| manifest.get(&id)) {
+            spine_paths.push(path.clone());
+        }
+    }
+
+    if spine_paths.is_empty() {
+        let mut fallback: Vec<String> = entries
+            .keys()
+            .filter(|k| {
+                let low = k.to_ascii_lowercase();
+                low.ends_with(".xhtml") || low.ends_with(".html") || low.ends_with(".htm")
+            })
+            .cloned()
+            .collect();
+        fallback.sort();
+        spine_paths = fallback;
+    }
+
+    let mut blocks = Vec::new();
+    for ch_path in spine_paths.iter().take(MAX_DOC_EXPORT_PAGES) {
+        let Some(ch_bytes) = lookup_archive_entry(entries, ch_path) else {
+            continue;
+        };
+        let ch_dir = ch_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let ch_html = decode_html_bytes(ch_bytes);
+        let ch_blocks = parse_html_to_office_blocks(&ch_html, Some(entries), ch_dir);
+        if !ch_blocks.is_empty() {
+            if !blocks.is_empty() {
+                blocks.push(OfficeRenderBlock::PageBreak);
+            }
+            blocks.extend(ch_blocks);
+        }
+    }
+
+    if blocks.is_empty() {
+        blocks.push(OfficeRenderBlock::Paragraph("（空白电子书）".to_string()));
+    }
+    Ok(blocks)
+}
+
+fn bytes_start_with_rtf(bytes: &[u8]) -> bool {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    bytes[start..].starts_with(b"{\\rtf")
+}
+
+/// Offline reverse Office & document -> PDF 1.4 converter supporting
+/// `.docx`, `.doc`, `.wps`, `.xlsx`, `.xls`, `.et`, `.pptx`, `.ppt`, `.dps`,
+/// `.rtf`, `.epub`, `.html`, `.htm`, `.xhtml`, `.md`, `.markdown`, `.txt`, and `.csv`
+/// (accepts either raw document bytes OR a UTF-8 file path slice).
 pub fn convert_office_to_pdf_bytes(file_path_or_bytes: &[u8], ext: &str) -> Result<Vec<u8>, String> {
     if file_path_or_bytes.is_empty() {
         return Err("待转换文档数据为空".to_string());
     }
     let loaded_buf: Vec<u8>;
-    let raw_bytes: &[u8] = if !file_path_or_bytes.starts_with(b"PK") {
+    let raw_bytes: &[u8] = if !file_path_or_bytes.starts_with(b"PK")
+        && !file_path_or_bytes.starts_with(&CFB_MAGIC)
+    {
         if let Ok(as_str) = std::str::from_utf8(file_path_or_bytes) {
             let trimmed = as_str.trim();
-            let p = std::path::Path::new(trimmed);
-            if !trimmed.contains('\0') && p.is_file() {
+            if !trimmed.contains('\0')
+                && !trimmed.contains('\n')
+                && !trimmed.contains('\r')
+                && trimmed.len() <= 1024
+                && std::path::Path::new(trimmed).is_file()
+            {
                 loaded_buf =
-                    std::fs::read(p).map_err(|e| format!("读取办公文档失败: {e}"))?;
+                    std::fs::read(trimmed).map_err(|e| format!("读取办公文档失败: {e}"))?;
                 &loaded_buf
             } else {
                 file_path_or_bytes
@@ -4124,15 +6794,104 @@ pub fn convert_office_to_pdf_bytes(file_path_or_bytes: &[u8], ext: &str) -> Resu
             let blocks = parse_docx_blocks(&entries)?;
             render_office_blocks_to_a4_pdf(&blocks)
         }
+        "doc" => {
+            if raw_bytes.starts_with(b"PK") {
+                let entries = read_zip_archive_entries(raw_bytes)?;
+                let blocks = parse_docx_blocks(&entries)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else if bytes_start_with_rtf(raw_bytes) {
+                let blocks = parse_rtf_blocks(raw_bytes)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else {
+                let blocks = parse_legacy_doc_blocks(raw_bytes)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            }
+        }
+        "wps" => {
+            if raw_bytes.starts_with(b"PK") {
+                let entries = read_zip_archive_entries(raw_bytes)?;
+                let blocks = parse_docx_blocks(&entries)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else if raw_bytes.starts_with(&CFB_MAGIC) {
+                let blocks = parse_legacy_doc_blocks(raw_bytes)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else if bytes_start_with_rtf(raw_bytes) {
+                let blocks = parse_rtf_blocks(raw_bytes)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else {
+                Err("无法识别该 WPS 文档格式，请确认文件未损坏".to_string())
+            }
+        }
         "xlsx" => {
             let entries = read_zip_archive_entries(raw_bytes)?;
             let blocks = parse_xlsx_blocks(&entries)?;
             render_office_blocks_to_a4_pdf(&blocks)
         }
+        "xls" => {
+            if raw_bytes.starts_with(b"PK") {
+                let entries = read_zip_archive_entries(raw_bytes)?;
+                let blocks = parse_xlsx_blocks(&entries)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else {
+                let blocks = parse_legacy_xls_blocks(raw_bytes)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            }
+        }
+        "et" => {
+            if raw_bytes.starts_with(b"PK") {
+                let entries = read_zip_archive_entries(raw_bytes)?;
+                let blocks = parse_xlsx_blocks(&entries)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else if raw_bytes.starts_with(&CFB_MAGIC) {
+                let blocks = parse_legacy_xls_blocks(raw_bytes)?;
+                render_office_blocks_to_a4_pdf(&blocks)
+            } else {
+                Err("无法识别该 ET 表格格式，请确认文件未损坏".to_string())
+            }
+        }
         "pptx" => {
             let entries = read_zip_archive_entries(raw_bytes)?;
             let slides = parse_pptx_slides(&entries)?;
             render_pptx_slides_to_widescreen_pdf(&slides)
+        }
+        "ppt" => {
+            if raw_bytes.starts_with(b"PK") {
+                let entries = read_zip_archive_entries(raw_bytes)?;
+                let slides = parse_pptx_slides(&entries)?;
+                render_pptx_slides_to_widescreen_pdf(&slides)
+            } else {
+                let slides = parse_legacy_ppt_slides(raw_bytes)?;
+                render_pptx_slides_to_widescreen_pdf(&slides)
+            }
+        }
+        "dps" => {
+            if raw_bytes.starts_with(b"PK") {
+                let entries = read_zip_archive_entries(raw_bytes)?;
+                let slides = parse_pptx_slides(&entries)?;
+                render_pptx_slides_to_widescreen_pdf(&slides)
+            } else if raw_bytes.starts_with(&CFB_MAGIC) {
+                let slides = parse_legacy_ppt_slides(raw_bytes)?;
+                render_pptx_slides_to_widescreen_pdf(&slides)
+            } else {
+                Err("无法识别该 DPS 演示文稿格式，请确认文件未损坏".to_string())
+            }
+        }
+        "rtf" => {
+            let blocks = parse_rtf_blocks(raw_bytes)?;
+            render_office_blocks_to_a4_pdf(&blocks)
+        }
+        "epub" => {
+            let entries = read_zip_archive_entries(raw_bytes)?;
+            let blocks = parse_epub_blocks(&entries)?;
+            render_office_blocks_to_a4_pdf(&blocks)
+        }
+        "html" | "htm" | "xhtml" => {
+            let html = decode_html_bytes(raw_bytes);
+            let mut blocks = parse_html_to_office_blocks(&html, None, "");
+            if blocks.is_empty() {
+                blocks.push(OfficeRenderBlock::Paragraph("（空白网页文档）".to_string()));
+            }
+            render_office_blocks_to_a4_pdf(&blocks)
         }
         "txt" | "md" | "markdown" | "csv" => {
             let txt = String::from_utf8_lossy(raw_bytes);
@@ -4153,8 +6912,757 @@ pub fn convert_office_to_pdf_bytes(file_path_or_bytes: &[u8], ext: &str) -> Resu
             render_office_blocks_to_a4_pdf(&blocks)
         }
         _ => Err(format!(
-            "暂不支持将 `.{clean_ext}` 直接转为 PDF（支持 .docx / .xlsx / .pptx / .md / .txt）"
+            "暂不支持将 `.{clean_ext}` 直接转为 PDF（支持 .docx / .doc / .wps / .xlsx / .xls / .et / .pptx / .ppt / .dps / .rtf / .epub / .html / .htm / .xhtml / .md / .markdown / .txt / .csv）"
         )),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// PDF Text Pages -> Rich Formats Exporter (EPUB3 / HTML5 / RTF)
+// -----------------------------------------------------------------------------
+
+enum RichDocBlock {
+    Heading {
+        level: u8,
+        id: String,
+        text: String,
+    },
+    Paragraph(String),
+    Table(Vec<Vec<String>>),
+}
+
+struct RichDocSection {
+    title: String,
+    blocks: Vec<RichDocBlock>,
+}
+
+fn infer_heading_level(line: &str) -> Option<u8> {
+    let t = line.trim();
+    let char_len = t.chars().count();
+    if t.is_empty() || char_len > 60 || t.contains('\t') || t.contains('|') {
+        return None;
+    }
+    if (t.starts_with('-') && t.ends_with('-'))
+        || t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '/' | '-' | '—' | '.'))
+    {
+        return None;
+    }
+    if t.starts_with("### ") {
+        return Some(3);
+    }
+    if t.starts_with("## ") {
+        return Some(2);
+    }
+    if t.starts_with("# ") {
+        return Some(1);
+    }
+
+    if let Some(rest) = t.strip_prefix('第') {
+        let mut chars = rest.chars();
+        let mut digits = 0usize;
+        for ch in chars.by_ref() {
+            if ch.is_ascii_digit()
+                || matches!(
+                    ch,
+                    '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'
+                        | '百' | '千' | '万' | '两'
+                )
+            {
+                digits += 1;
+            } else {
+                if digits > 0 {
+                    if matches!(ch, '章' | '篇' | '部' | '卷') {
+                        return Some(1);
+                    }
+                    if matches!(ch, '节' | '条' | '款' | '讲' | '课') {
+                        return Some(2);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let upper_prefix = t.to_ascii_uppercase();
+    if upper_prefix.starts_with("CHAPTER ") || upper_prefix.starts_with("PART ") {
+        return Some(1);
+    }
+    if upper_prefix.starts_with("SECTION ") {
+        return Some(2);
+    }
+
+    let ends_with_sentence = t.ends_with(['。', '；', ';', ',', '，', '.']);
+    if !ends_with_sentence && char_len <= 42 {
+        let bytes = t.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i != 0 && i < bytes.len() {
+            let mut dots = 0usize;
+            while i < bytes.len() && bytes[i] == b'.' {
+                dots += 1;
+                i += 1;
+                let seg_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == seg_start {
+                    break;
+                }
+            }
+            if dots != 0 && i < bytes.len() {
+                let next_ch = t[i..].chars().next().unwrap_or(' ');
+                if next_ch.is_whitespace() || is_cjk_char(next_ch) {
+                    return Some(if dots >= 2 { 3 } else { 2 });
+                }
+            } else if t[i..].starts_with('、') && i <= 3 {
+                return Some(2);
+            }
+        }
+        if let Some(first_ch) = t.chars().next() {
+            let rest = &t[first_ch.len_utf8()..];
+            if matches!(
+                first_ch,
+                '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'
+            ) && rest.starts_with('、')
+            {
+                return Some(2);
+            }
+        }
+    }
+
+    let upper_cnt = t.chars().filter(|c| c.is_ascii_uppercase()).count();
+    let lower_cnt = t.chars().filter(|c| c.is_ascii_lowercase()).count();
+    let has_cjk = t.chars().any(is_cjk_char);
+    if !has_cjk
+        && upper_cnt >= 3
+        && lower_cnt == 0
+        && char_len <= 50
+        && !t.ends_with('.')
+        && !t.ends_with(',')
+    {
+        return Some(2);
+    }
+
+    None
+}
+
+fn split_multispace_columns(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut spaces = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            spaces += 1;
+        } else {
+            if spaces >= 2 {
+                let cell = cur.trim().to_string();
+                if !cell.is_empty() {
+                    cols.push(cell);
+                }
+                cur.clear();
+            } else if spaces == 1 && !cur.is_empty() {
+                cur.push(' ');
+            }
+            spaces = 0;
+            cur.push(ch);
+        }
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        cols.push(tail);
+    }
+    cols
+}
+
+fn try_split_explicit_table_row(line: &str) -> Option<Vec<String>> {
+    if line.contains('\t') {
+        let cells: Vec<String> = line.split('\t').map(|s| s.trim().to_string()).collect();
+        if cells.len() >= 2 && cells.iter().filter(|c| !c.is_empty()).count() >= 2 {
+            return Some(cells);
+        }
+    }
+    if line.contains('|') {
+        let trimmed = line.trim().trim_matches('|');
+        let cells: Vec<String> = trimmed.split('|').map(|s| s.trim().to_string()).collect();
+        if cells.len() >= 2 {
+            return Some(cells);
+        }
+    }
+    None
+}
+
+fn is_markdown_table_separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | '=' | ' ')))
+}
+
+fn merge_wrapped_line(para: &mut String, next_line: &str) {
+    let next_trimmed = next_line.trim();
+    if next_trimmed.is_empty() {
+        return;
+    }
+    if para.is_empty() {
+        para.push_str(next_trimmed);
+        return;
+    }
+    if para.ends_with('-') {
+        let prev_alpha = para
+            .chars()
+            .rev()
+            .nth(1)
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        let next_alpha = next_trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        if prev_alpha && next_alpha {
+            para.pop();
+            para.push_str(next_trimmed);
+            return;
+        }
+    }
+    let last_ch = para.chars().last().unwrap_or(' ');
+    let first_ch = next_trimmed.chars().next().unwrap_or(' ');
+    if !is_cjk_char(last_ch) && !is_cjk_char(first_ch) && !last_ch.is_whitespace() {
+        para.push(' ');
+    }
+    para.push_str(next_trimmed);
+}
+
+fn parse_pdf_page_text_to_section(page_text: &str, page_num: usize) -> RichDocSection {
+    let raw_lines: Vec<&str> = page_text.lines().collect();
+    let mut blocks: Vec<RichDocBlock> = Vec::new();
+    let mut cur_para = String::new();
+    let mut heading_idx = 0usize;
+    let mut first_heading: Option<String> = None;
+
+    let flush_para = |blocks: &mut Vec<RichDocBlock>, para: &mut String| {
+        let trimmed = para.trim().to_string();
+        para.clear();
+        if !trimmed.is_empty() {
+            blocks.push(RichDocBlock::Paragraph(trimmed));
+        }
+    };
+
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let raw_line = raw_lines[idx];
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            flush_para(&mut blocks, &mut cur_para);
+            idx += 1;
+            continue;
+        }
+
+        if let Some(first_row) = try_split_explicit_table_row(raw_line) {
+            flush_para(&mut blocks, &mut cur_para);
+            let mut rows = Vec::new();
+            if !is_markdown_table_separator(&first_row) {
+                rows.push(first_row);
+            }
+            idx += 1;
+            while idx < raw_lines.len() {
+                if let Some(next_row) = try_split_explicit_table_row(raw_lines[idx]) {
+                    if !is_markdown_table_separator(&next_row) {
+                        rows.push(next_row);
+                    }
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if !rows.is_empty() {
+                blocks.push(RichDocBlock::Table(normalize_table_rows(rows)));
+            }
+            continue;
+        }
+
+        let ms_cols = split_multispace_columns(trimmed);
+        if ms_cols.len() >= 2
+            && idx + 1 < raw_lines.len()
+            && split_multispace_columns(raw_lines[idx + 1].trim()).len() >= 2
+        {
+            flush_para(&mut blocks, &mut cur_para);
+            let mut rows = vec![ms_cols];
+            idx += 1;
+            while idx < raw_lines.len() {
+                let next_cols = split_multispace_columns(raw_lines[idx].trim());
+                if next_cols.len() >= 2 {
+                    rows.push(next_cols);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(RichDocBlock::Table(normalize_table_rows(rows)));
+            continue;
+        }
+
+        let explicit_lvl = infer_heading_level(trimmed);
+        let prev_blank = idx == 0 || raw_lines[idx - 1].trim().is_empty();
+        let next_blank = idx + 1 >= raw_lines.len() || raw_lines[idx + 1].trim().is_empty();
+        let char_cnt = trimmed.chars().count();
+        let standalone_short = prev_blank
+            && next_blank
+            && (2..=28).contains(&char_cnt)
+            && !trimmed.ends_with(['。', '，', '；', '：', '！', '？', '.', ',', ';', ':', '!', '?'])
+            && !trimmed
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '/' | '-'));
+
+        let inferred_lvl = explicit_lvl.or(if standalone_short { Some(2) } else { None });
+        if let Some(level) = inferred_lvl {
+            flush_para(&mut blocks, &mut cur_para);
+            heading_idx += 1;
+            let text = trimmed.trim_start_matches('#').trim().to_string();
+            if first_heading.is_none() {
+                first_heading = Some(text.clone());
+            }
+            blocks.push(RichDocBlock::Heading {
+                level,
+                id: format!("sec-{page_num}-h-{heading_idx}"),
+                text,
+            });
+            idx += 1;
+            continue;
+        }
+
+        merge_wrapped_line(&mut cur_para, trimmed);
+        idx += 1;
+    }
+
+    flush_para(&mut blocks, &mut cur_para);
+    let title = first_heading.unwrap_or_else(|| format!("第 {page_num} 页"));
+    RichDocSection { title, blocks }
+}
+
+fn write_rich_blocks_xhtml(out: &mut String, blocks: &[RichDocBlock]) {
+    for blk in blocks {
+        match blk {
+            RichDocBlock::Heading { level, id, text } => {
+                let tag = match *level {
+                    1 => "h1",
+                    2 => "h2",
+                    _ => "h3",
+                };
+                let _ = writeln!(
+                    out,
+                    "<{tag} id=\"{}\">{}</{tag}>",
+                    escape_xml(id),
+                    escape_xml(text)
+                );
+            }
+            RichDocBlock::Paragraph(txt) => {
+                let _ = writeln!(out, "<p>{}</p>", escape_xml(txt));
+            }
+            RichDocBlock::Table(rows) => {
+                if rows.is_empty() {
+                    continue;
+                }
+                out.push_str("<div class=\"table-wrap\"><table>\n");
+                out.push_str("<thead><tr>");
+                for cell in &rows[0] {
+                    let _ = write!(out, "<th>{}</th>", escape_xml(cell));
+                }
+                out.push_str("</tr></thead>\n");
+                if rows.len() > 1 {
+                    out.push_str("<tbody>\n");
+                    for row in &rows[1..] {
+                        out.push_str("<tr>");
+                        for cell in row {
+                            let _ = write!(out, "<td>{}</td>", escape_xml(cell));
+                        }
+                        out.push_str("</tr>\n");
+                    }
+                    out.push_str("</tbody>\n");
+                }
+                out.push_str("</table></div>\n");
+            }
+        }
+    }
+}
+
+fn build_epub3_bytes(doc_title: &str, sections: &[RichDocSection]) -> Result<Vec<u8>, String> {
+    let seed = format!("{doc_title}:{}", sections.len());
+    let digest = md5_digest(seed.as_bytes());
+    let book_uuid = format!(
+        "urn:uuid:{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
+    );
+
+    let container_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n\
+  <rootfiles>\n\
+    <rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/>\n\
+  </rootfiles>\n\
+</container>\n";
+
+    let styles_css = "body{font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",\"Noto Sans SC\",serif;line-height:1.8;color:#1e293b;margin:1.2em;}\n\
+h1{font-size:1.5em;border-bottom:1px solid #cbd5e1;padding-bottom:.3em;color:#0f172a;}\n\
+h2{font-size:1.25em;color:#1e3a8a;margin-top:1.2em;}\n\
+h3{font-size:1.1em;color:#334155;}\n\
+p{margin:.65em 0;text-align:justify;}\n\
+table{width:100%;border-collapse:collapse;margin:1em 0;font-size:.92em;}\n\
+th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left;}\n\
+th{background:#f1f5f9;font-weight:600;}\n";
+
+    let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(sections.len() + 6);
+    // EPUB3 requires mimetype to be the FIRST entry and STORED (uncompressed).
+    owned_entries.push(("mimetype".to_string(), b"application/epub+zip".to_vec()));
+    owned_entries.push((
+        "META-INF/container.xml".to_string(),
+        container_xml.as_bytes().to_vec(),
+    ));
+    owned_entries.push(("OEBPS/styles.css".to_string(), styles_css.as_bytes().to_vec()));
+
+    let mut toc_items: Vec<(String, String)> = Vec::new();
+    let mut manifest_xml = String::new();
+    let mut spine_xml = String::new();
+
+    for (idx, sec) in sections.iter().enumerate() {
+        let num = idx + 1;
+        let file_name = format!("page_{num:03}.xhtml");
+        let item_id = format!("page_{num:03}");
+        let _ = writeln!(
+            manifest_xml,
+            "    <item id=\"{item_id}\" href=\"{file_name}\" media-type=\"application/xhtml+xml\"/>"
+        );
+        let _ = writeln!(spine_xml, "    <itemref idref=\"{item_id}\"/>");
+
+        let mut sec_had_heading = false;
+        for blk in &sec.blocks {
+            if let RichDocBlock::Heading { id, text, .. } = blk {
+                toc_items.push((text.clone(), format!("{file_name}#{id}")));
+                sec_had_heading = true;
+            }
+        }
+        if !sec_had_heading {
+            toc_items.push((sec.title.clone(), file_name.clone()));
+        }
+
+        let mut xhtml = String::new();
+        let _ = writeln!(
+            xhtml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE html>\n\
+<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"zh-CN\">\n\
+<head>\n\
+  <meta charset=\"UTF-8\"/>\n\
+  <title>{}</title>\n\
+  <link rel=\"stylesheet\" type=\"text/css\" href=\"styles.css\"/>\n\
+</head>\n\
+<body>",
+            escape_xml(&sec.title)
+        );
+        write_rich_blocks_xhtml(&mut xhtml, &sec.blocks);
+        xhtml.push_str("</body>\n</html>\n");
+        owned_entries.push((format!("OEBPS/{file_name}"), xhtml.into_bytes()));
+    }
+
+    let mut nav_xhtml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE html>\n\
+<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" lang=\"zh-CN\">\n\
+<head>\n\
+  <meta charset=\"UTF-8\"/>\n\
+  <title>{} - 目录</title>\n\
+  <link rel=\"stylesheet\" type=\"text/css\" href=\"styles.css\"/>\n\
+</head>\n\
+<body>\n\
+  <nav epub:type=\"toc\" id=\"toc\">\n\
+    <h1>目录</h1>\n\
+    <ol>\n",
+        escape_xml(doc_title)
+    );
+    let mut ncx_points = String::new();
+    for (idx, (label, href)) in toc_items.iter().enumerate() {
+        let play = idx + 1;
+        let _ = writeln!(
+            nav_xhtml,
+            "      <li><a href=\"{}\">{}</a></li>",
+            escape_xml(href),
+            escape_xml(label)
+        );
+        let _ = writeln!(
+            ncx_points,
+            "    <navPoint id=\"navPoint-{play}\" playOrder=\"{play}\"><navLabel><text>{}</text></navLabel><content src=\"{}\"/></navPoint>",
+            escape_xml(label),
+            escape_xml(href)
+        );
+    }
+    nav_xhtml.push_str("    </ol>\n  </nav>\n</body>\n</html>\n");
+    owned_entries.push(("OEBPS/nav.xhtml".to_string(), nav_xhtml.into_bytes()));
+
+    let toc_ncx = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n\
+  <head>\n\
+    <meta name=\"dtb:uid\" content=\"{book_uuid}\"/>\n\
+    <meta name=\"dtb:depth\" content=\"1\"/>\n\
+    <meta name=\"dtb:totalPageCount\" content=\"0\"/>\n\
+    <meta name=\"dtb:maxPageNumber\" content=\"0\"/>\n\
+  </head>\n\
+  <docTitle><text>{}</text></docTitle>\n\
+  <navMap>\n\
+{ncx_points}  </navMap>\n\
+</ncx>\n",
+        escape_xml(doc_title)
+    );
+    owned_entries.push(("OEBPS/toc.ncx".to_string(), toc_ncx.into_bytes()));
+
+    let content_opf = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"bookid\">\n\
+  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
+    <dc:identifier id=\"bookid\">{book_uuid}</dc:identifier>\n\
+    <dc:title>{}</dc:title>\n\
+    <dc:language>zh-CN</dc:language>\n\
+    <meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta>\n\
+  </metadata>\n\
+  <manifest>\n\
+    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n\
+    <item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n\
+    <item id=\"css\" href=\"styles.css\" media-type=\"text/css\"/>\n\
+{manifest_xml}  </manifest>\n\
+  <spine toc=\"ncx\">\n\
+{spine_xml}  </spine>\n\
+</package>\n",
+        escape_xml(doc_title)
+    );
+    owned_entries.push(("OEBPS/content.opf".to_string(), content_opf.into_bytes()));
+
+    let zip_entries: Vec<StoredZipEntry<'_>> = owned_entries
+        .iter()
+        .map(|(path, data)| StoredZipEntry {
+            path: path.clone(),
+            data: data.as_slice(),
+        })
+        .collect();
+    build_stored_zip(&zip_entries)
+}
+
+fn build_rich_html5_bytes(doc_title: &str, sections: &[RichDocSection]) -> Vec<u8> {
+    let mut toc_html = String::new();
+    for (idx, sec) in sections.iter().enumerate() {
+        let sec_anchor = format!("page-{}", idx + 1);
+        let mut added = false;
+        for blk in &sec.blocks {
+            if let RichDocBlock::Heading { id, text, .. } = blk {
+                let _ = writeln!(
+                    toc_html,
+                    "      <li><a href=\"#{}\">{}</a></li>",
+                    escape_xml(id),
+                    escape_xml(text)
+                );
+                added = true;
+            }
+        }
+        if !added {
+            let _ = writeln!(
+                toc_html,
+                "      <li><a href=\"#{sec_anchor}\">{}</a></li>",
+                escape_xml(&sec.title)
+            );
+        }
+    }
+
+    let mut out = format!(
+        "<!DOCTYPE html>\n\
+<html lang=\"zh-CN\">\n\
+<head>\n\
+  <meta charset=\"UTF-8\"/>\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/>\n\
+  <title>{}</title>\n\
+  <style>\n\
+    :root{{color-scheme:light;}}\n\
+    *{{box-sizing:border-box;}}\n\
+    body{{margin:0;background:#f8fafc;color:#1e293b;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Hiragino Sans GB\",\"Microsoft YaHei\",\"Noto Sans SC\",\"Segoe UI\",Roboto,sans-serif;line-height:1.8;}}\n\
+    .doc-shell{{max-width:820px;margin:24px auto;padding:32px 36px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;box-shadow:0 4px 20px rgba(15,23,42,.05);}}\n\
+    .doc-title{{margin:0 0 18px;font-size:1.85rem;line-height:1.3;color:#0f172a;}}\n\
+    nav.toc{{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 20px;margin:0 0 28px;}}\n\
+    nav.toc h2{{margin:0 0 8px;font-size:1rem;color:#334155;border:none;padding:0;}}\n\
+    nav.toc ol{{margin:0;padding-left:20px;}}\n\
+    nav.toc li{{margin:4px 0;}}\n\
+    nav.toc a{{color:#1d4ed8;text-decoration:none;}}\n\
+    nav.toc a:hover{{text-decoration:underline;}}\n\
+    section.page-section{{margin-bottom:28px;padding-bottom:20px;border-bottom:1px dashed #e2e8f0;}}\n\
+    section.page-section:last-child{{border-bottom:none;margin-bottom:0;}}\n\
+    h1{{font-size:1.5rem;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:6px;margin:1.2em 0 .6em;}}\n\
+    h2{{font-size:1.25rem;color:#1e3a8a;margin:1.1em 0 .5em;}}\n\
+    h3{{font-size:1.08rem;color:#334155;margin:1em 0 .4em;}}\n\
+    p{{margin:.65em 0;word-break:break-word;}}\n\
+    .table-wrap{{overflow-x:auto;margin:16px 0;}}\n\
+    table{{width:100%;border-collapse:collapse;font-size:.94rem;}}\n\
+    th,td{{border:1px solid #cbd5e1;padding:8px 10px;text-align:left;vertical-align:top;}}\n\
+    th{{background:#f1f5f9;color:#0f172a;font-weight:600;}}\n\
+    tbody tr:nth-child(even){{background:#f8fafc;}}\n\
+    @media (max-width:640px){{.doc-shell{{margin:0;border-radius:0;border:none;padding:20px 16px;}}}}\n\
+  </style>\n\
+</head>\n\
+<body>\n\
+  <article class=\"doc-shell\">\n\
+    <header><h1 class=\"doc-title\">{}</h1></header>\n\
+    <nav class=\"toc\" aria-label=\"目录\">\n\
+      <h2>目录</h2>\n\
+      <ol>\n\
+{toc_html}      </ol>\n\
+    </nav>\n\
+    <main>\n",
+        escape_xml(doc_title),
+        escape_xml(doc_title)
+    );
+
+    for (idx, sec) in sections.iter().enumerate() {
+        let _ = writeln!(out, "      <section class=\"page-section\" id=\"page-{}\">", idx + 1);
+        write_rich_blocks_xhtml(&mut out, &sec.blocks);
+        out.push_str("      </section>\n");
+    }
+    out.push_str("    </main>\n  </article>\n</body>\n</html>\n");
+    out.into_bytes()
+}
+
+fn write_rtf_escaped(out: &mut String, text: &str) {
+    let mut u16_buf = [0u16; 2];
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push_str("\\line "),
+            '\t' => out.push_str("\\tab "),
+            '\r' => {}
+            c if (c as u32) < 0x20 => {}
+            c if (c as u32) <= 0x7E => out.push(c),
+            c => {
+                for &u in c.encode_utf16(&mut u16_buf) {
+                    let signed = u as i16;
+                    let _ = write!(out, "\\u{signed}?");
+                }
+            }
+        }
+    }
+}
+
+fn build_rich_rtf_bytes(doc_title: &str, sections: &[RichDocSection]) -> Vec<u8> {
+    let mut out = String::with_capacity(4096);
+    out.push_str(
+        "{\\rtf1\\ansi\\ansicpg936\\deff0\
+{\\fonttbl{\\f0\\fnil\\fcharset134 Microsoft YaHei;}{\\f1\\fnil\\fcharset0 Arial;}}\
+{\\colortbl;\\red15\\green23\\blue42;\\red30\\green58\\blue138;\\red241\\green245\\blue249;}\
+\\uc1\\viewkind4\\pard\\f0\\fs22\n",
+    );
+
+    out.push_str("\\pard\\sa180\\b\\fs34\\cf1 ");
+    write_rtf_escaped(&mut out, doc_title);
+    out.push_str("\\b0\\fs22\\par\n");
+
+    for (sec_idx, sec) in sections.iter().enumerate() {
+        if sec_idx > 0 {
+            out.push_str("\\page\n");
+        }
+        for blk in &sec.blocks {
+            match blk {
+                RichDocBlock::Heading { level, text, .. } => {
+                    if *level == 1 {
+                        out.push_str("\\pard\\sb240\\sa120\\b\\fs30\\cf1 ");
+                    } else {
+                        out.push_str("\\pard\\sb180\\sa80\\b\\fs26\\cf2 ");
+                    }
+                    write_rtf_escaped(&mut out, text);
+                    out.push_str("\\b0\\fs22\\par\n");
+                }
+                RichDocBlock::Paragraph(txt) => {
+                    out.push_str("\\pard\\sa120\\sl276\\slmult1\\f0\\fs22\\cf1 ");
+                    write_rtf_escaped(&mut out, txt);
+                    out.push_str("\\par\n");
+                }
+                RichDocBlock::Table(rows) => {
+                    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).clamp(1, 32);
+                    let col_w = (9000 / cols).max(400);
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        out.push_str("\\trowd\\trgaph108\\trleft0");
+                        for c in 0..cols {
+                            let right_x = (c + 1) * col_w;
+                            if r_idx == 0 {
+                                out.push_str("\\clcbpat3");
+                            }
+                            let _ = write!(
+                                out,
+                                "\\clbrdrt\\brdrs\\brdrw10\\clbrdrl\\brdrs\\brdrw10\\clbrdrb\\brdrs\\brdrw10\\clbrdrr\\brdrs\\brdrw10\\cellx{right_x}"
+                            );
+                        }
+                        for c in 0..cols {
+                            let cell = row.get(c).map(String::as_str).unwrap_or("");
+                            out.push_str("\\pard\\intbl\\f0\\fs20 ");
+                            if r_idx == 0 {
+                                out.push_str("\\b ");
+                            }
+                            write_rtf_escaped(&mut out, cell);
+                            if r_idx == 0 {
+                                out.push_str("\\b0");
+                            }
+                            out.push_str("\\cell");
+                        }
+                        out.push_str("\\row\n");
+                    }
+                }
+            }
+        }
+    }
+
+    out.push('}');
+    out.into_bytes()
+}
+
+/// Exports extracted PDF text pages into structured rich document formats
+/// (`epub` = EPUB3 package, `html` = self-contained responsive HTML5, `rtf` = RTF 1.x with CJK escapes).
+pub fn export_pdf_text_pages_to_rich_doc_v18(
+    title: &str,
+    pages: &[String],
+    format: &str,
+) -> Result<Vec<u8>, String> {
+    let clean_fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !matches!(clean_fmt.as_str(), "epub" | "html" | "htm" | "rtf") {
+        return Err(format!(
+            "不支持的富文本导出格式: `{format}`（支持 epub / html / rtf）"
+        ));
+    }
+    let doc_title = if title.trim().is_empty() {
+        "导出文档"
+    } else {
+        title.trim()
+    };
+
+    let mut sections: Vec<RichDocSection> = pages
+        .iter()
+        .take(MAX_DOC_EXPORT_PAGES)
+        .enumerate()
+        .map(|(i, page)| parse_pdf_page_text_to_section(page, i + 1))
+        .filter(|sec| !sec.blocks.is_empty())
+        .collect();
+
+    if sections.is_empty() {
+        sections.push(RichDocSection {
+            title: doc_title.to_string(),
+            blocks: vec![RichDocBlock::Paragraph("（空白文档）".to_string())],
+        });
+    }
+
+    match clean_fmt.as_str() {
+        "epub" => build_epub3_bytes(doc_title, &sections),
+        "html" | "htm" => Ok(build_rich_html5_bytes(doc_title, &sections)),
+        "rtf" => Ok(build_rich_rtf_bytes(doc_title, &sections)),
+        _ => unreachable!(),
     }
 }
 
@@ -6914,5 +10422,318 @@ mod tests {
         assert!(vcf.contains("FN;CHARSET=UTF-8:李云帆\r\n"));
         assert!(vcf.contains("TEL;TYPE=CELL,VOICE:13812345678\r\n"));
         assert!(vcf.ends_with("END:VCARD\r\n"));
+    }
+
+    fn build_synthetic_cfb_v3(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        const SEC: usize = 512;
+        const FATSECT: u32 = 0xFFFF_FFFD;
+        const FREESECT: u32 = 0xFFFF_FFFF;
+
+        let mut fat = [FREESECT; SEC / 4];
+        fat[0] = FATSECT;
+        fat[1] = CFB_END_OF_CHAIN; // Directory sector
+
+        let mut dir = vec![0u8; SEC];
+        let write_dir_entry = |dir_buf: &mut [u8],
+                               slot: usize,
+                               name: &str,
+                               obj_type: u8,
+                               start_sec: u32,
+                               size: u32| {
+            let base = slot * 128;
+            let mut u16_name: Vec<u16> = name.encode_utf16().collect();
+            u16_name.push(0);
+            for (idx, unit) in u16_name.iter().take(32).enumerate() {
+                dir_buf[base + idx * 2..base + idx * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            let byte_len = (u16_name.len().min(32) * 2) as u16;
+            dir_buf[base + 64..base + 66].copy_from_slice(&byte_len.to_le_bytes());
+            dir_buf[base + 66] = obj_type;
+            dir_buf[base + 116..base + 120].copy_from_slice(&start_sec.to_le_bytes());
+            dir_buf[base + 120..base + 124].copy_from_slice(&size.to_le_bytes());
+        };
+        write_dir_entry(&mut dir, 0, "Root Entry", 5, CFB_END_OF_CHAIN, 0);
+
+        let mut data_sectors: Vec<u8> = Vec::new();
+        let mut next_sec = 2u32;
+        for (idx, (name, payload)) in streams.iter().take(3).enumerate() {
+            let start_sec = if payload.is_empty() {
+                CFB_END_OF_CHAIN
+            } else {
+                let first = next_sec;
+                let sec_count = payload.len().div_ceil(SEC);
+                for s in 0..sec_count {
+                    let cur = next_sec;
+                    next_sec += 1;
+                    fat[cur as usize] = if s + 1 == sec_count {
+                        CFB_END_OF_CHAIN
+                    } else {
+                        cur + 1
+                    };
+                    let mut block = [0u8; SEC];
+                    let off = s * SEC;
+                    let take = (payload.len() - off).min(SEC);
+                    block[..take].copy_from_slice(&payload[off..off + take]);
+                    data_sectors.extend_from_slice(&block);
+                }
+                first
+            };
+            write_dir_entry(&mut dir, idx + 1, name, 2, start_sec, payload.len() as u32);
+        }
+
+        let mut header = [0u8; SEC];
+        header[0..8].copy_from_slice(&CFB_MAGIC);
+        header[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        header[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+        header[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        header[30..32].copy_from_slice(&9u16.to_le_bytes());
+        header[32..34].copy_from_slice(&6u16.to_le_bytes());
+        header[44..48].copy_from_slice(&1u32.to_le_bytes()); // num_fat_sectors
+        header[48..52].copy_from_slice(&1u32.to_le_bytes()); // first_dir_sector
+        header[56..60].copy_from_slice(&0u32.to_le_bytes()); // mini_stream_cutoff = 0
+        header[60..64].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+        header[68..72].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+        for (i, slot) in header[76..512].chunks_exact_mut(4).enumerate() {
+            let val = if i == 0 { 0u32 } else { FREESECT };
+            slot.copy_from_slice(&val.to_le_bytes());
+        }
+
+        let mut out = Vec::with_capacity(SEC * 2 + data_sectors.len());
+        out.extend_from_slice(&header);
+        for entry in fat {
+            out.extend_from_slice(&entry.to_le_bytes());
+        }
+        out.extend_from_slice(&dir);
+        out.extend_from_slice(&data_sectors);
+        out
+    }
+
+    #[test]
+    fn legacy_cfb_doc_xls_ppt_and_wps_et_dps_convert_to_pdf() {
+        // 1. Synthetic .doc / .wps (FIB + 1Table CLX PlcPcd with UTF-16LE + table cell marks)
+        let doc_text = "第一章 项目总览\r条目\x07数量\x07\x07核心模块\x073\x07\x07正文内容。\r";
+        let utf16_bytes: Vec<u8> = doc_text
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let char_count = doc_text.encode_utf16().count() as u32;
+        let text_offset = 0x200u32;
+
+        let mut word_doc = vec![0u8; text_offset as usize + utf16_bytes.len()];
+        word_doc[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        word_doc[10..12].copy_from_slice(&0x0200u16.to_le_bytes()); // fWhichTblStm = 1Table
+        word_doc[0x20..0x22].copy_from_slice(&14u16.to_le_bytes()); // csw
+        word_doc[0x3E..0x40].copy_from_slice(&22u16.to_le_bytes()); // cslw
+        word_doc[0x4C..0x50].copy_from_slice(&char_count.to_le_bytes()); // ccpText
+        word_doc[0x98..0x9A].copy_from_slice(&93u16.to_le_bytes()); // cbRgFcLcb
+
+        let mut clx = Vec::new();
+        clx.push(0x02u8); // Pcdt
+        clx.extend_from_slice(&16u32.to_le_bytes()); // PlcPcd len (2 CPs + 1 Pcd)
+        clx.extend_from_slice(&0u32.to_le_bytes());
+        clx.extend_from_slice(&char_count.to_le_bytes());
+        clx.extend_from_slice(&0u16.to_le_bytes()); // Pcd.ab
+        clx.extend_from_slice(&text_offset.to_le_bytes()); // uncompressed UTF-16LE
+        clx.extend_from_slice(&0u16.to_le_bytes()); // Pcd.prm
+
+        word_doc[0x01A2..0x01A6].copy_from_slice(&0u32.to_le_bytes()); // fcClx
+        word_doc[0x01A6..0x01AA].copy_from_slice(&(clx.len() as u32).to_le_bytes()); // lcbClx
+        word_doc[text_offset as usize..].copy_from_slice(&utf16_bytes);
+
+        let doc_cfb = build_synthetic_cfb_v3(&[("WordDocument", &word_doc), ("1Table", &clx)]);
+        assert_eq!(read_cfb_stream(&doc_cfb, "WordDocument").as_deref(), Some(word_doc.as_slice()));
+        let doc_blocks = parse_legacy_doc_blocks(&doc_cfb).expect("parse synthetic .doc");
+        assert!(doc_blocks.iter().any(|b| matches!(b, OfficeRenderBlock::Table(_))));
+        let doc_pdf = convert_office_to_pdf_bytes(&doc_cfb, "doc").expect(".doc -> pdf");
+        assert!(doc_pdf.starts_with(b"%PDF-1.4"));
+        let wps_pdf = convert_office_to_pdf_bytes(&doc_cfb, "wps").expect(".wps -> pdf");
+        assert!(wps_pdf.starts_with(b"%PDF-1.4"));
+
+        // 2. Synthetic .xls / .et (BIFF8 Workbook: BOF + BOUNDSHEET + SST + Worksheet LABELSST + RK)
+        let push_biff = |buf: &mut Vec<u8>, id: u16, pay: &[u8]| {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&(pay.len() as u16).to_le_bytes());
+            buf.extend_from_slice(pay);
+        };
+        let mut wb = Vec::new();
+        let mut bof_wb = [0u8; 16];
+        bof_wb[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_wb[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        push_biff(&mut wb, 0x0809, &bof_wb);
+
+        let boundsheet_off = wb.len();
+        let mut bs_pay = vec![0u8; 4 + 2 + 1 + 1 + 6];
+        bs_pay[6] = 6; // "Sales1"
+        bs_pay[7] = 0; // compressed
+        bs_pay[8..14].copy_from_slice(b"Sales1");
+        push_biff(&mut wb, 0x0085, &bs_pay);
+
+        let mut sst_pay = Vec::new();
+        sst_pay.extend_from_slice(&1u32.to_le_bytes());
+        sst_pay.extend_from_slice(&1u32.to_le_bytes());
+        sst_pay.extend_from_slice(&2u16.to_le_bytes()); // cch = 2 ("产品")
+        sst_pay.push(0x01u8); // UTF-16LE
+        for u in "产品".encode_utf16() {
+            sst_pay.extend_from_slice(&u.to_le_bytes());
+        }
+        push_biff(&mut wb, 0x00FC, &sst_pay);
+        push_biff(&mut wb, 0x000A, &[]); // EOF globals
+
+        let sheet_bof_pos = wb.len() as u32;
+        wb[boundsheet_off + 4..boundsheet_off + 8].copy_from_slice(&sheet_bof_pos.to_le_bytes());
+
+        let mut bof_ws = [0u8; 16];
+        bof_ws[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_ws[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+        push_biff(&mut wb, 0x0809, &bof_ws);
+
+        let mut lblsst = [0u8; 10];
+        lblsst[0..2].copy_from_slice(&0u16.to_le_bytes());
+        lblsst[2..4].copy_from_slice(&0u16.to_le_bytes());
+        lblsst[6..10].copy_from_slice(&0u32.to_le_bytes());
+        push_biff(&mut wb, 0x00FD, &lblsst);
+
+        let mut rk_rec = [0u8; 10];
+        rk_rec[0..2].copy_from_slice(&0u16.to_le_bytes());
+        rk_rec[2..4].copy_from_slice(&1u16.to_le_bytes());
+        let rk_42 = (42u32 << 2) | 0x02;
+        rk_rec[6..10].copy_from_slice(&rk_42.to_le_bytes());
+        push_biff(&mut wb, 0x027E, &rk_rec);
+        push_biff(&mut wb, 0x000A, &[]); // EOF sheet
+
+        let xls_cfb = build_synthetic_cfb_v3(&[("Workbook", &wb)]);
+        let xls_blocks = parse_legacy_xls_blocks(&xls_cfb).expect("parse synthetic .xls");
+        assert!(xls_blocks
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Heading(name, 1) if name == "Sales1")));
+        assert!(xls_blocks.iter().any(|b| matches!(
+            b,
+            OfficeRenderBlock::Table(rows) if rows.first().and_then(|r| r.get(1)).map(String::as_str) == Some("42")
+        )));
+        let xls_pdf = convert_office_to_pdf_bytes(&xls_cfb, "xls").expect(".xls -> pdf");
+        assert!(xls_pdf.starts_with(b"%PDF-1.4"));
+        let et_pdf = convert_office_to_pdf_bytes(&xls_cfb, "et").expect(".et -> pdf");
+        assert!(et_pdf.starts_with(b"%PDF-1.4"));
+
+        // 3. Synthetic .ppt / .dps (DocumentContainer -> SlideListWithText -> SlidePersistAtom + TextCharsAtom)
+        let push_ppt = |buf: &mut Vec<u8>, ver_inst: u16, rec_type: u16, pay: &[u8]| {
+            buf.extend_from_slice(&ver_inst.to_le_bytes());
+            buf.extend_from_slice(&rec_type.to_le_bytes());
+            buf.extend_from_slice(&(pay.len() as u32).to_le_bytes());
+            buf.extend_from_slice(pay);
+        };
+        let mut slwt_body = Vec::new();
+        push_ppt(&mut slwt_body, 0x0000, PPT_RT_SLIDE_PERSIST_ATOM, &[0u8; 20]);
+        let title_u16: Vec<u8> = "季度复盘".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        push_ppt(&mut slwt_body, 0x0000, PPT_RT_TEXT_CHARS_ATOM, &title_u16);
+
+        let mut doc_body = Vec::new();
+        push_ppt(&mut doc_body, 0x000F, PPT_RT_SLIDE_LIST_WITH_TEXT, &slwt_body);
+
+        let mut ppt_stream = Vec::new();
+        push_ppt(&mut ppt_stream, 0x000F, 0x03E8, &doc_body);
+
+        let ppt_cfb = build_synthetic_cfb_v3(&[("PowerPoint Document", &ppt_stream)]);
+        let ppt_slides = parse_legacy_ppt_slides(&ppt_cfb).expect("parse synthetic .ppt");
+        assert_eq!(ppt_slides.len(), 1);
+        assert!(ppt_slides[0].texts[0].0.contains("季度复盘"));
+        let ppt_pdf = convert_office_to_pdf_bytes(&ppt_cfb, "ppt").expect(".ppt -> pdf");
+        assert!(ppt_pdf.starts_with(b"%PDF-1.4"));
+        let dps_pdf = convert_office_to_pdf_bytes(&ppt_cfb, "dps").expect(".dps -> pdf");
+        assert!(dps_pdf.starts_with(b"%PDF-1.4"));
+
+        // 4. CFB cycle guard: corrupt FAT sector 2 -> self-loop must terminate safely
+        let mut cyclic_cfb = doc_cfb.clone();
+        cyclic_cfb[512 + 2 * 4..512 + 3 * 4].copy_from_slice(&2u32.to_le_bytes());
+        let cyc_stream = read_cfb_stream(&cyclic_cfb, "WordDocument").expect("cycle terminates");
+        assert_eq!(cyc_stream.len(), 512);
+    }
+
+    #[test]
+    fn rtf_html_epub_parsers_and_pdf_rich_doc_exporter_roundtrip() {
+        // 1. RTF parser: \u20013? decodes to 中, skipped destinations ignored, tables & CP1252 work
+        let sample_rtf = br#"{\rtf1\ansi\ansicpg936{\fonttbl{\f0 SimSun;}}{\*\generator Ignored}\uc1\b\fs36 \u20013?\u25991?\par\plain\fs22 Caf\'e9\par\trowd\cellx3000\cellx6000\intbl A1\cell B1\cell\row}"#;
+        let rtf_blocks = parse_rtf_blocks(sample_rtf).expect("parse rtf");
+        assert!(rtf_blocks
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Heading(t, 1) if t == "中文")));
+        assert!(rtf_blocks
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Paragraph(t) if t == "Café")));
+        assert!(rtf_blocks
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Table(rows) if rows.len() == 1 && rows[0] == ["A1", "B1"])));
+        let rtf_pdf = convert_office_to_pdf_bytes(sample_rtf, "rtf").expect("rtf -> pdf");
+        assert!(rtf_pdf.starts_with(b"%PDF-1.4"));
+
+        // 2. HTML parser: strips script/style, decodes entities, builds heading/paragraph/table
+        let sample_html = "<!DOCTYPE html><html><head><title>SkipMe</title><style>body{color:red}</style><script>alert(1)</script></head><body><h1>报告 &amp; 概览</h1><p>正文 &quot;测试&quot;</p><table><tr><th>列A</th><th>列B</th></tr><tr><td>100</td><td>200</td></tr></table></body></html>";
+        let html_blocks = parse_html_to_office_blocks(sample_html, None, "");
+        assert!(html_blocks
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Heading(t, 1) if t == "报告 & 概览")));
+        assert!(html_blocks
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Paragraph(t) if t == "正文 \"测试\"")));
+        assert!(html_blocks
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Table(rows) if rows.len() == 2)));
+        let html_pdf = convert_office_to_pdf_bytes(sample_html.as_bytes(), "html")
+            .expect("html -> pdf");
+        assert!(html_pdf.starts_with(b"%PDF-1.4"));
+        let htm_pdf = convert_office_to_pdf_bytes(sample_html.as_bytes(), "htm")
+            .expect("htm -> pdf");
+        assert!(htm_pdf.starts_with(b"%PDF-1.4"));
+        let xhtml_pdf = convert_office_to_pdf_bytes(sample_html.as_bytes(), "xhtml")
+            .expect("xhtml -> pdf");
+        assert!(xhtml_pdf.starts_with(b"%PDF-1.4"));
+
+        // 3. PDF text pages -> EPUB3 / HTML5 / RTF export + roundtrip verification
+        let pages = [
+            "第一章 总体方案\n\n这是一段被换行\n折断的中文正文\n\nHello world\nfrom PDF\n\n项目\t金额\n服务器\t1200".to_string(),
+        ];
+
+        let epub_bytes =
+            export_pdf_text_pages_to_rich_doc_v18("测试报告", &pages, "epub").expect("export epub");
+        // Verify EPUB3 mimetype is FIRST and STORED (method 0)
+        assert_eq!(&epub_bytes[8..10], &0u16.to_le_bytes());
+        assert_eq!(&epub_bytes[30..38], b"mimetype");
+        let epub_entries = read_zip_archive_entries(&epub_bytes).expect("read epub zip");
+        assert_eq!(
+            epub_entries.get("mimetype").map(Vec::as_slice),
+            Some(b"application/epub+zip".as_slice())
+        );
+        assert!(epub_entries.contains_key("META-INF/container.xml"));
+        assert!(epub_entries.contains_key("OEBPS/content.opf"));
+        assert!(epub_entries.contains_key("OEBPS/nav.xhtml"));
+        assert!(epub_entries.contains_key("OEBPS/toc.ncx"));
+        assert!(epub_entries.contains_key("OEBPS/page_001.xhtml"));
+        let epub_pdf = convert_office_to_pdf_bytes(&epub_bytes, "epub").expect("epub -> pdf");
+        assert!(epub_pdf.starts_with(b"%PDF-1.4"));
+
+        let html_export =
+            export_pdf_text_pages_to_rich_doc_v18("测试报告", &pages, "html").expect("export html");
+        let html_str = String::from_utf8(html_export).expect("utf8 html");
+        assert!(html_str.contains("<!DOCTYPE html>"));
+        assert!(html_str.contains("<nav class=\"toc\""));
+        assert!(html_str.contains("这是一段被换行折断的中文正文"));
+        assert!(html_str.contains("Hello world from PDF"));
+        assert!(html_str.contains("<table>"));
+
+        let rtf_export =
+            export_pdf_text_pages_to_rich_doc_v18("测试报告", &pages, "rtf").expect("export rtf");
+        let rtf_str = String::from_utf8(rtf_export.clone()).expect("ascii rtf");
+        assert!(rtf_str.starts_with("{\\rtf1\\ansi\\ansicpg936\\deff0"));
+        assert!(rtf_str.contains("\\u20013?"));
+        assert!(rtf_str.contains("\\trowd"));
+        assert!(rtf_str.contains("\\cell"));
+        assert!(rtf_str.contains("\\row"));
+        let rtf_roundtrip = parse_rtf_blocks(&rtf_export).expect("roundtrip rtf");
+        assert!(rtf_roundtrip
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Paragraph(t) if t.contains("这是一段被换行折断的中文正文"))));
+        assert!(rtf_roundtrip
+            .iter()
+            .any(|b| matches!(b, OfficeRenderBlock::Table(_))));
     }
 }

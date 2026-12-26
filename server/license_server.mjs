@@ -43,7 +43,7 @@ import zlib from 'node:zlib';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.17.0';
+export const SERVER_VERSION = '1.18.0';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
@@ -70,41 +70,123 @@ export const MAX_VAULT_BATCH_ZIP_ITEMS = 100;
 export const DEFAULT_VAULT_FREE_QUOTA_BYTES = 500 * 1024 * 1024;
 export const DEFAULT_VAULT_PRO_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;
 export const VAULT_ALLOWED_EXT_MIMES = Object.freeze({
-  pdf: 'application/pdf',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  // Archives
+  zip: 'application/zip',
+  '7z': 'application/x-7z-compressed',
+  rar: 'application/vnd.rar',
+  tar: 'application/x-tar',
+  gz: 'application/gzip',
+  tgz: 'application/gzip',
+  // Design / CAD / RAW / Photo
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   webp: 'image/webp',
   gif: 'image/gif',
+  psd: 'image/vnd.adobe.photoshop',
+  psb: 'application/x-photoshop-large',
+  dwg: 'image/vnd.dwg',
+  dxf: 'image/vnd.dxf',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  avif: 'image/avif',
+  jxl: 'image/jxl',
+  svg: 'image/svg+xml',
+  ico: 'image/x-icon',
+  tiff: 'image/tiff',
+  tif: 'image/tiff',
+  bmp: 'image/bmp',
+  exr: 'image/x-exr',
+  hdr: 'image/vnd.radiance',
+  dng: 'image/x-adobe-dng',
+  cr2: 'image/x-canon-cr2',
+  cr3: 'image/x-canon-cr3',
+  nef: 'image/x-nikon-nef',
+  arw: 'image/x-sony-arw',
+  orf: 'image/x-olympus-orf',
+  rw2: 'image/x-panasonic-rw2',
+  raf: 'image/x-fuji-raf',
+  // Docs / Books
+  pdf: 'application/pdf',
+  ofd: 'application/ofd',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  doc: 'application/msword',
+  xls: 'application/vnd.ms-excel',
+  ppt: 'application/vnd.ms-powerpoint',
+  wps: 'application/vnd.ms-works',
+  et: 'application/vnd.ms-excel.et',
+  dps: 'application/vnd.ms-powerpoint.dps',
+  rtf: 'application/rtf',
+  epub: 'application/epub+zip',
+  html: 'text/html; charset=utf-8',
   txt: 'text/plain; charset=utf-8',
   md: 'text/markdown; charset=utf-8',
   csv: 'text/csv; charset=utf-8',
   vcf: 'text/vcard; charset=utf-8',
+  // Audio / Video
+  mp3: 'audio/mpeg',
+  flac: 'audio/flac',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  opus: 'audio/opus',
   mp4: 'video/mp4',
-  ofd: 'application/ofd',
-  zip: 'application/zip',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
 });
 const VAULT_ITEM_ID_RE = /^vlt_[a-zA-Z0-9_-]{10,24}$/;
 const VAULT_UPLOAD_ID_RE = /^upl_[a-zA-Z0-9_-]{8,32}$/;
 const VAULT_VERSION_ID_RE = /^ver_[a-zA-Z0-9_-]{8,32}$/;
+const VAULT_COLLECTION_ID_RE = /^col_[a-zA-Z0-9_-]{8,24}$/;
 const VAULT_SHA256_RE = /^[a-f0-9]{64}$/i;
 export const DEFAULT_SHARE_EXPIRES_HOURS = 168;
 export const MIN_SHARE_EXPIRES_HOURS = 1;
 export const MAX_SHARE_EXPIRES_HOURS = 720;
 export const MAX_COMMENTS_PER_SHARE = 200;
 export const ALLOWED_SHARE_MIMES = Object.freeze([
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-  'video/mp4',
-  'application/pdf',
+  ...new Set([
+    ...Object.values(VAULT_ALLOWED_EXT_MIMES),
+    'text/html',
+    'text/plain',
+    'text/markdown',
+    'text/csv',
+    'text/vcard',
+    'text/rtf',
+    'application/x-rar-compressed',
+    'application/x-gzip',
+    'application/x-zip-compressed',
+    'application/dxf',
+    'application/acad',
+    'application/vnd.wps-office.wps',
+    'application/vnd.wps-office.et',
+    'application/vnd.wps-office.dps',
+    'application/kswps',
+    'application/kset',
+    'application/ksdps',
+    'image/vnd.microsoft.icon',
+    'image/x-photoshop',
+    'audio/x-m4a',
+    'audio/x-wav',
+    'audio/x-flac',
+    'audio/ogg',
+    'audio/opus',
+  ]),
 ]);
 const ALLOWED_SHARE_MIME_SET = new Set(ALLOWED_SHARE_MIMES);
-const ALLOWED_VAULT_SHARE_MIME_SET = new Set(Object.values(VAULT_ALLOWED_EXT_MIMES));
+const ALLOWED_VAULT_SHARE_MIME_SET = new Set(ALLOWED_SHARE_MIMES);
+const ACTIVE_SANDBOXED_BASE_MIMES = new Set([
+  'image/svg+xml',
+  'text/html',
+  'application/xhtml+xml',
+]);
+
+export function isActiveSandboxedMime(mime) {
+  const base = String(mime || '').split(';')[0].trim().toLowerCase();
+  return ACTIVE_SANDBOXED_BASE_MIMES.has(base);
+}
 const SHARE_SHORT_ID_RE = /^[a-zA-Z0-9_-]{8,16}$/;
 const SHARE_FOLDER_SLUG_RE = /^[a-zA-Z0-9_-]{2,48}$/;
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -1801,43 +1883,86 @@ export function isValidShareFolderSlug(raw) {
 
 function extForShareMime(mime) {
   const norm = String(mime || '').toLowerCase();
-  switch (norm) {
-    case 'image/png':
-      return 'png';
-    case 'image/jpeg':
-      return 'jpg';
-    case 'image/webp':
-      return 'webp';
-    case 'image/gif':
-      return 'gif';
-    case 'video/mp4':
-      return 'mp4';
-    case 'application/pdf':
-      return 'pdf';
-    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
-      return 'docx';
-    case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
-      return 'xlsx';
-    case 'application/vnd.openxmlformats-officedocument.presentationml.presentation':
-      return 'pptx';
-    case 'text/plain; charset=utf-8':
-    case 'text/plain':
-      return 'txt';
-    case 'text/markdown; charset=utf-8':
-    case 'text/markdown':
-      return 'md';
-    case 'text/csv; charset=utf-8':
-    case 'text/csv':
-      return 'csv';
-    case 'text/vcard; charset=utf-8':
-    case 'text/vcard':
-      return 'vcf';
+  const base = norm.split(';')[0].trim();
+  switch (base) {
+    case 'image/png': return 'png';
+    case 'image/jpeg': return 'jpg';
+    case 'image/webp': return 'webp';
+    case 'image/gif': return 'gif';
+    case 'image/svg+xml': return 'svg';
+    case 'image/x-icon':
+    case 'image/vnd.microsoft.icon': return 'ico';
+    case 'image/heic': return 'heic';
+    case 'image/heif': return 'heif';
+    case 'image/avif': return 'avif';
+    case 'image/jxl': return 'jxl';
+    case 'image/tiff': return 'tiff';
+    case 'image/bmp': return 'bmp';
+    case 'image/vnd.adobe.photoshop':
+    case 'image/x-photoshop': return 'psd';
+    case 'application/x-photoshop-large': return 'psb';
+    case 'image/vnd.dwg':
+    case 'application/acad': return 'dwg';
+    case 'image/vnd.dxf':
+    case 'application/dxf': return 'dxf';
+    case 'image/x-exr': return 'exr';
+    case 'image/vnd.radiance': return 'hdr';
+    case 'image/x-adobe-dng': return 'dng';
+    case 'image/x-canon-cr2': return 'cr2';
+    case 'image/x-canon-cr3': return 'cr3';
+    case 'image/x-nikon-nef': return 'nef';
+    case 'image/x-sony-arw': return 'arw';
+    case 'image/x-olympus-orf': return 'orf';
+    case 'image/x-panasonic-rw2': return 'rw2';
+    case 'image/x-fuji-raf': return 'raf';
+    case 'application/pdf': return 'pdf';
+    case 'application/ofd': return 'ofd';
+    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': return 'docx';
+    case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': return 'xlsx';
+    case 'application/vnd.openxmlformats-officedocument.presentationml.presentation': return 'pptx';
+    case 'application/msword': return 'doc';
+    case 'application/vnd.ms-excel': return 'xls';
+    case 'application/vnd.ms-powerpoint': return 'ppt';
+    case 'application/vnd.ms-works':
+    case 'application/vnd.wps-office.wps':
+    case 'application/kswps': return 'wps';
+    case 'application/vnd.ms-excel.et':
+    case 'application/vnd.wps-office.et':
+    case 'application/kset': return 'et';
+    case 'application/vnd.ms-powerpoint.dps':
+    case 'application/vnd.wps-office.dps':
+    case 'application/ksdps': return 'dps';
+    case 'application/rtf':
+    case 'text/rtf': return 'rtf';
+    case 'application/epub+zip': return 'epub';
+    case 'text/html': return 'html';
+    case 'text/plain': return 'txt';
+    case 'text/markdown': return 'md';
+    case 'text/csv': return 'csv';
+    case 'text/vcard': return 'vcf';
     case 'application/zip':
-      return 'zip';
-    case 'application/ofd':
-      return 'ofd';
-    default:
-      return 'bin';
+    case 'application/x-zip-compressed': return 'zip';
+    case 'application/x-7z-compressed': return '7z';
+    case 'application/vnd.rar':
+    case 'application/x-rar-compressed': return 'rar';
+    case 'application/x-tar': return 'tar';
+    case 'application/gzip':
+    case 'application/x-gzip': return 'gz';
+    case 'audio/mpeg': return 'mp3';
+    case 'audio/flac':
+    case 'audio/x-flac': return 'flac';
+    case 'audio/mp4':
+    case 'audio/x-m4a': return 'm4a';
+    case 'audio/wav':
+    case 'audio/x-wav': return 'wav';
+    case 'audio/ogg': return 'ogg';
+    case 'audio/opus': return 'opus';
+    case 'video/mp4':
+    case 'video/x-m4v': return 'mp4';
+    case 'video/webm': return 'webm';
+    case 'video/quicktime': return 'mov';
+    case 'video/x-matroska': return 'mkv';
+    default: return 'bin';
   }
 }
 
@@ -2198,11 +2323,16 @@ export class CloudShareStore {
     this.sweepExpired(nowMs);
 
     const normMime = String(mimeType || '').trim().toLowerCase();
+    const baseMime = normMime.split(';')[0].trim();
     const mimeOk =
       ALLOWED_SHARE_MIME_SET.has(normMime) ||
-      (allowVaultDocTypes && ALLOWED_VAULT_SHARE_MIME_SET.has(normMime));
+      ALLOWED_SHARE_MIME_SET.has(baseMime) ||
+      (allowVaultDocTypes &&
+        (ALLOWED_VAULT_SHARE_MIME_SET.has(normMime) || ALLOWED_VAULT_SHARE_MIME_SET.has(baseMime)));
     if (!mimeOk) {
-      const err = new Error('不支持的分享文件类型，仅支持 PNG/JPG/WebP/GIF 图片、MP4 视频与 PDF 文档');
+      const err = new Error(
+        '不支持的分享文件类型，仅支持受信任的图片/设计/CAD/RAW、办公文档/电子书、音视频与压缩归档格式'
+      );
       err.statusCode = 415;
       err.errorCode = 'UNSUPPORTED_MEDIA_TYPE';
       throw err;
@@ -2480,7 +2610,7 @@ export function sanitizeVaultFileName(rawName) {
   const canonicalMime = VAULT_ALLOWED_EXT_MIMES[ext];
   if (!canonicalMime) {
     const err = new Error(
-      '不支持的云空间文件格式，仅支持 .pdf/.docx/.xlsx/.pptx/.png/.jpg/.webp/.gif/.txt/.md/.csv/.vcf/.mp4/.ofd/.zip'
+      '不支持的云空间文件格式，已禁止可执行程序或脚本类型，支持主流文档、图片、设计/CAD/RAW、音视频及压缩归档格式'
     );
     err.statusCode = 415;
     err.errorCode = 'UNSUPPORTED_VAULT_FILE_TYPE';
@@ -4278,6 +4408,345 @@ export class PersonalVaultStore {
   }
 }
 
+export class VaultCollectionShareStore {
+  constructor(vaultDir, vaultStore, nowFn = () => Date.now(), options = {}) {
+    this.vaultDir = path.resolve(vaultDir);
+    this.vaultStore = vaultStore;
+    this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
+    this.publicVaultPageUrl = String(
+      options.publicVaultPageUrl || 'https://fwpt.cn/pinshot-vault.html'
+    )
+      .trim()
+      .replace(/\?.*$/, '');
+    this.collectionsPath = path.join(this.vaultDir, 'collections.json');
+    this.collections = new Map(); // shareId -> record
+    fs.mkdirSync(this.vaultDir, { recursive: true });
+    this._load();
+  }
+
+  _generateShareId() {
+    let id = '';
+    while (!VAULT_COLLECTION_ID_RE.test(id) || this.collections.has(id)) {
+      id = `col_${crypto.randomBytes(9).toString('base64url').slice(0, 12)}`;
+    }
+    return id;
+  }
+
+  _load() {
+    this.collections.clear();
+    if (!fs.existsSync(this.collectionsPath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.collectionsPath, 'utf8'));
+      const list = Array.isArray(parsed?.collections) ? parsed.collections : [];
+      const nowMs = this.nowFn();
+      for (const raw of list) {
+        if (!raw || typeof raw !== 'object') continue;
+        const shareId = String(raw.shareId || '').trim();
+        if (!VAULT_COLLECTION_ID_RE.test(shareId)) continue;
+        const expiresAt = Math.trunc(Number(raw.expiresAt || 0));
+        if (expiresAt > 0 && nowMs >= expiresAt) continue;
+        let folderPath = '/';
+        try {
+          folderPath = normalizeVaultFolderPath(raw.folderPath || '/');
+        } catch {
+          folderPath = '/';
+        }
+        const itemIds = Array.isArray(raw.itemIds)
+          ? raw.itemIds
+              .map((x) => String(x || '').trim())
+              .filter((x) => VAULT_ITEM_ID_RE.test(x))
+          : null;
+        this.collections.set(shareId, {
+          shareId,
+          ownerAccountId: String(raw.ownerAccountId || '').trim(),
+          folderPath,
+          itemIds: itemIds && itemIds.length > 0 ? itemIds : null,
+          title: stripControlChars(raw.title || '瞬贴云空间合集分享', 120) || '瞬贴云空间合集分享',
+          passwordSaltHex: String(raw.passwordSaltHex || ''),
+          passwordHashHex: String(raw.passwordHashHex || ''),
+          createdAt: Math.trunc(Number(raw.createdAt || nowMs)),
+          expiresAt,
+          viewCount: Math.max(0, Math.trunc(Number(raw.viewCount || 0))),
+        });
+      }
+    } catch {
+      // ignore corrupted collections index
+    }
+  }
+
+  _saveAtomic() {
+    fs.mkdirSync(this.vaultDir, { recursive: true });
+    const payload = {
+      version: 1,
+      collections: Array.from(this.collections.values()),
+    };
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+    const tmp = `${this.collectionsPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, serialized, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmp, this.collectionsPath);
+    } catch {
+      fs.copyFileSync(tmp, this.collectionsPath);
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
+  sweepExpired(nowMs = this.nowFn()) {
+    let changed = false;
+    for (const [id, rec] of Array.from(this.collections.entries())) {
+      if (rec.expiresAt > 0 && nowMs >= rec.expiresAt) {
+        this.collections.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this._saveAtomic();
+  }
+
+  buildShareUrl(shareId) {
+    return `${this.publicVaultPageUrl}?collection=${encodeURIComponent(shareId)}`;
+  }
+
+  resolveItems(record) {
+    const { state, dir } = this.vaultStore._loadAccountState(record.ownerAccountId);
+    const out = [];
+    const baseFolder = record.folderPath || '/';
+    const basePrefix = baseFolder === '/' ? '/' : `${baseFolder}/`;
+
+    const makeEntry = (it) => {
+      const binPath = this.vaultStore._blobPath(dir, it.id);
+      if (!binPath || !fs.existsSync(binPath)) return null;
+      let relFolder = '';
+      if (baseFolder === '/') {
+        relFolder = it.folderPath === '/' ? '' : it.folderPath.replace(/^\/+/, '');
+      } else if (it.folderPath === baseFolder) {
+        relFolder = '';
+      } else if (it.folderPath.startsWith(basePrefix)) {
+        relFolder = it.folderPath.slice(basePrefix.length);
+      } else {
+        relFolder = it.folderPath === '/' ? '' : it.folderPath.replace(/^\/+/, '');
+      }
+      const relativePath = relFolder ? `${relFolder}/${it.name}` : it.name;
+      return { item: it, binPath, relativePath };
+    };
+
+    if (Array.isArray(record.itemIds) && record.itemIds.length > 0) {
+      for (const id of record.itemIds) {
+        const it = state.items.get(id);
+        if (!it || it.trashedAt) continue;
+        const ent = makeEntry(it);
+        if (ent) out.push(ent);
+      }
+    } else {
+      for (const it of state.items.values()) {
+        if (it.trashedAt) continue;
+        if (
+          baseFolder === '/' ||
+          it.folderPath === baseFolder ||
+          it.folderPath.startsWith(basePrefix)
+        ) {
+          const ent = makeEntry(it);
+          if (ent) out.push(ent);
+        }
+      }
+      out.sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'zh-CN'));
+    }
+    return out;
+  }
+
+  createCollection(
+    ownerAccountId,
+    { folderPath = '/', itemIds = null, title = '', password = '', expiresInHours = DEFAULT_SHARE_EXPIRES_HOURS, nowMs = this.nowFn() } = {}
+  ) {
+    this.sweepExpired(nowMs);
+    const normFolder = normalizeVaultFolderPath(folderPath || '/');
+    const hrsNum = Number(expiresInHours ?? DEFAULT_SHARE_EXPIRES_HOURS);
+    if (!Number.isFinite(hrsNum) || hrsNum < MIN_SHARE_EXPIRES_HOURS || hrsNum > MAX_SHARE_EXPIRES_HOURS) {
+      const err = new Error(`分享有效期必须在 ${MIN_SHARE_EXPIRES_HOURS} 至 ${MAX_SHARE_EXPIRES_HOURS} 小时之间`);
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_EXPIRES_HOURS';
+      throw err;
+    }
+
+    let cleanItemIds = null;
+    if (Array.isArray(itemIds) && itemIds.length > 0) {
+      const unique = [...new Set(itemIds.map((x) => String(x || '').trim()).filter(Boolean))];
+      if (unique.length > 500) {
+        const err = new Error('单次合集分享最多包含 500 个文档');
+        err.statusCode = 400;
+        err.errorCode = 'COLLECTION_TOO_MANY_ITEMS';
+        throw err;
+      }
+      for (const id of unique) {
+        if (!VAULT_ITEM_ID_RE.test(id)) {
+          const err = new Error('文档标识无效');
+          err.statusCode = 400;
+          err.errorCode = 'INVALID_VAULT_ITEM_ID';
+          throw err;
+        }
+      }
+      cleanItemIds = unique;
+    }
+
+    const cleanPwd = String(password || '').trim();
+    let passwordSaltHex = '';
+    let passwordHashHex = '';
+    if (cleanPwd) {
+      if (cleanPwd.length > 128) {
+        const err = new Error('提取码长度不能超过 128 位');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_PASSWORD';
+        throw err;
+      }
+      passwordSaltHex = crypto.randomBytes(16).toString('hex');
+      passwordHashHex = hashSharePassword(cleanPwd, passwordSaltHex);
+    }
+
+    const defaultTitle =
+      cleanItemIds && cleanItemIds.length > 0
+        ? `云空间合集（${cleanItemIds.length} 份文档）`
+        : normFolder === '/'
+          ? '云空间根目录合集'
+          : `${normFolder.split('/').filter(Boolean).pop()} 文件夹合集`;
+
+    const shareId = this._generateShareId();
+    const record = {
+      shareId,
+      ownerAccountId: String(ownerAccountId || '').trim(),
+      folderPath: normFolder,
+      itemIds: cleanItemIds,
+      title: stripControlChars(title || defaultTitle, 120) || defaultTitle,
+      passwordSaltHex,
+      passwordHashHex,
+      createdAt: nowMs,
+      expiresAt: nowMs + Math.round(hrsNum * 60 * 60 * 1000),
+      viewCount: 0,
+    };
+
+    const resolved = this.resolveItems(record);
+    if (resolved.length === 0) {
+      const err = new Error('所选文件夹或合集中暂无可分享的文档');
+      err.statusCode = 400;
+      err.errorCode = 'EMPTY_COLLECTION';
+      throw err;
+    }
+
+    this.collections.set(shareId, record);
+    this._saveAtomic();
+
+    return {
+      shareId,
+      shareUrl: this.buildShareUrl(shareId),
+      title: record.title,
+      folderPath: record.folderPath,
+      hasPassword: Boolean(record.passwordHashHex),
+      createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
+      itemCount: resolved.length,
+    };
+  }
+
+  listByOwner(ownerAccountId, nowMs = this.nowFn()) {
+    this.sweepExpired(nowMs);
+    const out = [];
+    for (const rec of this.collections.values()) {
+      if (rec.ownerAccountId !== ownerAccountId) continue;
+      const items = this.resolveItems(rec);
+      out.push({
+        shareId: rec.shareId,
+        shareUrl: this.buildShareUrl(rec.shareId),
+        title: rec.title,
+        folderPath: rec.folderPath,
+        hasPassword: Boolean(rec.passwordHashHex),
+        createdAt: rec.createdAt,
+        expiresAt: rec.expiresAt,
+        itemCount: items.length,
+        viewCount: rec.viewCount,
+      });
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt);
+    return out;
+  }
+
+  revoke(ownerAccountId, shareId) {
+    const cleanId = String(shareId || '').trim();
+    if (!VAULT_COLLECTION_ID_RE.test(cleanId)) {
+      return { status: 'invalid' };
+    }
+    const rec = this.collections.get(cleanId);
+    if (!rec || rec.ownerAccountId !== ownerAccountId) {
+      return { status: 'not_found' };
+    }
+    this.collections.delete(cleanId);
+    this._saveAtomic();
+    return { status: 'ok', shareId: cleanId };
+  }
+
+  getActive(shareId, nowMs = this.nowFn()) {
+    const cleanId = String(shareId || '').trim();
+    if (!VAULT_COLLECTION_ID_RE.test(cleanId)) {
+      return { status: 'invalid', record: null };
+    }
+    const rec = this.collections.get(cleanId);
+    if (!rec) return { status: 'not_found', record: null };
+    if (rec.expiresAt > 0 && nowMs >= rec.expiresAt) {
+      this.collections.delete(cleanId);
+      this._saveAtomic();
+      return { status: 'expired', record: null };
+    }
+    return { status: 'ok', record: rec };
+  }
+
+  incrementView(record) {
+    if (!record) return;
+    record.viewCount += 1;
+    this._saveAtomic();
+  }
+
+  buildArchiveZip(record) {
+    const resolved = this.resolveItems(record);
+    if (resolved.length === 0) {
+      const err = new Error('该分享合集中暂无可打包的文档');
+      err.statusCode = 404;
+      err.errorCode = 'EMPTY_COLLECTION';
+      throw err;
+    }
+    if (resolved.length > MAX_VAULT_BATCH_ZIP_ITEMS) {
+      const err = new Error(`单次打包最多支持 ${MAX_VAULT_BATCH_ZIP_ITEMS} 个文档`);
+      err.statusCode = 400;
+      err.errorCode = 'BATCH_ZIP_TOO_MANY_ITEMS';
+      throw err;
+    }
+    const entries = [];
+    const usedNames = new Set();
+    let totalBytes = 0;
+    for (const { item, binPath, relativePath } of resolved) {
+      const buf = fs.readFileSync(binPath);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_VAULT_BATCH_ZIP_BYTES) {
+        const err = new Error(
+          `合集打包总大小不能超过 ${Math.round(MAX_VAULT_BATCH_ZIP_BYTES / (1024 * 1024))} MB`
+        );
+        err.statusCode = 413;
+        err.errorCode = 'BATCH_ZIP_TOO_LARGE';
+        throw err;
+      }
+      let archiveName = relativePath;
+      if (usedNames.has(archiveName)) {
+        const dotIdx = archiveName.lastIndexOf('.');
+        const stem = dotIdx > 0 ? archiveName.slice(0, dotIdx) : archiveName;
+        const ext = dotIdx > 0 ? archiveName.slice(dotIdx) : '';
+        let n = 2;
+        while (usedNames.has(`${stem} (${n})${ext}`)) n += 1;
+        archiveName = `${stem} (${n})${ext}`;
+      }
+      usedNames.add(archiveName);
+      entries.push({ name: archiveName, data: buf, mtimeMs: item.updatedAt });
+    }
+    const zipBuffer = buildZipArchive(entries);
+    return { zipBuffer, fileCount: entries.length, totalBytes };
+  }
+}
+
 function parseJsonObjectBuffer(rawBuf) {
   const raw = rawBuf.toString('utf8').trim();
   if (!raw) return {};
@@ -4441,6 +4910,9 @@ export function createLicenseServer(options = {}) {
       options.vaultProQuotaBytes ??
       Number(process.env.PINSHOT_VAULT_PRO_QUOTA_BYTES || DEFAULT_VAULT_PRO_QUOTA_BYTES),
   });
+  const collectionStore = new VaultCollectionShareStore(vaultDir, vaultStore, nowFn, {
+    publicVaultPageUrl: options.publicVaultPageUrl ?? process.env.PUBLIC_VAULT_PAGE_URL,
+  });
 
   function hasActiveProEntitlementForAccount(accountId, nowMs = nowFn()) {
     const clean = String(accountId || '').trim();
@@ -4544,6 +5016,55 @@ export function createLicenseServer(options = {}) {
       return false;
     }
     return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+  }
+
+  function issueCollectionUnlockToken(record, nowMs = nowFn()) {
+    const expMs = Math.min(
+      record.expiresAt > 0 ? record.expiresAt : nowMs + 6 * 60 * 60 * 1000,
+      nowMs + 6 * 60 * 60 * 1000
+    );
+    const sig = crypto
+      .createHmac('sha256', shareUnlockHmacKey)
+      .update(`col:${record.shareId}:${record.passwordHashHex}:${expMs}`, 'utf8')
+      .digest('base64url');
+    return { token: `${expMs}.${sig}`, expiresAt: expMs };
+  }
+
+  function verifyCollectionUnlockToken(record, rawToken, nowMs = nowFn()) {
+    const tok = String(rawToken || '').trim();
+    const dot = tok.indexOf('.');
+    if (dot <= 0) return false;
+    const expMs = Number(tok.slice(0, dot));
+    const sigB64 = tok.slice(dot + 1);
+    if (!Number.isFinite(expMs) || expMs <= nowMs || !sigB64 || !BASE64URL_RE.test(sigB64)) {
+      return false;
+    }
+    const expected = crypto
+      .createHmac('sha256', shareUnlockHmacKey)
+      .update(`col:${record.shareId}:${record.passwordHashHex}:${expMs}`, 'utf8')
+      .digest();
+    let provided;
+    try {
+      provided = Buffer.from(sigB64, 'base64url');
+    } catch {
+      return false;
+    }
+    return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+  }
+
+  function isCollectionRequestUnlocked(req, parsedUrl, record, nowMs = nowFn()) {
+    if (!record.passwordHashHex) return true;
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieTok = cookies.get(`ps_col_${record.shareId}`) || '';
+    if (cookieTok && verifyCollectionUnlockToken(record, cookieTok, nowMs)) return true;
+    const headerTok = String(
+      req.headers['x-collection-unlock'] ||
+        req.headers['x-share-unlock'] ||
+        parsedUrl.searchParams.get('unlock') ||
+        ''
+    ).trim();
+    if (headerTok && verifyCollectionUnlockToken(record, headerTok, nowMs)) return true;
+    return false;
   }
 
   function hasValidManageToken(req, parsedUrl, record) {
@@ -4681,8 +5202,10 @@ export function createLicenseServer(options = {}) {
     const folderUrl = record.folderSlug ? `${mountPrefix}/f/${record.folderSlug}` : '';
     const escFolderUrl = escapeHtmlText(folderUrl);
     const escFolderSlug = escapeHtmlText(record.folderSlug);
-    const isVideo = record.mimeType === 'video/mp4';
+    const isVideo = record.mimeType.startsWith('video/');
+    const isAudio = record.mimeType.startsWith('audio/');
     const isPdf = record.mimeType === 'application/pdf';
+    const isActiveFmt = isActiveSandboxedMime(record.mimeType);
 
     const cfgJson = serializeSafeScriptJson({
       shortId: record.shortId,
@@ -4698,15 +5221,21 @@ export function createLicenseServer(options = {}) {
     let mediaMarkup = `<img id="share-media" src="${escRawUrl}" alt="${escTitle}" draggable="false" />`;
     if (isVideo) {
       mediaMarkup = `<video id="share-media" controls playsinline preload="metadata" src="${escRawUrl}"></video>`;
+    } else if (isAudio) {
+      mediaMarkup = `<div id="share-media" style="padding:36px 28px;text-align:center;max-width:480px;width:100%;">
+        <div style="font-size:44px;margin-bottom:12px;">🎵</div>
+        <div style="font-size:16px;font-weight:700;margin-bottom:14px;word-break:break-all;">${escTitle}</div>
+        <audio controls preload="metadata" src="${escRawUrl}" style="width:100%;"></audio>
+      </div>`;
     } else if (isPdf) {
       mediaMarkup = `<iframe id="share-media" class="pdf-frame" sandbox="" src="${escRawUrl}" title="${escTitle}"></iframe>`;
-    } else if (!record.mimeType.startsWith('image/')) {
+    } else if (isActiveFmt || !record.mimeType.startsWith('image/')) {
       const sizeKb = Math.max(1, Math.round(Number(record.sizeBytes || 0) / 1024));
       mediaMarkup = `<div id="share-media" style="padding:36px 28px;text-align:center;max-width:460px;">
         <div style="font-size:44px;margin-bottom:12px;">📄</div>
         <div style="font-size:16px;font-weight:700;margin-bottom:6px;word-break:break-all;">${escTitle}</div>
-        <div style="font-size:13px;color:var(--muted);margin-bottom:18px;">云文档分享 · ${sizeKb} KB</div>
-        ${record.allowDownload ? `<a href="${escDownloadUrl}" style="display:inline-flex;align-items:center;gap:6px;padding:10px 20px;border-radius:10px;background:var(--brand);color:#fff;text-decoration:none;font-weight:700;">下载原文档</a>` : ''}
+        <div style="font-size:13px;color:var(--muted);margin-bottom:18px;">云文档安全分享 · ${sizeKb} KB</div>
+        ${record.allowDownload ? `<a href="${escDownloadUrl}" style="display:inline-flex;align-items:center;gap:6px;padding:10px 20px;border-radius:10px;background:var(--brand);color:#fff;text-decoration:none;font-weight:700;">安全下载原文件</a>` : ''}
       </div>`;
     }
 
@@ -5159,7 +5688,7 @@ export function createLicenseServer(options = {}) {
       headers['Vary'] = 'Origin';
       headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
       headers['Access-Control-Allow-Headers'] =
-        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id, X-Manage-Token, X-Share-Unlock, X-Share-Password, X-Share-Title, X-Share-Mime, X-Share-Expires-Hours, X-Share-Allow-Download, X-Share-Folder, X-Vault-Filename, X-Vault-Folder, X-Vault-Mime, X-Vault-Source-Device, X-Chunk-Sha256, X-Vault-Chunk-Sha256';
+        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id, X-Manage-Token, X-Share-Unlock, X-Collection-Unlock, X-Share-Password, X-Share-Title, X-Share-Mime, X-Share-Expires-Hours, X-Share-Allow-Download, X-Share-Folder, X-Vault-Filename, X-Vault-Folder, X-Vault-Mime, X-Vault-Source-Device, X-Chunk-Sha256, X-Vault-Chunk-Sha256';
       headers['Access-Control-Expose-Headers'] = 'Content-Disposition, X-Vault-Sha256';
       headers['Access-Control-Max-Age'] = '600';
     }
@@ -5697,8 +6226,12 @@ export function createLicenseServer(options = {}) {
     const isSensitiveShareMutation =
       (method === 'POST' &&
         (shareNormalizedPath === '/api/v1/shares/upload' ||
-          /^\/(?:api\/v1\/shares|s)\/[^/]+\/(?:comments|unlock)$/.test(shareNormalizedPath))) ||
-      (method === 'DELETE' && shareNormalizedPath.startsWith('/api/v1/shares/'));
+          shareNormalizedPath === '/api/v1/vault/collections/share' ||
+          /^\/(?:api\/v1\/shares|s)\/[^/]+\/(?:comments|unlock)$/.test(shareNormalizedPath) ||
+          /^\/api\/v1\/vault\/collections\/[^/]+\/unlock$/.test(shareNormalizedPath))) ||
+      (method === 'DELETE' &&
+        (shareNormalizedPath.startsWith('/api/v1/shares/') ||
+          shareNormalizedPath.startsWith('/api/v1/vault/collections/')));
 
     if (pathname !== '/healthz' && !isStaticAdminRequest(req) && !isCachedPortalAdminRequest(req)) {
       const ip = resolveClientIp(req);
@@ -5726,6 +6259,360 @@ export function createLicenseServer(options = {}) {
           return;
         }
       }
+    }
+
+    // ========================================================================
+    // Cloud Vault Folder / Multi-File Collection Share (/api/v1/vault/collections*)
+    // Owner creation/list/revoke requires OneID Bearer; viewer access is public + optional password
+    // ========================================================================
+    if (
+      shareNormalizedPath === '/api/v1/vault/collections' ||
+      shareNormalizedPath.startsWith('/api/v1/vault/collections/')
+    ) {
+      const colMountPrefix = resolveShareMountPrefix(req, pathname);
+      // 1. POST /api/v1/vault/collections/share (Owner OneID Bearer)
+      if (shareNormalizedPath === '/api/v1/vault/collections/share') {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        const user = await requireOneIdUser(req, res);
+        if (!user) return;
+        let payload;
+        try {
+          payload = parseJsonObjectBuffer(await readRawBody(req, 64 * 1024));
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'INVALID_JSON',
+            error: err.message || '请求格式无效',
+          });
+          return;
+        }
+        const createRes = await serializeMutation(() => {
+          try {
+            const out = collectionStore.createCollection(user.sub, {
+              folderPath: payload.folderPath ?? payload.folder ?? '/',
+              itemIds: Array.isArray(payload.itemIds) ? payload.itemIds : null,
+              title: payload.title || '',
+              password: payload.password || '',
+              expiresInHours: payload.expiresInHours ?? payload.expiresHours ?? DEFAULT_SHARE_EXPIRES_HOURS,
+              nowMs: nowFn(),
+            });
+            return { statusCode: 201, body: { ok: true, ...out } };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'COLLECTION_SHARE_FAILED',
+                error: err.message || '创建合集分享失败',
+              },
+            };
+          }
+        });
+        sendJson(req, res, createRes.statusCode, createRes.body);
+        return;
+      }
+
+      // 2. GET /api/v1/vault/collections (List owner's active collection shares)
+      if (shareNormalizedPath === '/api/v1/vault/collections') {
+        if (method !== 'GET') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        const user = await requireOneIdUser(req, res);
+        if (!user) return;
+        const collections = collectionStore.listByOwner(user.sub, nowFn());
+        sendJson(req, res, 200, { ok: true, collections });
+        return;
+      }
+
+      const colRest = shareNormalizedPath.slice('/api/v1/vault/collections/'.length);
+      const colSegs = colRest.split('/');
+      let shareId = '';
+      try {
+        shareId = decodeURIComponent(colSegs[0] || '').trim();
+      } catch {
+        shareId = '';
+      }
+
+      // 3. DELETE /api/v1/vault/collections/:shareId (Revoke — Owner OneID Bearer)
+      if (colSegs.length === 1 && method === 'DELETE') {
+        const user = await requireOneIdUser(req, res);
+        if (!user) return;
+        const revRes = await serializeMutation(() => collectionStore.revoke(user.sub, shareId));
+        if (revRes.status === 'invalid') {
+          sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_COLLECTION_ID', error: '合集分享标识无效' });
+          return;
+        }
+        if (revRes.status !== 'ok') {
+          sendJson(req, res, 404, { ok: false, errorCode: 'COLLECTION_NOT_FOUND', error: '未找到对应的合集分享' });
+          return;
+        }
+        sendJson(req, res, 200, { ok: true, revoked: true, shareId: revRes.shareId });
+        return;
+      }
+
+      const nowMs = nowFn();
+      const lookup = collectionStore.getActive(shareId, nowMs);
+      if (lookup.status === 'invalid') {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_COLLECTION_ID', error: '合集分享标识无效' });
+        return;
+      }
+      if (lookup.status === 'expired') {
+        sendJson(req, res, 410, { ok: false, errorCode: 'COLLECTION_EXPIRED', error: '该合集分享链接已过期失效' });
+        return;
+      }
+      if (lookup.status !== 'ok' || !lookup.record) {
+        sendJson(req, res, 404, { ok: false, errorCode: 'COLLECTION_NOT_FOUND', error: '该合集分享不存在或已被分享者取消' });
+        return;
+      }
+      const colRecord = lookup.record;
+
+      // 4. GET /api/v1/vault/collections/:shareId (Public metadata + item list when unlocked)
+      if (colSegs.length === 1) {
+        if (method !== 'GET') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        const resolved = collectionStore.resolveItems(colRecord);
+        const unlocked = isCollectionRequestUnlocked(req, parsedUrl, colRecord, nowMs);
+        if (!unlocked) {
+          sendJson(req, res, 200, {
+            ok: true,
+            shareId: colRecord.shareId,
+            title: colRecord.title,
+            folderPath: colRecord.folderPath,
+            hasPassword: true,
+            unlocked: false,
+            createdAt: colRecord.createdAt,
+            expiresAt: colRecord.expiresAt,
+            itemCount: resolved.length,
+            items: [],
+          });
+          return;
+        }
+        if (parsedUrl.searchParams.get('preview') !== '1') {
+          await serializeMutation(() => {
+            collectionStore.incrementView(colRecord);
+          });
+        }
+        let totalBytes = 0;
+        const items = resolved.map(({ item, relativePath }) => {
+          totalBytes += Number(item.sizeBytes || 0);
+          return {
+            id: item.id,
+            name: item.name,
+            relativePath,
+            folderPath: item.folderPath,
+            mimeType: item.mimeType,
+            sizeBytes: item.sizeBytes,
+            updatedAt: item.updatedAt,
+            contentUrl: `${colMountPrefix}/api/v1/vault/collections/${encodeURIComponent(colRecord.shareId)}/items/${encodeURIComponent(item.id)}/content`,
+          };
+        });
+        sendJson(req, res, 200, {
+          ok: true,
+          shareId: colRecord.shareId,
+          title: colRecord.title,
+          folderPath: colRecord.folderPath,
+          hasPassword: Boolean(colRecord.passwordHashHex),
+          unlocked: true,
+          createdAt: colRecord.createdAt,
+          expiresAt: colRecord.expiresAt,
+          viewCount: colRecord.viewCount,
+          itemCount: items.length,
+          totalBytes,
+          archiveUrl: `${colMountPrefix}/api/v1/vault/collections/${encodeURIComponent(colRecord.shareId)}/archive.zip`,
+          items,
+        });
+        return;
+      }
+
+      // 5. POST /api/v1/vault/collections/:shareId/unlock (Timing-safe password check -> signed unlock token)
+      if (colSegs.length === 2 && colSegs[1] === 'unlock') {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let bodyObj;
+        try {
+          bodyObj = parseJsonObjectBuffer(await readRawBody(req, 16 * 1024));
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, { ok: false, errorCode: 'INVALID_JSON', error: '请求格式无效' });
+          return;
+        }
+        const pwd = String(bodyObj.password || '').trim();
+        if (
+          colRecord.passwordHashHex &&
+          !verifySharePassword(pwd, colRecord.passwordSaltHex, colRecord.passwordHashHex)
+        ) {
+          sendJson(req, res, 401, {
+            ok: false,
+            errorCode: 'INVALID_SHARE_PASSWORD',
+            error: '提取码不正确，请核对后重试',
+          });
+          return;
+        }
+        const issued = issueCollectionUnlockToken(colRecord, nowMs);
+        const isHttps = String(req.headers['x-forwarded-proto'] || '')
+          .toLowerCase()
+          .startsWith('https');
+        const cookieVal = `ps_col_${colRecord.shareId}=${encodeURIComponent(issued.token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=21600${isHttps ? '; Secure' : ''}`;
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            shareId: colRecord.shareId,
+            unlockToken: issued.token,
+            expiresAt: issued.expiresAt,
+          },
+          { 'Set-Cookie': cookieVal }
+        );
+        return;
+      }
+
+      // 6. GET /api/v1/vault/collections/:shareId/archive.zip (Stream standard zero-dep ZIP)
+      if (colSegs.length === 2 && colSegs[1] === 'archive.zip') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        if (!isCollectionRequestUnlocked(req, parsedUrl, colRecord, nowMs)) {
+          sendJson(req, res, 403, {
+            ok: false,
+            errorCode: 'COLLECTION_LOCKED',
+            error: '该合集受提取码保护，请先输入提取码解锁',
+          });
+          return;
+        }
+        try {
+          const { zipBuffer } = collectionStore.buildArchiveZip(colRecord);
+          const asciiName = `pinshot_collection_${colRecord.shareId}.zip`;
+          const utf8Name = encodeURIComponent(`${colRecord.title}.zip`);
+          const zipHeaders = {
+            'Content-Type': 'application/zip',
+            'Content-Length': zipBuffer.length,
+            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${utf8Name}`,
+            'Content-Security-Policy': 'sandbox',
+            'X-Content-Type-Options': 'nosniff',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            'Cache-Control': 'no-store',
+          };
+          applyCorsHeaders(req, zipHeaders);
+          res.writeHead(200, zipHeaders);
+          if (method === 'HEAD') {
+            res.end();
+          } else {
+            res.end(zipBuffer);
+          }
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'COLLECTION_ARCHIVE_FAILED',
+            error: err.message || '打包合集下载失败',
+          });
+        }
+        return;
+      }
+
+      // 7. GET /api/v1/vault/collections/:shareId/items/:itemId/content
+      if (colSegs.length === 4 && colSegs[1] === 'items' && colSegs[3] === 'content') {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        if (!isCollectionRequestUnlocked(req, parsedUrl, colRecord, nowMs)) {
+          sendJson(req, res, 403, {
+            ok: false,
+            errorCode: 'COLLECTION_LOCKED',
+            error: '该合集受提取码保护，请先输入提取码解锁',
+          });
+          return;
+        }
+        let itemId = '';
+        try {
+          itemId = decodeURIComponent(colSegs[2] || '').trim();
+        } catch {
+          itemId = '';
+        }
+        const resolved = collectionStore.resolveItems(colRecord);
+        const matched = resolved.find((e) => e.item.id === itemId);
+        if (!matched) {
+          sendJson(req, res, 404, {
+            ok: false,
+            errorCode: 'COLLECTION_ITEM_NOT_FOUND',
+            error: '未在该合集中找到对应文档',
+          });
+          return;
+        }
+        let stat;
+        try {
+          stat = fs.statSync(matched.binPath);
+        } catch {
+          sendJson(req, res, 404, { ok: false, errorCode: 'COLLECTION_ITEM_NOT_FOUND', error: '文档文件不存在' });
+          return;
+        }
+        const wantDownload = parsedUrl.searchParams.get('download') === '1';
+        const forceAttachment = wantDownload || isActiveSandboxedMime(matched.item.mimeType);
+        const dotIdx = matched.item.name.lastIndexOf('.');
+        const ext = dotIdx > 0 ? matched.item.name.slice(dotIdx + 1).toLowerCase() : 'bin';
+        const asciiFallback = `col_${matched.item.id}.${ext}`;
+        const utf8Encoded = encodeURIComponent(matched.item.name);
+        const disp = forceAttachment
+          ? `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`
+          : `inline; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
+        const contentHeaders = {
+          'Content-Type': matched.item.mimeType || 'application/octet-stream',
+          'Content-Disposition': disp,
+          'Content-Security-Policy': 'sandbox',
+          'X-Content-Type-Options': 'nosniff',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=60',
+          'X-Vault-Sha256': matched.item.sha256,
+        };
+        applyCorsHeaders(req, contentHeaders);
+
+        const rangeHeader = String(req.headers.range || '').trim();
+        if (rangeHeader.startsWith('bytes=') && stat.size > 0) {
+          const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+          if (m) {
+            const start = m[1] ? Number(m[1]) : 0;
+            const end = m[2] ? Math.min(stat.size - 1, Number(m[2])) : stat.size - 1;
+            if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < stat.size) {
+              res.writeHead(206, {
+                ...contentHeaders,
+                'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+                'Content-Length': end - start + 1,
+              });
+              if (method === 'HEAD') {
+                res.end();
+              } else {
+                fs.createReadStream(matched.binPath, { start, end }).pipe(res);
+              }
+              return;
+            }
+          }
+        }
+
+        res.writeHead(200, {
+          ...contentHeaders,
+          'Content-Length': stat.size,
+        });
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          fs.createReadStream(matched.binPath).pipe(res);
+        }
+        return;
+      }
+
+      sendJson(req, res, 404, { ok: false, errorCode: 'NOT_FOUND', error: '合集分享接口不存在' });
+      return;
     }
 
     // ========================================================================
@@ -7095,7 +7982,8 @@ export function createLicenseServer(options = {}) {
 
           const ext = extForShareMime(record.mimeType);
           const asciiFile = `pinshot_${record.shortId}.${ext}`;
-          const disp = wantDownload
+          const forceAttachment = wantDownload || isActiveSandboxedMime(record.mimeType);
+          const disp = forceAttachment
             ? `attachment; filename="${asciiFile}"`
             : `inline; filename="${asciiFile}"`;
           const baseHeaders = {

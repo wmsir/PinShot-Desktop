@@ -5983,92 +5983,78 @@ fn serialize_pdf_objects(
     out
 }
 
-/// Decrypts a password-protected PDF 1.4 document (128-bit R=3 & 40-bit R=2 Standard encryption)
-/// and returns a clean, unencrypted PDF.
+/// Decrypts a password-protected PDF (Standard security handler: PDF 1.4 RC4 40/128-bit `R=2/3`,
+/// PDF 1.6 `V=4 R=4` AESV2 / V2 crypt filters, PDF 1.7 Ext3 `V=5 R=5` and PDF 2.0 `V=5 R=6`
+/// AES-256, inline or indirect `/Encrypt`) and returns a clean, unencrypted PDF. Compressed object
+/// streams are expanded so documents using cross-reference streams stay fully readable.
 pub fn decrypt_pdf_14_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let parsed = parse_pdf_doc(bytes)?;
-    let Some(enc_id) = parsed.encrypt_num else {
-        if find_dict_key_value_pos(&parsed.trailer_raw, b"/Encrypt").is_some() {
-            return Err("暂不支持直接解密内联加密字典的 PDF，请使用标准加密格式".to_string());
-        }
+    let Some(ctx) = derive_crypt_from_parsed_v18(&parsed, password)? else {
         return Ok(bytes.to_vec());
     };
-
-    let enc_obj = parsed
-        .objects
-        .get(&enc_id)
-        .ok_or_else(|| "无法读取 PDF 加密字典对象".to_string())?;
-    let v = find_dict_direct_int(&enc_obj.dict_bytes, b"/V").unwrap_or(0);
-    let r = find_dict_direct_int(&enc_obj.dict_bytes, b"/R").unwrap_or(0);
-    if !(matches!(v, 1 | 2) && matches!(r, 2 | 3)) {
-        return Err(format!(
-            "当前仅支持标准 PDF 1.4 密码解锁（V={v}, R={r} 暂不支持）"
-        ));
-    }
-
-    let length_bits = find_dict_direct_int(&enc_obj.dict_bytes, b"/Length")
-        .unwrap_or(if v == 1 { 40 } else { 128 });
-    let key_len = ((length_bits / 8) as usize).clamp(5, 16);
-    let permissions = find_dict_direct_int(&enc_obj.dict_bytes, b"/P").unwrap_or(-4) as i32;
-    let o_entry = find_dict_string_bytes(&enc_obj.dict_bytes, b"/O")
-        .ok_or_else(|| "PDF 加密字典缺少 /O 字段".to_string())?;
-    let u_entry = find_dict_string_bytes(&enc_obj.dict_bytes, b"/U")
-        .ok_or_else(|| "PDF 加密字典缺少 /U 字段".to_string())?;
-    let encrypt_metadata =
-        find_dict_name(&enc_obj.dict_bytes, b"/EncryptMetadata").as_deref() != Some(b"/false");
-
-    let mut candidate_key = derive_pdf_rc4_file_key(
-        password.as_bytes(),
-        &o_entry,
-        permissions,
-        &parsed.file_id,
-        r,
-        key_len,
-        encrypt_metadata,
-    );
-    if !verify_pdf_user_key(&candidate_key, &u_entry, &parsed.file_id, r) {
-        let recovered_user = recover_user_pwd_from_owner(password.as_bytes(), &o_entry, r, key_len);
-        let owner_derived = derive_pdf_rc4_file_key(
-            &recovered_user,
-            &o_entry,
-            permissions,
-            &parsed.file_id,
-            r,
-            key_len,
-            encrypt_metadata,
-        );
-        if verify_pdf_user_key(&owner_derived, &u_entry, &parsed.file_id, r) {
-            candidate_key = owner_derived;
-        } else {
-            return Err("PDF 密码不正确，无法解锁该文档".to_string());
-        }
-    }
 
     let root_num = parsed
         .root_num
         .ok_or_else(|| "PDF 缺少 /Root 根目录对象".to_string())?;
 
-    let mut decrypted_objs = Vec::with_capacity(parsed.objects.len());
+    let mut out_objs: std::collections::BTreeMap<u32, PdfIndirectObj> =
+        std::collections::BTreeMap::new();
+    let mut compressed: Vec<(u32, Vec<u8>)> = Vec::new();
     for (&num, obj) in &parsed.objects {
-        if num == enc_id {
+        if Some(num) == ctx.encrypt_num {
             continue;
         }
-        if find_dict_name(&obj.dict_bytes, b"/Type").as_deref() == Some(b"/XRef") {
+        let ty = find_dict_name(&obj.dict_bytes, b"/Type");
+        if ty.as_deref() == Some(b"/XRef") {
             continue;
         }
-        let obj_key = derive_pdf_object_key(&candidate_key, obj.num, obj.gen);
-        let dec_dict = transform_pdf_dict_strings(&obj.dict_bytes, &obj_key, false);
-        let dec_stream = obj
-            .stream_bytes
-            .as_ref()
-            .map(|s| stream_cipher_transform(&obj_key, s));
-        decrypted_objs.push(PdfIndirectObj {
-            num: obj.num,
+        let is_sig_dict = ty.as_deref() == Some(b"/Sig")
+            && find_dict_key_value_pos(&obj.dict_bytes, b"/ByteRange").is_some();
+        let dec_dict = if is_sig_dict {
+            obj.dict_bytes.clone()
+        } else {
+            transform_pdf_strings_with_v18(&obj.dict_bytes, |raw| {
+                ctx.decrypt_bytes(num, obj.gen, raw, false)
+            })
+        };
+        let is_meta = ty.as_deref() == Some(b"/Metadata");
+        let dec_stream = obj.stream_bytes.as_ref().map(|s| {
+            if is_meta && !ctx.encrypt_metadata {
+                s.clone()
+            } else {
+                ctx.decrypt_bytes(num, obj.gen, s, true)
+            }
+        });
+        if ty.as_deref() == Some(b"/ObjStm") {
+            if let Some(plain) = dec_stream.as_ref() {
+                if let Ok(items) = expand_pdf_object_stream_v18(&dec_dict, plain) {
+                    compressed.extend(items);
+                    continue;
+                }
+            }
+        }
+        out_objs.insert(
+            num,
+            PdfIndirectObj {
+                num,
+                gen: 0,
+                dict_bytes: dec_dict,
+                stream_bytes: dec_stream,
+            },
+        );
+    }
+    for (num, body) in compressed {
+        if Some(num) == ctx.encrypt_num {
+            continue;
+        }
+        out_objs.entry(num).or_insert(PdfIndirectObj {
+            num,
             gen: 0,
-            dict_bytes: dec_dict,
-            stream_bytes: dec_stream,
+            dict_bytes: body,
+            stream_bytes: None,
         });
     }
+    let decrypted_objs: Vec<PdfIndirectObj> = out_objs.into_values().collect();
 
     let mut fid = [0u8; 16];
     let take = parsed.file_id.len().min(16);
@@ -6831,6 +6817,1402 @@ pub fn compress_and_watermark_pdf_bytes(
 }
 
 // =============================================================================
+// v1.18 Item 11 — Modern PDF Standard Security (RC4 / AESV2 / AESV3 R5 & R6)
+// =============================================================================
+
+/// Per-object cipher resolved from the standard security handler crypt filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfCryptMethodV18 {
+    Identity,
+    Rc4,
+    AesV2,
+    AesV3,
+}
+
+/// Unlocked PDF standard-security context able to decrypt / encrypt individual object
+/// strings and streams (ISO 32000-1 §7.6 and ISO 32000-2 §7.6.4).
+#[derive(Debug, Clone)]
+pub struct PdfCryptContextV18 {
+    pub file_key: Vec<u8>,
+    pub v: i64,
+    pub r: i64,
+    pub stream_method: PdfCryptMethodV18,
+    pub string_method: PdfCryptMethodV18,
+    pub encrypt_num: Option<u32>,
+    pub encrypt_metadata: bool,
+}
+
+static PDF_V18_IV_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn derive_pdf_aes_iv_v18(key: &[u8], obj_num: u32, gen: u16, data: &[u8]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let counter = PDF_V18_IV_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h = Sha256::new();
+    h.update(b"PinShotPdfAesIvV18");
+    h.update(key);
+    h.update(obj_num.to_le_bytes());
+    h.update(gen.to_le_bytes());
+    h.update(counter.to_le_bytes());
+    h.update(nanos.to_le_bytes());
+    h.update(Sha256::digest(data));
+    let digest = h.finalize();
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&digest[..16]);
+    iv
+}
+
+impl PdfCryptContextV18 {
+    fn method_for(&self, is_stream: bool) -> PdfCryptMethodV18 {
+        if is_stream {
+            self.stream_method
+        } else {
+            self.string_method
+        }
+    }
+
+    fn object_key(&self, obj_num: u32, gen: u16, method: PdfCryptMethodV18) -> Vec<u8> {
+        if method == PdfCryptMethodV18::AesV3 {
+            return self.file_key.clone();
+        }
+        let mut seed = Vec::with_capacity(self.file_key.len() + 9);
+        seed.extend_from_slice(&self.file_key);
+        seed.push((obj_num & 0xFF) as u8);
+        seed.push(((obj_num >> 8) & 0xFF) as u8);
+        seed.push(((obj_num >> 16) & 0xFF) as u8);
+        seed.push((gen & 0xFF) as u8);
+        seed.push(((gen >> 8) & 0xFF) as u8);
+        if method == PdfCryptMethodV18::AesV2 {
+            seed.extend_from_slice(b"sAlT");
+        }
+        let hash = md5_digest(&seed);
+        let n = (self.file_key.len() + 5).min(16);
+        hash[..n].to_vec()
+    }
+
+    /// Decrypts one string (`is_stream = false`) or stream payload of object `obj_num gen`.
+    pub fn decrypt_bytes(&self, obj_num: u32, gen: u16, data: &[u8], is_stream: bool) -> Vec<u8> {
+        let method = self.method_for(is_stream);
+        match method {
+            PdfCryptMethodV18::Identity => data.to_vec(),
+            PdfCryptMethodV18::Rc4 => {
+                stream_cipher_transform(&self.object_key(obj_num, gen, method), data)
+            }
+            PdfCryptMethodV18::AesV2 | PdfCryptMethodV18::AesV3 => {
+                if data.len() < 32 {
+                    return Vec::new();
+                }
+                let key = self.object_key(obj_num, gen, method);
+                let (iv, body) = data.split_at(16);
+                let usable = body.len() - body.len() % 16;
+                crate::doc_v17_deep::aes_cbc_decrypt_pkcs7_lenient(&key, iv, &body[..usable])
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// Encrypts one string (`is_stream = false`) or stream payload of object `obj_num gen`
+    /// (AES variants prepend a fresh 16-byte IV and apply PKCS#7 padding).
+    pub fn encrypt_bytes(&self, obj_num: u32, gen: u16, data: &[u8], is_stream: bool) -> Vec<u8> {
+        let method = self.method_for(is_stream);
+        match method {
+            PdfCryptMethodV18::Identity => data.to_vec(),
+            PdfCryptMethodV18::Rc4 => {
+                stream_cipher_transform(&self.object_key(obj_num, gen, method), data)
+            }
+            PdfCryptMethodV18::AesV2 | PdfCryptMethodV18::AesV3 => {
+                let key = self.object_key(obj_num, gen, method);
+                let iv = derive_pdf_aes_iv_v18(&key, obj_num, gen, data);
+                match crate::doc_v17_deep::aes_cbc_encrypt_pkcs7(&key, &iv, data) {
+                    Ok(ct) => {
+                        let mut out = Vec::with_capacity(ct.len() + 16);
+                        out.extend_from_slice(&iv);
+                        out.extend_from_slice(&ct);
+                        out
+                    }
+                    Err(_) => data.to_vec(),
+                }
+            }
+        }
+    }
+}
+
+/// ISO 32000-2 Algorithm 2.B (R6) iterative SHA-256/384/512 + AES-128-CBC hardened hash,
+/// or plain SHA-256 for Adobe Extension Level 3 (R5).
+fn pdf_r6_hash_v18(password: &[u8], salt: &[u8], udata: &[u8], revision: i64) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    let mut h = Sha256::new();
+    h.update(password);
+    h.update(salt);
+    h.update(udata);
+    let mut k: Vec<u8> = h.finalize().to_vec();
+    if revision >= 6 {
+        let mut round = 0usize;
+        let mut last_e = 0u8;
+        while round < 64 || usize::from(last_e) + 32 > round {
+            let mut k1 = Vec::with_capacity((password.len() + k.len() + udata.len()) * 64);
+            for _ in 0..64 {
+                k1.extend_from_slice(password);
+                k1.extend_from_slice(&k);
+                k1.extend_from_slice(udata);
+            }
+            let e = crate::doc_v17_deep::aes_cbc_encrypt_nopad(&k[..16], &k[16..32], &k1)?;
+            let sum: u32 = e[..16].iter().map(|&b| u32::from(b)).sum();
+            k = match sum % 3 {
+                0 => Sha256::digest(&e).to_vec(),
+                1 => Sha384::digest(&e).to_vec(),
+                _ => Sha512::digest(&e).to_vec(),
+            };
+            last_e = e.last().copied().unwrap_or(0);
+            round += 1;
+            if round > 4096 {
+                break;
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&k[..32]);
+    Ok(out)
+}
+
+fn unlock_pdf_aes256_file_key_v18(
+    pwd: &[u8],
+    o_entry: &[u8],
+    u_entry: &[u8],
+    enc: &[u8],
+    revision: i64,
+) -> Result<Option<Vec<u8>>, String> {
+    if o_entry.len() < 48 || u_entry.len() < 48 {
+        return Err("PDF 高强度加密字典 /O 或 /U 长度无效".to_string());
+    }
+    let zero_iv = [0u8; 16];
+    let owner_hash = pdf_r6_hash_v18(pwd, &o_entry[32..40], &u_entry[..48], revision)?;
+    if owner_hash[..] == o_entry[..32] {
+        if let Some(oe) = find_dict_string_bytes(enc, b"/OE").filter(|x| x.len() >= 32) {
+            let ik = pdf_r6_hash_v18(pwd, &o_entry[40..48], &u_entry[..48], revision)?;
+            return crate::doc_v17_deep::aes_cbc_decrypt_nopad(&ik, &zero_iv, &oe[..32]).map(Some);
+        }
+    }
+    let user_hash = pdf_r6_hash_v18(pwd, &u_entry[32..40], &[], revision)?;
+    if user_hash[..] == u_entry[..32] {
+        if let Some(ue) = find_dict_string_bytes(enc, b"/UE").filter(|x| x.len() >= 32) {
+            let ik = pdf_r6_hash_v18(pwd, &u_entry[40..48], &[], revision)?;
+            return crate::doc_v17_deep::aes_cbc_decrypt_nopad(&ik, &zero_iv, &ue[..32]).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_pdf_crypt_filter_v18(
+    enc: &[u8],
+    key: &[u8],
+    fallback: PdfCryptMethodV18,
+) -> PdfCryptMethodV18 {
+    let Some(name) = find_dict_name(enc, key) else {
+        return PdfCryptMethodV18::Identity;
+    };
+    if name.as_slice() == b"/Identity" {
+        return PdfCryptMethodV18::Identity;
+    }
+    let cfm = extract_dict_value_slice(enc, b"/CF")
+        .and_then(|cf| extract_dict_value_slice(&cf, &name))
+        .and_then(|sub| find_dict_name(&sub, b"/CFM"));
+    match cfm.as_deref() {
+        Some(b"/V2") => PdfCryptMethodV18::Rc4,
+        Some(b"/AESV2") => PdfCryptMethodV18::AesV2,
+        Some(b"/AESV3") => PdfCryptMethodV18::AesV3,
+        Some(b"/None") => PdfCryptMethodV18::Identity,
+        _ => fallback,
+    }
+}
+
+fn locate_pdf_encrypt_dict_v18(parsed: &ParsedPdfDoc) -> Option<(Vec<u8>, Option<u32>)> {
+    if let Some(id) = parsed.encrypt_num {
+        if let Some(obj) = parsed.objects.get(&id) {
+            return Some((obj.dict_bytes.clone(), Some(id)));
+        }
+    }
+    if let Some(inline) = extract_dict_value_slice(&parsed.trailer_raw, b"/Encrypt") {
+        if inline.starts_with(b"<<") {
+            return Some((inline, None));
+        }
+    }
+    for obj in parsed.objects.values() {
+        if find_dict_name(&obj.dict_bytes, b"/Type").as_deref() == Some(b"/XRef") {
+            if let Some(inline) = extract_dict_value_slice(&obj.dict_bytes, b"/Encrypt") {
+                if inline.starts_with(b"<<") {
+                    return Some((inline, None));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn derive_crypt_from_parsed_v18(
+    parsed: &ParsedPdfDoc,
+    password: &str,
+) -> Result<Option<PdfCryptContextV18>, String> {
+    let Some((enc, encrypt_num)) = locate_pdf_encrypt_dict_v18(parsed) else {
+        return Ok(None);
+    };
+    if let Some(filter) = find_dict_name(&enc, b"/Filter") {
+        if filter.as_slice() != b"/Standard" {
+            return Err("该 PDF 使用数字证书或第三方安全插件加密，暂不支持使用密码解锁".to_string());
+        }
+    }
+    let v = find_dict_direct_int(&enc, b"/V").unwrap_or(0);
+    let r = find_dict_direct_int(&enc, b"/R").unwrap_or(0);
+    let o_entry = find_dict_string_bytes(&enc, b"/O")
+        .ok_or_else(|| "PDF 加密字典缺少 /O 字段".to_string())?;
+    let u_entry = find_dict_string_bytes(&enc, b"/U")
+        .ok_or_else(|| "PDF 加密字典缺少 /U 字段".to_string())?;
+    let encrypt_metadata = find_dict_key_value_pos(&enc, b"/EncryptMetadata")
+        .is_none_or(|pos| !enc[pos..].starts_with(b"false"));
+    let pwd_bytes = password.as_bytes();
+
+    let (file_key, default_method) = match r {
+        2..=4 => {
+            let key_len = if r == 2 {
+                5
+            } else if v >= 4 {
+                16
+            } else {
+                usize::try_from(find_dict_direct_int(&enc, b"/Length").unwrap_or(40) / 8)
+                    .unwrap_or(5)
+                    .clamp(5, 16)
+            };
+            let permissions = find_dict_direct_int(&enc, b"/P").unwrap_or(-4) as i32;
+            let try_user = |pwd: &[u8]| -> Option<Vec<u8>> {
+                let k = derive_pdf_rc4_file_key(
+                    pwd,
+                    &o_entry,
+                    permissions,
+                    &parsed.file_id,
+                    r,
+                    key_len,
+                    encrypt_metadata,
+                );
+                verify_pdf_user_key(&k, &u_entry, &parsed.file_id, r).then_some(k)
+            };
+            let found = try_user(pwd_bytes)
+                .or_else(|| {
+                    let recovered = recover_user_pwd_from_owner(pwd_bytes, &o_entry, r, key_len);
+                    try_user(&recovered)
+                })
+                .or_else(|| try_user(b""));
+            let key = found.ok_or_else(|| "PDF 密码不正确，无法解锁该文档".to_string())?;
+            let method = if v >= 4 {
+                PdfCryptMethodV18::AesV2
+            } else {
+                PdfCryptMethodV18::Rc4
+            };
+            (key, method)
+        }
+        5 | 6 => {
+            let trunc = &pwd_bytes[..pwd_bytes.len().min(127)];
+            let mut key = unlock_pdf_aes256_file_key_v18(trunc, &o_entry, &u_entry, &enc, r)?;
+            if key.is_none() && !trunc.is_empty() {
+                key = unlock_pdf_aes256_file_key_v18(b"", &o_entry, &u_entry, &enc, r)?;
+            }
+            let key = key.ok_or_else(|| "PDF 密码不正确，无法解锁该文档".to_string())?;
+            (key, PdfCryptMethodV18::AesV3)
+        }
+        _ => {
+            return Err(format!(
+                "暂不支持该 PDF 加密修订版本（V={v}, R={r}），请先用原软件另存为标准加密格式"
+            ))
+        }
+    };
+
+    let (stream_method, string_method) = if v >= 4 {
+        (
+            resolve_pdf_crypt_filter_v18(&enc, b"/StmF", default_method),
+            resolve_pdf_crypt_filter_v18(&enc, b"/StrF", default_method),
+        )
+    } else {
+        (PdfCryptMethodV18::Rc4, PdfCryptMethodV18::Rc4)
+    };
+
+    Ok(Some(PdfCryptContextV18 {
+        file_key,
+        v,
+        r,
+        stream_method,
+        string_method,
+        encrypt_num,
+        encrypt_metadata,
+    }))
+}
+
+/// Derives the document file-encryption key for `bytes` with the user or owner `password`
+/// (an empty password is tried automatically). Returns `Ok(None)` for unencrypted PDFs.
+pub fn derive_pdf_crypt_context_v18(
+    bytes: &[u8],
+    password: &str,
+) -> Result<Option<PdfCryptContextV18>, String> {
+    let parsed = parse_pdf_doc(bytes)?;
+    derive_crypt_from_parsed_v18(&parsed, password)
+}
+
+/// Decodes a FlateDecode (zlib-wrapped or raw deflate) PDF stream payload.
+pub(crate) fn pdf_flate_decode_v18(data: &[u8]) -> Result<Vec<u8>, String> {
+    const MAX_INFLATED_BYTES: usize = 160 * 1024 * 1024;
+    let has_zlib_header = data.len() >= 2
+        && (data[0] & 0x0F) == 8
+        && ((u16::from(data[0]) << 8) | u16::from(data[1])).is_multiple_of(31);
+    let body = if has_zlib_header { &data[2..] } else { data };
+    doc_pro_suite::inflate_raw_deflate(body, MAX_INFLATED_BYTES)
+}
+
+/// Reverses PNG row predictors (`/Predictor 10..15`, 1 colour component, 8 bits) used by
+/// cross-reference and object streams.
+pub(crate) fn pdf_png_predictor_decode_v18(data: &[u8], columns: usize) -> Result<Vec<u8>, String> {
+    let cols = columns.max(1);
+    let row_len = cols + 1;
+    if data.len() < row_len {
+        return Err("预测编码数据长度不足".to_string());
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = vec![0u8; cols];
+    for row in data.chunks(row_len) {
+        if row.len() < row_len {
+            break;
+        }
+        let filter = row[0];
+        let mut cur = row[1..].to_vec();
+        let mut i = 0usize;
+        while i < cols {
+            let left = if i > 0 { cur[i - 1] } else { 0 };
+            let up = prev[i];
+            let up_left = if i > 0 { prev[i - 1] } else { 0 };
+            let pred = match filter {
+                0 => 0u8,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => {
+                    let p = i16::from(left) + i16::from(up) - i16::from(up_left);
+                    let pa = (p - i16::from(left)).abs();
+                    let pb = (p - i16::from(up)).abs();
+                    let pc = (p - i16::from(up_left)).abs();
+                    if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    }
+                }
+                _ => return Err(format!("不支持的预测编码类型 {filter}")),
+            };
+            cur[i] = cur[i].wrapping_add(pred);
+            i += 1;
+        }
+        out.extend_from_slice(&cur);
+        prev = cur;
+    }
+    Ok(out)
+}
+
+fn expand_pdf_object_stream_v18(dict: &[u8], stream: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let data = if find_subslice(dict, b"/FlateDecode").is_some() {
+        pdf_flate_decode_v18(stream)?
+    } else {
+        stream.to_vec()
+    };
+    let n = usize::try_from(find_dict_direct_int(dict, b"/N").unwrap_or(0).max(0))
+        .unwrap_or(0)
+        .min(200_000);
+    let first = usize::try_from(find_dict_direct_int(dict, b"/First").unwrap_or(0).max(0)).unwrap_or(0);
+    if first == 0 || first > data.len() {
+        return Err("对象流头部无效".to_string());
+    }
+    let header = &data[..first];
+    let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(n);
+    let mut pos = 0usize;
+    while pairs.len() < n {
+        pos = skip_pdf_ws_and_comments(header, pos);
+        let Some((num, p1)) = parse_pdf_uint(header, pos) else {
+            break;
+        };
+        let p2 = skip_pdf_ws_and_comments(header, p1);
+        let Some((off, p3)) = parse_pdf_uint(header, p2) else {
+            break;
+        };
+        if let (Ok(num_u32), Ok(off_us)) = (u32::try_from(num), usize::try_from(off)) {
+            pairs.push((num_u32, off_us));
+        }
+        pos = p3;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for (idx, &(num, off)) in pairs.iter().enumerate() {
+        let start = first.saturating_add(off).min(data.len());
+        let end = pairs
+            .get(idx + 1)
+            .map_or(data.len(), |&(_, next)| first.saturating_add(next).min(data.len()));
+        if end > start {
+            out.push((num, data[start..end].trim_ascii().to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+fn transform_pdf_strings_with_v18<F: Fn(&[u8]) -> Vec<u8>>(dict: &[u8], f: F) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dict.len() + 32);
+    let mut i = 0usize;
+    while i < dict.len() {
+        let b = dict[i];
+        if b == b'(' {
+            if let Some((raw, end)) = parse_pdf_literal_string(dict, i) {
+                write_pdf_encoded_string(&mut out, &f(raw.as_slice()), false);
+                i = end;
+                continue;
+            }
+        } else if b == b'<' && dict.get(i + 1) != Some(&b'<') {
+            if let Some((raw, end)) = parse_pdf_hex_string(dict, i) {
+                write_pdf_encoded_string(&mut out, &f(raw.as_slice()), false);
+                i = end;
+                continue;
+            }
+        } else if b == b'<' {
+            out.extend_from_slice(b"<<");
+            i += 2;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    out
+}
+
+// =============================================================================
+// v1.18 Item 15 — 3D Book Curve Mesh Dewarp & Automatic Edge Finger Removal
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BookDewarpReportV18 {
+    pub applied: bool,
+    pub top_curve: [f32; 4],
+    pub bottom_curve: [f32; 4],
+    pub max_bend_ratio: f32,
+    pub sampled_columns: usize,
+    pub output_width: u32,
+    pub output_height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FingerRemovalReportV18 {
+    pub regions_removed: usize,
+    pub pixels_inpainted: usize,
+}
+
+fn otsu_threshold_v18(gray: &[u8]) -> u8 {
+    let mut hist = [0u64; 256];
+    for &g in gray {
+        hist[usize::from(g)] += 1;
+    }
+    let total = gray.len() as f64;
+    if total <= 0.0 {
+        return 128;
+    }
+    let sum_all: f64 = hist.iter().enumerate().map(|(i, &c)| i as f64 * c as f64).sum();
+    let mut sum_b = 0.0f64;
+    let mut w_b = 0.0f64;
+    let mut best = 0.0f64;
+    let mut thr = 128u8;
+    for (t, &c) in hist.iter().enumerate() {
+        w_b += c as f64;
+        if w_b <= 0.0 {
+            continue;
+        }
+        let w_f = total - w_b;
+        if w_f <= 0.0 {
+            break;
+        }
+        sum_b += t as f64 * c as f64;
+        let m_b = sum_b / w_b;
+        let m_f = (sum_all - sum_b) / w_f;
+        let between = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+        if between > best {
+            best = between;
+            thr = t as u8;
+        }
+    }
+    thr
+}
+
+/// Solves a 4x4 linear system with partial pivoting.
+fn solve_4x4_v18(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for col in 0..4 {
+        let piv = (col..4)
+            .max_by(|&i, &j| {
+                a[i][col]
+                    .abs()
+                    .partial_cmp(&a[j][col].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(col);
+        if a[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        for row in 0..4 {
+            if row == col {
+                continue;
+            }
+            let factor = a[row][col] / a[col][col];
+            if factor == 0.0 {
+                continue;
+            }
+            let pivot_row = a[col];
+            for (dst, &src) in a[row].iter_mut().zip(pivot_row.iter()) {
+                *dst -= factor * src;
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    Some([b[0] / a[0][0], b[1] / a[1][1], b[2] / a[2][2], b[3] / a[3][3]])
+}
+
+fn fit_cubic_v18(points: &[(f64, f64)]) -> Option<[f64; 4]> {
+    if points.len() < 5 {
+        return None;
+    }
+    let mut ata = [[0.0f64; 4]; 4];
+    let mut atb = [0.0f64; 4];
+    for &(u, v) in points {
+        let basis = [1.0, u, u * u, u * u * u];
+        for (r, &br) in basis.iter().enumerate() {
+            for (c, &bc) in basis.iter().enumerate() {
+                ata[r][c] += br * bc;
+            }
+            atb[r] += br * v;
+        }
+    }
+    solve_4x4_v18(ata, atb)
+}
+
+fn eval_cubic_v18(c: &[f64; 4], u: f64) -> f64 {
+    c[0] + u * (c[1] + u * (c[2] + u * c[3]))
+}
+
+fn robust_fit_cubic_v18(points: &[(f64, f64)]) -> Option<[f64; 4]> {
+    let first = fit_cubic_v18(points)?;
+    let mut residuals: Vec<f64> = points
+        .iter()
+        .map(|&(u, v)| (v - eval_cubic_v18(&first, u)).abs())
+        .collect();
+    let mut sorted = residuals.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = sorted[sorted.len() / 2];
+    let limit = median * 3.0 + 0.004;
+    let kept: Vec<(f64, f64)> = points
+        .iter()
+        .zip(residuals.iter_mut())
+        .filter(|(_, r)| **r <= limit)
+        .map(|(p, _)| *p)
+        .collect();
+    if kept.len() >= 5 && kept.len() < points.len() {
+        fit_cubic_v18(&kept).or(Some(first))
+    } else {
+        Some(first)
+    }
+}
+
+fn cubic_bend_ratio_v18(c: &[f64; 4], u0: f64, u1: f64) -> f64 {
+    let y0 = eval_cubic_v18(c, u0);
+    let y1 = eval_cubic_v18(c, u1);
+    let span = (u1 - u0).max(1e-6);
+    let mut max_dev = 0.0f64;
+    for step in 0..=48 {
+        let u = u0 + span * f64::from(step) / 48.0;
+        let chord = y0 + (y1 - y0) * (u - u0) / span;
+        max_dev = max_dev.max((eval_cubic_v18(c, u) - chord).abs());
+    }
+    max_dev
+}
+
+/// Flattens a curved book page: estimates the top and bottom text-block boundary curves as
+/// cubic polynomials across X columns and resamples the page through a smooth 2D inverse mesh
+/// (vertical rectification + arc-length horizontal stretch near the spine). Returns the
+/// original pixels with `applied = false` when no meaningful curvature is detected.
+pub fn dewarp_curved_book_page_v18(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> (Vec<u8>, u32, u32, BookDewarpReportV18) {
+    let w = width as usize;
+    let h = height as usize;
+    let mut report = BookDewarpReportV18 {
+        output_width: width,
+        output_height: height,
+        ..BookDewarpReportV18::default()
+    };
+    if w < 64 || h < 64 || rgba.len() < w * h * 4 {
+        return (rgba.to_vec(), width, height, report);
+    }
+
+    // 1. Downsampled grayscale analysis grid
+    let step = (w.max(h) / 900).max(1);
+    let aw = w / step;
+    let ah = h / step;
+    let mut gray = vec![0u8; aw * ah];
+    for ay in 0..ah {
+        let sy = ay * step;
+        for ax in 0..aw {
+            let o = (sy * w + ax * step) * 4;
+            let l = (u32::from(rgba[o]) * 299 + u32::from(rgba[o + 1]) * 587 + u32::from(rgba[o + 2]) * 114) / 1000;
+            gray[ay * aw + ax] = l as u8;
+        }
+    }
+    let thr = otsu_threshold_v18(&gray).min(170);
+
+    // 2. Per column band: first / last text row (ink density between 1.5% and 55%)
+    let bands = 22usize;
+    let x_lo = aw * 4 / 100;
+    let x_hi = aw - aw * 4 / 100;
+    let band_w = ((x_hi - x_lo) / bands).max(1);
+    let mut top_pts: Vec<(f64, f64)> = Vec::with_capacity(bands);
+    let mut bot_pts: Vec<(f64, f64)> = Vec::with_capacity(bands);
+    for b in 0..bands {
+        let bx0 = x_lo + b * band_w;
+        let bx1 = (bx0 + band_w).min(aw);
+        if bx1 <= bx0 {
+            continue;
+        }
+        let bw = (bx1 - bx0) as f64;
+        let dens: Vec<f64> = (0..ah)
+            .map(|ay| {
+                let row = &gray[ay * aw + bx0..ay * aw + bx1];
+                row.iter().filter(|&&g| g < thr).count() as f64 / bw
+            })
+            .collect();
+        let is_text = |ay: usize| -> bool {
+            let lo = ay.saturating_sub(1);
+            let hi = (ay + 2).min(ah);
+            let avg = dens[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
+            avg > 0.015 && avg < 0.55
+        };
+        let margin = ah * 3 / 100;
+        let top = (margin..ah - margin).find(|&ay| is_text(ay));
+        let bot = (margin..ah - margin).rev().find(|&ay| is_text(ay));
+        if let (Some(t), Some(bm)) = (top, bot) {
+            if bm > t && (bm - t) as f64 > ah as f64 * 0.2 {
+                let u = ((bx0 + bx1) as f64 * 0.5) / aw as f64;
+                top_pts.push((u, t as f64 / ah as f64));
+                bot_pts.push((u, bm as f64 / ah as f64));
+            }
+        }
+    }
+    report.sampled_columns = top_pts.len();
+    if top_pts.len() < 7 {
+        return (rgba.to_vec(), width, height, report);
+    }
+    let (Some(top_c), Some(bot_c)) = (robust_fit_cubic_v18(&top_pts), robust_fit_cubic_v18(&bot_pts)) else {
+        return (rgba.to_vec(), width, height, report);
+    };
+    let u0 = top_pts.first().map_or(0.05, |p| p.0);
+    let u1 = top_pts.last().map_or(0.95, |p| p.0);
+    let bend = cubic_bend_ratio_v18(&top_c, u0, u1).max(cubic_bend_ratio_v18(&bot_c, u0, u1));
+    report.max_bend_ratio = bend as f32;
+    report.top_curve = [top_c[0] as f32, top_c[1] as f32, top_c[2] as f32, top_c[3] as f32];
+    report.bottom_curve = [bot_c[0] as f32, bot_c[1] as f32, bot_c[2] as f32, bot_c[3] as f32];
+    if !(0.006..=0.25).contains(&bend) {
+        return (rgba.to_vec(), width, height, report);
+    }
+
+    // 3. Per source column curve positions (pixels) and sanity checks
+    let wf = w as f64;
+    let hf = h as f64;
+    let mut top_px = vec![0.0f64; w];
+    let mut bot_px = vec![0.0f64; w];
+    for x in 0..w {
+        let u = (x as f64 + 0.5) / wf;
+        top_px[x] = eval_cubic_v18(&top_c, u).clamp(-0.2, 1.2) * hf;
+        bot_px[x] = eval_cubic_v18(&bot_c, u).clamp(-0.2, 1.2) * hf;
+        if bot_px[x] - top_px[x] < hf * 0.12 {
+            return (rgba.to_vec(), width, height, report);
+        }
+    }
+    let mut tops_sorted = top_px.clone();
+    tops_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut bots_sorted = bot_px.clone();
+    bots_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let target_top = tops_sorted[w / 2];
+    let target_bot = bots_sorted[w / 2];
+    let target_span = (target_bot - target_top).max(1.0);
+
+    // 4. Arc-length horizontal correction along the mid curve
+    let mut arc = vec![0.0f64; w + 1];
+    for x in 0..w {
+        let x_next = (x + 1).min(w - 1);
+        let mid_a = (top_px[x] + bot_px[x]) * 0.5;
+        let mid_b = (top_px[x_next] + bot_px[x_next]) * 0.5;
+        let slope = mid_b - mid_a;
+        arc[x + 1] = arc[x] + (1.0 + slope * slope).sqrt();
+    }
+    let total_arc = arc[w].max(wf);
+    let out_w = (total_arc.round() as usize).clamp(w, w + w / 4);
+    let out_h = h;
+    let mut src_x_of_out = vec![0.0f64; out_w];
+    let mut cursor = 0usize;
+    for (ox, slot) in src_x_of_out.iter_mut().enumerate() {
+        let target = (ox as f64 + 0.5) / out_w as f64 * arc[w];
+        while cursor + 1 < w && arc[cursor + 1] < target {
+            cursor += 1;
+        }
+        let seg = (arc[cursor + 1] - arc[cursor]).max(1e-9);
+        *slot = cursor as f64 + ((target - arc[cursor]) / seg).clamp(0.0, 1.0);
+    }
+
+    // 5. Inverse mesh resampling
+    let mut out = vec![255u8; out_w * out_h * 4];
+    for (ox, &sx) in src_x_of_out.iter().enumerate() {
+        let xi = (sx.floor() as usize).min(w - 1);
+        let xn = (xi + 1).min(w - 1);
+        let fx = sx - xi as f64;
+        let col_top = top_px[xi] * (1.0 - fx) + top_px[xn] * fx;
+        let col_bot = bot_px[xi] * (1.0 - fx) + bot_px[xn] * fx;
+        let scale = (col_bot - col_top) / target_span;
+        for oy in 0..out_h {
+            let sy = col_top + (oy as f64 + 0.5 - target_top) * scale - 0.5;
+            if sy < -0.5 || sy > hf - 0.5 {
+                continue;
+            }
+            let px = bilinear_sample_rgba(rgba, w, h, sx - 0.5, sy);
+            let o = (oy * out_w + ox) * 4;
+            out[o..o + 4].copy_from_slice(&px);
+        }
+    }
+    report.applied = true;
+    report.output_width = out_w as u32;
+    report.output_height = out_h as u32;
+    (out, out_w as u32, out_h as u32, report)
+}
+
+fn is_skin_rgb_v18(r: u8, g: u8, b: u8) -> bool {
+    let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
+    let max_c = ri.max(gi).max(bi);
+    let min_c = ri.min(gi).min(bi);
+    let cr = 128.0 + 0.5 * f64::from(ri) - 0.418_688 * f64::from(gi) - 0.081_312 * f64::from(bi);
+    let cb = 128.0 - 0.168_736 * f64::from(ri) - 0.331_264 * f64::from(gi) + 0.5 * f64::from(bi);
+    ri > 95
+        && gi > 40
+        && bi > 20
+        && max_c - min_c > 15
+        && (ri - gi).abs() > 15
+        && ri > gi
+        && ri > bi
+        && (133.0..=180.0).contains(&cr)
+        && (77.0..=135.0).contains(&cb)
+}
+
+fn dilate_mask_v18(mask: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
+    if radius == 0 {
+        return mask.to_vec();
+    }
+    let mut horiz = vec![false; w * h];
+    for y in 0..h {
+        let row = &mask[y * w..(y + 1) * w];
+        let mut prefix = vec![0u32; w + 1];
+        for x in 0..w {
+            prefix[x + 1] = prefix[x] + u32::from(row[x]);
+        }
+        for x in 0..w {
+            let lo = x.saturating_sub(radius);
+            let hi = (x + radius + 1).min(w);
+            horiz[y * w + x] = prefix[hi] > prefix[lo];
+        }
+    }
+    let mut out = vec![false; w * h];
+    let mut prefix = vec![0u32; h + 1];
+    for x in 0..w {
+        for y in 0..h {
+            prefix[y + 1] = prefix[y] + u32::from(horiz[y * w + x]);
+        }
+        for y in 0..h {
+            let lo = y.saturating_sub(radius);
+            let hi = (y + radius + 1).min(h);
+            out[y * w + x] = prefix[hi] > prefix[lo];
+        }
+    }
+    out
+}
+
+/// Detects border-anchored skin-tone intrusions (fingers / thumbs holding the page) inside the
+/// outer 16% margin and inpaints them from the surrounding paper gradient plus a fine luminance
+/// texture so the margin looks like clean paper.
+pub fn remove_edge_fingers_v18(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> (Vec<u8>, FingerRemovalReportV18) {
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = rgba.to_vec();
+    let mut report = FingerRemovalReportV18::default();
+    if w < 48 || h < 48 || rgba.len() < w * h * 4 {
+        return (out, report);
+    }
+
+    // 1. Skin mask on an analysis grid
+    let step = (w.max(h) / 1000).max(1);
+    let aw = w / step;
+    let ah = h / step;
+    let mut skin = vec![false; aw * ah];
+    for ay in 0..ah {
+        for ax in 0..aw {
+            let o = ((ay * step) * w + ax * step) * 4;
+            skin[ay * aw + ax] = is_skin_rgb_v18(rgba[o], rgba[o + 1], rgba[o + 2]);
+        }
+    }
+
+    // 2. Border-anchored connected components inside the 16% margin band
+    let margin_x = (aw as f64 * 0.16).ceil() as usize;
+    let margin_y = (ah as f64 * 0.16).ceil() as usize;
+    let total_a = aw * ah;
+    let mut labels = vec![0u32; total_a];
+    let mut accepted: Vec<u32> = Vec::new();
+    let mut next_label = 1u32;
+    let mut stack: Vec<usize> = Vec::new();
+    for start in 0..total_a {
+        if !skin[start] || labels[start] != 0 {
+            continue;
+        }
+        let label = next_label;
+        next_label = next_label.saturating_add(1);
+        labels[start] = label;
+        stack.clear();
+        stack.push(start);
+        let mut area = 0usize;
+        let mut in_margin = 0usize;
+        let mut touches_border = false;
+        while let Some(idx) = stack.pop() {
+            area += 1;
+            let x = idx % aw;
+            let y = idx / aw;
+            if x <= 1 || y <= 1 || x + 2 >= aw || y + 2 >= ah {
+                touches_border = true;
+            }
+            if x.min(aw - 1 - x) <= margin_x || y.min(ah - 1 - y) <= margin_y {
+                in_margin += 1;
+            }
+            let mut push = |n: usize| {
+                if skin[n] && labels[n] == 0 {
+                    labels[n] = label;
+                    stack.push(n);
+                }
+            };
+            if x > 0 {
+                push(idx - 1);
+            }
+            if x + 1 < aw {
+                push(idx + 1);
+            }
+            if y > 0 {
+                push(idx - aw);
+            }
+            if y + 1 < ah {
+                push(idx + aw);
+            }
+        }
+        let area_ratio = area as f64 / total_a as f64;
+        if touches_border
+            && (0.0015..=0.12).contains(&area_ratio)
+            && in_margin as f64 >= area as f64 * 0.7
+        {
+            accepted.push(label);
+        }
+    }
+    if accepted.is_empty() {
+        return (out, report);
+    }
+    report.regions_removed = accepted.len();
+
+    // 3. Full-resolution dilated mask
+    let mut mask = vec![false; w * h];
+    for y in 0..h {
+        let ay = (y / step).min(ah - 1);
+        for x in 0..w {
+            let ax = (x / step).min(aw - 1);
+            let l = labels[ay * aw + ax];
+            if l != 0 && accepted.contains(&l) {
+                mask[y * w + x] = true;
+            }
+        }
+    }
+    let radius = (w.min(h) / 160).max(2);
+    let mask = dilate_mask_v18(&mask, w, h, radius);
+
+    // 4. Paper-gradient inpainting from the brightest nearby anchors along rows & columns
+    let lum_at = |o: usize| -> u32 {
+        u32::from(rgba[o]) * 299 + u32::from(rgba[o + 1]) * 587 + u32::from(rgba[o + 2]) * 114
+    };
+    let bright_anchor = |x: usize, y: usize, dx: isize, dy: isize| -> [f32; 3] {
+        let mut best_o = (y * w + x) * 4;
+        let mut best_l = lum_at(best_o);
+        let mut cx = x as isize;
+        let mut cy = y as isize;
+        for _ in 0..6 {
+            cx += dx;
+            cy += dy;
+            if cx < 0 || cy < 0 || cx >= w as isize || cy >= h as isize {
+                break;
+            }
+            let o = (cy as usize * w + cx as usize) * 4;
+            if mask[cy as usize * w + cx as usize] {
+                break;
+            }
+            let l = lum_at(o);
+            if l > best_l {
+                best_l = l;
+                best_o = o;
+            }
+        }
+        [f32::from(rgba[best_o]), f32::from(rgba[best_o + 1]), f32::from(rgba[best_o + 2])]
+    };
+    let mut acc: Vec<[f32; 4]> = Vec::new();
+    let mut acc_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut add_sample = |idx: usize, color: [f32; 3], weight: f32| {
+        let slot = *acc_index.entry(idx).or_insert_with(|| {
+            acc.push([0.0; 4]);
+            acc.len() - 1
+        });
+        let a = &mut acc[slot];
+        a[0] += color[0] * weight;
+        a[1] += color[1] * weight;
+        a[2] += color[2] * weight;
+        a[3] += weight;
+    };
+    for y in 0..h {
+        let mut x = 0usize;
+        while x < w {
+            if !mask[y * w + x] {
+                x += 1;
+                continue;
+            }
+            let run_start = x;
+            while x < w && mask[y * w + x] {
+                x += 1;
+            }
+            let run_end = x; // exclusive
+            let left = (run_start > 0).then(|| bright_anchor(run_start - 1, y, -1, 0));
+            let right = (run_end < w).then(|| bright_anchor(run_end, y, 1, 0));
+            for px in run_start..run_end {
+                if let Some(c) = left {
+                    add_sample(y * w + px, c, 1.0 / ((px + 1 - run_start) as f32));
+                }
+                if let Some(c) = right {
+                    add_sample(y * w + px, c, 1.0 / ((run_end - px) as f32));
+                }
+            }
+        }
+    }
+    for x in 0..w {
+        let mut y = 0usize;
+        while y < h {
+            if !mask[y * w + x] {
+                y += 1;
+                continue;
+            }
+            let run_start = y;
+            while y < h && mask[y * w + x] {
+                y += 1;
+            }
+            let run_end = y;
+            let up = (run_start > 0).then(|| bright_anchor(x, run_start - 1, 0, -1));
+            let down = (run_end < h).then(|| bright_anchor(x, run_end, 0, 1));
+            for py in run_start..run_end {
+                if let Some(c) = up {
+                    add_sample(py * w + x, c, 1.0 / ((py + 1 - run_start) as f32));
+                }
+                if let Some(c) = down {
+                    add_sample(py * w + x, c, 1.0 / ((run_end - py) as f32));
+                }
+            }
+        }
+    }
+    for (&idx, &slot) in &acc_index {
+        let a = acc[slot];
+        if a[3] <= 0.0 {
+            continue;
+        }
+        let x = idx % w;
+        let y = idx / w;
+        let hash = (x as u32)
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add((y as u32).wrapping_mul(0x85EB_CA77))
+            .rotate_left(13)
+            .wrapping_mul(0xC2B2_AE3D);
+        let noise = ((hash >> 24) as f32 / 255.0 - 0.5) * 4.0;
+        let o = idx * 4;
+        out[o] = clamp_u8(a[0] / a[3] + noise);
+        out[o + 1] = clamp_u8(a[1] / a[3] + noise);
+        out[o + 2] = clamp_u8(a[2] / a[3] + noise);
+        out[o + 3] = 255;
+        report.pixels_inpainted += 1;
+    }
+    (out, report)
+}
+
+// =============================================================================
+// v1.18 Item 16 — Multi-Table Single .xlsx Workbook Merge
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MergedXlsxModeV18 {
+    #[default]
+    MultiSheet,
+    AppendSameHeader,
+}
+
+impl MergedXlsxModeV18 {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let norm: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match norm.as_str() {
+            "appendsameheader" | "append" | "appendheader" | "vertical" => Self::AppendSameHeader,
+            _ => Self::MultiSheet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MergedXlsxExportStatsV18 {
+    pub sheet_count: usize,
+    pub total_rows: usize,
+    pub deduped_header_rows: usize,
+}
+
+fn normalize_header_cell_v18(cell: &str) -> String {
+    cell.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | '*'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn table_col_count_v18(t: &DocRecognizedTable) -> usize {
+    t.column_count
+        .max(t.rows.iter().map(Vec::len).max().unwrap_or(0))
+}
+
+/// Merges several recognized tables into one `.xlsx` workbook: `MultiSheet` writes every table
+/// to its own worksheet; `AppendSameHeader` aligns columns by header name, drops repeated header
+/// rows, and vertically concatenates all data rows into a single master worksheet.
+pub fn export_merged_tables_to_xlsx_v18(
+    tables: &[DocRecognizedTable],
+    mode: MergedXlsxModeV18,
+    sheet_names: &[String],
+) -> Result<(Vec<u8>, MergedXlsxExportStatsV18), String> {
+    let non_empty: Vec<(usize, &DocRecognizedTable)> = tables
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.rows.iter().any(|r| r.iter().any(|c| !c.trim().is_empty())))
+        .collect();
+    if non_empty.is_empty() {
+        return Err("没有可合并导出的表格数据".to_string());
+    }
+    let mut stats = MergedXlsxExportStatsV18::default();
+    let mut sheets: Vec<(String, DocRecognizedTable)> = Vec::new();
+
+    match mode {
+        MergedXlsxModeV18::MultiSheet => {
+            let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (pos, (orig_idx, t)) in non_empty.iter().enumerate() {
+                let base = sheet_names
+                    .get(*orig_idx)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(sanitize_xlsx_sheet_name)
+                    .unwrap_or_else(|| format!("Sheet{}", pos + 1));
+                let mut name = base.clone();
+                let mut dup = 2usize;
+                while used.contains(&name.to_lowercase()) {
+                    let suffix = format!(" ({dup})");
+                    let keep: String = base.chars().take(31 - suffix.chars().count()).collect();
+                    name = format!("{keep}{suffix}");
+                    dup += 1;
+                }
+                used.insert(name.to_lowercase());
+                stats.total_rows += t.rows.len();
+                sheets.push((name, (*t).clone()));
+            }
+        }
+        MergedXlsxModeV18::AppendSameHeader => {
+            let (_, first) = non_empty[0];
+            let mut header: Vec<String> = first.rows[0].iter().map(|c| c.trim().to_string()).collect();
+            header.resize(table_col_count_v18(first).max(header.len()), String::new());
+            let mut header_norm: Vec<String> = header.iter().map(|c| normalize_header_cell_v18(c)).collect();
+            let mut body: Vec<Vec<String>> = Vec::new();
+            for (t_pos, (_, t)) in non_empty.iter().enumerate() {
+                let rows: &[Vec<String>] = if t_pos == 0 { &t.rows[1..] } else { &t.rows };
+                let mut col_map: Vec<usize> = (0..table_col_count_v18(t)).collect();
+                let mut data_rows = rows;
+                if t_pos > 0 {
+                    if let Some(first_row) = t.rows.first() {
+                        let incoming: Vec<String> = first_row.iter().map(|c| normalize_header_cell_v18(c)).collect();
+                        let non_blank = incoming.iter().filter(|c| !c.is_empty()).count().max(1);
+                        let matched = incoming
+                            .iter()
+                            .filter(|c| !c.is_empty() && header_norm.contains(c))
+                            .count();
+                        if matched * 10 >= non_blank * 6 {
+                            stats.deduped_header_rows += 1;
+                            data_rows = &t.rows[1..];
+                            col_map = incoming
+                                .iter()
+                                .enumerate()
+                                .map(|(ci, name)| {
+                                    if name.is_empty() {
+                                        return ci.min(header.len().saturating_sub(1));
+                                    }
+                                    if let Some(pos) = header_norm.iter().position(|h| h == name) {
+                                        pos
+                                    } else {
+                                        header.push(first_row[ci].trim().to_string());
+                                        header_norm.push(name.clone());
+                                        header.len() - 1
+                                    }
+                                })
+                                .collect();
+                        }
+                    }
+                }
+                for row in data_rows {
+                    let row_norm: Vec<String> = row.iter().map(|c| normalize_header_cell_v18(c)).collect();
+                    if !row_norm.iter().all(String::is_empty)
+                        && row_norm.iter().zip(header_norm.iter()).all(|(a, b)| a == b)
+                        && row_norm.len() <= header_norm.len()
+                    {
+                        stats.deduped_header_rows += 1;
+                        continue;
+                    }
+                    if row.iter().all(|c| c.trim().is_empty()) {
+                        continue;
+                    }
+                    let mut aligned = vec![String::new(); header.len()];
+                    for (ci, cell) in row.iter().enumerate() {
+                        let dst = col_map.get(ci).copied().unwrap_or(ci);
+                        if dst >= aligned.len() {
+                            aligned.resize(dst + 1, String::new());
+                        }
+                        if aligned[dst].is_empty() {
+                            aligned[dst] = cell.trim().to_string();
+                        } else if !cell.trim().is_empty() {
+                            aligned[dst].push(' ');
+                            aligned[dst].push_str(cell.trim());
+                        }
+                    }
+                    body.push(aligned);
+                }
+            }
+            let col_count = body.iter().map(Vec::len).max().unwrap_or(0).max(header.len());
+            header.resize(col_count, String::new());
+            let mut rows = Vec::with_capacity(body.len() + 1);
+            rows.push(header);
+            for mut r in body {
+                r.resize(col_count, String::new());
+                rows.push(r);
+            }
+            stats.total_rows = rows.len();
+            let name = sheet_names
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(sanitize_xlsx_sheet_name)
+                .unwrap_or_else(|| "合并表格".to_string());
+            sheets.push((
+                name,
+                DocRecognizedTable {
+                    rows,
+                    column_count: col_count,
+                    merged_cells: Vec::new(),
+                },
+            ));
+        }
+    }
+    stats.sheet_count = sheets.len();
+    let bytes = build_multi_sheet_xlsx_v18(&sheets)?;
+    Ok((bytes, stats))
+}
+
+fn build_multi_sheet_xlsx_v18(sheets: &[(String, DocRecognizedTable)]) -> Result<Vec<u8>, String> {
+    let mut shared: Vec<String> = Vec::new();
+    let mut shared_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut total_refs = 0usize;
+    let mut sheet_xmls: Vec<String> = Vec::with_capacity(sheets.len());
+
+    for (_, table) in sheets {
+        let fallback_rows = vec![vec![String::new()]];
+        let rows: &[Vec<String>] = if table.rows.is_empty() { &fallback_rows } else { &table.rows };
+        let col_count = table_col_count_v18(table).max(1);
+        let mut col_widths = vec![10usize; col_count];
+        let mut rows_xml = String::with_capacity(rows.len() * col_count * 48);
+        for (r_idx, row) in rows.iter().enumerate() {
+            let row_num = r_idx + 1;
+            let style_id = if r_idx == 0 { 2 } else { 1 };
+            let _ = write!(rows_xml, "<row r=\"{row_num}\">");
+            for (c_idx, w_slot) in col_widths.iter_mut().enumerate() {
+                let cell = row.get(c_idx).map(|s| s.trim()).unwrap_or("");
+                let est_w = (cell.chars().count() * 2 + 4).min(48);
+                if est_w > *w_slot {
+                    *w_slot = est_w;
+                }
+                let cell_ref = format!("{}{row_num}", excel_column_name(c_idx));
+                if r_idx > 0 {
+                    if let Some(num_str) = parse_excel_numeric_cell(cell) {
+                        let _ = write!(rows_xml, "<c r=\"{cell_ref}\" s=\"{style_id}\"><v>{num_str}</v></c>");
+                        continue;
+                    }
+                }
+                total_refs += 1;
+                let s_idx = if let Some(&idx) = shared_map.get(cell) {
+                    idx
+                } else {
+                    let idx = shared.len();
+                    shared.push(cell.to_string());
+                    shared_map.insert(cell.to_string(), idx);
+                    idx
+                };
+                let _ = write!(rows_xml, "<c r=\"{cell_ref}\" t=\"s\" s=\"{style_id}\"><v>{s_idx}</v></c>");
+            }
+            rows_xml.push_str("</row>");
+        }
+        let mut cols_xml = String::from("<cols>");
+        for (idx, &w) in col_widths.iter().enumerate() {
+            let n = idx + 1;
+            let _ = write!(cols_xml, "<col min=\"{n}\" max=\"{n}\" width=\"{w}\" customWidth=\"1\"/>");
+        }
+        cols_xml.push_str("</cols>");
+        let last_ref = format!("{}{}", excel_column_name(col_count - 1), rows.len());
+        let mut merge_refs: Vec<String> = Vec::new();
+        for m in &table.merged_cells {
+            let end_r = (m.start_row + m.row_span.max(1)).min(rows.len());
+            let end_c = (m.start_col + m.col_span.max(1)).min(col_count);
+            if m.start_row < rows.len()
+                && m.start_col < col_count
+                && (end_r > m.start_row + 1 || end_c > m.start_col + 1)
+            {
+                merge_refs.push(format!(
+                    "{}{}:{}{}",
+                    excel_column_name(m.start_col),
+                    m.start_row + 1,
+                    excel_column_name(end_c - 1),
+                    end_r
+                ));
+            }
+        }
+        let merge_xml = if merge_refs.is_empty() {
+            String::new()
+        } else {
+            let mut s = format!("<mergeCells count=\"{}\">", merge_refs.len());
+            for mr in &merge_refs {
+                let _ = write!(s, "<mergeCell ref=\"{mr}\"/>");
+            }
+            s.push_str("</mergeCells>");
+            s
+        };
+        sheet_xmls.push(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><dimension ref=\"A1:{last_ref}\"/><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>{cols_xml}<sheetData>{rows_xml}</sheetData><autoFilter ref=\"A1:{last_ref}\"/>{merge_xml}</worksheet>"
+        ));
+    }
+
+    let mut content_types = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>",
+    );
+    let mut sheets_xml = String::new();
+    let mut wb_rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    for (idx, (name, _)) in sheets.iter().enumerate() {
+        let n = idx + 1;
+        let _ = write!(
+            content_types,
+            "<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        );
+        let _ = write!(
+            sheets_xml,
+            "<sheet name=\"{}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>",
+            escape_xml(name)
+        );
+        let _ = write!(
+            wb_rels,
+            "<Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"
+        );
+    }
+    content_types.push_str("</Types>");
+    let styles_rid = sheets.len() + 1;
+    let sst_rid = sheets.len() + 2;
+    let _ = write!(
+        wb_rels,
+        "<Relationship Id=\"rId{styles_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId{sst_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"
+    );
+    let workbook_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{sheets_xml}</sheets></workbook>"
+    );
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+    let styles_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE2E8F0\"/><bgColor indexed=\"64\"/></patternFill></fill></fills><borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"thin\"><color rgb=\"FFCBD5E1\"/></left><right style=\"thin\"><color rgb=\"FFCBD5E1\"/></right><top style=\"thin\"><color rgb=\"FFCBD5E1\"/></top><bottom style=\"thin\"><color rgb=\"FFCBD5E1\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"/></cellXfs></styleSheet>";
+    let mut sst_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{total_refs}\" uniqueCount=\"{}\">",
+        shared.len()
+    );
+    for s in &shared {
+        let _ = write!(sst_xml, "<si><t xml:space=\"preserve\">{}</t></si>", escape_xml(s));
+    }
+    sst_xml.push_str("</sst>");
+
+    let sheet_paths: Vec<String> = (1..=sheets.len())
+        .map(|n| format!("xl/worksheets/sheet{n}.xml"))
+        .collect();
+    let mut entries = vec![
+        StoredZipEntry {
+            path: "[Content_Types].xml".to_string(),
+            data: content_types.as_bytes(),
+        },
+        StoredZipEntry {
+            path: "_rels/.rels".to_string(),
+            data: root_rels.as_bytes(),
+        },
+        StoredZipEntry {
+            path: "xl/workbook.xml".to_string(),
+            data: workbook_xml.as_bytes(),
+        },
+        StoredZipEntry {
+            path: "xl/_rels/workbook.xml.rels".to_string(),
+            data: wb_rels.as_bytes(),
+        },
+        StoredZipEntry {
+            path: "xl/styles.xml".to_string(),
+            data: styles_xml.as_bytes(),
+        },
+        StoredZipEntry {
+            path: "xl/sharedStrings.xml".to_string(),
+            data: sst_xml.as_bytes(),
+        },
+    ];
+    for (path, xml) in sheet_paths.iter().zip(sheet_xmls.iter()) {
+        entries.push(StoredZipEntry {
+            path: path.clone(),
+            data: xml.as_bytes(),
+        });
+    }
+    build_stored_zip(&entries)
+}
+
+// =============================================================================
 // Unit Tests
 // =============================================================================
 
@@ -7306,5 +8688,171 @@ mod tests {
             sha1_hex_bytes(b"abc"),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
+    }
+
+    #[test]
+    fn v18_pdf_aes128_v4_aes256_r6_and_inline_encrypt_unlock() {
+        let fid = [0x11u8; 16];
+        let pwd = b"Pass2026!";
+        let permissions: i32 = -4;
+        // 1. Inline /Encrypt V=4 R=4 AESV2
+        let sec = PdfStandardSecurity::derive_rev3_128("Pass2026!", fid);
+        let ctx_v4 = PdfCryptContextV18 {
+            file_key: sec.file_key.to_vec(),
+            v: 4,
+            r: 4,
+            stream_method: PdfCryptMethodV18::AesV2,
+            string_method: PdfCryptMethodV18::AesV2,
+            encrypt_num: None,
+            encrypt_metadata: true,
+        };
+        let enc_title = hex_upper(&ctx_v4.encrypt_bytes(2, 0, b"AES128-Title", false));
+        let enc_stream = ctx_v4.encrypt_bytes(3, 0, b"BT /F1 12 Tf (Hi) Tj ET", true);
+        let mut pdf_v4 = Vec::new();
+        pdf_v4.extend_from_slice(b"%PDF-1.6\n");
+        let o1 = pdf_v4.len();
+        pdf_v4.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 4 0 R >>\nendobj\n");
+        let o2 = pdf_v4.len();
+        let _ = writeln!(pdf_v4, "2 0 obj\n<< /Title <{enc_title}> >>\nendobj");
+        let o3 = pdf_v4.len();
+        let _ = writeln!(pdf_v4, "3 0 obj\n<< /Length {} >>\nstream", enc_stream.len());
+        pdf_v4.extend_from_slice(&enc_stream);
+        pdf_v4.extend_from_slice(b"\nendstream\nendobj\n");
+        let o4 = pdf_v4.len();
+        pdf_v4.extend_from_slice(b"4 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref = pdf_v4.len();
+        let _ = write!(
+            pdf_v4,
+            "xref\n0 5\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Info 2 0 R /ID [<{fid_hex}> <{fid_hex}>] /Encrypt << /Filter /Standard /V 4 /R 4 /Length 128 /P {permissions} /O <{o_hex}> /U <{u_hex}> /CF << /StdCF << /CFM /AESV2 /Length 16 >> >> /StmF /StdCF /StrF /StdCF >> >>\nstartxref\n{xref}\n%%EOF\n",
+            fid_hex = hex_upper(&fid),
+            o_hex = hex_upper(&sec.o_entry),
+            u_hex = hex_upper(&sec.u_entry),
+        );
+        assert!(decrypt_pdf_14_bytes(&pdf_v4, "wrong").is_err());
+        let dec_v4 = decrypt_pdf_14_bytes(&pdf_v4, "Pass2026!").expect("v4 aes128 unlock");
+        assert!(find_subslice(&dec_v4, b"AES128-Title").is_some());
+
+        // 2. PDF 2.0 V=5 R=6 AES-256 (AESV3)
+        let file_key_256 = [0x5Au8; 32];
+        let u_val_salt = [0xA1u8; 8];
+        let u_key_salt = [0xB2u8; 8];
+        let u_hash = pdf_r6_hash_v18(pwd, &u_val_salt, &[], 6).expect("r6 u hash");
+        let mut u_entry = Vec::with_capacity(48);
+        u_entry.extend_from_slice(&u_hash);
+        u_entry.extend_from_slice(&u_val_salt);
+        u_entry.extend_from_slice(&u_key_salt);
+        let ik = pdf_r6_hash_v18(pwd, &u_key_salt, &[], 6).expect("r6 ik");
+        let ue = crate::doc_v17_deep::aes_cbc_encrypt_nopad(&ik, &[0u8; 16], &file_key_256)
+            .expect("ue");
+        let o_entry = [0x33u8; 48];
+        let ctx_r6 = PdfCryptContextV18 {
+            file_key: file_key_256.to_vec(),
+            v: 5,
+            r: 6,
+            stream_method: PdfCryptMethodV18::AesV3,
+            string_method: PdfCryptMethodV18::AesV3,
+            encrypt_num: Some(5),
+            encrypt_metadata: true,
+        };
+        let enc_title_r6 = hex_upper(&ctx_r6.encrypt_bytes(2, 0, b"AES256-R6-OK", false));
+        let mut pdf_r6 = Vec::new();
+        pdf_r6.extend_from_slice(b"%PDF-2.0\n");
+        let r1 = pdf_r6.len();
+        pdf_r6.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 3 0 R >>\nendobj\n");
+        let r2 = pdf_r6.len();
+        let _ = writeln!(pdf_r6, "2 0 obj\n<< /Title <{enc_title_r6}> >>\nendobj");
+        let r3 = pdf_r6.len();
+        pdf_r6.extend_from_slice(b"3 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let r5 = pdf_r6.len();
+        let _ = writeln!(
+            pdf_r6,
+            "5 0 obj\n<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /O <{}> /U <{}> /UE <{}> /OE <{}> /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF >>\nendobj",
+            hex_upper(&o_entry),
+            hex_upper(&u_entry),
+            hex_upper(&ue),
+            hex_upper(&ue),
+        );
+        let rx = pdf_r6.len();
+        let _ = write!(
+            pdf_r6,
+            "xref\n0 6\n0000000000 65535 f \n{r1:010} 00000 n \n{r2:010} 00000 n \n{r3:010} 00000 n \n0000000000 65535 f \n{r5:010} 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R /Info 2 0 R /Encrypt 5 0 R /ID [<{0}> <{0}>] >>\nstartxref\n{rx}\n%%EOF\n",
+            hex_upper(&fid),
+        );
+        assert!(decrypt_pdf_14_bytes(&pdf_r6, "bad").is_err());
+        let dec_r6 = decrypt_pdf_14_bytes(&pdf_r6, "Pass2026!").expect("r6 aes256 unlock");
+        assert!(find_subslice(&dec_r6, b"AES256-R6-OK").is_some());
+    }
+
+    #[test]
+    fn v18_book_dewarp_and_edge_finger_removal_work() {
+        let mut page = make_rgba(240, 320, [248, 248, 245, 255]);
+        // Skin-tone finger intrusion on the left margin
+        fill_rect(&mut page, 240, 0, 120, 26, 175, [212, 152, 118, 255]);
+        let (cleaned, f_rep) = remove_edge_fingers_v18(&page, 240, 320);
+        assert!(f_rep.regions_removed >= 1);
+        assert!(f_rep.pixels_inpainted > 100);
+        let center_o = (145 * 240 + 10) * 4;
+        assert!(cleaned[center_o] > 220 && cleaned[center_o + 1] > 220);
+
+        // Curved horizontal text lines for mesh dewarp
+        let mut curved = make_rgba(260, 200, [252, 252, 250, 255]);
+        for line_idx in 0..8usize {
+            let base_y = 32.0 + line_idx as f64 * 18.0;
+            for x in 18..242usize {
+                let u = (x as f64 - 130.0) / 130.0;
+                let y = (base_y + 14.0 * u * u).round() as usize;
+                if y + 2 < 200 {
+                    for dy in 0..2 {
+                        let o = ((y + dy) * 260 + x) * 4;
+                        curved[o..o + 4].copy_from_slice(&[24, 24, 28, 255]);
+                    }
+                }
+            }
+        }
+        let (_warped, ow, oh, d_rep) = dewarp_curved_book_page_v18(&curved, 260, 200);
+        assert!(d_rep.applied);
+        assert!(ow >= 260 && oh == 200);
+    }
+
+    #[test]
+    fn v18_multi_table_xlsx_merge_multi_sheet_and_append_same_header() {
+        let t1 = DocRecognizedTable {
+            rows: vec![
+                vec!["品名".into(), "金额".into()],
+                vec!["交通费".into(), "120".into()],
+            ],
+            column_count: 2,
+            merged_cells: Vec::new(),
+        };
+        let t2 = DocRecognizedTable {
+            rows: vec![
+                vec!["品名".into(), "金额".into()],
+                vec!["住宿费".into(), "580".into()],
+                vec!["餐补".into(), "90".into()],
+            ],
+            column_count: 2,
+            merged_cells: Vec::new(),
+        };
+        let (multi_bytes, multi_stats) = export_merged_tables_to_xlsx_v18(
+            &[t1.clone(), t2.clone()],
+            MergedXlsxModeV18::MultiSheet,
+            &["一月".into(), "二月".into()],
+        )
+        .expect("multi sheet");
+        assert_eq!(multi_stats.sheet_count, 2);
+        assert_eq!(multi_stats.total_rows, 5);
+        let entries = doc_pro_suite::read_zip_archive_entries(&multi_bytes).expect("zip");
+        assert!(entries.contains_key("xl/worksheets/sheet1.xml"));
+        assert!(entries.contains_key("xl/worksheets/sheet2.xml"));
+
+        let (_app_bytes, app_stats) = export_merged_tables_to_xlsx_v18(
+            &[t1, t2],
+            MergedXlsxModeV18::AppendSameHeader,
+            &["全年汇总".into()],
+        )
+        .expect("append header");
+        assert_eq!(app_stats.sheet_count, 1);
+        assert_eq!(app_stats.deduped_header_rows, 1);
+        assert_eq!(app_stats.total_rows, 4);
     }
 }

@@ -4,7 +4,7 @@
 //!   per-extension `OpenWithProgids`, `RegisteredApplications`, and optional Explorer
 //!   right-click context menu (zero elevation / UAC required).
 //! - macOS: user preference tracking + opens System Settings default/extensions pane.
-//! - Linux: manages `~/.local/share/applications/pinshot-photo-viewer.desktop` + `xdg-mime`.
+//! - Linux: manages `~/.local/share/applications/pinshot-photo.desktop` + `xdg-mime`.
 
 use crate::common::{PlatformError, PlatformResult};
 use serde::{Deserialize, Serialize};
@@ -567,19 +567,27 @@ mod macos_impl {
 mod linux_impl {
     use super::{
         supported_extensions_vec, FileAssociationStatus, PlatformError, PlatformResult,
-        SUPPORTED_PHOTO_ASSOC_EXTENSIONS,
+        QUICK_CONVERT_SUBCOMMANDS, SUPPORTED_PHOTO_ASSOC_EXTENSIONS,
     };
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
 
-    const DESKTOP_ENTRY_NAME: &str = "pinshot-photo-viewer.desktop";
+    const DESKTOP_ENTRY_NAME: &str = "pinshot-photo.desktop";
+    const LEGACY_DESKTOP_ENTRY_NAME: &str = "pinshot-photo-viewer.desktop";
 
-    fn desktop_entry_path() -> PathBuf {
+    fn applications_dir() -> PathBuf {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("applications")
-            .join(DESKTOP_ENTRY_NAME)
+    }
+
+    fn desktop_entry_path() -> PathBuf {
+        applications_dir().join(DESKTOP_ENTRY_NAME)
+    }
+
+    fn legacy_desktop_entry_path() -> PathBuf {
+        applications_dir().join(LEGACY_DESKTOP_ENTRY_NAME)
     }
 
     fn ext_to_mime(ext: &str) -> &'static str {
@@ -601,11 +609,20 @@ mod linux_impl {
         }
     }
 
+    fn refresh_desktop_database() {
+        let app_dir = applications_dir();
+        let _ = Command::new("update-desktop-database")
+            .arg(&app_dir)
+            .status();
+    }
+
     pub fn get_status() -> FileAssociationStatus {
-        let path = desktop_entry_path();
+        let primary = desktop_entry_path();
+        let fallback = legacy_desktop_entry_path();
+        let active_path = if primary.exists() { primary } else { fallback };
         let mut registered = Vec::new();
         let mut installed = false;
-        if let Ok(content) = fs::read_to_string(&path) {
+        if let Ok(content) = fs::read_to_string(&active_path) {
             installed = true;
             if let Some(line) = content.lines().find(|l| l.starts_with("X-PinShot-Exts=")) {
                 let raw = line.trim_start_matches("X-PinShot-Exts=");
@@ -619,17 +636,22 @@ mod linux_impl {
                 }
             }
         }
+        let platform_hint = if registered.is_empty() {
+            "勾选常用图片格式后点击「设为默认看图软件」，将自动写入用户级桌面启动器并注册默认打开方式。".to_string()
+        } else {
+            "已通过桌面环境应用清单注册默认看图软件（pinshot-photo.desktop）。".to_string()
+        };
         FileAssociationStatus {
             registered_extensions: registered,
             context_menu_installed: installed,
             supported_extensions: supported_extensions_vec(),
-            platform_hint: "已通过桌面环境应用清单注册默认看图软件。".to_string(),
+            platform_hint,
         }
     }
 
     pub fn register(
         extensions: &[String],
-        _register_context_menu: bool,
+        register_context_menu: bool,
     ) -> PlatformResult<FileAssociationStatus> {
         let exe = std::env::current_exe()
             .map_err(|e| PlatformError::Storage(format!("无法获取当前程序路径: {e}")))?;
@@ -646,33 +668,84 @@ mod linux_impl {
             fs::create_dir_all(parent)
                 .map_err(|e| PlatformError::Storage(format!("创建桌面应用目录失败: {e}")))?;
         }
-        let body = format!(
-            "[Desktop Entry]\nType=Application\nName=瞬贴极速看图\nExec=\"{exe_str}\" --photo-viewer %F\nTerminal=false\nCategories=Graphics;Viewer;\nMimeType={};\nX-PinShot-Exts={}\n",
+        let mut body = format!(
+            "[Desktop Entry]\nVersion=1.0\nType=Application\nName=瞬贴极速看图\nGenericName=Image Viewer\nComment=瞬贴全格式高速看图与图片处理工具\nExec=\"{exe_str}\" --photo-viewer %F\nIcon=pinshot\nTerminal=false\nStartupNotify=true\nCategories=Graphics;2DGraphics;Viewer;\nMimeType={};\nX-PinShot-Exts={}\n",
             mimes.join(";"),
             extensions.join(",")
         );
+        if register_context_menu {
+            let action_ids: Vec<&str> = QUICK_CONVERT_SUBCOMMANDS
+                .iter()
+                .map(|&(k, _, _)| k)
+                .collect();
+            body.push_str(&format!("Actions={};\n", action_ids.join(";")));
+            for &(verb_key, label, target_op) in QUICK_CONVERT_SUBCOMMANDS {
+                body.push_str(&format!(
+                    "\n[Desktop Action {verb_key}]\nName={label}\nExec=\"{exe_str}\" --quick-convert {target_op} %F\n"
+                ));
+            }
+        }
         fs::write(&path, body)
             .map_err(|e| PlatformError::Storage(format!("写入桌面启动器文件失败: {e}")))?;
+        let legacy = legacy_desktop_entry_path();
+        if legacy.exists() {
+            let _ = fs::remove_file(legacy);
+        }
         for mime in &mimes {
             let _ = Command::new("xdg-mime")
                 .args(["default", DESKTOP_ENTRY_NAME, mime])
                 .status();
         }
+        refresh_desktop_database();
         Ok(get_status())
     }
 
     pub fn unregister() -> PlatformResult<FileAssociationStatus> {
-        let path = desktop_entry_path();
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        for p in [desktop_entry_path(), legacy_desktop_entry_path()] {
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
         }
+        refresh_desktop_database();
         Ok(get_status())
     }
 
     pub fn open_default_apps() -> PlatformResult<()> {
-        let _ = Command::new("gnome-control-center")
-            .arg("default-apps")
-            .spawn();
+        let de = format!(
+            "{}:{}",
+            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            std::env::var("DESKTOP_SESSION").unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if de.contains("kde") || de.contains("plasma") {
+            candidates.push(("systemsettings", &["kcm_componentchooser"]));
+            candidates.push(("systemsettings5", &["kcm_componentchooser"]));
+        } else if de.contains("xfce") {
+            candidates.push(("xfce4-mime-settings", &[]));
+        } else if de.contains("cinnamon") {
+            candidates.push(("cinnamon-settings", &["default"]));
+        } else if de.contains("mate") {
+            candidates.push(("mate-default-applications-properties", &[]));
+        }
+        candidates.push(("gnome-control-center", &["default-apps"]));
+        candidates.push(("systemsettings", &["kcm_componentchooser"]));
+        candidates.push(("systemsettings5", &["kcm_componentchooser"]));
+        candidates.push(("xfce4-mime-settings", &[]));
+
+        for (bin, args) in candidates {
+            if Command::new(bin).args(args).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+
+        let app_dir = applications_dir();
+        let _ = fs::create_dir_all(&app_dir);
+        Command::new("xdg-open")
+            .arg(&app_dir)
+            .spawn()
+            .map_err(|e| PlatformError::Storage(format!("无法打开系统默认应用设置: {e}")))?;
         Ok(())
     }
 }

@@ -286,6 +286,28 @@ async fn resolve_runtime_download_entry(
     })
 }
 
+fn resolve_vision_platform_pack_key() -> &'static str {
+    let key = current_ocr_platform_pack_key();
+    if key != "unsupported" {
+        return key;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-arm64"
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        "unsupported"
+    }
+}
+
 async fn ensure_vision_runtime_provisioned(
     app: &AppHandle,
     client: &reqwest::Client,
@@ -317,7 +339,7 @@ async fn ensure_vision_runtime_provisioned(
         return Ok(false);
     }
 
-    let platform_key = current_ocr_platform_pack_key();
+    let platform_key = resolve_vision_platform_pack_key();
     if platform_key == "unsupported" {
         return Err("当前系统暂不支持离线加速组件，您仍可正常使用内置极速处理".to_string());
     }

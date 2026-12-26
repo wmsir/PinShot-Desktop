@@ -635,6 +635,14 @@ struct IosCreativeGifGridCollageSheet: View {
     @State private var slicePreset: SocialGridSlicerPreset = .grid3x3
     @State private var squareCropTiles: Bool = true
     @State private var slicedTiles: [UIImage] = []
+    @State private var useCustomGridV18: Bool = false
+    @State private var customGridRows: Int = 3
+    @State private var customGridCols: Int = 3
+    @State private var customCornerRadius: Double = 12
+    @State private var customGapPx: Double = 8
+    @State private var customPosterPreview: UIImage? = nil
+    @State private var longImageAspect: LongImagePageAspectV18 = .ratio3x4
+    @State private var smartLongPages: [UIImage] = []
 
     // Magazine Collage state
     @State private var magTemplate: MagazineCollageTemplate = .editorialCover
@@ -848,16 +856,131 @@ struct IosCreativeGifGridCollageSheet: View {
             Button {
                 saveAllSlicesToPhotos()
             } label: {
-                Label(working ? "正在按序写入相册…" : "按 1~\(slicePreset.tileCount) 顺序批量保存到相册", systemImage: "square.grid.3x3.fill")
+                Label(working ? "正在按序写入相册…" : "按 1~\(slicedTiles.count) 顺序批量保存到相册", systemImage: "square.grid.3x3.fill")
                     .font(.callout.bold())
                     .frame(maxWidth: .infinity)
             }
             .disabled(slicedTiles.isEmpty || working)
             .buttonStyle(.borderedProminent)
+
+            Divider()
+
+            customGridAndSmartLongCutterSection
         }
         .padding(12)
         .background(StudioTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var customGridAndSmartLongCutterSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("自由 N×M 宫格切图 (1~12) & 圆角海报相框")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.brandText)
+
+            HStack {
+                Stepper("行数：\(customGridRows)", value: $customGridRows, in: 1...12)
+                    .font(.caption)
+                Stepper("列数：\(customGridCols)", value: $customGridCols, in: 1...12)
+                    .font(.caption)
+            }
+
+            HStack {
+                Text("圆角 \(Int(customCornerRadius))px").font(.caption2)
+                Slider(value: $customCornerRadius, in: 0...48, step: 2)
+                Text("间距 \(Int(customGapPx))px").font(.caption2)
+                Slider(value: $customGapPx, in: 0...32, step: 2)
+            }
+
+            Button {
+                runCustomGridSliceV18()
+            } label: {
+                Label("生成 \(customGridRows)×\(customGridCols) 自由宫格与圆角海报", systemImage: "rectangle.split.3x3")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(photos.isEmpty || working)
+            .buttonStyle(.bordered)
+
+            if let poster = customPosterPreview {
+                Image(uiImage: poster)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 200)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                Button("保存圆角宫格海报到相册") {
+                    Task {
+                        _ = await StudioImageEngine.saveImageToPhotos(poster)
+                        onNotify("已保存圆角宫格海报到相册")
+                    }
+                }
+                .font(.caption.bold())
+                .buttonStyle(.borderedProminent)
+            }
+
+            Divider()
+
+            Text("长图防断字智能分页切割（自动避开文字行）")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.brandText)
+
+            Picker("目标分页比例", selection: $longImageAspect) {
+                ForEach(LongImagePageAspectV18.allCases, id: \.rawValue) { asp in
+                    Text(asp.rawValue).tag(asp)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Button {
+                runSmartLongImageCutV18()
+            } label: {
+                Label("智能寻缝切分长图 (\(longImageAspect.rawValue))", systemImage: "scissors")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(photos.isEmpty || working)
+            .buttonStyle(.borderedProminent)
+
+            if !smartLongPages.isEmpty {
+                Text("已防断字切分为 \(smartLongPages.count) 页").font(.caption2).foregroundStyle(StudioTheme.success)
+                Button("将 \(smartLongPages.count) 页长图切片全部存入相册") {
+                    Task {
+                        var ok = 0
+                        for pg in smartLongPages {
+                            if (try? await StudioImageEngine.saveImageToPhotos(pg).get()) != nil { ok += 1 }
+                        }
+                        onNotify("已保存 \(ok)/\(smartLongPages.count) 页智能切片到相册")
+                    }
+                }
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private func runCustomGridSliceV18() {
+        guard let src = photos.first else { return }
+        let cfg = CustomGridSliceConfigV18(
+            rows: customGridRows,
+            cols: customGridCols,
+            cornerRadiusPx: Int(customCornerRadius),
+            outerPaddingPx: 16,
+            gapPx: Int(customGapPx),
+            backgroundHex: "#FFFFFF"
+        )
+        if let res = PhotoViewerNativeEngine.sliceCustomGridImages(image: src, config: cfg) {
+            slicedTiles = res.tiles
+            customPosterPreview = res.poster
+            onNotify("已切分为 \(customGridRows)×\(customGridCols) 共 \(res.tiles.count) 格并生成圆角海报")
+        }
+    }
+
+    private func runSmartLongImageCutV18() {
+        guard let src = photos.first else { return }
+        if let res = PhotoViewerNativeEngine.sliceLongImageSmartPages(image: src, aspect: longImageAspect) {
+            smartLongPages = res.pages
+            onNotify("长图智能避字切割完成：共 \(res.pages.count) 页")
+        }
     }
 
     private var magazineCollagePanel: some View {
@@ -1852,6 +1975,8 @@ struct IosCadDwgDxfViewerSheet: View {
     let onNotify: (String) -> Void
 
     @State private var scene: CadParsedScene? = nil
+    @State private var enhancedScene: CadEnhancedSceneV18? = nil
+    @State private var activeLayoutName: String = "Model"
     @State private var visibleLayers: Set<String> = []
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoom: CGFloat = 1.0
@@ -1892,12 +2017,14 @@ struct IosCadDwgDxfViewerSheet: View {
             .task {
                 let raw = cadData
                 let res = await Task.detached(priority: .userInitiated) {
-                    CadDwgDxfParser.parseCadData(raw)
+                    PhotoUltimateV18Core.parseCadWithLayoutsV18(raw)
                 }.value
                 switch res {
-                case .success(let parsed):
-                    scene = parsed
-                    visibleLayers = Set(parsed.layers.filter(\.visible).map(\.name))
+                case .success(let enhanced):
+                    enhancedScene = enhanced
+                    scene = enhanced.baseScene
+                    activeLayoutName = enhanced.layouts.first?.name ?? "Model"
+                    visibleLayers = Set(enhanced.baseScene.layers.filter(\.visible).map(\.name))
                 case .failure(let err):
                     errorMsg = err.localizedDescription
                 }
@@ -2015,7 +2142,13 @@ struct IosCadDwgDxfViewerSheet: View {
             )
         }
 
-        for ent in scene.entities where visibleLayers.contains(ent.layerName) {
+        for (idx, ent) in scene.entities.enumerated() where visibleLayers.contains(ent.layerName) {
+            if let enh = enhancedScene,
+               enh.layouts.count > 1,
+               idx < enh.entityLayoutNames.count,
+               enh.entityLayoutNames[idx].caseInsensitiveCompare(activeLayoutName) != .orderedSame {
+                continue
+            }
             let strokeColor = Color(uiColor: UIColor(pinHex: ent.colorHex, fallback: .cyan))
             switch ent {
             case .line(_, _, let x1, let y1, let x2, let y2):
@@ -2095,6 +2228,55 @@ struct IosCadDwgDxfViewerSheet: View {
 
     private func cadLayerAndToolStrip(scene: CadParsedScene) -> some View {
         VStack(spacing: 8) {
+            if let enh = enhancedScene, !enh.layouts.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(enh.layouts) { lay in
+                            let active = lay.name.caseInsensitiveCompare(activeLayoutName) == .orderedSame
+                            Button("\(lay.isPaperSpace ? "布局" : "模型")：\(lay.name)(\(lay.entityCount))") {
+                                activeLayoutName = lay.name
+                            }
+                            .font(.caption2.bold())
+                            .foregroundStyle(active ? .white : StudioTheme.textMuted)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(active ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                            .clipShape(Capsule())
+                        }
+                        Divider().frame(height: 16)
+                        Button("导出矢量 SVG") {
+                            let svg = PhotoUltimateV18Core.exportCadToSvgV18(
+                                scene: enh,
+                                activeLayout: enh.layouts.count > 1 ? activeLayoutName : nil,
+                                visibleLayers: visibleLayers
+                            )
+                            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("PinShot_CAD_\(Int(Date().timeIntervalSince1970)).svg")
+                            try? Data(svg.utf8).write(to: dest, options: .atomic)
+                            UIPasteboard.general.string = svg
+                            onNotify("已导出无损矢量 SVG（\(svg.utf8.count) B，已复制到剪贴板）")
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+
+                        Button("导出矢量 PDF") {
+                            let pdf = PhotoUltimateV18Core.exportCadToVectorPdfV18(
+                                scene: enh,
+                                activeLayout: enh.layouts.count > 1 ? activeLayoutName : nil,
+                                visibleLayers: visibleLayers
+                            )
+                            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("PinShot_CAD_\(Int(Date().timeIntervalSince1970)).pdf")
+                            try? pdf.write(to: dest, options: .atomic)
+                            onNotify("已生成无损矢量 PDF 图纸（\(max(1, pdf.count / 1024)) KB）")
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 12)
+                }
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     Button(measureMode ? "✓ 测距标尺中" : "两点测距") {

@@ -3548,39 +3548,1770 @@ fn try_lossless_dct_rotate_jpeg(
     Some(out)
 }
 
-/// Performs true lossless physical DCT-domain rotation (90°/180°/270° CW) on baseline sequential
-/// Huffman JPEGs whose dimensions align to MCU boundaries, resetting EXIF Orientation to `1`.
-/// Automatically falls back to lossless EXIF Orientation tag update (preserving scan entropy bytes
-/// bit-for-bit) for progressive, arithmetic, CMYK, non-MCU-aligned, or edge-case JPEGs.
+fn png_crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn write_png_chunk_pro(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    let crc = png_crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn is_jpeg_magic_pro(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8
+}
+
+fn is_png_magic_pro(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+fn is_webp_magic_pro(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+fn is_tiff_magic_pro(bytes: &[u8]) -> bool {
+    EndianBytes::from_tiff(bytes).is_some()
+}
+
+fn is_heic_avif_magic_pro(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let major = &bytes[8..12];
+    if matches!(
+        major,
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis" | b"avio"
+    ) {
+        return true;
+    }
+    let ftyp_end = (read_be_u32(bytes, 0).unwrap_or(0) as usize).min(bytes.len());
+    let mut off = 16usize;
+    while off + 4 <= ftyp_end {
+        if matches!(
+            &bytes[off..off + 4],
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"mif1"
+                | b"msf1"
+                | b"avif"
+                | b"avis"
+                | b"avio"
+        ) {
+            return true;
+        }
+        off += 4;
+    }
+    false
+}
+
+/// Checks whether a byte buffer belongs to one of the 6 lossless metadata/orientation formats:
+/// JPEG, PNG, WebP, TIFF, HEIC, or AVIF.
+pub fn is_lossless_metadata_photo_bytes(bytes: &[u8]) -> bool {
+    is_jpeg_magic_pro(bytes)
+        || is_png_magic_pro(bytes)
+        || is_webp_magic_pro(bytes)
+        || is_tiff_magic_pro(bytes)
+        || is_heic_avif_magic_pro(bytes)
+}
+
+fn build_minimal_exif_tiff_with_orientation(ori: u16) -> Vec<u8> {
+    let mut tiff = Vec::with_capacity(26);
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    // Tag 0x0112 (Orientation), type SHORT (3), count 1, inline value
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&ori.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff
+}
+
+fn build_minimal_exif_tiff_with_datetime(dt_bytes_20: &[u8; 20]) -> Vec<u8> {
+    // Layout (little-endian):
+    // 0..8:   TIFF header ("II", 42, ifd0_off=8)
+    // 8..38:  IFD0: count=2, [0x0132 DateTime -> off 68], [0x8769 ExifIFD -> off 38], next=0
+    // 38..68: Exif Sub-IFD: count=2, [0x9003 DateTimeOriginal -> off 68], [0x9004 DateTimeDigitized -> off 68], next=0
+    // 68..88: 20-byte ASCII datetime ("YYYY:MM:DD HH:MM:SS\0")
+    let mut tiff = Vec::with_capacity(88);
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    // IFD0
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0132u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&20u32.to_le_bytes());
+    tiff.extend_from_slice(&68u32.to_le_bytes());
+    tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&38u32.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    // Exif Sub-IFD at 38
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&20u32.to_le_bytes());
+    tiff.extend_from_slice(&68u32.to_le_bytes());
+    tiff.extend_from_slice(&0x9004u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&20u32.to_le_bytes());
+    tiff.extend_from_slice(&68u32.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    // Datetime string at 68
+    tiff.extend_from_slice(dt_bytes_20);
+    tiff
+}
+
+fn relocate_ifd0_with_extra_entry_limit(
+    tiff: &[u8],
+    new_tag: u16,
+    new_type: u16,
+    new_count: u32,
+    new_val_bytes: [u8; 4],
+    extra_payload: &[u8],
+    max_output_len: Option<usize>,
+) -> Option<Vec<u8>> {
+    let r = EndianBytes::from_tiff(tiff)?;
+    let ifd0_off = r.u32_at(4)? as usize;
+    let count = r.u16_at(ifd0_off)? as usize;
+    let entries_start = ifd0_off.checked_add(2)?;
+    let entries_end = entries_start.checked_add(count.checked_mul(12)?)?;
+    if entries_end + 4 > tiff.len() {
+        return None;
+    }
+    let next_ifd = r.u32_at(entries_end)?;
+
+    let mut entries: Vec<(u16, [u8; 12])> = Vec::with_capacity(count + 1);
+    for idx in 0..count {
+        let off = entries_start + idx * 12;
+        let tag = r.u16_at(off)?;
+        if tag == new_tag {
+            continue;
+        }
+        let mut raw = [0u8; 12];
+        raw.copy_from_slice(&tiff[off..off + 12]);
+        entries.push((tag, raw));
+    }
+
+    let mut out = tiff.to_vec();
+    if (out.len() & 1) == 1 {
+        out.push(0);
+    }
+    let val_field_bytes = if extra_payload.is_empty() {
+        new_val_bytes
+    } else {
+        let payload_off = u32::try_from(out.len()).ok()?;
+        out.extend_from_slice(extra_payload);
+        if (out.len() & 1) == 1 {
+            out.push(0);
+        }
+        if r.le {
+            payload_off.to_le_bytes()
+        } else {
+            payload_off.to_be_bytes()
+        }
+    };
+
+    let mut new_raw = [0u8; 12];
+    write_u16_endian(&mut new_raw, 0, new_tag, r.le);
+    write_u16_endian(&mut new_raw, 2, new_type, r.le);
+    write_u32_endian(&mut new_raw, 4, new_count, r.le);
+    new_raw[8..12].copy_from_slice(&val_field_bytes);
+    entries.push((new_tag, new_raw));
+    entries.sort_by_key(|(tag, _)| *tag);
+
+    let new_ifd0_off = u32::try_from(out.len()).ok()?;
+    let new_count_u16 = u16::try_from(entries.len()).ok()?;
+    let mut cnt_buf = [0u8; 2];
+    write_u16_endian(&mut cnt_buf, 0, new_count_u16, r.le);
+    out.extend_from_slice(&cnt_buf);
+    for (_, raw) in entries {
+        out.extend_from_slice(&raw);
+    }
+    let mut next_buf = [0u8; 4];
+    write_u32_endian(&mut next_buf, 0, next_ifd, r.le);
+    out.extend_from_slice(&next_buf);
+
+    write_u32_endian(&mut out, 4, new_ifd0_off, r.le);
+    if max_output_len.is_some_and(|limit| out.len() > limit) {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_tiff_orientation_tag(tiff: &[u8]) -> u16 {
+    let Some(r) = EndianBytes::from_tiff(tiff) else {
+        return 1;
+    };
+    let ifd0_off = r.u32_at(4).unwrap_or(0) as usize;
+    let count = r.u16_at(ifd0_off).map(usize::from).unwrap_or(0);
+    for idx in 0..count.min(256) {
+        let entry = ifd0_off + 2 + idx * 12;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        if r.u16_at(entry) == Some(0x0112) && r.u16_at(entry + 2) == Some(3) {
+            let v = r.u16_at(entry + 8).unwrap_or(1);
+            if (1..=8).contains(&v) {
+                return v;
+            }
+        }
+    }
+    1
+}
+
+fn update_tiff_orientation_bytes(
+    tiff: &[u8],
+    new_ori: u16,
+    max_output_len: Option<usize>,
+) -> Option<Vec<u8>> {
+    let r = EndianBytes::from_tiff(tiff)?;
+    let ifd0_off = r.u32_at(4)? as usize;
+    let count = r.u16_at(ifd0_off).map(usize::from).unwrap_or(0);
+    for idx in 0..count.min(256) {
+        let entry = ifd0_off + 2 + idx * 12;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        if r.u16_at(entry) == Some(0x0112) && r.u16_at(entry + 2) == Some(3) {
+            let mut out = tiff.to_vec();
+            write_u16_endian(&mut out, entry + 8, new_ori, r.le);
+            return Some(out);
+        }
+    }
+    let mut inline_val = [0u8; 4];
+    write_u16_endian(&mut inline_val, 0, new_ori, r.le);
+    relocate_ifd0_with_extra_entry_limit(tiff, 0x0112, 3, 1, inline_val, &[], max_output_len)
+}
+
+fn patch_tiff_datetime_bytes(
+    tiff: &[u8],
+    dt_20: &[u8; 20],
+    max_output_len: Option<usize>,
+) -> Option<Vec<u8>> {
+    let r = EndianBytes::from_tiff(tiff)?;
+    let le = r.le;
+    let ifd0_off = r.u32_at(4)? as usize;
+    let mut out = tiff.to_vec();
+    let tiff_len = out.len();
+    let (u0, exif_sub) =
+        overwrite_ifd_datetime_tags(&mut out, 0, tiff_len, ifd0_off, le, dt_20, &[0x0132]);
+    let mut total_updated = u0;
+    if let Some(sub_off) = exif_sub {
+        let (u1, _) = overwrite_ifd_datetime_tags(
+            &mut out,
+            0,
+            tiff_len,
+            sub_off,
+            le,
+            dt_20,
+            &[0x9003, 0x9004],
+        );
+        total_updated += u1;
+    }
+    if total_updated > 0 {
+        return Some(out);
+    }
+    // Neither IFD0 DateTime nor Exif Sub-IFD DateTimeOriginal existed: append DateTime + Exif Sub-IFD
+    let mut with_dt = relocate_ifd0_with_extra_entry_limit(
+        tiff,
+        0x0132,
+        2,
+        20,
+        [0; 4],
+        dt_20,
+        max_output_len,
+    )?;
+    if exif_sub.is_none() {
+        if (with_dt.len() & 1) == 1 {
+            with_dt.push(0);
+        }
+        let dt_off = u32::try_from(with_dt.len()).ok()?;
+        with_dt.extend_from_slice(dt_20);
+        let sub_ifd_off = u32::try_from(with_dt.len()).ok()?;
+        let mut sub = Vec::with_capacity(30);
+        sub.extend_from_slice(&[0u8; 30]);
+        write_u16_endian(&mut sub, 0, 2, le);
+        write_u16_endian(&mut sub, 2, 0x9003, le);
+        write_u16_endian(&mut sub, 4, 2, le);
+        write_u32_endian(&mut sub, 6, 20, le);
+        write_u32_endian(&mut sub, 10, dt_off, le);
+        write_u16_endian(&mut sub, 14, 0x9004, le);
+        write_u16_endian(&mut sub, 16, 2, le);
+        write_u32_endian(&mut sub, 18, 20, le);
+        write_u32_endian(&mut sub, 22, dt_off, le);
+        write_u32_endian(&mut sub, 26, 0, le);
+        with_dt.extend_from_slice(&sub);
+        let sub_ptr_bytes = if le {
+            sub_ifd_off.to_le_bytes()
+        } else {
+            sub_ifd_off.to_be_bytes()
+        };
+        if let Some(with_sub) = relocate_ifd0_with_extra_entry_limit(
+            &with_dt,
+            0x8769,
+            4,
+            1,
+            sub_ptr_bytes,
+            &[],
+            max_output_len,
+        ) {
+            return Some(with_sub);
+        }
+    }
+    Some(with_dt)
+}
+
+fn tiff_type_byte_size(ftype: u16) -> usize {
+    match ftype {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 => 4,
+        5 | 10 | 12 => 8,
+        _ => 1,
+    }
+}
+
+fn strip_tiff_ifd_tags_in_place(
+    buf: &mut [u8],
+    ifd_off: usize,
+    le: bool,
+    remove_tags: &[u16],
+) -> (usize, Option<usize>, Option<usize>) {
+    let len = buf.len();
+    if ifd_off + 2 > len {
+        return (0, None, None);
+    }
+    let count = {
+        let r = EndianBytes { data: buf, le };
+        r.u16_at(ifd_off).map(usize::from).unwrap_or(0)
+    };
+    let entries_start = ifd_off + 2;
+    let Some(entries_end) = entries_start.checked_add(count.saturating_mul(12)) else {
+        return (0, None, None);
+    };
+    if entries_end + 4 > len {
+        return (0, None, None);
+    }
+    let next_ifd = {
+        let r = EndianBytes { data: buf, le };
+        r.u32_at(entries_end).unwrap_or(0)
+    };
+
+    let mut kept: Vec<[u8; 12]> = Vec::with_capacity(count);
+    let mut zero_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut exif_sub: Option<usize> = None;
+    let mut gps_sub: Option<usize> = None;
+
+    {
+        let r = EndianBytes { data: buf, le };
+        for idx in 0..count.min(512) {
+            let off = entries_start + idx * 12;
+            let Some(tag) = r.u16_at(off) else {
+                continue;
+            };
+            let ftype = r.u16_at(off + 2).unwrap_or(1);
+            let cnt = r.u32_at(off + 4).unwrap_or(0) as usize;
+            let val_u32 = r.u32_at(off + 8).unwrap_or(0) as usize;
+
+            if tag == 0x8769 {
+                exif_sub = Some(val_u32);
+            }
+            if tag == 0x8825 {
+                gps_sub = Some(val_u32);
+            }
+
+            if remove_tags.contains(&tag) {
+                let byte_len = cnt.saturating_mul(tiff_type_byte_size(ftype));
+                if byte_len > 4 && val_u32 >= 8 && val_u32.saturating_add(byte_len) <= len {
+                    zero_ranges.push((val_u32, val_u32 + byte_len));
+                }
+            } else {
+                let mut raw = [0u8; 12];
+                raw.copy_from_slice(&buf[off..off + 12]);
+                kept.push(raw);
+            }
+        }
+    }
+
+    let mut stripped = 0usize;
+    for (s, e) in zero_ranges {
+        for b in &mut buf[s..e] {
+            *b = 0;
+        }
+        stripped = stripped.saturating_add(e - s);
+    }
+
+    if kept.len() < count {
+        let removed_entries = count - kept.len();
+        write_u16_endian(buf, ifd_off, kept.len() as u16, le);
+        for (i, raw) in kept.iter().enumerate() {
+            let dst = entries_start + i * 12;
+            buf[dst..dst + 12].copy_from_slice(raw);
+        }
+        let new_next_off = entries_start + kept.len() * 12;
+        write_u32_endian(buf, new_next_off, next_ifd, le);
+        let vacate_start = new_next_off + 4;
+        let vacate_end = entries_end + 4;
+        if vacate_start < vacate_end {
+            for b in &mut buf[vacate_start..vacate_end] {
+                *b = 0;
+            }
+        }
+        stripped = stripped.saturating_add(removed_entries * 12);
+    }
+
+    (stripped, exif_sub, gps_sub)
+}
+
+fn zero_entire_tiff_sub_ifd(buf: &mut [u8], ifd_off: usize, le: bool) -> usize {
+    let len = buf.len();
+    if ifd_off < 8 || ifd_off + 2 > len {
+        return 0;
+    }
+    let count = {
+        let r = EndianBytes { data: buf, le };
+        r.u16_at(ifd_off).map(usize::from).unwrap_or(0)
+    };
+    let entries_start = ifd_off + 2;
+    let Some(entries_end) = entries_start.checked_add(count.saturating_mul(12)) else {
+        return 0;
+    };
+    if entries_end + 4 > len {
+        return 0;
+    }
+    let mut ranges = Vec::new();
+    {
+        let r = EndianBytes { data: buf, le };
+        for idx in 0..count.min(256) {
+            let off = entries_start + idx * 12;
+            let ftype = r.u16_at(off + 2).unwrap_or(1);
+            let cnt = r.u32_at(off + 4).unwrap_or(0) as usize;
+            let val_u32 = r.u32_at(off + 8).unwrap_or(0) as usize;
+            let byte_len = cnt.saturating_mul(tiff_type_byte_size(ftype));
+            if byte_len > 4 && val_u32 >= 8 && val_u32.saturating_add(byte_len) <= len {
+                ranges.push((val_u32, val_u32 + byte_len));
+            }
+        }
+    }
+    let mut zeroed = 0usize;
+    for (s, e) in ranges {
+        for b in &mut buf[s..e] {
+            *b = 0;
+        }
+        zeroed = zeroed.saturating_add(e - s);
+    }
+    for b in &mut buf[ifd_off..entries_end + 4] {
+        *b = 0;
+    }
+    zeroed.saturating_add(entries_end + 4 - ifd_off)
+}
+
+fn strip_tiff_privacy_bytes(bytes: &[u8]) -> PlatformResult<(Vec<u8>, usize)> {
+    let r = EndianBytes::from_tiff(bytes)
+        .ok_or_else(|| PlatformError::Image("无效的 TIFF 图像文件".to_string()))?;
+    let le = r.le;
+    let chain = collect_tiff_ifd_chain(bytes);
+    let mut out = bytes.to_vec();
+    let mut total_stripped = 0usize;
+
+    const IFD0_PRIVACY_TAGS: &[u16] = &[
+        0x010E, // ImageDescription
+        0x0131, // Software
+        0x013B, // Artist
+        0x013C, // HostComputer
+        0x02BC, // XMP
+        0x8298, // Copyright
+        0x83BB, // IPTC
+        0x8825, // GPSInfoIFDPointer
+    ];
+    const EXIF_SUB_PRIVACY_TAGS: &[u16] = &[
+        0x927C, // MakerNote
+        0x9286, // UserComment
+        0xA430, // CameraOwnerName
+        0xA431, // BodySerialNumber
+        0xA435, // LensSerialNumber
+    ];
+
+    for (ifd_off, _) in chain {
+        let (s0, exif_sub, gps_sub) =
+            strip_tiff_ifd_tags_in_place(&mut out, ifd_off, le, IFD0_PRIVACY_TAGS);
+        total_stripped = total_stripped.saturating_add(s0);
+        if let Some(gps_off) = gps_sub {
+            total_stripped = total_stripped.saturating_add(zero_entire_tiff_sub_ifd(
+                &mut out, gps_off, le,
+            ));
+        }
+        if let Some(exif_off) = exif_sub {
+            let (s1, _, _) =
+                strip_tiff_ifd_tags_in_place(&mut out, exif_off, le, EXIF_SUB_PRIVACY_TAGS);
+            total_stripped = total_stripped.saturating_add(s1);
+        }
+    }
+    Ok((out, total_stripped))
+}
+
+// ---------- WebP RIFF Lossless Metadata / Orientation Container Engine ----------
+
+fn parse_webp_riff_chunks(bytes: &[u8]) -> PlatformResult<Vec<([u8; 4], Vec<u8>)>> {
+    if !is_webp_magic_pro(bytes) {
+        return Err(PlatformError::Image("无效的 WebP 文件头".to_string()));
+    }
+    let mut chunks = Vec::new();
+    let mut cur = 12usize;
+    while cur + 8 <= bytes.len() {
+        let mut fourcc = [0u8; 4];
+        fourcc.copy_from_slice(&bytes[cur..cur + 4]);
+        let sz = u32::from_le_bytes([
+            bytes[cur + 4],
+            bytes[cur + 5],
+            bytes[cur + 6],
+            bytes[cur + 7],
+        ]) as usize;
+        let data_start = cur + 8;
+        let Some(data_end) = data_start.checked_add(sz).filter(|&e| e <= bytes.len()) else {
+            break;
+        };
+        chunks.push((fourcc, bytes[data_start..data_end].to_vec()));
+        cur = data_end + (sz & 1);
+    }
+    Ok(chunks)
+}
+
+fn probe_webp_canvas_info(chunks: &[([u8; 4], Vec<u8>)]) -> Option<(u32, u32, u8)> {
+    let mut flags = 0u8;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    for (fourcc, data) in chunks {
+        match fourcc {
+            b"VP8X" if data.len() >= 10 => {
+                flags |= data[0];
+                w = 1 + (u32::from(data[4])
+                    | (u32::from(data[5]) << 8)
+                    | (u32::from(data[6]) << 16));
+                h = 1 + (u32::from(data[7])
+                    | (u32::from(data[8]) << 8)
+                    | (u32::from(data[9]) << 16));
+            }
+            b"VP8 " if data.len() >= 10 && w == 0 => {
+                if data[3] == 0x9D && data[4] == 0x01 && data[5] == 0x2A {
+                    w = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3FFF);
+                    h = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3FFF);
+                }
+            }
+            b"VP8L" if data.len() >= 5 && data[0] == 0x2F && w == 0 => {
+                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                w = 1 + (bits & 0x3FFF);
+                h = 1 + ((bits >> 14) & 0x3FFF);
+                if ((bits >> 28) & 1) != 0 {
+                    flags |= 0x10;
+                }
+            }
+            b"ALPH" => flags |= 0x10,
+            b"ICCP" => flags |= 0x20,
+            b"ANIM" => flags |= 0x02,
+            b"EXIF" => flags |= 0x08,
+            b"XMP " => flags |= 0x04,
+            _ => {}
+        }
+    }
+    if w > 0 && h > 0 {
+        Some((w, h, flags))
+    } else {
+        None
+    }
+}
+
+fn build_webp_riff_bytes(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WEBP");
+    for (fourcc, data) in chunks {
+        body.extend_from_slice(fourcc);
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        if (data.len() & 1) == 1 {
+            body.push(0);
+        }
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn upsert_webp_exif_chunk(
+    chunks: &mut Vec<([u8; 4], Vec<u8>)>,
+    exif_tiff: Vec<u8>,
+) -> PlatformResult<()> {
+    let (w, h, mut flags) = probe_webp_canvas_info(chunks)
+        .ok_or_else(|| PlatformError::Image("无法解析 WebP 画布尺寸以写入 EXIF".to_string()))?;
+    flags |= 0x08; // EXIF present bit
+    if let Some((_, existing)) = chunks.iter_mut().find(|(k, _)| k == b"VP8X") {
+        if existing.len() >= 10 {
+            existing[0] = flags;
+        }
+    } else {
+        let wm1 = w.saturating_sub(1);
+        let hm1 = h.saturating_sub(1);
+        let vp8x = vec![
+            flags,
+            0,
+            0,
+            0,
+            (wm1 & 0xFF) as u8,
+            ((wm1 >> 8) & 0xFF) as u8,
+            ((wm1 >> 16) & 0xFF) as u8,
+            (hm1 & 0xFF) as u8,
+            ((hm1 >> 8) & 0xFF) as u8,
+            ((hm1 >> 16) & 0xFF) as u8,
+        ];
+        chunks.insert(0, (*b"VP8X", vp8x));
+    }
+    if let Some((_, existing_exif)) = chunks.iter_mut().find(|(k, _)| k == b"EXIF") {
+        *existing_exif = exif_tiff;
+    } else {
+        chunks.push((*b"EXIF", exif_tiff));
+    }
+    Ok(())
+}
+
+fn lossless_rotate_webp_bytes(bytes: &[u8], clockwise_degrees: i32) -> PlatformResult<(Vec<u8>, u16)> {
+    let mut chunks = parse_webp_riff_chunks(bytes)?;
+    let existing_exif = chunks
+        .iter()
+        .find(|(k, _)| k == b"EXIF")
+        .map(|(_, d)| d.as_slice());
+    let cur_tiff = existing_exif.map(|d| {
+        if d.starts_with(b"Exif\0\0") {
+            &d[6..]
+        } else {
+            d
+        }
+    });
+    let cur_ori = cur_tiff.map_or(1, read_tiff_orientation_tag);
+    let new_ori = rotate_exif_orientation_cw(cur_ori, clockwise_degrees);
+    let updated_tiff = cur_tiff
+        .and_then(|t| update_tiff_orientation_bytes(t, new_ori, None))
+        .unwrap_or_else(|| build_minimal_exif_tiff_with_orientation(new_ori));
+    upsert_webp_exif_chunk(&mut chunks, updated_tiff)?;
+    Ok((build_webp_riff_bytes(&chunks), new_ori))
+}
+
+fn strip_webp_privacy_bytes(bytes: &[u8]) -> PlatformResult<(Vec<u8>, usize)> {
+    let mut chunks = parse_webp_riff_chunks(bytes)?;
+    chunks.retain(|(k, _)| k != b"EXIF" && k != b"XMP ");
+    if let Some((_, vp8x)) = chunks
+        .iter_mut()
+        .find(|(k, d)| k == b"VP8X" && !d.is_empty())
+    {
+        vp8x[0] &= !(0x08 | 0x04);
+    }
+    let out = build_webp_riff_bytes(&chunks);
+    let stripped = bytes.len().saturating_sub(out.len());
+    Ok((out, stripped))
+}
+
+fn update_webp_exif_datetime_bytes(bytes: &[u8], dt_20: &[u8; 20]) -> PlatformResult<Vec<u8>> {
+    let mut chunks = parse_webp_riff_chunks(bytes)?;
+    let existing_tiff = chunks
+        .iter()
+        .find(|(k, _)| k == b"EXIF")
+        .map(|(_, d)| {
+            if d.starts_with(b"Exif\0\0") {
+                &d[6..]
+            } else {
+                d.as_slice()
+            }
+        });
+    let updated_tiff = existing_tiff
+        .and_then(|t| patch_tiff_datetime_bytes(t, dt_20, None))
+        .unwrap_or_else(|| build_minimal_exif_tiff_with_datetime(dt_20));
+    upsert_webp_exif_chunk(&mut chunks, updated_tiff)?;
+    Ok(build_webp_riff_bytes(&chunks))
+}
+
+// ---------- PNG Lossless Rotate & Timestamp Edit ----------
+
+fn lossless_rotate_png_bytes(bytes: &[u8], clockwise_degrees: i32) -> PlatformResult<(Vec<u8>, u16)> {
+    let steps = (clockwise_degrees / 90).rem_euclid(4);
+    if steps == 0 {
+        return Ok((bytes.to_vec(), 1));
+    }
+    let img = image::load_from_memory_with_format(bytes, ImageFormat::Png)
+        .map_err(|e| PlatformError::Image(format!("解码 PNG 像素失败: {e}")))?;
+    let rgba = img.to_rgba8();
+    let frame = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())?;
+    let rot_ori: u8 = match steps {
+        1 => 6,
+        2 => 3,
+        3 => 8,
+        _ => 1,
+    };
+    let rotated = crate::common::apply_exif_orientation(frame, rot_ori);
+    let reencoded = crate::common::encode_rgba_png_fast(&rotated)?;
+
+    // Preserve safe color-management & metadata ancillary chunks from original PNG
+    let mut preserved: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut i = 8usize;
+    while i + 12 <= bytes.len() {
+        let clen = read_be_u32(bytes, i).unwrap_or(0) as usize;
+        let Some(cend) = i.checked_add(12).and_then(|v| v.checked_add(clen)) else {
+            break;
+        };
+        if cend > bytes.len() {
+            break;
+        }
+        let mut kind = [0u8; 4];
+        kind.copy_from_slice(&bytes[i + 4..i + 8]);
+        let payload = &bytes[i + 8..i + 8 + clen];
+        if matches!(
+            &kind,
+            b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" | b"pHYs" | b"tEXt" | b"iTXt" | b"zTXt"
+        ) {
+            preserved.push((kind, payload.to_vec()));
+        } else if &kind == b"eXIf" {
+            // Reset EXIF Orientation tag to 1 since pixels are physically transposed!
+            let updated = update_tiff_orientation_bytes(payload, 1, None)
+                .unwrap_or_else(|| payload.to_vec());
+            preserved.push((kind, updated));
+        }
+        i = cend;
+        if &kind == b"IEND" {
+            break;
+        }
+    }
+
+    if preserved.is_empty() {
+        return Ok((reencoded, 1));
+    }
+
+    // Splice preserved chunks right after IHDR of the newly encoded PNG
+    let ihdr_len = read_be_u32(&reencoded, 8).unwrap_or(13) as usize;
+    let insert_at = (8 + 12 + ihdr_len).min(reencoded.len());
+    let mut out = Vec::with_capacity(reencoded.len() + 256);
+    out.extend_from_slice(&reencoded[..insert_at]);
+    for (kind, payload) in &preserved {
+        write_png_chunk_pro(&mut out, kind, payload);
+    }
+    out.extend_from_slice(&reencoded[insert_at..]);
+    Ok((out, 1))
+}
+
+fn update_png_exif_datetime_bytes(bytes: &[u8], dt_20: &[u8; 20]) -> PlatformResult<Vec<u8>> {
+    if !is_png_magic_pro(bytes) {
+        return Err(PlatformError::Image("无效的 PNG 图像文件".to_string()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 128);
+    out.extend_from_slice(&bytes[0..8]);
+    let mut i = 8usize;
+    let mut replaced = false;
+    let mut inserted_after_ihdr = false;
+
+    while i + 12 <= bytes.len() {
+        let clen = read_be_u32(bytes, i).unwrap_or(0) as usize;
+        let Some(cend) = i.checked_add(12).and_then(|v| v.checked_add(clen)) else {
+            return Err(PlatformError::Image("PNG 数据块长度异常".to_string()));
+        };
+        if cend > bytes.len() {
+            return Err(PlatformError::Image("PNG 文件数据不完整".to_string()));
+        }
+        let kind = &bytes[i + 4..i + 8];
+        if kind == b"eXIf" {
+            let payload = &bytes[i + 8..i + 8 + clen];
+            let patched = patch_tiff_datetime_bytes(payload, dt_20, None)
+                .unwrap_or_else(|| build_minimal_exif_tiff_with_datetime(dt_20));
+            write_png_chunk_pro(&mut out, b"eXIf", &patched);
+            replaced = true;
+            inserted_after_ihdr = true;
+        } else {
+            out.extend_from_slice(&bytes[i..cend]);
+            if kind == b"IHDR" && !inserted_after_ihdr {
+                // Check if an eXIf chunk exists later; if not, insert right after IHDR
+                let has_later_exif = {
+                    let mut scan = cend;
+                    let mut found = false;
+                    while scan + 12 <= bytes.len() {
+                        let slen = read_be_u32(bytes, scan).unwrap_or(0) as usize;
+                        let Some(send) = scan.checked_add(12).and_then(|v| v.checked_add(slen))
+                        else {
+                            break;
+                        };
+                        if send > bytes.len() {
+                            break;
+                        }
+                        if &bytes[scan + 4..scan + 8] == b"eXIf" {
+                            found = true;
+                            break;
+                        }
+                        scan = send;
+                    }
+                    found
+                };
+                if !has_later_exif {
+                    let fresh = build_minimal_exif_tiff_with_datetime(dt_20);
+                    write_png_chunk_pro(&mut out, b"eXIf", &fresh);
+                    replaced = true;
+                }
+                inserted_after_ihdr = true;
+            }
+        }
+        i = cend;
+        if kind == b"IEND" {
+            break;
+        }
+    }
+    if !replaced {
+        return Err(PlatformError::Image("PNG 缺少 IHDR 头，无法写入拍摄时间".to_string()));
+    }
+    Ok(out)
+}
+
+// ---------- HEIC / AVIF ISO-BMFF Lossless Rotation, Privacy Strip & Timestamp ----------
+
+struct IsoBoxSpan {
+    start: usize,
+    payload_start: usize,
+    kind: [u8; 4],
+    end: usize,
+}
+
+fn iso_read_box_pro(data: &[u8], offset: usize) -> Option<IsoBoxSpan> {
+    if offset + 8 > data.len() {
+        return None;
+    }
+    let size32 = read_be_u32(data, offset)? as u64;
+    let mut kind = [0u8; 4];
+    kind.copy_from_slice(&data[offset + 4..offset + 8]);
+    let (hdr_len, total_size) = if size32 == 1 {
+        let sz64 = read_be_u64(data, offset + 8)?;
+        if sz64 < 16 {
+            return None;
+        }
+        (16usize, usize::try_from(sz64).ok()?)
+    } else if size32 == 0 {
+        (8usize, data.len().saturating_sub(offset))
+    } else if size32 >= 8 {
+        (8usize, size32 as usize)
+    } else {
+        return None;
+    };
+    let end = offset.checked_add(total_size)?.min(data.len());
+    let payload_start = offset + hdr_len;
+    if payload_start > end {
+        return None;
+    }
+    Some(IsoBoxSpan {
+        start: offset,
+        payload_start,
+        kind,
+        end,
+    })
+}
+
+fn iso_build_box_pro(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn iso_read_var_be(data: &[u8], off: usize, sz: usize) -> Option<u64> {
+    match sz {
+        0 => Some(0),
+        1 => data.get(off).map(|&b| u64::from(b)),
+        2 => read_be_u16(data, off).map(u64::from),
+        4 => read_be_u32(data, off).map(u64::from),
+        8 => read_be_u64(data, off),
+        _ => None,
+    }
+}
+
+fn iso_write_var_be(data: &mut [u8], off: usize, sz: usize, val: u64) {
+    match sz {
+        1 => {
+            if off < data.len() {
+                data[off] = val as u8;
+            }
+        }
+        2 => {
+            if off + 2 <= data.len() {
+                data[off..off + 2].copy_from_slice(&(val as u16).to_be_bytes());
+            }
+        }
+        4 => {
+            if off + 4 <= data.len() {
+                data[off..off + 4].copy_from_slice(&(val as u32).to_be_bytes());
+            }
+        }
+        8 => {
+            if off + 8 <= data.len() {
+                data[off..off + 8].copy_from_slice(&val.to_be_bytes());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn iso_shift_iloc_offsets_in_meta(meta_inner: &mut [u8], threshold: u64, delta: i64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = 0usize;
+    while let Some(bx) = iso_read_box_pro(meta_inner, cur) {
+        if &bx.kind == b"iloc" && bx.end - bx.payload_start >= 8 {
+            let p = &mut meta_inner[bx.payload_start..bx.end];
+            let ver = p[0];
+            let off_sz = usize::from((p[4] >> 4) & 0x0F);
+            let len_sz = usize::from(p[4] & 0x0F);
+            let base_sz = usize::from((p[5] >> 4) & 0x0F);
+            let idx_sz = if ver == 1 || ver == 2 {
+                usize::from(p[5] & 0x0F)
+            } else {
+                0
+            };
+            let (item_cnt, mut ic) = if ver < 2 {
+                (usize::from(read_be_u16(p, 6).unwrap_or(0)), 8usize)
+            } else if p.len() >= 10 {
+                (read_be_u32(p, 6).unwrap_or(0) as usize, 10usize)
+            } else {
+                (0, p.len())
+            };
+            for _ in 0..item_cnt.min(512) {
+                ic += if ver < 2 { 2 } else { 4 };
+                let method = if ver == 1 || ver == 2 {
+                    let Some(cm) = read_be_u16(p, ic) else {
+                        break;
+                    };
+                    ic += 2;
+                    (cm & 0x0F) as u8
+                } else {
+                    0u8
+                };
+                ic += 2; // data_reference_index
+                let base_pos = ic;
+                let Some(base_val) = iso_read_var_be(p, base_pos, base_sz) else {
+                    break;
+                };
+                ic += base_sz;
+                let Some(ext_cnt) = read_be_u16(p, ic).map(usize::from) else {
+                    break;
+                };
+                ic += 2;
+                let shift_base = method == 0 && base_sz > 0 && base_val >= threshold;
+                if shift_base {
+                    let updated = (base_val as i64).saturating_add(delta).max(0) as u64;
+                    iso_write_var_be(p, base_pos, base_sz, updated);
+                }
+                for _ in 0..ext_cnt.min(64) {
+                    ic += idx_sz;
+                    let eo_pos = ic;
+                    let Some(e_off) = iso_read_var_be(p, eo_pos, off_sz) else {
+                        break;
+                    };
+                    if method == 0 && !shift_base && off_sz > 0 && base_val.saturating_add(e_off) >= threshold {
+                        let updated = (e_off as i64).saturating_add(delta).max(0) as u64;
+                        iso_write_var_be(p, eo_pos, off_sz, updated);
+                    }
+                    ic += off_sz + len_sz;
+                }
+            }
+        }
+        if bx.end <= cur {
+            break;
+        }
+        cur = bx.end;
+    }
+}
+
+fn irot_angle_to_exif_orientation(angle_ccw: u8) -> u16 {
+    match angle_ccw & 0x03 {
+        0 => 1,
+        1 => 8, // 90 deg CCW = 270 deg CW
+        2 => 3, // 180 deg
+        _ => 6, // 270 deg CCW = 90 deg CW
+    }
+}
+
+fn iso_append_ipma_property(ipma_payload: &[u8], target_item_id: u32, prop_idx_1based: u16) -> Option<Vec<u8>> {
+    if ipma_payload.len() < 8 {
+        return None;
+    }
+    let ver = ipma_payload[0];
+    let flags = (u32::from(ipma_payload[1]) << 16)
+        | (u32::from(ipma_payload[2]) << 8)
+        | u32::from(ipma_payload[3]);
+    let large_idx = (flags & 0x01) != 0;
+    if !large_idx && prop_idx_1based > 127 {
+        return None;
+    }
+    let entry_cnt = read_be_u32(ipma_payload, 4)? as usize;
+    let mut ic = 8usize;
+    let mut out = Vec::with_capacity(ipma_payload.len() + 16);
+    out.extend_from_slice(&ipma_payload[0..4]);
+    let cnt_pos = out.len();
+    out.extend_from_slice(&(entry_cnt as u32).to_be_bytes());
+
+    let mut found_target = false;
+    for _ in 0..entry_cnt.min(1024) {
+        let item_id = if ver < 1 {
+            let v = read_be_u16(ipma_payload, ic)?;
+            ic += 2;
+            u32::from(v)
+        } else {
+            let v = read_be_u32(ipma_payload, ic)?;
+            ic += 4;
+            v
+        };
+        let assoc_cnt = usize::from(*ipma_payload.get(ic)?);
+        ic += 1;
+        let assoc_bytes = assoc_cnt.checked_mul(if large_idx { 2 } else { 1 })?;
+        if ic + assoc_bytes > ipma_payload.len() {
+            return None;
+        }
+        if ver < 1 {
+            out.extend_from_slice(&(item_id as u16).to_be_bytes());
+        } else {
+            out.extend_from_slice(&item_id.to_be_bytes());
+        }
+        if item_id == target_item_id && assoc_cnt < 255 {
+            found_target = true;
+            out.push((assoc_cnt + 1) as u8);
+            out.extend_from_slice(&ipma_payload[ic..ic + assoc_bytes]);
+            if large_idx {
+                out.extend_from_slice(&(0x8000u16 | (prop_idx_1based & 0x7FFF)).to_be_bytes());
+            } else {
+                out.push(0x80u8 | (prop_idx_1based as u8 & 0x7F));
+            }
+        } else {
+            out.push(assoc_cnt as u8);
+            out.extend_from_slice(&ipma_payload[ic..ic + assoc_bytes]);
+        }
+        ic += assoc_bytes;
+    }
+
+    if !found_target {
+        let new_cnt = (entry_cnt + 1) as u32;
+        out[cnt_pos..cnt_pos + 4].copy_from_slice(&new_cnt.to_be_bytes());
+        if ver < 1 {
+            out.extend_from_slice(&(target_item_id as u16).to_be_bytes());
+        } else {
+            out.extend_from_slice(&target_item_id.to_be_bytes());
+        }
+        out.push(1u8);
+        if large_idx {
+            out.extend_from_slice(&(0x8000u16 | (prop_idx_1based & 0x7FFF)).to_be_bytes());
+        } else {
+            out.push(0x80u8 | (prop_idx_1based as u8 & 0x7F));
+        }
+    }
+    Some(out)
+}
+
+fn lossless_rotate_heic_avif_bytes(
+    bytes: &[u8],
+    clockwise_degrees: i32,
+) -> PlatformResult<(Vec<u8>, u16)> {
+    let steps_cw = (clockwise_degrees / 90).rem_euclid(4) as u8;
+    let mut cur = 0usize;
+    let mut meta_span: Option<IsoBoxSpan> = None;
+    while let Some(bx) = iso_read_box_pro(bytes, cur) {
+        if &bx.kind == b"meta" && bx.end - bx.payload_start >= 4 {
+            meta_span = Some(bx);
+            break;
+        }
+        if bx.end <= cur {
+            break;
+        }
+        cur = bx.end;
+    }
+    let meta = meta_span
+        .ok_or_else(|| PlatformError::Image("HEIC/AVIF 缺少 meta 元数据容器，无法无损旋转".to_string()))?;
+
+    let meta_hdr = &bytes[meta.payload_start..meta.payload_start + 4];
+    let meta_inner = &bytes[meta.payload_start + 4..meta.end];
+
+    let mut primary_item_id = 1u32;
+    let mut iprp_span: Option<IsoBoxSpan> = None;
+    let mut mc = 0usize;
+    while let Some(mb) = iso_read_box_pro(meta_inner, mc) {
+        if &mb.kind == b"pitm" && mb.end - mb.payload_start >= 6 {
+            let p = &meta_inner[mb.payload_start..mb.end];
+            primary_item_id = if p[0] == 0 {
+                u32::from(read_be_u16(p, 4).unwrap_or(1))
+            } else {
+                read_be_u32(p, 4).unwrap_or(1)
+            };
+        } else if &mb.kind == b"iprp" {
+            iprp_span = Some(mb);
+        }
+        if mb.end <= mc {
+            break;
+        }
+        mc = mb.end;
+    }
+
+    // 1. Fast path: update existing `irot` box inside `iprp/ipco` in-place (zero offset shift!)
+    if let Some(ref iprp) = iprp_span {
+        let iprp_inner = &meta_inner[iprp.payload_start..iprp.end];
+        let mut pc = 0usize;
+        while let Some(pb) = iso_read_box_pro(iprp_inner, pc) {
+            if &pb.kind == b"ipco" {
+                let ipco_inner = &iprp_inner[pb.payload_start..pb.end];
+                let mut cc = 0usize;
+                while let Some(cb) = iso_read_box_pro(ipco_inner, cc) {
+                    if &cb.kind == b"irot" && cb.end - cb.payload_start >= 1 {
+                        let abs_byte =
+                            meta.payload_start + 4 + iprp.payload_start + pb.payload_start + cb.payload_start;
+                        let cur_angle = bytes[abs_byte] & 0x03;
+                        let new_angle = (cur_angle + 4 - steps_cw) & 0x03;
+                        let mut out = bytes.to_vec();
+                        out[abs_byte] = (out[abs_byte] & 0xFC) | new_angle;
+                        return Ok((out, irot_angle_to_exif_orientation(new_angle)));
+                    }
+                    if cb.end <= cc {
+                        break;
+                    }
+                    cc = cb.end;
+                }
+            }
+            if pb.end <= pc {
+                break;
+            }
+            pc = pb.end;
+        }
+    }
+
+    // 2. Injection path: inject new 9-byte `irot` into `ipco` and link in `ipma` without touching `mdat`!
+    let new_angle = (4 - steps_cw) & 0x03;
+    let irot_box = iso_build_box_pro(b"irot", &[new_angle]);
+
+    let new_iprp_box = if let Some(ref iprp) = iprp_span {
+        let iprp_inner = &meta_inner[iprp.payload_start..iprp.end];
+        let mut new_ipco_payload = Vec::new();
+        let mut prop_count = 0u16;
+        let mut has_ipco = false;
+        let mut existing_ipma: Option<Vec<u8>> = None;
+        let mut other_children: Vec<Vec<u8>> = Vec::new();
+
+        let mut pc = 0usize;
+        while let Some(pb) = iso_read_box_pro(iprp_inner, pc) {
+            if &pb.kind == b"ipco" {
+                has_ipco = true;
+                let ipco_inner = &iprp_inner[pb.payload_start..pb.end];
+                let mut cc = 0usize;
+                while let Some(cb) = iso_read_box_pro(ipco_inner, cc) {
+                    prop_count = prop_count.saturating_add(1);
+                    if cb.end <= cc {
+                        break;
+                    }
+                    cc = cb.end;
+                }
+                new_ipco_payload.extend_from_slice(ipco_inner);
+                new_ipco_payload.extend_from_slice(&irot_box);
+            } else if &pb.kind == b"ipma" {
+                existing_ipma = Some(iprp_inner[pb.payload_start..pb.end].to_vec());
+            } else {
+                other_children.push(iprp_inner[pb.start..pb.end].to_vec());
+            }
+            if pb.end <= pc {
+                break;
+            }
+            pc = pb.end;
+        }
+        if !has_ipco {
+            new_ipco_payload.extend_from_slice(&irot_box);
+        }
+        let new_prop_idx = prop_count.saturating_add(1);
+        let new_ipma_payload = existing_ipma
+            .as_deref()
+            .and_then(|p| iso_append_ipma_property(p, primary_item_id, new_prop_idx))
+            .unwrap_or_else(|| {
+                let mut v = vec![0u8; 8];
+                v[7] = 1; // 1 entry
+                v.extend_from_slice(&(primary_item_id as u16).to_be_bytes());
+                v.push(1);
+                v.push(0x80 | (new_prop_idx as u8 & 0x7F));
+                v
+            });
+        let mut iprp_payload = iso_build_box_pro(b"ipco", &new_ipco_payload);
+        iprp_payload.extend_from_slice(&iso_build_box_pro(b"ipma", &new_ipma_payload));
+        for ch in other_children {
+            iprp_payload.extend_from_slice(&ch);
+        }
+        iso_build_box_pro(b"iprp", &iprp_payload)
+    } else {
+        let mut ipma_p = vec![0u8; 8];
+        ipma_p[7] = 1;
+        ipma_p.extend_from_slice(&(primary_item_id as u16).to_be_bytes());
+        ipma_p.push(1);
+        ipma_p.push(0x81);
+        let mut iprp_payload = iso_build_box_pro(b"ipco", &irot_box);
+        iprp_payload.extend_from_slice(&iso_build_box_pro(b"ipma", &ipma_p));
+        iso_build_box_pro(b"iprp", &iprp_payload)
+    };
+
+    let mut new_meta_inner = Vec::with_capacity(meta_inner.len() + 64);
+    if let Some(ref iprp) = iprp_span {
+        new_meta_inner.extend_from_slice(&meta_inner[..iprp.start]);
+        new_meta_inner.extend_from_slice(&new_iprp_box);
+        new_meta_inner.extend_from_slice(&meta_inner[iprp.end..]);
+    } else {
+        new_meta_inner.extend_from_slice(meta_inner);
+        new_meta_inner.extend_from_slice(&new_iprp_box);
+    }
+
+    let old_meta_len = meta.end - meta.start;
+    let new_meta_len = 8 + 4 + new_meta_inner.len();
+    let delta = (new_meta_len as i64) - (old_meta_len as i64);
+    iso_shift_iloc_offsets_in_meta(&mut new_meta_inner, meta.end as u64, delta);
+
+    let mut new_meta_payload = Vec::with_capacity(4 + new_meta_inner.len());
+    new_meta_payload.extend_from_slice(meta_hdr);
+    new_meta_payload.extend_from_slice(&new_meta_inner);
+    let new_meta_box = iso_build_box_pro(b"meta", &new_meta_payload);
+
+    let mut out = Vec::with_capacity(bytes.len() + new_meta_box.len());
+    out.extend_from_slice(&bytes[..meta.start]);
+    out.extend_from_slice(&new_meta_box);
+    out.extend_from_slice(&bytes[meta.end..]);
+    Ok((out, irot_angle_to_exif_orientation(new_angle)))
+}
+
+struct IsoMetadataItemSpan {
+    item_id: u32,
+    is_exif: bool,
+    infe_abs_payload: usize,
+    infe_abs_end: usize,
+}
+
+struct IsoIlocExtentSpan {
+    item_id: u32,
+    abs_off: usize,
+    data_len: usize,
+    len_pos: usize,
+    len_sz: usize,
+}
+
+fn find_isobmff_meta_items(
+    bytes: &[u8],
+    meta: &IsoBoxSpan,
+) -> (Vec<IsoMetadataItemSpan>, Vec<IsoIlocExtentSpan>) {
+    let meta_inner_abs = meta.payload_start + 4;
+    let meta_inner = &bytes[meta_inner_abs..meta.end];
+    let mut meta_items = Vec::new();
+    let mut idat_abs: Option<usize> = None;
+    let mut iloc_extents = Vec::new();
+
+    let mut mc = 0usize;
+    while let Some(mb) = iso_read_box_pro(meta_inner, mc) {
+        if &mb.kind == b"idat" {
+            idat_abs = Some(meta_inner_abs + mb.payload_start);
+        } else if &mb.kind == b"iinf" && mb.end - mb.payload_start >= 6 {
+            let p = &meta_inner[mb.payload_start..mb.end];
+            let ver = p[0];
+            let mut ic = if ver == 0 { 6usize } else { 8usize };
+            while ic < p.len() {
+                let Some(infe) = iso_read_box_pro(p, ic) else {
+                    break;
+                };
+                if &infe.kind == b"infe" && infe.end - infe.payload_start >= 12 {
+                    let ip = &p[infe.payload_start..infe.end];
+                    let iver = ip[0];
+                    let (item_id, type_off) = if iver == 2 {
+                        (u32::from(read_be_u16(ip, 4).unwrap_or(0)), 8usize)
+                    } else if iver >= 3 && ip.len() >= 14 {
+                        (read_be_u32(ip, 4).unwrap_or(0), 10usize)
+                    } else {
+                        (0, ip.len())
+                    };
+                    if type_off + 4 <= ip.len() {
+                        let itype = &ip[type_off..type_off + 4];
+                        let is_exif = itype == b"Exif";
+                        let is_xmp = itype == b"mime"
+                            && String::from_utf8_lossy(&ip[type_off + 4..])
+                                .to_ascii_lowercase()
+                                .contains("rdf+xml");
+                        if is_exif || is_xmp {
+                            meta_items.push(IsoMetadataItemSpan {
+                                item_id,
+                                is_exif,
+                                infe_abs_payload: meta_inner_abs
+                                    + mb.payload_start
+                                    + infe.payload_start,
+                                infe_abs_end: meta_inner_abs + mb.payload_start + infe.end,
+                            });
+                        }
+                    }
+                }
+                if infe.end <= ic {
+                    break;
+                }
+                ic = infe.end;
+            }
+        }
+        if mb.end <= mc {
+            break;
+        }
+        mc = mb.end;
+    }
+
+    // Second pass: read `iloc`
+    mc = 0;
+    while let Some(mb) = iso_read_box_pro(meta_inner, mc) {
+        if &mb.kind == b"iloc" && mb.end - mb.payload_start >= 8 {
+            let iloc_abs = meta_inner_abs + mb.payload_start;
+            let p = &meta_inner[mb.payload_start..mb.end];
+            let ver = p[0];
+            let off_sz = usize::from((p[4] >> 4) & 0x0F);
+            let len_sz = usize::from(p[4] & 0x0F);
+            let base_sz = usize::from((p[5] >> 4) & 0x0F);
+            let idx_sz = if ver == 1 || ver == 2 {
+                usize::from(p[5] & 0x0F)
+            } else {
+                0
+            };
+            let (item_cnt, mut ic) = if ver < 2 {
+                (usize::from(read_be_u16(p, 6).unwrap_or(0)), 8usize)
+            } else if p.len() >= 10 {
+                (read_be_u32(p, 6).unwrap_or(0) as usize, 10usize)
+            } else {
+                (0, p.len())
+            };
+            for _ in 0..item_cnt.min(512) {
+                let item_id = if ver < 2 {
+                    let Some(v) = read_be_u16(p, ic) else {
+                        break;
+                    };
+                    ic += 2;
+                    u32::from(v)
+                } else {
+                    let Some(v) = read_be_u32(p, ic) else {
+                        break;
+                    };
+                    ic += 4;
+                    v
+                };
+                let method = if ver == 1 || ver == 2 {
+                    let Some(cm) = read_be_u16(p, ic) else {
+                        break;
+                    };
+                    ic += 2;
+                    (cm & 0x0F) as u8
+                } else {
+                    0u8
+                };
+                ic += 2; // data_reference_index
+                let Some(base_off) = iso_read_var_be(p, ic, base_sz) else {
+                    break;
+                };
+                ic += base_sz;
+                let Some(ext_cnt) = read_be_u16(p, ic).map(usize::from) else {
+                    break;
+                };
+                ic += 2;
+                for _ in 0..ext_cnt.min(16) {
+                    ic += idx_sz;
+                    let Some(e_off) = iso_read_var_be(p, ic, off_sz) else {
+                        break;
+                    };
+                    ic += off_sz;
+                    let len_pos = iloc_abs + ic;
+                    let Some(e_len) = iso_read_var_be(p, ic, len_sz) else {
+                        break;
+                    };
+                    ic += len_sz;
+                    let abs_off = if method == 1 {
+                        idat_abs
+                            .unwrap_or(0)
+                            .saturating_add(base_off.saturating_add(e_off) as usize)
+                    } else {
+                        base_off.saturating_add(e_off) as usize
+                    };
+                    iloc_extents.push(IsoIlocExtentSpan {
+                        item_id,
+                        abs_off,
+                        data_len: e_len as usize,
+                        len_pos,
+                        len_sz,
+                    });
+                }
+            }
+        }
+        if mb.end <= mc {
+            break;
+        }
+        mc = mb.end;
+    }
+
+    (meta_items, iloc_extents)
+}
+
+fn strip_heic_avif_privacy_bytes(bytes: &[u8]) -> PlatformResult<(Vec<u8>, usize)> {
+    let mut cur = 0usize;
+    let mut meta_span: Option<IsoBoxSpan> = None;
+    while let Some(bx) = iso_read_box_pro(bytes, cur) {
+        if &bx.kind == b"meta" && bx.end - bx.payload_start >= 4 {
+            meta_span = Some(bx);
+            break;
+        }
+        if bx.end <= cur {
+            break;
+        }
+        cur = bx.end;
+    }
+    let Some(meta) = meta_span else {
+        return Ok((bytes.to_vec(), 0));
+    };
+
+    let (meta_items, iloc_extents) = find_isobmff_meta_items(bytes, &meta);
+    if meta_items.is_empty() {
+        return Ok((bytes.to_vec(), 0));
+    }
+
+    let mut out = bytes.to_vec();
+    let mut stripped = 0usize;
+    let target_ids: HashSet<u32> = meta_items.iter().map(|m| m.item_id).collect();
+
+    // 1. Zero Exif/XMP data extents in-place and zero their `iloc` lengths (keeping primary image mdat intact!)
+    for ext in &iloc_extents {
+        if target_ids.contains(&ext.item_id) && ext.data_len > 0 {
+            if let Some(end) = ext.abs_off.checked_add(ext.data_len).filter(|&e| e <= out.len()) {
+                for b in &mut out[ext.abs_off..end] {
+                    *b = 0;
+                }
+                stripped = stripped.saturating_add(ext.data_len);
+            }
+            if ext.len_sz > 0 {
+                iso_write_var_be(&mut out, ext.len_pos, ext.len_sz, 0);
+            }
+        }
+    }
+
+    // 2. Hide & unlink Exif/XMP `infe` item info entries in-place
+    for item in &meta_items {
+        if item.infe_abs_payload + 12 <= item.infe_abs_end && item.infe_abs_end <= out.len() {
+            let iver = out[item.infe_abs_payload];
+            // Set hidden item flag bit 0 (`flags |= 1`)
+            out[item.infe_abs_payload + 3] |= 0x01;
+            let type_off = if iver == 2 {
+                item.infe_abs_payload + 8
+            } else {
+                item.infe_abs_payload + 10
+            };
+            if type_off + 4 <= item.infe_abs_end {
+                out[type_off..type_off + 4].copy_from_slice(b"free");
+                stripped = stripped.saturating_add(4);
+            }
+        }
+    }
+
+    Ok((out, stripped))
+}
+
+fn update_heic_avif_exif_datetime_bytes(bytes: &[u8], dt_20: &[u8; 20]) -> PlatformResult<Vec<u8>> {
+    let mut cur = 0usize;
+    let mut meta_span: Option<IsoBoxSpan> = None;
+    while let Some(bx) = iso_read_box_pro(bytes, cur) {
+        if &bx.kind == b"meta" && bx.end - bx.payload_start >= 4 {
+            meta_span = Some(bx);
+            break;
+        }
+        if bx.end <= cur {
+            break;
+        }
+        cur = bx.end;
+    }
+    let meta = meta_span.ok_or_else(|| {
+        PlatformError::Image("HEIC/AVIF 缺少 meta 元数据容器，无法写入拍摄时间".to_string())
+    })?;
+
+    let (meta_items, iloc_extents) = find_isobmff_meta_items(bytes, &meta);
+
+    // 1. Fast path: patch existing Exif item TIFF datetime tags in-place without changing container layout
+    for item in meta_items.iter().filter(|m| m.is_exif) {
+        let Some(ext) = iloc_extents
+            .iter()
+            .find(|e| e.item_id == item.item_id && e.data_len >= 12)
+        else {
+            continue;
+        };
+        let Some(slice) = bytes.get(ext.abs_off..ext.abs_off.saturating_add(ext.data_len)) else {
+            continue;
+        };
+        let hdr_off = read_be_u32(slice, 0).unwrap_or(0) as usize;
+        let tiff_rel = 4usize.saturating_add(hdr_off);
+        let actual_tiff_rel = if slice.get(tiff_rel..tiff_rel + 6) == Some(b"Exif\0\0") {
+            tiff_rel + 6
+        } else {
+            tiff_rel
+        };
+        if actual_tiff_rel + 8 > slice.len() {
+            continue;
+        }
+        let tiff_slice = &slice[actual_tiff_rel..];
+        let Some(r) = EndianBytes::from_tiff(tiff_slice) else {
+            continue;
+        };
+        let le = r.le;
+        let ifd0_off = r.u32_at(4).unwrap_or(0) as usize;
+        let mut out = bytes.to_vec();
+        let t_abs = ext.abs_off + actual_tiff_rel;
+        let t_len = slice.len() - actual_tiff_rel;
+        let (u0, exif_sub) =
+            overwrite_ifd_datetime_tags(&mut out, t_abs, t_len, ifd0_off, le, dt_20, &[0x0132]);
+        let mut total = u0;
+        if let Some(sub) = exif_sub {
+            let (u1, _) = overwrite_ifd_datetime_tags(
+                &mut out,
+                t_abs,
+                t_len,
+                sub,
+                le,
+                dt_20,
+                &[0x9003, 0x9004],
+            );
+            total += u1;
+        }
+        if total > 0 {
+            return Ok(out);
+        }
+    }
+
+    // 2. Injection path: append a clean `Exif` item payload inside a trailing `mdat` box at EOF
+    //    and register its `infe` + `iloc` entries in `meta` without touching primary image `mdat`!
+    let fresh_tiff = build_minimal_exif_tiff_with_datetime(dt_20);
+    let mut exif_item_payload = Vec::with_capacity(4 + fresh_tiff.len());
+    exif_item_payload.extend_from_slice(&0u32.to_be_bytes()); // exif_tiff_header_offset = 0
+    exif_item_payload.extend_from_slice(&fresh_tiff);
+    let exif_mdat_box = iso_build_box_pro(b"mdat", &exif_item_payload);
+
+    let meta_hdr = &bytes[meta.payload_start..meta.payload_start + 4];
+    let meta_inner = &bytes[meta.payload_start + 4..meta.end];
+
+    let max_item_id = iloc_extents
+        .iter()
+        .map(|e| e.item_id)
+        .chain(meta_items.iter().map(|m| m.item_id))
+        .max()
+        .unwrap_or(1);
+    let new_exif_id = (max_item_id + 1).min(65_500);
+
+    // Build `infe` v2 for the new Exif item
+    let mut infe_p = Vec::with_capacity(17);
+    infe_p.extend_from_slice(&[2, 0, 0, 0]); // version=2, flags=0
+    infe_p.extend_from_slice(&(new_exif_id as u16).to_be_bytes());
+    infe_p.extend_from_slice(&0u16.to_be_bytes()); // protection_index
+    infe_p.extend_from_slice(b"Exif");
+    infe_p.push(0); // empty item_name
+    let new_infe_box = iso_build_box_pro(b"infe", &infe_p);
+
+    // Rebuild `meta_inner` updating `iinf` and `iloc`
+    let mut new_meta_inner = Vec::with_capacity(meta_inner.len() + 64);
+    let mut saw_iinf = false;
+    let mut saw_iloc = false;
+    let mut iloc_new_entry_off_pos: Option<(usize, usize)> = None; // (pos in new_meta_inner, off_sz)
+
+    let mut mc = 0usize;
+    while let Some(mb) = iso_read_box_pro(meta_inner, mc) {
+        if &mb.kind == b"iinf" && mb.end - mb.payload_start >= 6 {
+            saw_iinf = true;
+            let p = &meta_inner[mb.payload_start..mb.end];
+            let ver = p[0];
+            let mut np = p.to_vec();
+            if ver == 0 {
+                let cnt = read_be_u16(&np, 4).unwrap_or(0).saturating_add(1);
+                np[4..6].copy_from_slice(&cnt.to_be_bytes());
+            } else if np.len() >= 8 {
+                let cnt = read_be_u32(&np, 4).unwrap_or(0).saturating_add(1);
+                np[4..8].copy_from_slice(&cnt.to_be_bytes());
+            }
+            np.extend_from_slice(&new_infe_box);
+            new_meta_inner.extend_from_slice(&iso_build_box_pro(b"iinf", &np));
+        } else if &mb.kind == b"iloc" && mb.end - mb.payload_start >= 8 {
+            saw_iloc = true;
+            let p = &meta_inner[mb.payload_start..mb.end];
+            let ver = p[0];
+            let base_sz = usize::from((p[5] >> 4) & 0x0F);
+            let idx_sz = if ver == 1 || ver == 2 {
+                usize::from(p[5] & 0x0F)
+            } else {
+                0
+            };
+            let orig_off_sz = usize::from((p[4] >> 4) & 0x0F);
+            let orig_len_sz = usize::from(p[4] & 0x0F);
+            if orig_off_sz >= 4 && orig_len_sz >= 4 {
+                let mut np = p.to_vec();
+                if ver < 2 {
+                    let cnt = read_be_u16(&np, 6).unwrap_or(0).saturating_add(1);
+                    np[6..8].copy_from_slice(&cnt.to_be_bytes());
+                    np.extend_from_slice(&(new_exif_id as u16).to_be_bytes());
+                } else if np.len() >= 10 {
+                    let cnt = read_be_u32(&np, 6).unwrap_or(0).saturating_add(1);
+                    np[6..10].copy_from_slice(&cnt.to_be_bytes());
+                    np.extend_from_slice(&new_exif_id.to_be_bytes());
+                }
+                if ver == 1 || ver == 2 {
+                    np.extend_from_slice(&0u16.to_be_bytes()); // construction_method=0
+                }
+                np.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index=0
+                np.resize(np.len() + base_sz, 0);
+                np.extend_from_slice(&1u16.to_be_bytes()); // extent_count=1
+                np.resize(np.len() + idx_sz, 0);
+                let rel_off_pos = np.len();
+                np.resize(np.len() + orig_off_sz, 0);
+                let rel_len_pos = np.len();
+                np.resize(np.len() + orig_len_sz, 0);
+                iso_write_var_be(&mut np, rel_len_pos, orig_len_sz, exif_item_payload.len() as u64);
+
+                let box_start_in_inner = new_meta_inner.len();
+                new_meta_inner.extend_from_slice(&iso_build_box_pro(b"iloc", &np));
+                iloc_new_entry_off_pos = Some((box_start_in_inner + 8 + rel_off_pos, orig_off_sz));
+            } else {
+                new_meta_inner.extend_from_slice(&meta_inner[mb.start..mb.end]);
+            }
+        } else {
+            new_meta_inner.extend_from_slice(&meta_inner[mb.start..mb.end]);
+        }
+        if mb.end <= mc {
+            break;
+        }
+        mc = mb.end;
+    }
+
+    if !saw_iinf {
+        let mut iinf_p = vec![0u8; 6];
+        iinf_p[5] = 1;
+        iinf_p.extend_from_slice(&new_infe_box);
+        new_meta_inner.extend_from_slice(&iso_build_box_pro(b"iinf", &iinf_p));
+    }
+    if !saw_iloc {
+        let mut np = vec![0, 0, 0, 0, 0x44, 0x00, 0x00, 0x01]; // v0, off=4, len=4, count=1
+        np.extend_from_slice(&(new_exif_id as u16).to_be_bytes());
+        np.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index=0
+        np.extend_from_slice(&1u16.to_be_bytes()); // extent_count=1
+        let rel_off_pos = np.len();
+        np.extend_from_slice(&0u32.to_be_bytes());
+        np.extend_from_slice(&(exif_item_payload.len() as u32).to_be_bytes());
+        let box_start_in_inner = new_meta_inner.len();
+        new_meta_inner.extend_from_slice(&iso_build_box_pro(b"iloc", &np));
+        iloc_new_entry_off_pos = Some((box_start_in_inner + 8 + rel_off_pos, 4));
+    }
+
+    let old_meta_len = meta.end - meta.start;
+    let new_meta_len = 8 + 4 + new_meta_inner.len();
+    let delta = (new_meta_len as i64) - (old_meta_len as i64);
+    iso_shift_iloc_offsets_in_meta(&mut new_meta_inner, meta.end as u64, delta);
+
+    let new_file_before_exif_mdat = (bytes.len() as i64 + delta).max(0) as u64;
+    let new_exif_payload_abs_off = new_file_before_exif_mdat + 8; // +8 skips trailing `mdat` header
+    if let Some((pos, osz)) = iloc_new_entry_off_pos {
+        iso_write_var_be(&mut new_meta_inner, pos, osz, new_exif_payload_abs_off);
+    }
+
+    let mut new_meta_payload = Vec::with_capacity(4 + new_meta_inner.len());
+    new_meta_payload.extend_from_slice(meta_hdr);
+    new_meta_payload.extend_from_slice(&new_meta_inner);
+    let new_meta_box = iso_build_box_pro(b"meta", &new_meta_payload);
+
+    let mut out = Vec::with_capacity(bytes.len() + new_meta_box.len() + exif_mdat_box.len());
+    out.extend_from_slice(&bytes[..meta.start]);
+    out.extend_from_slice(&new_meta_box);
+    out.extend_from_slice(&bytes[meta.end..]);
+    out.extend_from_slice(&exif_mdat_box);
+    Ok(out)
+}
+
+/// Performs lossless rotation (90°/180°/270° CW) across JPEG, PNG, WebP, TIFF, HEIC, and AVIF:
+/// - JPEG: physical quantized DCT-domain rotation (with lossless EXIF fallback);
+/// - PNG: lossless RGBA pixel transpose & re-pack preserving color chunks;
+/// - WebP: RIFF `EXIF` orientation write/inject without re-encoding VP8/VP8L bitstream;
+/// - TIFF: in-place IFD0 tag `0x0112` Orientation update;
+/// - HEIC/AVIF: ISO-BMFF `irot` property box update/injection without touching `mdat`.
+pub fn lossless_rotate_photo_bytes(
+    bytes: &[u8],
+    clockwise_degrees: i32,
+) -> PlatformResult<(Vec<u8>, u16)> {
+    if is_jpeg_magic_pro(bytes) {
+        let cur_ori = u16::from(crate::common::read_exif_orientation(bytes));
+        let new_ori = rotate_exif_orientation_cw(cur_ori, clockwise_degrees);
+
+        // 1. Primary path: genuine quantized DCT-domain rotation (0% re-quantization loss, Orientation=1)
+        if let Some(rotated) = try_lossless_dct_rotate_jpeg(bytes, cur_ori, new_ori) {
+            return Ok((rotated, 1));
+        }
+
+        // 2. Seamless lossless fallback: rewrite/insert EXIF Orientation tag without touching scan bytes
+        let updated_existing = find_jpeg_app1_exif(bytes)
+            .and_then(|(s, e)| try_rotate_existing_exif_app1(bytes, s, e, new_ori));
+        if let Some(out) = updated_existing {
+            return Ok((out, new_ori));
+        }
+
+        let insert_pos = find_jpeg_insert_pos_after_app0(bytes);
+        let app1 = build_minimal_exif_app1_with_orientation(new_ori);
+        let mut out = Vec::with_capacity(bytes.len() + app1.len());
+        out.extend_from_slice(&bytes[..insert_pos]);
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&bytes[insert_pos..]);
+        return Ok((out, new_ori));
+    }
+
+    if is_png_magic_pro(bytes) {
+        return lossless_rotate_png_bytes(bytes, clockwise_degrees);
+    }
+
+    if is_webp_magic_pro(bytes) {
+        return lossless_rotate_webp_bytes(bytes, clockwise_degrees);
+    }
+
+    if is_tiff_magic_pro(bytes) {
+        let cur_ori = read_tiff_orientation_tag(bytes);
+        let new_ori = rotate_exif_orientation_cw(cur_ori, clockwise_degrees);
+        let updated = update_tiff_orientation_bytes(bytes, new_ori, None)
+            .ok_or_else(|| PlatformError::Image("更新 TIFF 方向标签失败".to_string()))?;
+        return Ok((updated, new_ori));
+    }
+
+    if is_heic_avif_magic_pro(bytes) {
+        return lossless_rotate_heic_avif_bytes(bytes, clockwise_degrees);
+    }
+
+    Err(PlatformError::Image(
+        "无损旋转支持 JPEG / PNG / WebP / TIFF / HEIC / AVIF 照片文件".to_string(),
+    ))
+}
+
+/// Alias maintained for existing callers — supports JPEG, PNG, WebP, TIFF, HEIC, and AVIF.
 pub fn lossless_rotate_jpeg_bytes(
     bytes: &[u8],
     clockwise_degrees: i32,
 ) -> PlatformResult<(Vec<u8>, u16)> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Err(PlatformError::Image("无损旋转仅支持标准 JPEG 照片文件".to_string()));
-    }
-    let cur_ori = u16::from(crate::common::read_exif_orientation(bytes));
-    let new_ori = rotate_exif_orientation_cw(cur_ori, clockwise_degrees);
-
-    // 1. Primary path: genuine quantized DCT-domain rotation (0% re-quantization loss, Orientation=1)
-    if let Some(rotated) = try_lossless_dct_rotate_jpeg(bytes, cur_ori, new_ori) {
-        return Ok((rotated, 1));
-    }
-
-    // 2. Seamless lossless fallback: rewrite/insert EXIF Orientation tag without touching scan bytes
-    let updated_existing = find_jpeg_app1_exif(bytes)
-        .and_then(|(s, e)| try_rotate_existing_exif_app1(bytes, s, e, new_ori));
-    if let Some(out) = updated_existing {
-        return Ok((out, new_ori));
-    }
-
-    let insert_pos = find_jpeg_insert_pos_after_app0(bytes);
-    let app1 = build_minimal_exif_app1_with_orientation(new_ori);
-    let mut out = Vec::with_capacity(bytes.len() + app1.len());
-    out.extend_from_slice(&bytes[..insert_pos]);
-    out.extend_from_slice(&app1);
-    out.extend_from_slice(&bytes[insert_pos..]);
-    Ok((out, new_ori))
+    lossless_rotate_photo_bytes(bytes, clockwise_degrees)
 }
 
 fn write_file_atomic_best_effort(path: &Path, data: &[u8]) -> PlatformResult<()> {
@@ -3602,20 +5333,25 @@ fn write_file_atomic_best_effort(path: &Path, data: &[u8]) -> PlatformResult<()>
     Ok(())
 }
 
-/// Losslessly rotates a JPEG file on disk by updating its EXIF Orientation without re-encoding.
-pub fn lossless_rotate_jpeg_file(path: &Path, clockwise_degrees: i32) -> PlatformResult<u16> {
+/// Losslessly rotates a JPEG / PNG / WebP / TIFF / HEIC / AVIF file on disk without re-encoding loss.
+pub fn lossless_rotate_photo_file(path: &Path, clockwise_degrees: i32) -> PlatformResult<u16> {
     let bytes =
-        fs::read(path).map_err(|e| PlatformError::Image(format!("读取 JPEG 文件失败: {e}")))?;
-    let (updated, new_ori) = lossless_rotate_jpeg_bytes(&bytes, clockwise_degrees)?;
+        fs::read(path).map_err(|e| PlatformError::Image(format!("读取照片文件失败: {e}")))?;
+    let (updated, new_ori) = lossless_rotate_photo_bytes(&bytes, clockwise_degrees)?;
     write_file_atomic_best_effort(path, &updated)?;
     Ok(new_ori)
 }
 
-/// Losslessly strips EXIF/XMP/IPTC/comment metadata from JPEG or PNG bytes without recompression.
-/// Returns `(cleaned_bytes, bytes_stripped)`.
+/// Losslessly rotates a JPEG / PNG / WebP / TIFF / HEIC / AVIF file on disk without re-encoding loss.
+pub fn lossless_rotate_jpeg_file(path: &Path, clockwise_degrees: i32) -> PlatformResult<u16> {
+    lossless_rotate_photo_file(path, clockwise_degrees)
+}
+
+/// Losslessly strips EXIF/GPS/XMP/IPTC/MakerNote/comment metadata across JPEG, PNG, WebP, TIFF,
+/// HEIC, and AVIF without recompressing image bitstreams. Returns `(cleaned_bytes, bytes_stripped)`.
 pub fn strip_exif_privacy_bytes(bytes: &[u8]) -> PlatformResult<(Vec<u8>, usize)> {
-    // 1. JPEG lossless marker filter
-    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+    // 1. JPEG lossless marker filter (preserves APP0 JFIF, APP2 ICC & APP14 Adobe color transform)
+    if is_jpeg_magic_pro(bytes) {
         let mut out = Vec::with_capacity(bytes.len());
         out.extend_from_slice(&[0xFF, 0xD8]);
         let mut i = 2usize;
@@ -3653,8 +5389,8 @@ pub fn strip_exif_privacy_bytes(bytes: &[u8]) -> PlatformResult<(Vec<u8>, usize)
                 break;
             }
             let seg_end = i + seg_len;
-            // Strip APP1 (EXIF/XMP), APP13 (IPTC/IRB), COM (Comment)
-            let strip = matches!(marker, 0xE1 | 0xED | 0xFE);
+            // Strip APP1 (EXIF/XMP), APP3..APP13, APP15, COM (preserve APP0 JFIF, APP2 ICC, APP14 Adobe)
+            let strip = matches!(marker, 0xE1 | 0xE3..=0xED | 0xEF | 0xFE);
             if !strip {
                 out.extend_from_slice(&bytes[marker_start..seg_end]);
             }
@@ -3665,7 +5401,7 @@ pub fn strip_exif_privacy_bytes(bytes: &[u8]) -> PlatformResult<(Vec<u8>, usize)
     }
 
     // 2. PNG lossless chunk filter
-    if bytes.len() >= 12 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if is_png_magic_pro(bytes) {
         let mut out = Vec::with_capacity(bytes.len());
         out.extend_from_slice(&bytes[0..8]);
         let mut i = 8usize;
@@ -3694,8 +5430,23 @@ pub fn strip_exif_privacy_bytes(bytes: &[u8]) -> PlatformResult<(Vec<u8>, usize)
         return Ok((out, stripped));
     }
 
+    // 3. WebP lossless RIFF EXIF / XMP chunk strip
+    if is_webp_magic_pro(bytes) {
+        return strip_webp_privacy_bytes(bytes);
+    }
+
+    // 4. TIFF lossless GPS / MakerNote / XMP / Software / Artist strip
+    if is_tiff_magic_pro(bytes) {
+        return strip_tiff_privacy_bytes(bytes);
+    }
+
+    // 5. HEIC / AVIF lossless Exif / XMP item unlink & zeroing
+    if is_heic_avif_magic_pro(bytes) {
+        return strip_heic_avif_privacy_bytes(bytes);
+    }
+
     Err(PlatformError::Image(
-        "无损隐私清理仅支持 JPEG 与 PNG 格式，其他格式请使用另存为导出纯净副本".to_string(),
+        "无损隐私清理支持 JPEG / PNG / WebP / TIFF / HEIC / AVIF 格式，其他格式请使用另存为导出纯净副本".to_string(),
     ))
 }
 
@@ -3821,19 +5572,7 @@ fn overwrite_ifd_datetime_tags(
 }
 
 fn build_minimal_exif_app1_with_datetime(dt_bytes_20: &[u8; 20]) -> Vec<u8> {
-    let mut tiff = Vec::with_capacity(46);
-    tiff.extend_from_slice(b"II");
-    tiff.extend_from_slice(&42u16.to_le_bytes());
-    tiff.extend_from_slice(&8u32.to_le_bytes());
-    tiff.extend_from_slice(&1u16.to_le_bytes());
-    // Tag 0x0132 (DateTime), type ASCII (2), count 20, offset 26
-    tiff.extend_from_slice(&0x0132u16.to_le_bytes());
-    tiff.extend_from_slice(&2u16.to_le_bytes());
-    tiff.extend_from_slice(&20u32.to_le_bytes());
-    tiff.extend_from_slice(&26u32.to_le_bytes());
-    tiff.extend_from_slice(&0u32.to_le_bytes());
-    tiff.extend_from_slice(dt_bytes_20);
-
+    let tiff = build_minimal_exif_tiff_with_datetime(dt_bytes_20);
     let seg_len = (2 + 6 + tiff.len()) as u16;
     let mut seg = Vec::with_capacity(2 + seg_len as usize);
     seg.extend_from_slice(&[0xFF, 0xE1]);
@@ -3857,45 +5596,8 @@ fn try_update_existing_exif_datetime(
     if tiff_start + 8 > seg_end {
         return None;
     }
-    let tiff_len = seg_end - tiff_start;
-    let r = EndianBytes::from_tiff(&bytes[tiff_start..seg_end])?;
-    let le = r.le;
-    let ifd0_off = r.u32_at(4)? as usize;
-    let mut out = bytes.to_vec();
-    let (u0, exif_sub) = overwrite_ifd_datetime_tags(
-        &mut out,
-        tiff_start,
-        tiff_len,
-        ifd0_off,
-        le,
-        dt_20,
-        &[0x0132],
-    );
-    let mut total_updated = u0;
-    if let Some(sub_off) = exif_sub {
-        let (u1, _) = overwrite_ifd_datetime_tags(
-            &mut out,
-            tiff_start,
-            tiff_len,
-            sub_off,
-            le,
-            dt_20,
-            &[0x9003, 0x9004],
-        );
-        total_updated += u1;
-    }
-    if total_updated > 0 {
-        return Some(out);
-    }
-    let new_tiff = relocate_ifd0_with_extra_entry(
-        &bytes[tiff_start..seg_end],
-        0x0132,
-        2,
-        20,
-        [0; 4],
-        dt_20,
-    )?;
-    let new_seg_len = (2 + 6 + new_tiff.len()) as u16;
+    let new_tiff = patch_tiff_datetime_bytes(&bytes[tiff_start..seg_end], dt_20, Some(65_527))?;
+    let new_seg_len = u16::try_from(2 + 6 + new_tiff.len()).ok()?;
     let mut rebuilt = Vec::with_capacity(bytes.len() + 64);
     rebuilt.extend_from_slice(&bytes[..seg_start]);
     rebuilt.extend_from_slice(&[0xFF, 0xE1]);
@@ -3906,39 +5608,71 @@ fn try_update_existing_exif_datetime(
     Some(rebuilt)
 }
 
-/// Updates existing DateTime / DateTimeOriginal / DateTimeDigitized EXIF tags in JPEG bytes
-/// in-place without re-encoding image data (or adds a DateTime tag when missing).
-pub fn update_jpeg_exif_datetime_bytes(bytes: &[u8], new_datetime: &str) -> PlatformResult<Vec<u8>> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Err(PlatformError::Image("修改拍摄时间仅支持标准 JPEG 照片文件".to_string()));
-    }
+/// Losslessly writes or injects EXIF `DateTime` / `DateTimeOriginal` / `DateTimeDigitized` across
+/// JPEG (APP1), PNG (`eXIf` chunk), WebP (RIFF `EXIF` chunk), TIFF (IFD0 + Exif IFD), and
+/// HEIC / AVIF (`Exif` ISO-BMFF item) without re-encoding image data.
+pub fn update_photo_exif_datetime_bytes(
+    bytes: &[u8],
+    new_datetime: &str,
+) -> PlatformResult<Vec<u8>> {
     let normalized = normalize_exif_datetime(new_datetime)?;
     let mut dt_20 = [0u8; 20];
     dt_20[..19].copy_from_slice(normalized.as_bytes());
     dt_20[19] = 0;
 
-    let updated_existing = find_jpeg_app1_exif(bytes)
-        .and_then(|(s, e)| try_update_existing_exif_datetime(bytes, s, e, &dt_20));
-    if let Some(out) = updated_existing {
+    if is_jpeg_magic_pro(bytes) {
+        let updated_existing = find_jpeg_app1_exif(bytes)
+            .and_then(|(s, e)| try_update_existing_exif_datetime(bytes, s, e, &dt_20));
+        if let Some(out) = updated_existing {
+            return Ok(out);
+        }
+        let insert_pos = find_jpeg_insert_pos_after_app0(bytes);
+        let app1 = build_minimal_exif_app1_with_datetime(&dt_20);
+        let mut out = Vec::with_capacity(bytes.len() + app1.len());
+        out.extend_from_slice(&bytes[..insert_pos]);
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&bytes[insert_pos..]);
         return Ok(out);
     }
 
-    // No EXIF APP1 present: insert minimal APP1 with DateTime tag
-    let insert_pos = find_jpeg_insert_pos_after_app0(bytes);
-    let app1 = build_minimal_exif_app1_with_datetime(&dt_20);
-    let mut out = Vec::with_capacity(bytes.len() + app1.len());
-    out.extend_from_slice(&bytes[..insert_pos]);
-    out.extend_from_slice(&app1);
-    out.extend_from_slice(&bytes[insert_pos..]);
-    Ok(out)
+    if is_png_magic_pro(bytes) {
+        return update_png_exif_datetime_bytes(bytes, &dt_20);
+    }
+
+    if is_webp_magic_pro(bytes) {
+        return update_webp_exif_datetime_bytes(bytes, &dt_20);
+    }
+
+    if is_tiff_magic_pro(bytes) {
+        return patch_tiff_datetime_bytes(bytes, &dt_20, None)
+            .ok_or_else(|| PlatformError::Image("更新 TIFF EXIF 拍摄时间失败".to_string()));
+    }
+
+    if is_heic_avif_magic_pro(bytes) {
+        return update_heic_avif_exif_datetime_bytes(bytes, &dt_20);
+    }
+
+    Err(PlatformError::Image(
+        "修改拍摄时间支持 JPEG / PNG / WebP / TIFF / HEIC / AVIF 照片文件".to_string(),
+    ))
 }
 
-/// Losslessly updates the EXIF shooting datetime on a JPEG file in place.
-pub fn update_jpeg_exif_datetime_lossless(path: &Path, new_datetime: &str) -> PlatformResult<()> {
+/// Alias maintained for existing callers — supports JPEG, PNG, WebP, TIFF, HEIC, and AVIF.
+pub fn update_jpeg_exif_datetime_bytes(bytes: &[u8], new_datetime: &str) -> PlatformResult<Vec<u8>> {
+    update_photo_exif_datetime_bytes(bytes, new_datetime)
+}
+
+/// Losslessly updates the EXIF shooting datetime on a JPEG / PNG / WebP / TIFF / HEIC / AVIF file.
+pub fn update_photo_exif_datetime_lossless(path: &Path, new_datetime: &str) -> PlatformResult<()> {
     let bytes =
-        fs::read(path).map_err(|e| PlatformError::Image(format!("读取 JPEG 文件失败: {e}")))?;
-    let updated = update_jpeg_exif_datetime_bytes(&bytes, new_datetime)?;
+        fs::read(path).map_err(|e| PlatformError::Image(format!("读取照片文件失败: {e}")))?;
+    let updated = update_photo_exif_datetime_bytes(&bytes, new_datetime)?;
     write_file_atomic_best_effort(path, &updated)
+}
+
+/// Losslessly updates the EXIF shooting datetime on a photo file in place.
+pub fn update_jpeg_exif_datetime_lossless(path: &Path, new_datetime: &str) -> PlatformResult<()> {
+    update_photo_exif_datetime_lossless(path, new_datetime)
 }
 
 // =============================================================================
@@ -9313,5 +11047,98 @@ mod tests {
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn lossless_rotate_privacy_strip_and_datetime_work_across_png_webp_tiff_heic_avif() {
+        // 1. PNG: rotate 90° CW -> dims transpose (4x2 -> 2x4), datetime eXIf inject, then privacy strip
+        let png_frame = RgbaFrame::new(4, 2, [20, 120, 220, 255].repeat(8)).unwrap();
+        let png_bytes = crate::common::encode_rgba_png_fast(&png_frame).unwrap();
+        let (png_rot, png_ori) = lossless_rotate_photo_bytes(&png_bytes, 90).unwrap();
+        assert_eq!(png_ori, 1);
+        let decoded_png = image::load_from_memory(&png_rot).unwrap();
+        assert_eq!((decoded_png.width(), decoded_png.height()), (2, 4));
+        let png_dt = update_photo_exif_datetime_bytes(&png_bytes, "2026-08-15 10:20:30").unwrap();
+        assert!(png_dt.windows(4).any(|w| w == b"eXIf"));
+        assert!(png_dt.windows(19).any(|w| w == b"2026:08:15 10:20:30"));
+        let (png_clean, png_stripped) = strip_exif_privacy_bytes(&png_dt).unwrap();
+        assert!(png_stripped > 0);
+        assert!(!png_clean.windows(4).any(|w| w == b"eXIf"));
+
+        // 2. WebP: lossless EXIF orientation rotate, datetime inject, and EXIF/XMP privacy strip
+        let webp_bytes = crate::common::encode_photo_bytes(
+            &png_frame,
+            pinshot_core::PhotoExportFormat::Webp,
+            90,
+        )
+        .unwrap();
+        let (webp_rot, webp_ori) = lossless_rotate_photo_bytes(&webp_bytes, 90).unwrap();
+        assert_eq!(webp_ori, 6);
+        assert!(webp_rot.windows(4).any(|w| w == b"VP8X"));
+        assert!(webp_rot.windows(4).any(|w| w == b"EXIF"));
+        let webp_dt = update_photo_exif_datetime_bytes(&webp_rot, "2026:09:01 08:30:00").unwrap();
+        assert!(webp_dt.windows(19).any(|w| w == b"2026:09:01 08:30:00"));
+        let (webp_clean, webp_stripped) = strip_exif_privacy_bytes(&webp_dt).unwrap();
+        assert!(webp_stripped > 0);
+        assert!(!webp_clean.windows(4).any(|w| w == b"EXIF"));
+
+        // 3. TIFF: in-place Orientation update, datetime write, and GPS/Software strip
+        let mut tiff = build_minimal_exif_tiff_with_orientation(1);
+        let (tiff_rot, tiff_ori) = lossless_rotate_photo_bytes(&tiff, 90).unwrap();
+        assert_eq!(tiff_ori, 6);
+        assert_eq!(read_tiff_orientation_tag(&tiff_rot), 6);
+        let tiff_dt = update_photo_exif_datetime_bytes(&tiff_rot, "2026/10/12 19:45:00").unwrap();
+        assert!(tiff_dt.windows(19).any(|w| w == b"2026:10:12 19:45:00"));
+        // Add Software tag 0x0131 to verify TIFF privacy strip zeroes it
+        tiff = relocate_ifd0_with_extra_entry_limit(
+            &tiff,
+            0x0131,
+            2,
+            10,
+            [0; 4],
+            b"SecretCam\0",
+            None,
+        )
+        .unwrap();
+        let (tiff_clean, tiff_stripped) = strip_exif_privacy_bytes(&tiff).unwrap();
+        assert!(tiff_stripped >= 12);
+        assert!(!tiff_clean.windows(9).any(|w| w == b"SecretCam"));
+
+        // 4. Synthetic HEIC/AVIF ISO-BMFF container: irot lossless rotate, datetime inject, Exif strip
+        let ftyp = iso_build_box_pro(b"ftyp", b"avif\0\0\0\0mif1avif");
+        let pitm = iso_build_box_pro(b"pitm", &[0, 0, 0, 0, 0, 1]);
+        let ispe = iso_build_box_pro(
+            b"ispe",
+            &[0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16],
+        );
+        let ipco = iso_build_box_pro(b"ipco", &ispe);
+        let ipma = iso_build_box_pro(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1]);
+        let mut iprp_p = Vec::new();
+        iprp_p.extend_from_slice(&ipco);
+        iprp_p.extend_from_slice(&ipma);
+        let iprp = iso_build_box_pro(b"iprp", &iprp_p);
+        let mut meta_p = vec![0u8; 4];
+        meta_p.extend_from_slice(&pitm);
+        meta_p.extend_from_slice(&iprp);
+        let meta = iso_build_box_pro(b"meta", &meta_p);
+        let mdat = iso_build_box_pro(b"mdat", &[0xAA; 16]);
+        let mut avif = Vec::new();
+        avif.extend_from_slice(&ftyp);
+        avif.extend_from_slice(&meta);
+        avif.extend_from_slice(&mdat);
+
+        let (avif_rot1, avif_ori1) = lossless_rotate_photo_bytes(&avif, 90).unwrap();
+        assert_eq!(avif_ori1, 6);
+        assert!(avif_rot1.windows(4).any(|w| w == b"irot"));
+        // Rotate another 90 deg CW -> 180 deg (orientation 3), updating existing irot in-place
+        let (avif_rot2, avif_ori2) = lossless_rotate_photo_bytes(&avif_rot1, 90).unwrap();
+        assert_eq!(avif_ori2, 3);
+        assert_eq!(avif_rot2.len(), avif_rot1.len());
+
+        let avif_dt = update_photo_exif_datetime_bytes(&avif_rot2, "2026:11:22 12:34:56").unwrap();
+        assert!(avif_dt.windows(19).any(|w| w == b"2026:11:22 12:34:56"));
+        let (avif_clean, avif_stripped) = strip_exif_privacy_bytes(&avif_dt).unwrap();
+        assert!(avif_stripped > 0);
+        assert!(!avif_clean.windows(19).any(|w| w == b"2026:11:22 12:34:56"));
     }
 }

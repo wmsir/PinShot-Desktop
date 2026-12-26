@@ -1,5 +1,227 @@
+<script module lang="ts">
+  /** Rectangle normalized to the source image (0..1). */
+  export interface NormRect {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }
+
+  /** Rectangle in CSS pixels (e.g. relative to a scroll container's viewport). */
+  export interface ViewRect {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  }
+
+  export interface StageMetrics {
+    width: number;
+    height: number;
+    scrollWidth?: number;
+    scrollHeight?: number;
+  }
+
+  const clamp01 = (v: number): number => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0);
+
+  /** `{left, top, right, bottom}` pixel box -> normalized rect. */
+  export function normalizeLtrbBox(
+    box: { left: number; top: number; right: number; bottom: number },
+    srcW: number,
+    srcH: number
+  ): NormRect {
+    if (!(srcW > 0) || !(srcH > 0)) return { x: 0, y: 0, w: 0, h: 0 };
+    const x1 = clamp01(Math.min(box.left, box.right) / srcW);
+    const x2 = clamp01(Math.max(box.left, box.right) / srcW);
+    const y1 = clamp01(Math.min(box.top, box.bottom) / srcH);
+    const y2 = clamp01(Math.max(box.top, box.bottom) / srcH);
+    return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+  }
+
+  /** `{x, y, width, height}` pixel bounds -> normalized rect. */
+  export function normalizeXywhBounds(
+    b: { x: number; y: number; width: number; height: number },
+    srcW: number,
+    srcH: number
+  ): NormRect {
+    return normalizeLtrbBox(
+      { left: b.x, top: b.y, right: b.x + b.width, bottom: b.y + b.height },
+      srcW,
+      srcH
+    );
+  }
+
+  /**
+   * Scroll offsets that center `box` (normalized to the image) inside the stage.
+   * `imgRect` is the displayed image rect relative to the stage viewport, which
+   * already reflects `current` scroll. Result is clamped to the scrollable range.
+   */
+  export function computeCenteredScroll(
+    box: NormRect,
+    imgRect: ViewRect,
+    stage: StageMetrics,
+    current: { left: number; top: number }
+  ): { left: number; top: number } {
+    const cx = imgRect.left + (box.x + box.w / 2) * imgRect.width;
+    const cy = imgRect.top + (box.y + box.h / 2) * imgRect.height;
+    let left = current.left + cx - stage.width / 2;
+    let top = current.top + cy - stage.height / 2;
+    const maxLeft = Math.max(0, (stage.scrollWidth ?? Number.POSITIVE_INFINITY) - stage.width);
+    const maxTop = Math.max(0, (stage.scrollHeight ?? Number.POSITIVE_INFINITY) - stage.height);
+    left = Math.round(Math.min(maxLeft, Math.max(0, left)));
+    top = Math.round(Math.min(maxTop, Math.max(0, top)));
+    return { left, top };
+  }
+
+  /** True when the box is entirely inside the stage viewport (with margin). */
+  export function isBoxVisibleInStage(
+    box: NormRect,
+    imgRect: ViewRect,
+    stage: StageMetrics,
+    margin = 8
+  ): boolean {
+    const l = imgRect.left + box.x * imgRect.width;
+    const t = imgRect.top + box.y * imgRect.height;
+    const r = l + box.w * imgRect.width;
+    const b = t + box.h * imgRect.height;
+    return l >= margin && t >= margin && r <= stage.width - margin && b <= stage.height - margin;
+  }
+
+  /**
+   * Block under a normalized point. Containing boxes win (smallest area first);
+   * otherwise the nearest box within `tolerance` (normalized distance) or null.
+   */
+  export function findBlockAtPoint<T extends { id: string; rect: NormRect }>(
+    blocks: T[],
+    x: number,
+    y: number,
+    tolerance = 0.01
+  ): string | null {
+    let best: { id: string; area: number } | null = null;
+    for (const b of blocks) {
+      const r = b.rect;
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+        const area = r.w * r.h;
+        if (!best || area < best.area) best = { id: b.id, area };
+      }
+    }
+    if (best) return best.id;
+    let near: { id: string; d: number } | null = null;
+    for (const b of blocks) {
+      const r = b.rect;
+      const dx = Math.max(r.x - x, 0, x - (r.x + r.w));
+      const dy = Math.max(r.y - y, 0, y - (r.y + r.h));
+      const d = Math.hypot(dx, dy);
+      if (d <= tolerance && (!near || d < near.d)) near = { id: b.id, d };
+    }
+    return near?.id ?? null;
+  }
+
+  /**
+   * Reading order: boxes grouped into visual rows (vertical-center within half
+   * median line height), rows top -> bottom, boxes left -> right. With
+   * `twoColumn`, left half of page is read fully before right half.
+   */
+  export function orderBlocksReadingOrder<T>(
+    blocks: T[],
+    getRect: (b: T) => NormRect,
+    twoColumn = false
+  ): T[] {
+    if (blocks.length <= 1) return [...blocks];
+    const items = blocks.map((b, i) => ({ b, r: getRect(b), i }));
+    const heights = items
+      .map((it) => it.r.h)
+      .filter((h) => h > 0)
+      .sort((a, b) => a - b);
+    const median = heights.length > 0 ? heights[Math.floor(heights.length / 2)] : 0.02;
+    const tol = Math.max(0.004, median / 2);
+
+    const orderGroup = (group: typeof items) => {
+      const sorted = [...group].sort(
+        (a, b) => a.r.y + a.r.h / 2 - (b.r.y + b.r.h / 2) || a.i - b.i
+      );
+      const rows: Array<{ cy: number; members: typeof items }> = [];
+      for (const it of sorted) {
+        const cy = it.r.y + it.r.h / 2;
+        const row = rows[rows.length - 1];
+        if (row && Math.abs(cy - row.cy) <= tol) {
+          row.members.push(it);
+          row.cy =
+            row.members.reduce((s, m) => s + m.r.y + m.r.h / 2, 0) / row.members.length;
+        } else {
+          rows.push({ cy, members: [it] });
+        }
+      }
+      return rows.flatMap((row) => row.members.sort((a, b) => a.r.x - b.r.x || a.i - b.i));
+    };
+
+    if (twoColumn) {
+      const left = items.filter((it) => it.r.x + it.r.w / 2 < 0.5);
+      const right = items.filter((it) => it.r.x + it.r.w / 2 >= 0.5);
+      return [...orderGroup(left), ...orderGroup(right)].map((it) => it.b);
+    }
+    return orderGroup(items).map((it) => it.b);
+  }
+
+  /** Joins proofread lines back into the full text (one line per row, blank rows dropped). */
+  export function rebuildTextFromLines(lines: string[]): string {
+    return lines
+      .map((l) => (l ?? '').replace(/\r?\n/g, ' ').trimEnd())
+      .filter((l) => l.trim().length > 0)
+      .join('\n');
+  }
+
+  /** Index after a keyboard step, clamped into `[0, length)`; -1 when empty. */
+  export function stepLineIndex(current: number, delta: number, length: number): number {
+    if (length <= 0) return -1;
+    const base = current < 0 ? (delta >= 0 ? -1 : length) : current;
+    return Math.min(length - 1, Math.max(0, base + delta));
+  }
+
+  /**
+   * Replaces one recognized line inside free-form (paragraph-merged) text.
+   * Picks the occurrence of `oldLine` nearest to `hintIndex`; when `oldLine` is
+   * empty, inserts at `hintIndex` (if given).
+   */
+  export function replaceLineInText(
+    fullText: string,
+    oldLine: string,
+    newLine: string,
+    hintIndex?: number | null
+  ): { text: string; index: number } {
+    const text = fullText ?? '';
+    const hint = hintIndex ?? null;
+    if (!oldLine) {
+      if (hint === null || hint < 0 || hint > text.length) return { text, index: -1 };
+      return { text: text.slice(0, hint) + newLine + text.slice(hint), index: hint };
+    }
+    if (hint !== null && hint >= 0 && text.startsWith(oldLine, hint)) {
+      return {
+        text: text.slice(0, hint) + newLine + text.slice(hint + oldLine.length),
+        index: hint,
+      };
+    }
+    let bestIdx = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    let from = text.indexOf(oldLine);
+    while (from !== -1) {
+      const d = hint === null ? from : Math.abs(from - hint);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = from;
+      }
+      from = text.indexOf(oldLine, from + 1);
+    }
+    if (bestIdx < 0) return { text, index: -1 };
+    return {
+      text: text.slice(0, bestIdx) + newLine + text.slice(bestIdx + oldLine.length),
+      index: bestIdx,
+    };
+  }
+</script>
+
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Icon from '../components/Icon.svelte';
   import {
     closeOcrResultWindow,
@@ -34,7 +256,9 @@
     type ScreenTranslationResult,
   } from '../lib/types';
 
-  type RightPaneMode = 'text' | 'table' | 'translate';
+  type RightPaneMode = 'text' | 'proof' | 'table' | 'translate';
+
+  const STAGE_ZOOMS = [1, 1.5, 2, 3] as const;
 
   let result = $state<OcrResultData | null>(null);
   let editableText = $state('');
@@ -59,6 +283,13 @@
   let showTranslationOverlay = $state(false);
   let sourceImgEl = $state<HTMLImageElement | null>(null);
 
+  // v1.18 line-by-line proofreading with bidirectional click-sync
+  let stageEl = $state<HTMLDivElement | null>(null);
+  let stageW = $state(0);
+  let stageZoom = $state<number>(1);
+  let lineEdits = $state<Record<string, string>>({});
+  let suppressStageScroll = false;
+
   const TRANSLATE_LANGS = [
     { code: 'zh-CN', label: '简体中文' },
     { code: 'zh-TW', label: '繁體中文' },
@@ -78,6 +309,26 @@
       return formatOcrAsTable([], { cleanNumbers });
     }
     return formatOcrAsTable(result.blocks, { cleanNumbers });
+  });
+  const blockRects = $derived.by(() => {
+    const map: Record<string, NormRect> = {};
+    if (!result || !(result.sourceWidth > 0) || !(result.sourceHeight > 0)) return map;
+    for (const b of result.blocks) {
+      map[b.id] = normalizeXywhBounds(b.bounds, result.sourceWidth, result.sourceHeight);
+    }
+    return map;
+  });
+  const orderedBlocks = $derived.by(() => {
+    if (!result) return [];
+    return orderBlocksReadingOrder(
+      result.blocks,
+      (b) => blockRects[b.id] ?? { x: 0, y: 0, w: 0, h: 0 }
+    );
+  });
+  const editedLineCount = $derived.by(() => {
+    if (!result) return 0;
+    return result.blocks.filter((b) => lineEdits[b.id] !== undefined && lineEdits[b.id] !== b.text)
+      .length;
   });
   const hasTranslation = $derived(Object.keys(translatedById).length > 0);
   const allTranslatedText = $derived.by(() => {
@@ -107,10 +358,108 @@
     return out;
   }
 
+  function scrollBehavior(): ScrollBehavior {
+    return typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ? 'auto'
+      : 'smooth';
+  }
+
+  /** Smoothly centers a recognized block's box inside the left image stage. */
+  function centerBlockInStage(id: string): void {
+    const rect = blockRects[id];
+    if (!rect || !stageEl || !sourceImgEl) return;
+    const sr = stageEl.getBoundingClientRect();
+    const ir = sourceImgEl.getBoundingClientRect();
+    const target = computeCenteredScroll(
+      rect,
+      {
+        left: ir.left - sr.left - stageEl.clientLeft,
+        top: ir.top - sr.top - stageEl.clientTop,
+        width: ir.width,
+        height: ir.height,
+      },
+      {
+        width: stageEl.clientWidth,
+        height: stageEl.clientHeight,
+        scrollWidth: stageEl.scrollWidth,
+        scrollHeight: stageEl.scrollHeight,
+      },
+      { left: stageEl.scrollLeft, top: stageEl.scrollTop }
+    );
+    if (target.left === stageEl.scrollLeft && target.top === stageEl.scrollTop) return;
+    stageEl.scrollTo({ left: target.left, top: target.top, behavior: scrollBehavior() });
+  }
+
+  /** Line focused in the proofreading list -> highlight + center its box on the image. */
+  function selectBlockFromLine(id: string): void {
+    activeBlockId = id;
+    if (suppressStageScroll) return;
+    centerBlockInStage(id);
+  }
+
+  /** Box clicked on the image -> open the proofreading list and focus the matching line. */
+  async function locateBlockFromBox(id: string): Promise<void> {
+    activeBlockId = id;
+    if (rightMode !== 'proof') {
+      rightMode = 'proof';
+    }
+    await tick();
+    const input = document.querySelector<HTMLInputElement>(
+      `input[data-proof-id="${CSS.escape(id)}"]`
+    );
+    if (!input) return;
+    suppressStageScroll = true;
+    try {
+      input.focus({ preventScroll: true });
+    } finally {
+      suppressStageScroll = false;
+    }
+    input.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+  }
+
+  async function copyBlockText(id: string): Promise<void> {
+    const blk = result?.blocks.find((b) => b.id === id);
+    if (!blk) return;
+    const text = lineEdits[id] ?? blk.text;
+    activeBlockId = id;
+    await copyTextToClipboard(text);
+    showNotice(`已复制单行：${text.slice(0, 24)}`);
+  }
+
+  function updateProofLine(id: string, value: string): void {
+    lineEdits = { ...lineEdits, [id]: value };
+    editableText = rebuildTextFromLines(orderedBlocks.map((b) => lineEdits[b.id] ?? b.text));
+  }
+
+  function resetProofLines(): void {
+    lineEdits = {};
+    editableText = result?.fullText ?? '';
+    showNotice('已撤销全部逐行修改');
+  }
+
+  function handleProofKeydown(e: KeyboardEvent, idx: number): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    let delta = 0;
+    if (e.key === 'ArrowDown' || e.key === 'Enter') delta = 1;
+    else if (e.key === 'ArrowUp') delta = -1;
+    if (delta === 0) return;
+    const next = stepLineIndex(idx, delta, orderedBlocks.length);
+    if (next < 0 || next === idx) return;
+    e.preventDefault();
+    const input = document.querySelector<HTMLInputElement>(
+      `input[data-proof-id="${CSS.escape(orderedBlocks[next].id)}"]`
+    );
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
+  }
+
   async function loadResult(): Promise<void> {
     try {
       const data = await getActiveOcrResult();
       result = data;
+      lineEdits = {};
       editableText = data?.fullText ?? '';
       translationResult = null;
       translatedById = {};
@@ -217,6 +566,7 @@
         enhancePreprocessing: nextEnhance,
       });
       result = updated;
+      lineEdits = {};
       editableText = updated.fullText;
       translationResult = null;
       translatedById = {};
@@ -667,6 +1017,16 @@
               : `原始截图与定位框 (${result.blocks.length})`}
           </strong>
           <div class="right-btns">
+            <select
+              class="lang-select"
+              bind:value={stageZoom}
+              aria-label="调整原图缩放比例，放大后点击右侧校对行会自动居中定位"
+              title="放大原图后，点击右侧任一校对行会自动平滑居中定位到该行"
+            >
+              {#each STAGE_ZOOMS as z (z)}
+                <option value={z}>{z === 1 ? '适应窗口' : `放大 ${Math.round(z * 100)}%`}</option>
+              {/each}
+            </select>
             {#if hasTranslation}
               <button
                 type="button"
@@ -717,8 +1077,16 @@
           </div>
         </div>
 
-        <div class="img-stage">
-          <div class="img-wrap">
+        <div
+          class="img-stage"
+          class:zoomed={stageZoom > 1}
+          bind:this={stageEl}
+          bind:clientWidth={stageW}
+        >
+          <div
+            class="img-wrap"
+            style:width={stageZoom > 1 ? `${Math.max(120, Math.round((stageW - 16) * stageZoom))}px` : null}
+          >
             <img
               bind:this={sourceImgEl}
               src={frameUrl(result.sourceFrameId)}
@@ -757,13 +1125,10 @@
                     style:top="{(blk.bounds.y / result.sourceHeight) * 100}%"
                     style:width="{(blk.bounds.width / result.sourceWidth) * 100}%"
                     style:height="{(blk.bounds.height / result.sourceHeight) * 100}%"
-                    title={blk.text}
-                    aria-label={`复制识别文本行：${blk.text}`}
-                    onclick={async () => {
-                      activeBlockId = blk.id;
-                      await copyTextToClipboard(blk.text);
-                      showNotice(`已复制单行：${blk.text.slice(0, 24)}`);
-                    }}
+                    title={`${lineEdits[blk.id] ?? blk.text}\n（单击定位到校对行，双击复制本行）`}
+                    aria-label={`定位校对识别文本行：${lineEdits[blk.id] ?? blk.text}（双击复制）`}
+                    onclick={() => locateBlockFromBox(blk.id)}
+                    ondblclick={() => copyBlockText(blk.id)}
                   ></button>
                 {/if}
               {/each}
@@ -784,6 +1149,18 @@
               onclick={() => (rightMode = 'text')}
             >
               文本编辑
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={rightMode === 'proof'}
+              aria-label="切换到逐行校对视图，点击行即在原图中定位"
+              onclick={() => (rightMode = 'proof')}
+            >
+              逐行校对
+              {#if editedLineCount > 0}
+                <span class="tab-badge mono">{editedLineCount}</span>
+              {/if}
             </button>
             <button
               type="button"
@@ -883,6 +1260,73 @@
             bind:value={editableText}
             aria-label="离线 OCR 识别文本编辑区"
           ></textarea>
+        {:else if rightMode === 'proof'}
+          <div class="right-btns">
+            <span class="table-meta">
+              点击任一行即在左侧原图定位；单击原图框选中对应行，双击框复制。逐行修改会同步更新「文本编辑」全文。
+            </span>
+          </div>
+          <div class="right-btns">
+            {#if editedLineCount > 0}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="撤销全部逐行修改并恢复识别原文"
+                onclick={resetProofLines}
+              >
+                撤销逐行修改（{editedLineCount}）
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="btn btn-sm btn-primary btn-icon-row"
+              aria-label="复制校对后的全部文本"
+              onclick={async () => {
+                await copyTextToClipboard(editableText);
+                showNotice('已复制校对后的全部文本');
+              }}
+            >
+              <Icon name="copy" size={13} />
+              <span>复制校对结果</span>
+            </button>
+          </div>
+
+          <div class="proof-list" role="list" aria-label="逐行校对列表">
+            {#if orderedBlocks.length === 0}
+              <div class="sub-empty">本次没有识别到可校对的文字行。</div>
+            {:else}
+              {#each orderedBlocks as blk, idx (blk.id)}
+                <div
+                  class="proof-row"
+                  class:active={activeBlockId === blk.id}
+                  class:edited={lineEdits[blk.id] !== undefined && lineEdits[blk.id] !== blk.text}
+                  role="listitem"
+                >
+                  <span class="proof-no mono">{idx + 1}</span>
+                  <input
+                    type="text"
+                    class="proof-input selectable"
+                    data-proof-id={blk.id}
+                    value={lineEdits[blk.id] ?? blk.text}
+                    aria-label={`校对第 ${idx + 1} 行：${blk.text.slice(0, 18)}`}
+                    onfocus={() => selectBlockFromLine(blk.id)}
+                    onclick={() => selectBlockFromLine(blk.id)}
+                    oninput={(e) => updateProofLine(blk.id, e.currentTarget.value)}
+                    onkeydown={(e) => handleProofKeydown(e, idx)}
+                  />
+                  <button
+                    type="button"
+                    class="proof-copy"
+                    title="复制本行"
+                    aria-label={`复制第 ${idx + 1} 行`}
+                    onclick={() => copyBlockText(blk.id)}
+                  >
+                    <Icon name="copy" size={12} />
+                  </button>
+                </div>
+              {/each}
+            {/if}
+          </div>
         {:else if rightMode === 'table'}
           <div class="table-toolbar">
             <label class="enhance-toggle" title="自动去除 ¥/$ 千分位逗号并将 (1,200) 转为 -1200，粘贴到 Excel 可直接 =SUM() 求和；保留日期、手机号与前导零编码">
@@ -1370,6 +1814,23 @@
     max-width: 100%;
   }
 
+  .img-stage.zoomed {
+    justify-content: flex-start;
+    align-items: flex-start;
+  }
+
+  .img-stage.zoomed .img-wrap {
+    max-width: none;
+    flex-shrink: 0;
+    margin: auto;
+  }
+
+  .img-stage.zoomed .src-img {
+    width: 100%;
+    max-width: none;
+    max-height: none;
+  }
+
   .src-img {
     display: block;
     max-width: 100%;
@@ -1390,6 +1851,81 @@
   .ocr-box.active {
     border-color: #fbbf24;
     background: rgba(251, 191, 36, 0.24);
+  }
+
+  .ocr-box.active {
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.55);
+    z-index: 3;
+  }
+
+  .proof-list {
+    flex: 1;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-right: 2px;
+  }
+
+  .proof-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-input);
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+
+  .proof-row.active {
+    border-color: #fbbf24;
+    background: rgba(251, 191, 36, 0.1);
+  }
+
+  .proof-row.edited .proof-no {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .proof-no {
+    flex: 0 0 auto;
+    min-width: 26px;
+    text-align: center;
+    font-size: 10.5px;
+    padding: 1px 4px;
+    border-radius: 99px;
+    color: var(--text-muted);
+  }
+
+  .proof-input {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 13px;
+  }
+
+  .proof-copy {
+    flex: 0 0 auto;
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .proof-copy:hover {
+    background: var(--bg-card);
+    color: var(--brand-text);
   }
 
   .tr-bubble {

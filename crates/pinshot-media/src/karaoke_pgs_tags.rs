@@ -1,6 +1,7 @@
-//! Offline vocal isolation PCM16 DSP pre-filter, audio tag & embedded lyrics reader/writer
-//! (MP3 ID3v2.3/v2.4, FLAC VorbisComment/Picture, M4A/MP4 ilst), companion `.lrc`/`.srt`
-//! lyrics auto-matcher, and Blu-ray PGS (`.sup`) / DVD VobSub (`.idx`/`.sub`) bitmap subtitle decoder.
+//! Offline universal vocal & accompaniment isolation DSP engine (8/16/24/32-bit PCM & 32-bit IEEE Float WAV),
+//! audio tag & embedded lyrics reader/writer (MP3 ID3v2.3/v2.4, FLAC VorbisComment/Picture, M4A/MP4 ilst,
+//! OGG Vorbis / OPUS OpusTags with exact Ogg CRC32, WAV RIFF LIST-INFO + ID3v2.4, APE / WV APEv2),
+//! companion `.lrc`/`.srt` lyrics auto-matcher, and Blu-ray PGS (`.sup`) / DVD VobSub (`.idx`/`.sub`) bitmap subtitle decoder.
 
 use pinshot_core::{parse_subtitle_text, BilingualSubtitleCue};
 use pinshot_platform::{encode_rgba_png_fast, RgbaFrame};
@@ -114,6 +115,7 @@ pub fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
 pub struct VocalIsolationReport {
     pub input_path: String,
     pub output_path: String,
+    pub accompaniment_output_path: String,
     pub sample_rate: u32,
     pub input_channels: u16,
     pub output_channels: u16,
@@ -152,6 +154,24 @@ impl BiquadFilter {
         }
     }
 
+    fn lowpass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
+        let clamped_f = freq_hz.clamp(20.0, (sample_rate * 0.45).max(40.0));
+        let omega = 2.0 * PI * clamped_f / sample_rate;
+        let cos_w = omega.cos();
+        let sin_w = omega.sin();
+        let alpha = sin_w / (2.0 * q.max(0.1));
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w) * 0.5) / a0,
+            b1: (1.0 - cos_w) / a0,
+            b2: ((1.0 - cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     fn peaking_eq(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
         let clamped_f = freq_hz.clamp(60.0, (sample_rate * 0.44).max(120.0));
         let a = 10.0_f64.powf(gain_db / 40.0);
@@ -180,19 +200,24 @@ impl BiquadFilter {
     }
 }
 
-struct ParsedPcm16Wav<'a> {
+struct ParsedUniversalWav {
     sample_rate: u32,
     channels: u16,
-    pcm_data: &'a [u8],
+    left: Vec<f64>,
+    right: Vec<f64>,
 }
 
-fn parse_pcm16_wav_slice(wav_bytes: &[u8]) -> Result<ParsedPcm16Wav<'_>, String> {
+/// Decodes 8-bit, 16-bit, 24-bit, 32-bit PCM (`format_tag == 1`) AND 32-bit/64-bit IEEE Float
+/// (`format_tag == 3`), including `WAVE_FORMAT_EXTENSIBLE` (`format_tag == 0xFFFE`), into normalized
+/// `[-1.0, 1.0]` floating-point frames.
+fn parse_universal_wav_frames(wav_bytes: &[u8]) -> Result<ParsedUniversalWav, String> {
     if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
         return Err("输入不是有效的 RIFF WAVE 音频".to_string());
     }
     let mut audio_format: u16 = 0;
     let mut channels: u16 = 0;
     let mut sample_rate: u32 = 0;
+    let mut block_align: u16 = 0;
     let mut bits_per_sample: u16 = 0;
     let mut pcm_data: Option<&[u8]> = None;
 
@@ -212,6 +237,7 @@ fn parse_pcm16_wav_slice(wav_bytes: &[u8]) -> Result<ParsedPcm16Wav<'_>, String>
             audio_format = u16::from_le_bytes([fmt[0], fmt[1]]);
             channels = u16::from_le_bytes([fmt[2], fmt[3]]);
             sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
             bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
             if audio_format == 0xFFFE && fmt.len() >= 26 {
                 audio_format = u16::from_le_bytes([fmt[24], fmt[25]]);
@@ -224,14 +250,85 @@ fn parse_pcm16_wav_slice(wav_bytes: &[u8]) -> Result<ParsedPcm16Wav<'_>, String>
     }
 
     let data = pcm_data.ok_or_else(|| "WAV 音频缺少 data 采样块".to_string())?;
-    if audio_format != 1 || bits_per_sample != 16 || !(1..=2).contains(&channels) || sample_rate == 0
-    {
-        return Err("人声提纯仅支持 16-bit PCM 单声道或立体声 WAV".to_string());
+    let format_supported = (audio_format == 1 && matches!(bits_per_sample, 8 | 16 | 24 | 32))
+        || (audio_format == 3 && matches!(bits_per_sample, 32 | 64));
+    if !format_supported || channels == 0 || sample_rate == 0 {
+        return Err(
+            "人声/伴奏分离支持 8/16/24/32-bit PCM 及 32-bit IEEE Float WAV 音频（或通过影音扩展自动转码常见音视频）"
+                .to_string(),
+        );
     }
-    Ok(ParsedPcm16Wav {
+
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    let min_frame_bytes = usize::from(channels).saturating_mul(bytes_per_sample);
+    if min_frame_bytes == 0 {
+        return Err("WAV 音频帧格式无效".to_string());
+    }
+    let frame_stride = usize::from(block_align).max(min_frame_bytes);
+    let frame_count = data.len() / frame_stride;
+    if frame_count == 0 {
+        return Err("WAV 音频采样帧为空".to_string());
+    }
+
+    let decode_sample = |slice: &[u8]| -> f64 {
+        match (audio_format, bits_per_sample) {
+            (1, 8) => (f64::from(slice[0]) - 128.0) / 128.0,
+            (1, 16) => f64::from(i16::from_le_bytes([slice[0], slice[1]])) / 32768.0,
+            (1, 24) => {
+                let raw = i32::from(slice[0])
+                    | (i32::from(slice[1]) << 8)
+                    | (i32::from(slice[2]) << 16);
+                let signed = if (raw & 0x0080_0000) != 0 {
+                    raw | !0x00FF_FFFF
+                } else {
+                    raw
+                };
+                f64::from(signed) / 8_388_608.0
+            }
+            (1, 32) => {
+                f64::from(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+                    / 2_147_483_648.0
+            }
+            (3, 32) => {
+                let v = f64::from(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]));
+                if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            (3, 64) => {
+                let v = f64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    };
+
+    let mut left = Vec::with_capacity(frame_count);
+    let mut right = Vec::with_capacity(frame_count);
+    for frame in data.chunks_exact(frame_stride) {
+        let l = decode_sample(&frame[0..bytes_per_sample]);
+        let r = if channels >= 2 {
+            decode_sample(&frame[bytes_per_sample..bytes_per_sample * 2])
+        } else {
+            l
+        };
+        left.push(l);
+        right.push(r);
+    }
+
+    Ok(ParsedUniversalWav {
         sample_rate,
         channels,
-        pcm_data: data,
+        left,
+        right,
     })
 }
 
@@ -259,18 +356,42 @@ fn encode_mono_pcm16_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
     out
 }
 
-/// Applies stereo Mid `(L+R)/2` vs Side `(L-R)/2` adaptive center-vocal gating, 180 Hz biquad
-/// high-pass filtering, 4.2 kHz vocal presence peaking boost, and percussive transient limiting
-/// to isolate singing/spoken vocals from heavy stereo BGM accompaniment.
-pub fn isolate_vocals_pcm16_wav(input_wav_bytes: &[u8]) -> Result<(Vec<u8>, VocalIsolationReport), String> {
-    let parsed = parse_pcm16_wav_slice(input_wav_bytes)?;
-    let sr = f64::from(parsed.sample_rate);
-    let ch = usize::from(parsed.channels);
-    let block_bytes = ch * 2;
-    let frame_count = parsed.pcm_data.len() / block_bytes;
-    if frame_count == 0 {
-        return Err("WAV 音频采样帧为空".to_string());
+fn encode_stereo_pcm16_wav(sample_rate: u32, left: &[i16], right: &[i16]) -> Vec<u8> {
+    let frames = left.len().min(right.len());
+    let data_bytes = (frames.saturating_mul(4)) as u32;
+    let riff_size = data_bytes.saturating_add(36);
+    let byte_rate = sample_rate.saturating_mul(4);
+    let mut out = Vec::with_capacity(44 + frames * 4);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&4_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        out.extend_from_slice(&left[i].to_le_bytes());
+        out.extend_from_slice(&right[i].to_le_bytes());
     }
+    out
+}
+
+/// Universally decodes 8/16/24/32-bit PCM & 32/64-bit IEEE Float WAV (including `WAVE_FORMAT_EXTENSIBLE`)
+/// and separates both:
+/// 1) Isolated mono vocals WAV (adaptive Mid/Side center gating + 180 Hz HPF + 4.2 kHz vocal presence boost + limiter)
+/// 2) Isolated stereo accompaniment/karaoke WAV (phase-cancelled Side + <160 Hz bass retention + center vocal suppression)
+pub fn isolate_vocals_and_accompaniment(
+    input_wav_bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, VocalIsolationReport), String> {
+    let parsed = parse_universal_wav_frames(input_wav_bytes)?;
+    let sr = f64::from(parsed.sample_rate);
+    let frame_count = parsed.left.len();
 
     let env_coeff = (-1.0 / (0.015 * sr).max(1.0)).exp();
     let gate_smooth = 1.0 - (-1.0 / (0.008 * sr).max(1.0)).exp();
@@ -280,6 +401,8 @@ pub fn isolate_vocals_pcm16_wav(input_wav_bytes: &[u8]) -> Result<(Vec<u8>, Voca
     let mut hp_180 = BiquadFilter::highpass(sr, 180.0, std::f64::consts::FRAC_1_SQRT_2);
     let presence_freq = 4200.0_f64.min(sr * 0.42);
     let mut eq_4k2 = BiquadFilter::peaking_eq(sr, presence_freq, 1.1, 5.2);
+    let mut lp_bass_160 = BiquadFilter::lowpass(sr, 160.0, std::f64::consts::FRAC_1_SQRT_2);
+    let mut hp_air_5k = BiquadFilter::highpass(sr, 5200.0_f64.min(sr * 0.42), std::f64::consts::FRAC_1_SQRT_2);
 
     let mut env_m = 0.0_f64;
     let mut env_s = 0.0_f64;
@@ -287,111 +410,142 @@ pub fn isolate_vocals_pcm16_wav(input_wav_bytes: &[u8]) -> Result<(Vec<u8>, Voca
     let mut env_fast = 0.0_f64;
     let mut env_slow = 0.0_f64;
 
-    let mut stage_buf = Vec::with_capacity(frame_count);
-    let mut peak_abs = 0.0_f64;
+    let mut vocal_buf = Vec::with_capacity(frame_count);
+    let mut acc_l_buf = Vec::with_capacity(frame_count);
+    let mut acc_r_buf = Vec::with_capacity(frame_count);
+    let mut vocal_peak = 0.0_f64;
+    let mut acc_peak = 0.0_f64;
     let mut vocal_ratio_sum = 0.0_f64;
 
-    if ch == 2 {
-        for frame in parsed.pcm_data.chunks(4) {
-            if frame.len() < 4 {
-                break;
-            }
-            let l = f64::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
-            let r = f64::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0;
-            let mid = 0.5 * (l + r);
-            let side = 0.5 * (l - r);
+    let is_stereo = parsed.channels >= 2;
+    for i in 0..frame_count {
+        let l = parsed.left[i];
+        let r = parsed.right[i];
+        let mid = 0.5 * (l + r);
+        let side = 0.5 * (l - r);
 
+        let gated_vocal_in = if is_stereo {
             env_m = env_coeff * env_m + (1.0 - env_coeff) * mid.abs();
             env_s = env_coeff * env_s + (1.0 - env_coeff) * side.abs();
             let center_ratio = env_m / (env_m + env_s + 1e-6);
             vocal_ratio_sum += center_ratio;
-
             let target_gate = ((center_ratio - 0.30) / 0.45).clamp(0.06, 1.0);
             smoothed_gate += gate_smooth * (target_gate - smoothed_gate);
-
-            let gated = mid * smoothed_gate;
-            let filtered = eq_4k2.process(hp_180.process(gated));
-
-            let abs_f = filtered.abs();
-            env_fast = fast_coeff * env_fast + (1.0 - fast_coeff) * abs_f;
-            env_slow = slow_coeff * env_slow + (1.0 - slow_coeff) * abs_f;
-            let transient_gain = if env_slow > 1e-4 && env_fast > env_slow * 2.2 {
-                let excess = (env_fast / env_slow) - 2.2;
-                (1.0 / (1.0 + excess * 0.65)).clamp(0.25, 1.0)
-            } else {
-                1.0
-            };
-
-            let limited = (filtered * transient_gain).tanh();
-            peak_abs = peak_abs.max(limited.abs());
-            stage_buf.push(limited);
-        }
-    } else {
-        for frame in parsed.pcm_data.chunks(2) {
-            if frame.len() < 2 {
-                break;
-            }
-            let mono = f64::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
+            mid * smoothed_gate
+        } else {
             vocal_ratio_sum += 1.0;
+            mid
+        };
 
-            let filtered = eq_4k2.process(hp_180.process(mono));
-            let abs_f = filtered.abs();
-            env_fast = fast_coeff * env_fast + (1.0 - fast_coeff) * abs_f;
-            env_slow = slow_coeff * env_slow + (1.0 - slow_coeff) * abs_f;
-            let transient_gain = if env_slow > 1e-4 && env_fast > env_slow * 2.2 {
-                let excess = (env_fast / env_slow) - 2.2;
-                (1.0 / (1.0 + excess * 0.65)).clamp(0.25, 1.0)
-            } else {
-                1.0
-            };
+        let filtered_vocal = eq_4k2.process(hp_180.process(gated_vocal_in));
+        let abs_f = filtered_vocal.abs();
+        env_fast = fast_coeff * env_fast + (1.0 - fast_coeff) * abs_f;
+        env_slow = slow_coeff * env_slow + (1.0 - slow_coeff) * abs_f;
+        let transient_gain = if env_slow > 1e-4 && env_fast > env_slow * 2.2 {
+            let excess = (env_fast / env_slow) - 2.2;
+            (1.0 / (1.0 + excess * 0.65)).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        let vocal_limited = (filtered_vocal * transient_gain).tanh();
+        vocal_peak = vocal_peak.max(vocal_limited.abs());
+        vocal_buf.push(vocal_limited);
 
-            let limited = (filtered * transient_gain).tanh();
-            peak_abs = peak_abs.max(limited.abs());
-            stage_buf.push(limited);
-        }
+        // Accompaniment / instrumental extraction: retain low-end bass (<160 Hz) + stereo side + high air
+        let bass = lp_bass_160.process(mid);
+        let air = hp_air_5k.process(mid);
+        let (acc_l, acc_r) = if is_stereo {
+            let vocal_band_mid = mid - bass - air;
+            let residual_mid = vocal_band_mid * (1.0 - 0.90 * smoothed_gate).clamp(0.05, 0.35);
+            let base = bass + air * 0.65 + residual_mid;
+            ((base + side).tanh(), (base - side).tanh())
+        } else {
+            let instr = (bass + air * 0.7).tanh();
+            (instr, instr)
+        };
+        acc_peak = acc_peak.max(acc_l.abs().max(acc_r.abs()));
+        acc_l_buf.push(acc_l);
+        acc_r_buf.push(acc_r);
     }
 
-    let norm_gain = if peak_abs > 1e-4 {
-        (0.76 / peak_abs).clamp(0.5, 6.0)
+    let vocal_gain = if vocal_peak > 1e-4 {
+        (0.76 / vocal_peak).clamp(0.5, 6.0)
     } else {
         1.0
     };
-    let mut pcm_out = Vec::with_capacity(stage_buf.len());
-    for s in stage_buf {
-        let clamped = (s * norm_gain).clamp(-0.999, 0.999);
-        pcm_out.push((clamped * 32767.0).round() as i16);
+    let acc_gain = if acc_peak > 1e-4 {
+        (0.82 / acc_peak).clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+
+    let mut vocal_pcm = Vec::with_capacity(frame_count);
+    let mut acc_l_pcm = Vec::with_capacity(frame_count);
+    let mut acc_r_pcm = Vec::with_capacity(frame_count);
+    for i in 0..frame_count {
+        let v = (vocal_buf[i] * vocal_gain).clamp(-0.999, 0.999);
+        vocal_pcm.push((v * 32767.0).round() as i16);
+        let al = (acc_l_buf[i] * acc_gain).clamp(-0.999, 0.999);
+        let ar = (acc_r_buf[i] * acc_gain).clamp(-0.999, 0.999);
+        acc_l_pcm.push((al * 32767.0).round() as i16);
+        acc_r_pcm.push((ar * 32767.0).round() as i16);
     }
 
-    let out_wav = encode_mono_pcm16_wav(parsed.sample_rate, &pcm_out);
-    let duration_ms = ((pcm_out.len() as u64).saturating_mul(1000)) / u64::from(parsed.sample_rate);
-    let avg_ratio = (vocal_ratio_sum / (pcm_out.len().max(1) as f64)) as f32;
+    let vocals_wav = encode_mono_pcm16_wav(parsed.sample_rate, &vocal_pcm);
+    let acc_wav = encode_stereo_pcm16_wav(parsed.sample_rate, &acc_l_pcm, &acc_r_pcm);
+    let duration_ms = ((vocal_pcm.len() as u64).saturating_mul(1000)) / u64::from(parsed.sample_rate);
+    let avg_ratio = (vocal_ratio_sum / (vocal_pcm.len().max(1) as f64)) as f32;
 
     let report = VocalIsolationReport {
         input_path: String::new(),
         output_path: String::new(),
+        accompaniment_output_path: String::new(),
         sample_rate: parsed.sample_rate,
         input_channels: parsed.channels,
         output_channels: 1,
-        frame_count: pcm_out.len(),
+        frame_count: vocal_pcm.len(),
         duration_ms,
         vocal_presence_ratio: avg_ratio.clamp(0.0, 1.0),
     };
-    Ok((out_wav, report))
+    Ok((vocals_wav, acc_wav, report))
+}
+
+/// Applies stereo Mid `(L+R)/2` vs Side `(L-R)/2` adaptive center-vocal gating, 180 Hz biquad
+/// high-pass filtering, 4.2 kHz vocal presence peaking boost, and percussive transient limiting
+/// to isolate singing/spoken vocals from heavy stereo BGM accompaniment.
+pub fn isolate_vocals_pcm16_wav(input_wav_bytes: &[u8]) -> Result<(Vec<u8>, VocalIsolationReport), String> {
+    let (vocals_wav, _acc_wav, report) = isolate_vocals_and_accompaniment(input_wav_bytes)?;
+    Ok((vocals_wav, report))
+}
+
+pub fn isolate_vocals_and_accompaniment_files(
+    input_path: &Path,
+    vocals_output_path: &Path,
+    accompaniment_output_path: Option<&Path>,
+) -> Result<VocalIsolationReport, String> {
+    let raw = fs::read(input_path).map_err(|e| format!("读取 WAV 音频失败: {e}"))?;
+    let (vocals_wav, acc_wav, mut report) = isolate_vocals_and_accompaniment(&raw)?;
+    if let Some(parent) = vocals_output_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(vocals_output_path, &vocals_wav).map_err(|e| format!("写入人声提纯 WAV 失败: {e}"))?;
+    report.input_path = input_path.to_string_lossy().into_owned();
+    report.output_path = vocals_output_path.to_string_lossy().into_owned();
+    if let Some(acc_path) = accompaniment_output_path {
+        if let Some(parent) = acc_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(acc_path, &acc_wav).map_err(|e| format!("写入伴奏分离 WAV 失败: {e}"))?;
+        report.accompaniment_output_path = acc_path.to_string_lossy().into_owned();
+    }
+    Ok(report)
 }
 
 pub fn isolate_vocals_pcm16_wav_file(
     input_path: &Path,
     output_path: &Path,
 ) -> Result<VocalIsolationReport, String> {
-    let raw = fs::read(input_path).map_err(|e| format!("读取 WAV 音频失败: {e}"))?;
-    let (out_wav, mut report) = isolate_vocals_pcm16_wav(&raw)?;
-    if let Some(parent) = output_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    fs::write(output_path, &out_wav).map_err(|e| format!("写入人声提纯 WAV 失败: {e}"))?;
-    report.input_path = input_path.to_string_lossy().into_owned();
-    report.output_path = output_path.to_string_lossy().into_owned();
-    Ok(report)
+    isolate_vocals_and_accompaniment_files(input_path, output_path, None)
 }
 
 // ============================================================================
@@ -443,6 +597,23 @@ fn detect_audio_container_format(path: &Path, bytes: &[u8]) -> &'static str {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         return "m4a";
     }
+    if bytes.len() >= 28 && &bytes[0..4] == b"OggS" {
+        let seg_count = usize::from(bytes[26]);
+        let payload_off = 27 + seg_count;
+        if bytes.len() >= payload_off + 8 && &bytes[payload_off..payload_off + 8] == b"OpusHead" {
+            return "opus";
+        }
+        return "ogg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "wav";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"MAC " {
+        return "ape";
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"wvpk" {
+        return "wv";
+    }
     if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
         return "mp3";
     }
@@ -455,6 +626,11 @@ fn detect_audio_container_format(path: &Path, bytes: &[u8]) -> &'static str {
         Some("mp3") => "mp3",
         Some("flac") => "flac",
         Some("m4a" | "mp4" | "m4b" | "aac") => "m4a",
+        Some("ogg" | "oga") => "ogg",
+        Some("opus") => "opus",
+        Some("wav" | "wave") => "wav",
+        Some("ape") => "ape",
+        Some("wv") => "wv",
         _ => "unknown",
     }
 }
@@ -1503,8 +1679,867 @@ pub fn write_m4a_metadata_bytes(
     Ok(out)
 }
 
+// --- OGG Vorbis & OPUS (RFC 3533 Ogg framing with exact Ogg CRC32 + VorbisComment / OpusTags) ---
+
+pub fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+#[derive(Debug, Clone)]
+struct OggPage {
+    header_type: u8,
+    granule_pos: u64,
+    serial_no: u32,
+    page_seq: u32,
+    segments: Vec<u8>,
+    body: Vec<u8>,
+}
+
+fn parse_ogg_pages(bytes: &[u8]) -> Result<Vec<OggPage>, String> {
+    let mut pages = Vec::new();
+    let mut pos = 0_usize;
+    while pos + 27 <= bytes.len() {
+        if &bytes[pos..pos + 4] != b"OggS" || bytes[pos + 4] != 0 {
+            return Err("不是有效的 Ogg 音频封装页".to_string());
+        }
+        let header_type = bytes[pos + 5];
+        let granule_pos = u64::from_le_bytes([
+            bytes[pos + 6],
+            bytes[pos + 7],
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+        ]);
+        let serial_no = u32::from_le_bytes([
+            bytes[pos + 14],
+            bytes[pos + 15],
+            bytes[pos + 16],
+            bytes[pos + 17],
+        ]);
+        let page_seq = u32::from_le_bytes([
+            bytes[pos + 18],
+            bytes[pos + 19],
+            bytes[pos + 20],
+            bytes[pos + 21],
+        ]);
+        let seg_count = usize::from(bytes[pos + 26]);
+        let seg_start = pos + 27;
+        let seg_end = seg_start + seg_count;
+        if seg_end > bytes.len() {
+            return Err("Ogg 分段表超出文件末尾".to_string());
+        }
+        let segments = bytes[seg_start..seg_end].to_vec();
+        let body_len: usize = segments.iter().map(|&s| usize::from(s)).sum();
+        let body_end = seg_end.saturating_add(body_len);
+        if body_end > bytes.len() {
+            return Err("Ogg 页内容超出文件末尾".to_string());
+        }
+        let body = bytes[seg_end..body_end].to_vec();
+        pages.push(OggPage {
+            header_type,
+            granule_pos,
+            serial_no,
+            page_seq,
+            segments,
+            body,
+        });
+        pos = body_end;
+    }
+    if pages.is_empty() {
+        return Err("Ogg 文件不包含有效数据页".to_string());
+    }
+    Ok(pages)
+}
+
+fn serialize_ogg_page(
+    header_type: u8,
+    granule_pos: u64,
+    serial_no: u32,
+    page_seq: u32,
+    segments: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut page = Vec::with_capacity(27 + segments.len() + body.len());
+    page.extend_from_slice(b"OggS");
+    page.push(0); // stream_structure_version
+    page.push(header_type);
+    page.extend_from_slice(&granule_pos.to_le_bytes());
+    page.extend_from_slice(&serial_no.to_le_bytes());
+    page.extend_from_slice(&page_seq.to_le_bytes());
+    page.extend_from_slice(&0_u32.to_le_bytes()); // CRC placeholder
+    page.push(segments.len() as u8);
+    page.extend_from_slice(segments);
+    page.extend_from_slice(body);
+    let crc = ogg_crc32(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+fn pack_ogg_packet_pages(
+    packet: &[u8],
+    serial_no: u32,
+    next_seq: &mut u32,
+    final_granule: u64,
+    base_header_type: u8,
+) -> Vec<Vec<u8>> {
+    let mut lacing = Vec::with_capacity(packet.len() / 255 + 1);
+    let mut rem = packet.len();
+    while rem >= 255 {
+        lacing.push(255_u8);
+        rem -= 255;
+    }
+    lacing.push(rem as u8);
+
+    let mut out_pages = Vec::new();
+    let mut seg_cursor = 0_usize;
+    let mut data_cursor = 0_usize;
+    let mut first_page = true;
+
+    while seg_cursor < lacing.len() {
+        let end_seg = (seg_cursor + 255).min(lacing.len());
+        let seg_slice = &lacing[seg_cursor..end_seg];
+        let body_len: usize = seg_slice.iter().map(|&s| usize::from(s)).sum();
+        let is_last_page = end_seg == lacing.len();
+        let htype = if first_page {
+            base_header_type
+        } else {
+            0x01 // continued packet
+        };
+        let granule = if is_last_page { final_granule } else { u64::MAX };
+        let body_slice = &packet[data_cursor..data_cursor + body_len];
+        out_pages.push(serialize_ogg_page(
+            htype,
+            granule,
+            serial_no,
+            *next_seq,
+            seg_slice,
+            body_slice,
+        ));
+        *next_seq = next_seq.wrapping_add(1);
+        seg_cursor = end_seg;
+        data_cursor += body_len;
+        first_page = false;
+    }
+    out_pages
+}
+
+fn parse_flac_picture_block_into(body: &[u8], meta: &mut AudioMetadataAndLyrics) {
+    if body.len() < 32 || !meta.cover_base64.is_empty() {
+        return;
+    }
+    let mime_len = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    let desc_off = 8_usize.saturating_add(mime_len);
+    if desc_off + 4 > body.len() {
+        return;
+    }
+    let mime_raw = String::from_utf8_lossy(&body[8..desc_off]).into_owned();
+    let desc_len = u32::from_be_bytes([
+        body[desc_off],
+        body[desc_off + 1],
+        body[desc_off + 2],
+        body[desc_off + 3],
+    ]) as usize;
+    let dim_off = desc_off.saturating_add(4).saturating_add(desc_len);
+    let data_len_off = dim_off.saturating_add(16);
+    if data_len_off + 4 > body.len() {
+        return;
+    }
+    let img_len = u32::from_be_bytes([
+        body[data_len_off],
+        body[data_len_off + 1],
+        body[data_len_off + 2],
+        body[data_len_off + 3],
+    ]) as usize;
+    let img_off = data_len_off + 4;
+    if img_off + img_len <= body.len() && img_len <= MAX_COVER_IMAGE_BYTES {
+        let img = &body[img_off..img_off + img_len];
+        meta.cover_mime = detect_image_mime(img, Some(&mime_raw));
+        meta.cover_base64 = encode_base64_std(img);
+    }
+}
+
+fn parse_vorbis_comment_body(
+    body: &[u8],
+    meta: &mut AudioMetadataAndLyrics,
+    vendor_out: Option<&mut String>,
+    preserved_out: Option<&mut Vec<(String, String)>>,
+) {
+    if body.len() < 8 {
+        return;
+    }
+    let vendor_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let count_off = 4_usize.saturating_add(vendor_len);
+    if count_off + 4 > body.len() {
+        return;
+    }
+    if let Some(v) = vendor_out {
+        *v = String::from_utf8_lossy(&body[4..count_off]).into_owned();
+    }
+    let count = u32::from_le_bytes([
+        body[count_off],
+        body[count_off + 1],
+        body[count_off + 2],
+        body[count_off + 3],
+    ]) as usize;
+    let mut cur = count_off + 4;
+    let mut preserved = Vec::new();
+    for _ in 0..count.min(4096) {
+        if cur + 4 > body.len() {
+            break;
+        }
+        let clen = u32::from_le_bytes([body[cur], body[cur + 1], body[cur + 2], body[cur + 3]]) as usize;
+        cur += 4;
+        if cur + clen > body.len() {
+            break;
+        }
+        let entry = String::from_utf8_lossy(&body[cur..cur + clen]);
+        if let Some((k, v)) = entry.split_once('=') {
+            let up = k.trim().to_ascii_uppercase();
+            match up.as_str() {
+                "TITLE" => meta.title = v.trim().to_string(),
+                "ARTIST" => meta.artist = v.trim().to_string(),
+                "ALBUM" => meta.album = v.trim().to_string(),
+                "LYRICS" | "UNSYNCEDLYRICS"
+                    if meta.lyrics.is_empty() || has_lrc_timestamps(v) =>
+                {
+                    meta.lyrics = v.trim().to_string();
+                }
+                "METADATA_BLOCK_PICTURE" => {
+                    if let Ok(pic_block) = decode_base64_std(v.trim()) {
+                        parse_flac_picture_block_into(&pic_block, meta);
+                    }
+                }
+                _ => {
+                    if preserved_out.is_some() {
+                        preserved.push((k.trim().to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+        cur += clen;
+    }
+    if let Some(out) = preserved_out {
+        *out = preserved;
+    }
+}
+
+/// Extracts initial logical Ogg packets (up to `max_packets`) from the header pages of the primary
+/// logical bitstream, returning `(packets, next_page_idx, leftover_packets_on_last_header_page)`.
+fn extract_ogg_header_packets(
+    pages: &[OggPage],
+    max_packets: usize,
+) -> (Vec<Vec<u8>>, usize, Vec<Vec<u8>>) {
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    let mut cur_pkt: Vec<u8> = Vec::new();
+    let mut page_idx = 0_usize;
+    let mut leftover: Vec<Vec<u8>> = Vec::new();
+
+    while page_idx < pages.len() {
+        let p = &pages[page_idx];
+        let mut off = 0_usize;
+        let mut page_finished_target = false;
+        for &seg in &p.segments {
+            let seg_len = usize::from(seg);
+            let end = (off + seg_len).min(p.body.len());
+            cur_pkt.extend_from_slice(&p.body[off..end]);
+            off = end;
+            if seg < 255 {
+                let done = std::mem::take(&mut cur_pkt);
+                if packets.len() < max_packets {
+                    packets.push(done);
+                    if packets.len() == max_packets {
+                        page_finished_target = true;
+                    }
+                } else {
+                    leftover.push(done);
+                }
+            }
+        }
+        page_idx += 1;
+        if page_finished_target && cur_pkt.is_empty() {
+            break;
+        }
+    }
+    (packets, page_idx, leftover)
+}
+
+pub fn read_ogg_metadata_bytes(bytes: &[u8]) -> AudioMetadataAndLyrics {
+    let mut meta = AudioMetadataAndLyrics {
+        format: "ogg".to_string(),
+        editable: true,
+        ..Default::default()
+    };
+    let Ok(pages) = parse_ogg_pages(bytes) else {
+        return meta;
+    };
+    let (packets, _, _) = extract_ogg_header_packets(&pages, 2);
+    if packets.is_empty() {
+        return meta;
+    }
+    if packets[0].starts_with(b"OpusHead") {
+        meta.format = "opus".to_string();
+    }
+    if packets.len() >= 2 {
+        let comment_pkt = &packets[1];
+        if comment_pkt.starts_with(b"OpusTags") {
+            meta.format = "opus".to_string();
+            parse_vorbis_comment_body(&comment_pkt[8..], &mut meta, None, None);
+        } else if comment_pkt.len() >= 7 && &comment_pkt[0..7] == b"\x03vorbis" {
+            meta.format = "ogg".to_string();
+            parse_vorbis_comment_body(&comment_pkt[7..], &mut meta, None, None);
+        }
+    }
+    meta.has_synced_lyrics = has_lrc_timestamps(&meta.lyrics);
+    meta
+}
+
+pub fn write_ogg_metadata_bytes(
+    original_bytes: &[u8],
+    merged: &AudioMetadataAndLyrics,
+    cover_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let pages = parse_ogg_pages(original_bytes)?;
+    let serial_no = pages[0].serial_no;
+    let is_opus = {
+        let (p0, _, _) = extract_ogg_header_packets(&pages, 1);
+        p0.first().is_some_and(|b| b.starts_with(b"OpusHead"))
+    };
+    let header_pkt_count = if is_opus { 2 } else { 3 };
+    let (packets, next_audio_page_idx, leftover) =
+        extract_ogg_header_packets(&pages, header_pkt_count);
+    if packets.len() < 2 {
+        return Err("Ogg/Opus 音频缺少标准标签头数据包".to_string());
+    }
+
+    let old_comment_pkt = &packets[1];
+    let mut vendor = String::new();
+    let mut preserved: Vec<(String, String)> = Vec::new();
+    let mut dummy_meta = AudioMetadataAndLyrics::default();
+    if is_opus {
+        if !old_comment_pkt.starts_with(b"OpusTags") {
+            return Err("Opus 音频缺少 OpusTags 标签数据包".to_string());
+        }
+        parse_vorbis_comment_body(
+            &old_comment_pkt[8..],
+            &mut dummy_meta,
+            Some(&mut vendor),
+            Some(&mut preserved),
+        );
+    } else {
+        if old_comment_pkt.len() < 7 || &old_comment_pkt[0..7] != b"\x03vorbis" {
+            return Err("Ogg Vorbis 音频缺少 Vorbis 注释头数据包".to_string());
+        }
+        parse_vorbis_comment_body(
+            &old_comment_pkt[7..],
+            &mut dummy_meta,
+            Some(&mut vendor),
+            Some(&mut preserved),
+        );
+    }
+
+    if let Some(cov) = cover_bytes {
+        let pic_block = build_flac_picture_block(&merged.cover_mime, cov);
+        preserved.push((
+            "METADATA_BLOCK_PICTURE".to_string(),
+            encode_base64_std(&pic_block),
+        ));
+    }
+
+    let vc_body = build_flac_vorbis_comment_block(&vendor, &preserved, merged);
+    let mut new_comment_pkt = Vec::with_capacity(vc_body.len() + 10);
+    if is_opus {
+        new_comment_pkt.extend_from_slice(b"OpusTags");
+        new_comment_pkt.extend_from_slice(&vc_body);
+    } else {
+        new_comment_pkt.extend_from_slice(b"\x03vorbis");
+        new_comment_pkt.extend_from_slice(&vc_body);
+        new_comment_pkt.push(1); // Vorbis comment framing bit
+    }
+
+    let mut out = Vec::with_capacity(original_bytes.len().saturating_add(new_comment_pkt.len()));
+    let mut seq: u32 = 0;
+
+    // BOS page (packet 0)
+    for pg in pack_ogg_packet_pages(&packets[0], serial_no, &mut seq, 0, 0x02) {
+        out.extend_from_slice(&pg);
+    }
+    // Rebuilt comment packet (packet 1)
+    for pg in pack_ogg_packet_pages(&new_comment_pkt, serial_no, &mut seq, 0, 0x00) {
+        out.extend_from_slice(&pg);
+    }
+    // Vorbis setup packet (packet 2) and any remaining header packets
+    for pkt in packets.iter().skip(2).chain(leftover.iter()) {
+        for pg in pack_ogg_packet_pages(pkt, serial_no, &mut seq, 0, 0x00) {
+            out.extend_from_slice(&pg);
+        }
+    }
+    // Re-sequence all subsequent audio pages and recompute exact Ogg CRC32
+    for pg in pages.iter().skip(next_audio_page_idx) {
+        let p_seq = if pg.serial_no == serial_no {
+            let s = seq;
+            seq = seq.wrapping_add(1);
+            s
+        } else {
+            pg.page_seq
+        };
+        let rebuilt = serialize_ogg_page(
+            pg.header_type,
+            pg.granule_pos,
+            pg.serial_no,
+            p_seq,
+            &pg.segments,
+            &pg.body,
+        );
+        out.extend_from_slice(&rebuilt);
+    }
+    Ok(out)
+}
+
+// --- WAV (RIFF LIST-INFO + standard `id3 ` ID3v2.4 chunk with USLT/SYLT/APIC) ---
+
+fn read_wav_cstr(raw: &[u8]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).trim().to_string()
+}
+
+pub fn read_wav_metadata_bytes(bytes: &[u8]) -> AudioMetadataAndLyrics {
+    let mut meta = AudioMetadataAndLyrics {
+        format: "wav".to_string(),
+        editable: true,
+        ..Default::default()
+    };
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return meta;
+    }
+
+    let mut info_title = String::new();
+    let mut info_artist = String::new();
+    let mut info_album = String::new();
+    let mut info_lyrics = String::new();
+    let mut id3_meta: Option<AudioMetadataAndLyrics> = None;
+
+    let mut pos = 12_usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(chunk_len).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+
+        if chunk_id == b"LIST" && body.len() >= 4 && &body[0..4] == b"INFO" {
+            let mut sub_pos = 4_usize;
+            while sub_pos + 8 <= body.len() {
+                let sid = &body[sub_pos..sub_pos + 4];
+                let slen = u32::from_le_bytes([
+                    body[sub_pos + 4],
+                    body[sub_pos + 5],
+                    body[sub_pos + 6],
+                    body[sub_pos + 7],
+                ]) as usize;
+                let sstart = sub_pos + 8;
+                let send = sstart.saturating_add(slen).min(body.len());
+                let val = read_wav_cstr(&body[sstart..send]);
+                match sid {
+                    b"INAM" if !val.is_empty() => info_title = val,
+                    b"IART" if !val.is_empty() => info_artist = val,
+                    b"IPRD" if !val.is_empty() => info_album = val,
+                    b"ILYR" | b"ICMT" if info_lyrics.is_empty() && !val.is_empty() => {
+                        info_lyrics = val;
+                    }
+                    _ => {}
+                }
+                sub_pos = sstart.saturating_add(slen).saturating_add(slen & 1);
+            }
+        } else if (chunk_id == b"id3 " || chunk_id == b"ID3 ") && body.len() >= 10 {
+            id3_meta = Some(read_mp3_id3v2_bytes(body));
+        }
+        pos = body_start.saturating_add(chunk_len).saturating_add(chunk_len & 1);
+    }
+
+    if let Some(id3) = id3_meta {
+        meta.title = if !id3.title.is_empty() { id3.title } else { info_title };
+        meta.artist = if !id3.artist.is_empty() { id3.artist } else { info_artist };
+        meta.album = if !id3.album.is_empty() { id3.album } else { info_album };
+        meta.lyrics = if !id3.lyrics.is_empty() { id3.lyrics } else { info_lyrics };
+        meta.cover_mime = id3.cover_mime;
+        meta.cover_base64 = id3.cover_base64;
+    } else {
+        meta.title = info_title;
+        meta.artist = info_artist;
+        meta.album = info_album;
+        meta.lyrics = info_lyrics;
+    }
+    meta.has_synced_lyrics = has_lrc_timestamps(&meta.lyrics);
+    meta
+}
+
+fn push_riff_chunk(out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(id);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    if (body.len() & 1) == 1 {
+        out.push(0);
+    }
+}
+
+pub fn write_wav_metadata_bytes(
+    original_bytes: &[u8],
+    merged: &AudioMetadataAndLyrics,
+    cover_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    if original_bytes.len() < 12 || &original_bytes[0..4] != b"RIFF" || &original_bytes[8..12] != b"WAVE" {
+        return Err("不是有效的 RIFF WAVE 音频文件".to_string());
+    }
+
+    let mut out = Vec::with_capacity(original_bytes.len() + 4096);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&0_u32.to_le_bytes()); // RIFF size placeholder
+    out.extend_from_slice(b"WAVE");
+
+    let mut preserved_info: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut existing_id3: Vec<u8> = Vec::new();
+
+    let mut pos = 12_usize;
+    while pos + 8 <= original_bytes.len() {
+        let chunk_id = [
+            original_bytes[pos],
+            original_bytes[pos + 1],
+            original_bytes[pos + 2],
+            original_bytes[pos + 3],
+        ];
+        let chunk_len = u32::from_le_bytes([
+            original_bytes[pos + 4],
+            original_bytes[pos + 5],
+            original_bytes[pos + 6],
+            original_bytes[pos + 7],
+        ]) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(chunk_len).min(original_bytes.len());
+        let body = &original_bytes[body_start..body_end];
+
+        if &chunk_id == b"LIST" && body.len() >= 4 && &body[0..4] == b"INFO" {
+            let mut sub_pos = 4_usize;
+            while sub_pos + 8 <= body.len() {
+                let sid = [
+                    body[sub_pos],
+                    body[sub_pos + 1],
+                    body[sub_pos + 2],
+                    body[sub_pos + 3],
+                ];
+                let slen = u32::from_le_bytes([
+                    body[sub_pos + 4],
+                    body[sub_pos + 5],
+                    body[sub_pos + 6],
+                    body[sub_pos + 7],
+                ]) as usize;
+                let sstart = sub_pos + 8;
+                let send = sstart.saturating_add(slen).min(body.len());
+                if !matches!(&sid, b"INAM" | b"IART" | b"IPRD") {
+                    preserved_info.push((sid, body[sstart..send].to_vec()));
+                }
+                sub_pos = sstart.saturating_add(slen).saturating_add(slen & 1);
+            }
+        } else if &chunk_id == b"id3 " || &chunk_id == b"ID3 " {
+            existing_id3 = body.to_vec();
+        } else {
+            push_riff_chunk(&mut out, &chunk_id, body);
+        }
+
+        pos = body_start.saturating_add(chunk_len).saturating_add(chunk_len & 1);
+    }
+
+    // Build RIFF LIST-INFO chunk
+    let mut info_body = b"INFO".to_vec();
+    for (sid, sval) in &preserved_info {
+        push_riff_chunk(&mut info_body, sid, sval);
+    }
+    let push_info_str = |dst: &mut Vec<u8>, id: &[u8; 4], val: &str| {
+        if val.is_empty() {
+            return;
+        }
+        let mut b = val.as_bytes().to_vec();
+        b.push(0);
+        push_riff_chunk(dst, id, &b);
+    };
+    push_info_str(&mut info_body, b"INAM", merged.title.trim());
+    push_info_str(&mut info_body, b"IART", merged.artist.trim());
+    push_info_str(&mut info_body, b"IPRD", merged.album.trim());
+    if info_body.len() > 4 {
+        push_riff_chunk(&mut out, b"LIST", &info_body);
+    }
+
+    // Build standard `id3 ` ID3v2.4 chunk (with TIT2, TPE1, TALB, USLT, SYLT, APIC)
+    let id3_bytes = write_mp3_id3v2_bytes(&existing_id3, merged, cover_bytes);
+    if !id3_bytes.is_empty() {
+        push_riff_chunk(&mut out, b"id3 ", &id3_bytes);
+    }
+
+    let riff_size = (out.len().saturating_sub(8)) as u32;
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    Ok(out)
+}
+
+// --- APE & WavPack (.ape / .wv) APEv2 Tag Header + Items + Footer ---
+
+struct ApeTagBounds {
+    tag_start: usize,
+    items_start: usize,
+    items_end: usize,
+    tag_end: usize,
+    item_count: usize,
+    trailing_id3v1_start: Option<usize>,
+}
+
+fn locate_apev2_tag(bytes: &[u8]) -> Option<ApeTagBounds> {
+    let trailing_id3v1_start = if bytes.len() >= 128 && &bytes[bytes.len() - 128..bytes.len() - 125] == b"TAG" {
+        Some(bytes.len() - 128)
+    } else {
+        None
+    };
+    let search_end = trailing_id3v1_start.unwrap_or(bytes.len());
+    if search_end < 32 {
+        return None;
+    }
+    let footer_start = search_end - 32;
+    let footer = &bytes[footer_start..search_end];
+    if &footer[0..8] != b"APETAGEX" {
+        return None;
+    }
+    let version = u32::from_le_bytes([footer[8], footer[9], footer[10], footer[11]]);
+    let tag_size = u32::from_le_bytes([footer[12], footer[13], footer[14], footer[15]]) as usize;
+    let item_count = u32::from_le_bytes([footer[16], footer[17], footer[18], footer[19]]) as usize;
+    let flags = u32::from_le_bytes([footer[20], footer[21], footer[22], footer[23]]);
+    if version != 2000 || tag_size < 32 || tag_size > search_end || item_count > 4096 {
+        return None;
+    }
+    let items_start = search_end - tag_size;
+    let has_header = (flags & 0x8000_0000) != 0
+        && items_start >= 32
+        && &bytes[items_start - 32..items_start - 24] == b"APETAGEX";
+    let tag_start = if has_header {
+        items_start - 32
+    } else {
+        items_start
+    };
+    Some(ApeTagBounds {
+        tag_start,
+        items_start,
+        items_end: footer_start,
+        tag_end: search_end,
+        item_count,
+        trailing_id3v1_start,
+    })
+}
+
+pub fn read_apev2_metadata_bytes(bytes: &[u8], format: &str) -> AudioMetadataAndLyrics {
+    let mut meta = AudioMetadataAndLyrics {
+        format: format.to_string(),
+        editable: true,
+        ..Default::default()
+    };
+    let Some(bounds) = locate_apev2_tag(bytes) else {
+        return meta;
+    };
+    let mut pos = bounds.items_start;
+    for _ in 0..bounds.item_count {
+        if pos + 8 > bounds.items_end {
+            break;
+        }
+        let val_len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let item_flags = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
+        pos += 8;
+        let Some(nul_rel) = bytes[pos..bounds.items_end].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let key = String::from_utf8_lossy(&bytes[pos..pos + nul_rel]).into_owned();
+        pos += nul_rel + 1;
+        if pos + val_len > bounds.items_end {
+            break;
+        }
+        let val = &bytes[pos..pos + val_len];
+        pos += val_len;
+
+        let is_binary = ((item_flags >> 1) & 3) == 1;
+        let key_lower = key.trim().to_ascii_lowercase();
+        if is_binary {
+            if key_lower.starts_with("cover art") && meta.cover_base64.is_empty() {
+                if let Some(nul) = val.iter().position(|&b| b == 0) {
+                    let img = &val[nul + 1..];
+                    if !img.is_empty() && img.len() <= MAX_COVER_IMAGE_BYTES {
+                        meta.cover_mime = detect_image_mime(img, None);
+                        meta.cover_base64 = encode_base64_std(img);
+                    }
+                }
+            }
+        } else {
+            let text = String::from_utf8_lossy(val).trim().to_string();
+            match key_lower.as_str() {
+                "title" => meta.title = text,
+                "artist" => meta.artist = text,
+                "album" => meta.album = text,
+                "lyrics" | "unsyncedlyrics"
+                    if meta.lyrics.is_empty() || has_lrc_timestamps(&text) =>
+                {
+                    meta.lyrics = text;
+                }
+                _ => {}
+            }
+        }
+    }
+    meta.has_synced_lyrics = has_lrc_timestamps(&meta.lyrics);
+    meta
+}
+
+fn push_apev2_item(out: &mut Vec<u8>, key: &str, value: &[u8], flags: u32) {
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+    out.push(0);
+    out.extend_from_slice(value);
+}
+
+fn build_apev2_header_or_footer(tag_size: u32, item_count: u32, is_header: bool) -> [u8; 32] {
+    let mut blk = [0_u8; 32];
+    blk[0..8].copy_from_slice(b"APETAGEX");
+    blk[8..12].copy_from_slice(&2000_u32.to_le_bytes());
+    blk[12..16].copy_from_slice(&tag_size.to_le_bytes());
+    blk[16..20].copy_from_slice(&item_count.to_le_bytes());
+    // Bit 31: tag contains header; Bit 30: tag contains footer (0=yes); Bit 29: this is header
+    let flags: u32 = if is_header { 0xA000_0000 } else { 0x8000_0000 };
+    blk[20..24].copy_from_slice(&flags.to_le_bytes());
+    blk
+}
+
+pub fn write_apev2_metadata_bytes(
+    original_bytes: &[u8],
+    merged: &AudioMetadataAndLyrics,
+    cover_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut preserved: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    let (audio_end, trailing_id3v1) = if let Some(bounds) = locate_apev2_tag(original_bytes) {
+        let mut pos = bounds.items_start;
+        for _ in 0..bounds.item_count {
+            if pos + 8 > bounds.items_end {
+                break;
+            }
+            let val_len = u32::from_le_bytes([
+                original_bytes[pos],
+                original_bytes[pos + 1],
+                original_bytes[pos + 2],
+                original_bytes[pos + 3],
+            ]) as usize;
+            let item_flags = u32::from_le_bytes([
+                original_bytes[pos + 4],
+                original_bytes[pos + 5],
+                original_bytes[pos + 6],
+                original_bytes[pos + 7],
+            ]);
+            pos += 8;
+            let Some(nul_rel) = original_bytes[pos..bounds.items_end].iter().position(|&b| b == 0) else {
+                break;
+            };
+            let key = String::from_utf8_lossy(&original_bytes[pos..pos + nul_rel]).into_owned();
+            pos += nul_rel + 1;
+            if pos + val_len > bounds.items_end {
+                break;
+            }
+            let val = original_bytes[pos..pos + val_len].to_vec();
+            pos += val_len;
+            let lower = key.trim().to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "title" | "artist" | "album" | "lyrics" | "unsyncedlyrics" | "cover art (front)"
+            ) {
+                preserved.push((key, item_flags, val));
+            }
+        }
+        let id3v1 = bounds
+            .trailing_id3v1_start
+            .map(|s| &original_bytes[s..])
+            .filter(|_| bounds.tag_end <= original_bytes.len());
+        (bounds.tag_start, id3v1)
+    } else if original_bytes.len() >= 128
+        && &original_bytes[original_bytes.len() - 128..original_bytes.len() - 125] == b"TAG"
+    {
+        (original_bytes.len() - 128, Some(&original_bytes[original_bytes.len() - 128..]))
+    } else {
+        (original_bytes.len(), None)
+    };
+
+    let mut items_buf = Vec::new();
+    let mut item_count: u32 = 0;
+    for (k, f, v) in &preserved {
+        push_apev2_item(&mut items_buf, k, v, *f);
+        item_count += 1;
+    }
+    if !merged.title.trim().is_empty() {
+        push_apev2_item(&mut items_buf, "Title", merged.title.trim().as_bytes(), 0);
+        item_count += 1;
+    }
+    if !merged.artist.trim().is_empty() {
+        push_apev2_item(&mut items_buf, "Artist", merged.artist.trim().as_bytes(), 0);
+        item_count += 1;
+    }
+    if !merged.album.trim().is_empty() {
+        push_apev2_item(&mut items_buf, "Album", merged.album.trim().as_bytes(), 0);
+        item_count += 1;
+    }
+    if !merged.lyrics.trim().is_empty() {
+        push_apev2_item(&mut items_buf, "Lyrics", merged.lyrics.trim().as_bytes(), 0);
+        item_count += 1;
+    }
+    if let Some(cov) = cover_bytes {
+        let ext = if merged.cover_mime.contains("png") {
+            "png"
+        } else if merged.cover_mime.contains("webp") {
+            "webp"
+        } else {
+            "jpg"
+        };
+        let mut payload = Vec::with_capacity(12 + cov.len());
+        payload.extend_from_slice(format!("cover.{ext}").as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(cov);
+        push_apev2_item(&mut items_buf, "Cover Art (Front)", &payload, 0x0000_0002);
+        item_count += 1;
+    }
+
+    let mut out = Vec::with_capacity(audio_end + items_buf.len() + 192);
+    out.extend_from_slice(&original_bytes[..audio_end]);
+    if item_count > 0 {
+        let tag_size = (items_buf.len() + 32) as u32;
+        out.extend_from_slice(&build_apev2_header_or_footer(tag_size, item_count, true));
+        out.extend_from_slice(&items_buf);
+        out.extend_from_slice(&build_apev2_header_or_footer(tag_size, item_count, false));
+    }
+    if let Some(id3v1) = trailing_id3v1 {
+        out.extend_from_slice(id3v1);
+    }
+    Ok(out)
+}
+
 /// Reads local audio tags (`title`, `artist`, `album`), embedded cover art, and embedded lyrics
-/// from MP3 (ID3v2.3/v2.4), FLAC (VorbisComment/Picture), or M4A/MP4 (`moov/udta/meta/ilst`).
+/// from MP3 (ID3v2.3/v2.4), FLAC (VorbisComment/Picture), M4A/MP4 (`moov/udta/meta/ilst`),
+/// OGG Vorbis / OPUS (Ogg VorbisComment / OpusTags), WAV (RIFF LIST-INFO + ID3v2.4), or APE / WV (APEv2).
 pub fn read_audio_metadata_and_lyrics(file_path: &Path) -> Result<AudioMetadataAndLyrics, String> {
     let stat = fs::metadata(file_path).map_err(|e| format!("无法访问音频文件: {e}"))?;
     if !stat.is_file() {
@@ -1519,6 +2554,9 @@ pub fn read_audio_metadata_and_lyrics(file_path: &Path) -> Result<AudioMetadataA
         "mp3" => read_mp3_id3v2_bytes(&bytes),
         "flac" => read_flac_metadata_bytes(&bytes),
         "m4a" => read_m4a_metadata_bytes(&bytes),
+        "ogg" | "opus" => read_ogg_metadata_bytes(&bytes),
+        "wav" => read_wav_metadata_bytes(&bytes),
+        "ape" | "wv" => read_apev2_metadata_bytes(&bytes, fmt),
         _ => AudioMetadataAndLyrics {
             format: fmt.to_string(),
             editable: false,
@@ -1530,7 +2568,7 @@ pub fn read_audio_metadata_and_lyrics(file_path: &Path) -> Result<AudioMetadataA
 }
 
 /// Updates audio tags, embedded cover art, and embedded lyrics atomically (temp file + rename)
-/// for MP3 (ID3v2.4), FLAC, and M4A/MP4 files.
+/// for MP3 (ID3v2.4), FLAC, M4A/MP4, OGG/OPUS, WAV, and APE/WV files.
 pub fn write_audio_metadata_and_lyrics(
     file_path: &Path,
     update: &AudioMetadataUpdate,
@@ -1544,14 +2582,20 @@ pub fn write_audio_metadata_and_lyrics(
     }
     let original = fs::read(file_path).map_err(|e| format!("读取音频文件失败: {e}"))?;
     let fmt = detect_audio_container_format(file_path, &original);
-    if !matches!(fmt, "mp3" | "flac" | "m4a") {
-        return Err("当前仅支持离线写入 MP3、FLAC、M4A/MP4 音频标签与内嵌歌词".to_string());
+    if !matches!(fmt, "mp3" | "flac" | "m4a" | "ogg" | "opus" | "wav" | "ape" | "wv") {
+        return Err(
+            "当前支持离线写入 MP3、FLAC、M4A/MP4、OGG、OPUS、WAV、APE、WV 音频标签与内嵌歌词"
+                .to_string(),
+        );
     }
 
     let mut merged = match fmt {
         "mp3" => read_mp3_id3v2_bytes(&original),
         "flac" => read_flac_metadata_bytes(&original),
         "m4a" => read_m4a_metadata_bytes(&original),
+        "ogg" | "opus" => read_ogg_metadata_bytes(&original),
+        "wav" => read_wav_metadata_bytes(&original),
+        "ape" | "wv" => read_apev2_metadata_bytes(&original, fmt),
         _ => unreachable!(),
     };
     if let Some(ref t) = update.title {
@@ -1596,6 +2640,9 @@ pub fn write_audio_metadata_and_lyrics(
         "mp3" => write_mp3_id3v2_bytes(&original, &merged, cover_bytes.as_deref()),
         "flac" => write_flac_metadata_bytes(&original, &merged, cover_bytes.as_deref())?,
         "m4a" => write_m4a_metadata_bytes(&original, &merged, cover_bytes.as_deref())?,
+        "ogg" | "opus" => write_ogg_metadata_bytes(&original, &merged, cover_bytes.as_deref())?,
+        "wav" => write_wav_metadata_bytes(&original, &merged, cover_bytes.as_deref())?,
+        "ape" | "wv" => write_apev2_metadata_bytes(&original, &merged, cover_bytes.as_deref())?,
         _ => unreachable!(),
     };
 
@@ -2764,5 +3811,166 @@ mod tests {
         assert_eq!(cues[0].width, 4);
         assert_eq!(cues[0].height, 2);
         assert_eq!(cues[0].rgba[3], 255);
+    }
+
+    #[test]
+    fn universal_wav_vocal_and_accompaniment_isolation_supports_8_24_32_and_float32() {
+        let sr = 16_000_u32;
+        let frames = 400_usize;
+
+        let build_wav = |fmt_tag: u16, bits: u16, sample_bytes: &[u8]| -> Vec<u8> {
+            let block_align = 2 * (bits / 8);
+            let data_bytes = sample_bytes.len() as u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(data_bytes + 36).to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"fmt ");
+            out.extend_from_slice(&16_u32.to_le_bytes());
+            out.extend_from_slice(&fmt_tag.to_le_bytes());
+            out.extend_from_slice(&2_u16.to_le_bytes());
+            out.extend_from_slice(&sr.to_le_bytes());
+            out.extend_from_slice(&(sr * u32::from(block_align)).to_le_bytes());
+            out.extend_from_slice(&block_align.to_le_bytes());
+            out.extend_from_slice(&bits.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&data_bytes.to_le_bytes());
+            out.extend_from_slice(sample_bytes);
+            out
+        };
+
+        // 8-bit PCM
+        let mut s8 = Vec::with_capacity(frames * 2);
+        // 24-bit PCM
+        let mut s24 = Vec::with_capacity(frames * 6);
+        // 32-bit PCM
+        let mut s32 = Vec::with_capacity(frames * 8);
+        // 32-bit IEEE Float
+        let mut sf32 = Vec::with_capacity(frames * 8);
+        for i in 0..frames {
+            let t = (i as f64) / f64::from(sr);
+            let vocal = (2.0 * PI * 1000.0 * t).sin() * 0.4;
+            let side = (2.0 * PI * 320.0 * t).sin() * 0.35;
+            let l = (vocal + side).clamp(-0.95, 0.95);
+            let r = (vocal - side).clamp(-0.95, 0.95);
+
+            s8.push(((l * 127.0) + 128.0).round() as u8);
+            s8.push(((r * 127.0) + 128.0).round() as u8);
+
+            for v in [l, r] {
+                let i24 = (v * 8_388_607.0).round() as i32;
+                s24.push((i24 & 0xFF) as u8);
+                s24.push(((i24 >> 8) & 0xFF) as u8);
+                s24.push(((i24 >> 16) & 0xFF) as u8);
+                s32.extend_from_slice(&((v * 2_147_483_647.0).round() as i32).to_le_bytes());
+                sf32.extend_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+
+        for wav in [
+            build_wav(1, 8, &s8),
+            build_wav(1, 24, &s24),
+            build_wav(1, 32, &s32),
+            build_wav(3, 32, &sf32),
+        ] {
+            let (voc, acc, rep) = isolate_vocals_and_accompaniment(&wav).expect("separate wav");
+            assert_eq!(rep.frame_count, frames);
+            assert!(voc.len() > 44);
+            assert!(acc.len() > 44);
+            assert_eq!(&acc[0..4], b"RIFF");
+        }
+    }
+
+    #[test]
+    fn ogg_opus_wav_ape_wv_metadata_and_lyrics_roundtrip() {
+        let merged = AudioMetadataAndLyrics {
+            file_path: String::new(),
+            format: "ogg".to_string(),
+            title: "青花瓷".to_string(),
+            artist: "测试演唱者".to_string(),
+            album: "我很忙".to_string(),
+            lyrics: "[00:02.00]素胚勾勒出青花笔锋浓转淡".to_string(),
+            has_synced_lyrics: true,
+            cover_mime: "image/png".to_string(),
+            cover_base64: String::new(),
+            editable: true,
+        };
+        let fake_png = b"\x89PNG\r\n\x1a\n87654321";
+
+        // 1. OGG Vorbis round-trip
+        let mut seq = 0_u32;
+        let mut min_ogg = Vec::new();
+        for p in pack_ogg_packet_pages(b"\x01vorbis\x00\x00\x00\x00", 42, &mut seq, 0, 0x02) {
+            min_ogg.extend_from_slice(&p);
+        }
+        let mut orig_vc = b"\x03vorbis".to_vec();
+        orig_vc.extend_from_slice(&build_flac_vorbis_comment_block("test", &[], &AudioMetadataAndLyrics::default()));
+        orig_vc.push(1);
+        for p in pack_ogg_packet_pages(&orig_vc, 42, &mut seq, 0, 0x00) {
+            min_ogg.extend_from_slice(&p);
+        }
+        for p in pack_ogg_packet_pages(b"\x05vorbisSETUP", 42, &mut seq, 0, 0x00) {
+            min_ogg.extend_from_slice(&p);
+        }
+        for p in pack_ogg_packet_pages(b"AUDIO_FRAME", 42, &mut seq, 1024, 0x04) {
+            min_ogg.extend_from_slice(&p);
+        }
+        let ogg_out = write_ogg_metadata_bytes(&min_ogg, &merged, Some(fake_png)).expect("ogg write");
+        let ogg_read = read_ogg_metadata_bytes(&ogg_out);
+        assert_eq!(ogg_read.format, "ogg");
+        assert_eq!(ogg_read.title, "青花瓷");
+        assert_eq!(ogg_read.artist, "测试演唱者");
+        assert_eq!(ogg_read.album, "我很忙");
+        assert!(ogg_read.has_synced_lyrics);
+        assert_eq!(ogg_read.cover_mime, "image/png");
+
+        // 2. OPUS round-trip
+        let mut oseq = 0_u32;
+        let mut min_opus = Vec::new();
+        for p in pack_ogg_packet_pages(b"OpusHead\x01\x02\x00\x00\x80\xBB\x00\x00", 77, &mut oseq, 0, 0x02) {
+            min_opus.extend_from_slice(&p);
+        }
+        let mut orig_ot = b"OpusTags".to_vec();
+        orig_ot.extend_from_slice(&build_flac_vorbis_comment_block("opus", &[], &AudioMetadataAndLyrics::default()));
+        for p in pack_ogg_packet_pages(&orig_ot, 77, &mut oseq, 0, 0x00) {
+            min_opus.extend_from_slice(&p);
+        }
+        for p in pack_ogg_packet_pages(b"OPUS_PKT", 77, &mut oseq, 960, 0x04) {
+            min_opus.extend_from_slice(&p);
+        }
+        let opus_out = write_ogg_metadata_bytes(&min_opus, &merged, Some(fake_png)).expect("opus write");
+        let opus_read = read_ogg_metadata_bytes(&opus_out);
+        assert_eq!(opus_read.format, "opus");
+        assert_eq!(opus_read.title, "青花瓷");
+        assert!(opus_read.has_synced_lyrics);
+
+        // 3. WAV (RIFF LIST-INFO + ID3v2.4) round-trip
+        let min_wav = build_stereo_wav(16_000, &[100, -100], &[100, -100]);
+        let wav_out = write_wav_metadata_bytes(&min_wav, &merged, Some(fake_png)).expect("wav write");
+        let wav_read = read_wav_metadata_bytes(&wav_out);
+        assert_eq!(wav_read.format, "wav");
+        assert_eq!(wav_read.title, "青花瓷");
+        assert_eq!(wav_read.artist, "测试演唱者");
+        assert_eq!(wav_read.album, "我很忙");
+        assert!(wav_read.has_synced_lyrics);
+        assert_eq!(wav_read.cover_mime, "image/png");
+
+        // 4. APE & WavPack APEv2 round-trip
+        let min_ape = b"MAC \x98\x0F\x00\x00DUMMY_APE_AUDIO".to_vec();
+        let ape_out = write_apev2_metadata_bytes(&min_ape, &merged, Some(fake_png)).expect("ape write");
+        let ape_read = read_apev2_metadata_bytes(&ape_out, "ape");
+        assert_eq!(ape_read.format, "ape");
+        assert_eq!(ape_read.title, "青花瓷");
+        assert_eq!(ape_read.artist, "测试演唱者");
+        assert_eq!(ape_read.album, "我很忙");
+        assert!(ape_read.has_synced_lyrics);
+        assert_eq!(ape_read.cover_mime, "image/png");
+
+        let min_wv = b"wvpk\x20\x00\x00\x00DUMMY_WV_AUDIO".to_vec();
+        let wv_out = write_apev2_metadata_bytes(&min_wv, &merged, Some(fake_png)).expect("wv write");
+        let wv_read = read_apev2_metadata_bytes(&wv_out, "wv");
+        assert_eq!(wv_read.format, "wv");
+        assert_eq!(wv_read.title, "青花瓷");
+        assert!(wv_read.has_synced_lyrics);
     }
 }

@@ -3443,7 +3443,10 @@ object PdfSecurityEngine {
     }
 
     fun verifyPdfUserPassword(pdfBytes: ByteArray, password: String): Boolean {
-        val meta = parseEncryptMeta(pdfBytes) ?: return false
+        val meta = parseEncryptMeta(pdfBytes)
+        if (meta == null) {
+            return DocUltimateV18Engine.verifyModernPdfPassword(pdfBytes, password)
+        }
         val fileKey = deriveFileKey(password, meta.oEntry, meta.permissions, meta.fileId, meta.revision, meta.keyLenBytes)
         return if (meta.revision >= 3) {
             val uSeed = ByteArray(32 + meta.fileId.size)
@@ -3462,16 +3465,21 @@ object PdfSecurityEngine {
     }
 
     /**
-     * Unlocks a standard PDF 1.4 password-protected image document by verifying the user password,
-     * decrypting embedded JPEG image streams, and re-packaging as a clean unencrypted PDF 1.4.
+     * Unlocks PDF 1.4 (RC4 40/128-bit), PDF 1.6 (V=4, R=4 AES-128-CBC / RC4-128),
+     * PDF 1.7 Ext3 (V=5, R=5 AES-256-CBC), and PDF 2.0 (V=5, R=6 Algorithm 2.B AES-256-CBC)
+     * including inline `/Encrypt << ... >>` dictionaries.
      */
     fun decryptStandardPdf14Streams(pdfBytes: ByteArray, password: String): Result<ByteArray> = runCatching {
         val latin = String(pdfBytes, StandardCharsets.ISO_8859_1)
         if (!latin.contains("/Encrypt")) {
             return@runCatching pdfBytes
         }
+        val modern = DocUltimateV18Engine.parseModernEncryptDict(pdfBytes)
+        if (modern != null && (modern.version >= 4 || modern.revision >= 4 || modern.isInlineTrailerDict)) {
+            return@runCatching DocUltimateV18Engine.decryptModernPdfStreams(pdfBytes, password).getOrThrow()
+        }
         val meta = parseEncryptMeta(pdfBytes)
-            ?: error("该 PDF 使用了非标准或高版本加密格式，暂不支持直接解密")
+            ?: return@runCatching DocUltimateV18Engine.decryptModernPdfStreams(pdfBytes, password).getOrThrow()
         if (!verifyPdfUserPassword(pdfBytes, password)) {
             error("PDF 打开密码不正确，请检查后重试")
         }
@@ -3497,7 +3505,7 @@ object PdfSecurityEngine {
             }
         }
         if (recoveredPages.isEmpty()) {
-            error("密码校验已通过，但未能提取到可重构的图片页面")
+            return@runCatching DocUltimateV18Engine.decryptModernPdfStreams(pdfBytes, password).getOrThrow()
         }
         Pdf14Exporter.buildPdfFromJpegs(recoveredPages, PdfPageSizeMode.FIT_IMAGE, marginPt = 0.0).getOrThrow()
     }

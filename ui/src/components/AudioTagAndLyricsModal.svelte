@@ -90,7 +90,17 @@
               ? 'FLAC 无损标签'
               : meta.format === 'm4a'
                 ? 'M4A / MP4 音频'
-                : '暂不支持写入';
+                : meta.format === 'ogg'
+                  ? 'OGG · Vorbis 标签'
+                  : meta.format === 'opus'
+                    ? 'OPUS · OpusTags'
+                    : meta.format === 'wav'
+                      ? 'WAV · RIFF/ID3v2'
+                      : meta.format === 'ape'
+                        ? 'APE · APEv2 无损'
+                        : meta.format === 'wv'
+                          ? 'WV · WavPack APEv2'
+                          : '暂不支持写入';
         editable = meta.editable;
         title = meta.title || initialTitle;
         artist = meta.artist || initialArtist;
@@ -202,7 +212,7 @@
             {/if}
           </div>
           <p class="atm-sub" title={filePath}>
-            本地离线读写 MP3 / FLAC / M4A 歌曲信息、封面图与同步 LRC 内嵌歌词
+            本地离线读写 MP3 / FLAC / M4A / OGG / OPUS / WAV / APE / WV 歌曲信息、封面图与同步 LRC 内嵌歌词
           </p>
         </div>
         <button
@@ -226,7 +236,7 @@
           {#if !editable}
             <div class="atm-notice" role="status">
               <Icon name="info" size={14} />
-              <span>当前音频为远程流或只读格式，仅支持本地 MP3、FLAC、M4A/MP4 文件离线写入标签。</span>
+              <span>当前音频为远程流或只读格式，支持本地 MP3、FLAC、M4A/MP4、OGG、OPUS、WAV、APE、WV 文件离线写入标签与内嵌歌词。</span>
             </div>
           {/if}
 

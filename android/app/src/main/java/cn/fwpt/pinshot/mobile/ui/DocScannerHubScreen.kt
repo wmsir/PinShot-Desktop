@@ -117,8 +117,11 @@ import cn.fwpt.pinshot.mobile.core.DEFAULT_CLOUD_DRIVE_QUICK_PRESETS
 import cn.fwpt.pinshot.mobile.core.DocScannerAlgorithms
 import cn.fwpt.pinshot.mobile.core.DocScannerUltimateEngine
 import cn.fwpt.pinshot.mobile.core.DocUltimateV17Engine
+import cn.fwpt.pinshot.mobile.core.DocUltimateV18Engine
 import cn.fwpt.pinshot.mobile.core.CloudVaultV17Client
 import cn.fwpt.pinshot.mobile.core.IncrementalAcroFieldSpec
+import cn.fwpt.pinshot.mobile.core.ProofreadSyncLine
+import cn.fwpt.pinshot.mobile.core.XlsxTableMergeMode
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
 import cn.fwpt.pinshot.mobile.core.IdCardTemplate
 import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityState
@@ -536,8 +539,12 @@ fun DocScannerHubScreen(
     var editingCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var translatedText by remember { mutableStateOf("") }
     var translateTargetLang by remember { mutableStateOf("中文") }
+    var ocrProofreadBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var ocrSyncLines by remember { mutableStateOf<List<ProofreadSyncLine>>(emptyList()) }
+    var selectedProofreadLineIdx by remember { mutableIntStateOf(0) }
+    var showCollectionShareDialog by remember { mutableStateOf(false) }
 
-    fun applyOcrResult(result: OcrStructuredResult, pageCount: Int) {
+    fun applyOcrResult(result: OcrStructuredResult, pageCount: Int, previewBitmap: Bitmap? = null) {
         ocrSourceCount = pageCount
         ocrRawText = result.rawText
         val formatted = DocScannerAlgorithms.cleanAndFormatOcrText(
@@ -552,6 +559,11 @@ fun DocScannerHubScreen(
         ocrFormulas = result.formulas
         ocrColumnLayoutCount = result.columnLayoutCount
         translatedText = ""
+        if (previewBitmap != null) {
+            ocrProofreadBitmap = previewBitmap
+            ocrSyncLines = DocUltimateV18Engine.buildProofreadSyncLines(result.lines, previewBitmap.width, previewBitmap.height)
+            selectedProofreadLineIdx = 0
+        }
         val tbl = result.table
         if (tbl != null && tbl.rows.isNotEmpty()) {
             editableTableRows = tbl.rows
@@ -572,18 +584,20 @@ fun DocScannerHubScreen(
                 busyMessage = "正在离线高精度识字与表格还原..."
                 val res = withContext(Dispatchers.IO) {
                     val bmp = StudioBitmapEngine.loadBitmapFromUri(appContext, uri, 2400)
-                        ?: return@withContext Result.failure<OcrStructuredResult>(IllegalStateException("无法读取所选图片"))
-                    try {
-                        AndroidDocHubBridge.recognizeStructuredOcr(bmp)
-                    } finally {
+                        ?: return@withContext Result.failure<Pair<OcrStructuredResult, Bitmap>>(IllegalStateException("无法读取所选图片"))
+                    val ocr = AndroidDocHubBridge.recognizeStructuredOcr(bmp)
+                    if (ocr.isFailure) {
                         bmp.recycle()
+                        Result.failure(ocr.exceptionOrNull()!!)
+                    } else {
+                        Result.success(ocr.getOrThrow() to bmp)
                     }
                 }
                 busyMessage = ""
-                res.onSuccess { data ->
-                    applyOcrResult(data, 1)
+                res.onSuccess { (data, previewBmp) ->
+                    applyOcrResult(data, 1, previewBmp)
                     val tableHint = if (data.table != null) "，并还原 ${data.table.rows.size}×${data.table.columnCount} 表格" else ""
-                    postMessage("识别完成：共 ${data.charCount} 字$tableHint")
+                    postMessage("识别完成：共 ${data.charCount} 字$tableHint（支持图文点击双向定位校对）")
                 }.onFailure { err ->
                     postMessage("识字失败：${err.message}")
                 }
@@ -2089,6 +2103,38 @@ fun DocScannerHubScreen(
                         val md = DocScannerAlgorithms.tableToMarkdown(RecognizedTable(norm, cols))
                         onCopyText("Markdown 表格", md)
                     },
+                    ocrProofreadBitmap = ocrProofreadBitmap,
+                    ocrSyncLines = ocrSyncLines,
+                    selectedProofreadLineIdx = selectedProofreadLineIdx,
+                    onSelectProofreadLineIdx = { selectedProofreadLineIdx = it },
+                    onUpdateProofreadLineText = { idx, newTxt ->
+                        ocrSyncLines = ocrSyncLines.mapIndexed { i, ln -> if (i == idx) ln.copy(text = newTxt) else ln }
+                        ocrEditedText = ocrSyncLines.joinToString("\n") { it.text }
+                        ocrCharCount = ocrEditedText.length
+                    },
+                    onExportMergedTablesXlsx = { mergeMode ->
+                        if (editableTableRows.isEmpty()) return@OcrTableSubTabContent
+                        scope.launch {
+                            busyMessage = "正在按「${mergeMode.label}」生成单工作簿 Excel..."
+                            val res = withContext(Dispatchers.IO) {
+                                val cols = max(1, editableTableRows.maxOfOrNull { it.size } ?: 1)
+                                val norm = normalizeTableRows(editableTableRows, cols)
+                                val tbl = RecognizedTable(norm, cols, ocrTableMerges)
+                                val bytes = AndroidDocHubBridge.exportMultiTablesMergedXlsxV18(
+                                    tables = listOf("表格1" to tbl),
+                                    mode = mergeMode,
+                                    masterSheetName = "合并汇总表"
+                                ).getOrThrow()
+                                val fname = "${defaultTimestampTitle("多表合并")}.xlsx"
+                                recordExportedFile(bytes, fname, "xlsx", "多表合并Excel", true, MIME_XLSX)
+                            }
+                            busyMessage = ""
+                            res.onSuccess { rec ->
+                                postMessage("已导出合并 Excel：${rec.title}")
+                                onShareFile(File(rec.filePath), MIME_XLSX)
+                            }.onFailure { err -> postMessage("多表合并导出失败：${err.message}") }
+                        }
+                    },
                     onNotify = { postMessage(it) }
                 )
 
@@ -2197,6 +2243,7 @@ fun DocScannerHubScreen(
                     },
                     onOpenQuickCloudSetup = { showQuickCloudSetupDialog = true },
                     onOpenOAuthPkceAuth = { showOAuthPkceDialog = true },
+                    onOpenCollectionShare = { showCollectionShareDialog = true },
                     onSyncDocVaultBidirectional = {
                         val src = selectedCloudSource
                         if (src == null) {
@@ -2659,6 +2706,28 @@ fun DocScannerHubScreen(
                 startCameraCaptureInternal()
             },
             onDismiss = { showLiveCameraDialog = false }
+        )
+    }
+
+    if (showCollectionShareDialog) {
+        val vaultToken = remember {
+            cn.fwpt.pinshot.mobile.core.SecureSecretStore(appContext).getSecret("fwpt_oneid_access_token")
+        }
+        VaultFolderCollectionShareDialog(
+            accessToken = vaultToken,
+            defaultFolderPath = currentRemoteDir,
+            onCopyLink = { url -> onCopyText("合集分享链接", url) },
+            onDownloadedCollectionZip = { zipBytes, fname ->
+                scope.launch {
+                    val res = recordExportedFile(zipBytes, fname, "zip", "云合集ZIP", true, "application/zip")
+                    res.onSuccess { rec ->
+                        postMessage("已保存云空间合集压缩包：${rec.title}")
+                        onShareFile(File(rec.filePath), "application/zip")
+                    }.onFailure { err -> postMessage("保存合集压缩包失败：${err.message}") }
+                }
+            },
+            onNotify = { postMessage(it) },
+            onDismiss = { showCollectionShareDialog = false }
         )
     }
 
@@ -3933,6 +4002,12 @@ private fun OcrTableSubTabContent(
     onExportTableXlsx: () -> Unit,
     onExportTableCsv: () -> Unit,
     onCopyTableMarkdown: () -> Unit,
+    ocrProofreadBitmap: Bitmap? = null,
+    ocrSyncLines: List<ProofreadSyncLine> = emptyList(),
+    selectedProofreadLineIdx: Int = 0,
+    onSelectProofreadLineIdx: (Int) -> Unit = {},
+    onUpdateProofreadLineText: (Int, String) -> Unit = { _, _ -> },
+    onExportMergedTablesXlsx: (XlsxTableMergeMode) -> Unit = {},
     onNotify: (String) -> Unit
 ) {
     Column(
@@ -4023,6 +4098,34 @@ private fun OcrTableSubTabContent(
                     ocrText = ocrEditedText,
                     onNotify = onNotify
                 )
+            }
+
+            if (ocrProofreadBitmap != null && ocrSyncLines.isNotEmpty()) {
+                ImageTextSyncProofreadCard(
+                    sourceBitmap = ocrProofreadBitmap,
+                    syncLines = ocrSyncLines,
+                    selectedLineIndex = selectedProofreadLineIdx,
+                    onSelectLineIndex = onSelectProofreadLineIdx,
+                    onUpdateLineText = onUpdateProofreadLineText
+                )
+            }
+
+            if (editableTableRows.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onExportMergedTablesXlsx(XlsxTableMergeMode.MULTI_SHEET) },
+                        contentPadding = STUDIO_BTN_PAD,
+                        shape = RoundedCornerShape(9.dp)
+                    ) { Text("多表同簿 (Sheet1..N)", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { onExportMergedTablesXlsx(XlsxTableMergeMode.APPEND_SAME_HEADER) },
+                        contentPadding = STUDIO_BTN_PAD,
+                        shape = RoundedCornerShape(9.dp)
+                    ) { Text("同表头纵向合并 XLSX", fontSize = 11.sp) }
+                }
             }
 
             // Export & Translate Controls
@@ -4512,6 +4615,7 @@ private fun CloudDriveAndVaultSubTabContent(
     onSelectSource: (MediaSourceConfig) -> Unit,
     onOpenQuickCloudSetup: () -> Unit,
     onOpenOAuthPkceAuth: () -> Unit,
+    onOpenCollectionShare: () -> Unit = {},
     onSyncDocVaultBidirectional: () -> Unit,
     onConvertCloudOfficeToPdf: (CloudDriveDocItem) -> Unit,
     onDeleteDocCloudSource: (MediaSourceConfig) -> Unit,
@@ -4555,6 +4659,13 @@ private fun CloudDriveAndVaultSubTabContent(
             onSetBusy = onSetBusy,
             onNotify = onNotify
         )
+        OutlinedButton(
+            onClick = onOpenCollectionShare,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp)
+        ) {
+            Text("文件夹合集分享 · 提取码解锁 · 打包下载 ZIP", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
         // Cloud / NAS Source Picker Card
         StudioSectionCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {

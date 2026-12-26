@@ -3,7 +3,10 @@
   import Icon from './Icon.svelte';
   import { copyTextToClipboard, isTauriRuntime } from '../lib/api';
   import {
+    exportPhotoCadVector,
+    filterCadSceneByLayoutAndLayers,
     photoParseCadSceneV17,
+    pickCadVectorSavePathV18,
     type CadEntityV17,
     type CadHatchRegionV17,
     type CadLayerInfoV17,
@@ -35,8 +38,28 @@
   let showLayerDrawer = $state(true);
   let showSearchDrawer = $state(false);
 
-  // Layer visibility map
+  // Layer visibility map & Model / Paper-Space layout tabs
   let layerVisibility = $state<Record<string, boolean>>({});
+  let activeLayout = $state<string>('Model');
+  let exportingVector = $state<'svg' | 'pdf' | null>(null);
+
+  const availableLayouts = $derived.by(() => {
+    const raw = scene?.layouts;
+    if (raw && raw.length > 0) return raw;
+    return ['Model'];
+  });
+
+  const visibleSceneItems = $derived.by(() => {
+    const sc = scene;
+    if (!sc) {
+      return {
+        entities: [] as CadEntity[],
+        texts: [] as CadTextItem[],
+        hatches: [] as CadHatchRegion[],
+      };
+    }
+    return filterCadSceneByLayoutAndLayers(sc, activeLayout, layerVisibility);
+  });
 
   // Text search & locator state
   let searchQuery = $state('');
@@ -64,9 +87,12 @@
     const sc = scene;
     if (!sc) return [] as Array<{ index: number; item: CadTextItem }>;
     const q = searchQuery.trim().toLowerCase();
+    const targetLay = activeLayout.trim().toLowerCase();
     const out: Array<{ index: number; item: CadTextItem }> = [];
     sc.texts.forEach((item, index) => {
       if (layerVisibility[item.layer] === false) return;
+      const tLay = (sc.textLayouts?.[index] ?? 'Model').trim().toLowerCase();
+      if (targetLay && targetLay !== 'all' && tLay !== targetLay) return;
       if (!q || item.text.toLowerCase().includes(q)) {
         out.push({ index, item });
       }
@@ -167,8 +193,7 @@
         bestPt = { x: wx, y: wy };
       }
     };
-    for (const ent of sc.entities) {
-      if (layerVisibility[ent.layer] === false) continue;
+    for (const ent of visibleSceneItems.entities) {
       if (ent.kind === 'line') {
         testCandidate(ent.x1, ent.y1);
         testCandidate(ent.x2, ent.y2);
@@ -256,11 +281,10 @@
       ctx.drawImage(backdropImg, tl.x, tl.y, dw, dh);
     }
 
-    // Translucent HATCH boundary fill regions
-    if (sc.hatches && sc.hatches.length > 0) {
+    // Translucent HATCH boundary fill regions (active layout + visible layers)
+    if (visibleSceneItems.hatches.length > 0) {
       ctx.save();
-      for (const hatch of sc.hatches) {
-        if (layerVisibility[hatch.layer] === false) continue;
+      for (const hatch of visibleSceneItems.hatches) {
         ctx.fillStyle = adaptStrokeForPaper(hatch.colorHex);
         ctx.globalAlpha = hatch.solidFill ? 0.22 : 0.12;
         for (const loop of hatch.loops) {
@@ -279,13 +303,12 @@
       ctx.restore();
     }
 
-    // Vector CAD entities
+    // Vector CAD entities (active layout + visible layers)
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.lineWidth = 1.25;
 
-    for (const ent of sc.entities) {
-      if (layerVisibility[ent.layer] === false) continue;
+    for (const ent of visibleSceneItems.entities) {
       ctx.strokeStyle = adaptStrokeForPaper(ent.colorHex);
       ctx.beginPath();
       if (ent.kind === 'line') {
@@ -322,8 +345,11 @@
 
     // CAD Text labels & search highlight beacons
     const q = searchQuery.trim().toLowerCase();
+    const targetLay = activeLayout.trim().toLowerCase();
     sc.texts.forEach((item, idx) => {
       if (layerVisibility[item.layer] === false) return;
+      const tLay = (sc.textLayouts?.[idx] ?? 'Model').trim().toLowerCase();
+      if (targetLay && targetLay !== 'all' && tLay !== targetLay) return;
       const pt = worldToScreen(item.x, item.y);
       const fontPx = Math.min(44, Math.max(9, item.height * camScale));
       const isHit = Boolean(q && item.text.toLowerCase().includes(q));
@@ -444,6 +470,7 @@
         vis[layer.name] = layer.visible;
       }
       layerVisibility = vis;
+      activeLayout = parsed.layouts && parsed.layouts.length > 0 ? parsed.layouts[0] : 'Model';
       scene = parsed;
 
       if (parsed.backdropPngDataUrl) {
@@ -527,6 +554,47 @@
     }
     layerVisibility = next;
     scheduleDraw();
+  }
+
+  function selectLayoutTab(layoutName: string): void {
+    activeLayout = layoutName;
+    measurePtA = null;
+    measurePtB = null;
+    activeTextIdx = null;
+    scheduleDraw();
+  }
+
+  async function handleExportCadVector(format: 'svg' | 'pdf'): Promise<void> {
+    if (!scene || exportingVector) return;
+    const stem = fileName.replace(/\.[^.]+$/, '') || 'drawing';
+    const layoutSuffix = activeLayout === 'Model' ? '' : `_${activeLayout}`;
+    const targetPath = await pickCadVectorSavePathV18(format, `${stem}${layoutSuffix}.${format}`);
+    if (!targetPath) return;
+
+    const visibleLayers = scene.layers
+      .filter((l) => layerVisibility[l.name] !== false)
+      .map((l) => l.name);
+
+    exportingVector = format;
+    try {
+      const res = await exportPhotoCadVector({
+        filePath,
+        outputFormat: format,
+        activeLayout,
+        visibleLayers,
+        lightPaper,
+        targetPath,
+      });
+      onNotify(
+        `已按当前布局 (${activeLayout}) 与可见图层无损导出矢量 ${res.format}：${res.savedPath}`
+      );
+    } catch (err) {
+      onNotify(
+        `导出矢量 ${format.toUpperCase()} 失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      exportingVector = null;
+    }
   }
 
   async function copyMeasurement(): Promise<void> {
@@ -665,6 +733,28 @@
         <Icon name="grid" size={13} />
       </button>
 
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        disabled={!scene || exportingVector !== null}
+        aria-label="将当前布局与可见图层无损导出为矢量 SVG 文件"
+        onclick={() => void handleExportCadVector('svg')}
+      >
+        <Icon name="download" size={13} />
+        {exportingVector === 'svg' ? '导出 SVG…' : '导出矢量 SVG'}
+      </button>
+
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        disabled={!scene || exportingVector !== null}
+        aria-label="将当前布局与可见图层无损导出为矢量 PDF 文件"
+        onclick={() => void handleExportCadVector('pdf')}
+      >
+        <Icon name="file-text" size={13} />
+        {exportingVector === 'pdf' ? '导出 PDF…' : '导出矢量 PDF'}
+      </button>
+
       {#if onClose}
         <button
           type="button"
@@ -678,6 +768,25 @@
       {/if}
     </div>
   </header>
+
+  {#if scene}
+    <div class="cad-layout-bar" role="tablist" aria-label="图纸模型空间与布局空间页签">
+      <span class="cad-layout-label">空间布局：</span>
+      {#each availableLayouts as layoutName (layoutName)}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeLayout === layoutName}
+          aria-label={`切换到图纸空间布局 ${layoutName}`}
+          class="cad-layout-tab"
+          class:active={activeLayout === layoutName}
+          onclick={() => selectLayoutTab(layoutName)}
+        >
+          {layoutName === 'Model' ? '模型 (Model)' : layoutName}
+        </button>
+      {/each}
+    </div>
+  {/if}
 
   <div class="cad-stage-wrap">
     {#if loading}
@@ -717,21 +826,21 @@
         <div class="cad-layer-list">
           {#each scene.layers as layer (layer.name)}
             {@const vis = layerVisibility[layer.name] !== false}
-            <button
-              type="button"
-              class="cad-layer-row"
-              class:off={!vis}
-              aria-label={`切换图层 ${layer.name} 显示状态`}
-              onclick={() => {
-                layerVisibility = { ...layerVisibility, [layer.name]: !vis };
-                scheduleDraw();
-              }}
-            >
+            <label class="cad-layer-row" class:off={!vis}>
+              <input
+                type="checkbox"
+                checked={vis}
+                aria-label={`勾选显示或隐藏图层 ${layer.name}`}
+                onchange={() => {
+                  layerVisibility = { ...layerVisibility, [layer.name]: !vis };
+                  scheduleDraw();
+                }}
+              />
               <span class="cad-layer-dot" style:background={layer.colorHex}></span>
               <span class="cad-layer-name" title={layer.name}>{layer.name}</span>
               <span class="cad-layer-cnt mono">{layer.entityCount}</span>
               <Icon name={vis ? 'eye' : 'eye-off'} size={12} />
-            </button>
+            </label>
           {/each}
         </div>
       </aside>
@@ -858,6 +967,41 @@
   .cad-stat {
     font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .cad-layout-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    background: var(--bg-surface-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+
+  .cad-layout-label {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .cad-layout-tab {
+    padding: 3px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .cad-layout-tab.active {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #fff;
   }
 
   .cad-stage-wrap {

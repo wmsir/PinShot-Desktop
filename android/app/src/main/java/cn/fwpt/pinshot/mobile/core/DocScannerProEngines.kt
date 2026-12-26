@@ -203,6 +203,41 @@ enum class CloudOAuthProvider(
         authorizeEndpoint = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
         tokenEndpoint = "https://login.microsoftonline.com/common/oauth2/v2.0/token",
         defaultScopes = listOf("Files.ReadWrite", "offline_access", "User.Read")
+    ),
+    QUARK_DRIVE(
+        wireName = "quark_drive",
+        label = "夸克网盘",
+        authorizeEndpoint = "https://pan.quark.cn/oauth/authorize",
+        tokenEndpoint = "https://pan.quark.cn/oauth/token",
+        defaultScopes = listOf("file:read", "file:write")
+    ),
+    TIANYI_CLOUD(
+        wireName = "tianyi_cloud",
+        label = "天翼云盘",
+        authorizeEndpoint = "https://open.e.189.cn/api/logbox/oauth2/authorize.do",
+        tokenEndpoint = "https://open.e.189.cn/api/logbox/oauth2/accessToken.do",
+        defaultScopes = listOf("cloud_read", "cloud_write")
+    ),
+    DRIVE_115(
+        wireName = "drive_115",
+        label = "115 网盘",
+        authorizeEndpoint = "https://passportapi.115.com/open/authorize",
+        tokenEndpoint = "https://passportapi.115.com/open/authCodeToToken",
+        defaultScopes = listOf("basic", "file")
+    ),
+    GOOGLE_DRIVE(
+        wireName = "google_drive",
+        label = "Google Drive",
+        authorizeEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenEndpoint = "https://oauth2.googleapis.com/token",
+        defaultScopes = listOf("https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive.readonly")
+    ),
+    DROPBOX(
+        wireName = "dropbox",
+        label = "Dropbox",
+        authorizeEndpoint = "https://www.dropbox.com/oauth2/authorize",
+        tokenEndpoint = "https://api.dropboxapi.com/oauth2/token",
+        defaultScopes = listOf("files.metadata.read", "files.content.read", "files.content.write")
     );
 
     companion object {
@@ -210,6 +245,11 @@ enum class CloudOAuthProvider(
             MediaSourceKind.ALIYUN_DRIVE -> ALIYUN_DRIVE
             MediaSourceKind.BAIDU_NETDISK -> BAIDU_NETDISK
             MediaSourceKind.ONE_DRIVE -> ONE_DRIVE
+            MediaSourceKind.QUARK_DRIVE -> QUARK_DRIVE
+            MediaSourceKind.TIANYI_CLOUD -> TIANYI_CLOUD
+            MediaSourceKind.DRIVE_115 -> DRIVE_115
+            MediaSourceKind.GOOGLE_DRIVE -> GOOGLE_DRIVE
+            MediaSourceKind.DROPBOX -> DROPBOX
             else -> null
         }
     }
@@ -1661,10 +1701,15 @@ object OfficeReverseDocumentParser {
     }
 
     fun parseOfficeArchive(zipBytes: ByteArray, fileNameHint: String = "文档"): Result<ParsedOfficeDocument> = runCatching {
-        require(zipBytes.size >= 4 && zipBytes[0] == 0x50.toByte() && zipBytes[1] == 0x4B.toByte()) {
-            "仅支持标准 .docx / .xlsx / .pptx 办公文档格式"
+        val ext = fileNameHint.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val isZip = zipBytes.size >= 4 && zipBytes[0] == 0x50.toByte() && zipBytes[1] == 0x4B.toByte()
+        if (!isZip || ext in setOf("doc", "wps", "xls", "et", "ppt", "dps", "rtf", "epub", "html", "htm", "md", "txt", "csv")) {
+            return@runCatching DocUltimateV18Engine.parseLegacyOrRichDocument(zipBytes, fileNameHint).getOrThrow()
         }
         val entries = unzipBounded(zipBytes)
+        if (entries.containsKey("META-INF/container.xml") && !entries.containsKey("word/document.xml")) {
+            return@runCatching DocUltimateV18Engine.parseEpubToOfficeDoc(zipBytes, fileNameHint.substringAfterLast('/').substringBeforeLast('.'))
+        }
         val baseTitle = fileNameHint.substringAfterLast('/').substringBeforeLast('.').ifBlank { "办公文档" }
         when (detectOfficeFormat(entries, fileNameHint)) {
             OfficeFormatKind.DOCX -> parseDocxEntries(entries, baseTitle)
@@ -2591,6 +2636,141 @@ object CloudOAuthPkceEngine {
     fun isOneDriveGraphEndpoint(endpoint: String): Boolean {
         val low = endpoint.trim().lowercase(Locale.ROOT)
         return low.isEmpty() || low.contains("graph.microsoft.com") || low.contains("onedrive.live.com")
+    }
+
+    fun isGoogleDriveApiEndpoint(endpoint: String): Boolean {
+        val low = endpoint.trim().lowercase(Locale.ROOT)
+        return low.isEmpty() || low.contains("googleapis.com") || low.contains("drive.google.com")
+    }
+
+    fun isDropboxApiEndpoint(endpoint: String): Boolean {
+        val low = endpoint.trim().lowercase(Locale.ROOT)
+        return low.isEmpty() || low.contains("dropboxapi.com") || low.contains("dropbox.com")
+    }
+
+    fun isQuarkOpenApiEndpoint(endpoint: String): Boolean {
+        val low = endpoint.trim().lowercase(Locale.ROOT)
+        return low.contains("drive-pc.quark.cn") || low.contains("pan.quark.cn")
+    }
+
+    fun isTianyiOpenApiEndpoint(endpoint: String): Boolean {
+        val low = endpoint.trim().lowercase(Locale.ROOT)
+        return low.isEmpty() || low.contains("cloud.189.cn") || low.contains("open.e.189.cn")
+    }
+
+    fun isDrive115ApiEndpoint(endpoint: String): Boolean {
+        val low = endpoint.trim().lowercase(Locale.ROOT)
+        return low.isEmpty() || low.contains("proapi.115.com") || low.contains("webapi.115.com") || low.contains("115.com")
+    }
+
+    fun parseGoogleDriveFileListJson(json: String, sourceId: String, currentDir: String): Result<List<CloudDriveDocItem>> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        obj.optJSONObject("error")?.let { e -> error("Google Drive 接口错误：${e.optString("message", "未知错误")}") }
+        val arr = obj.optJSONArray("files") ?: JSONArray()
+        val normDir = DocScannerAlgorithms.normalizeRemoteDir(currentDir)
+        val out = mutableListOf<CloudDriveDocItem>()
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val id = it.optString("id", "").trim()
+            val name = it.optString("name", "").trim()
+            if (id.isEmpty() || name.isEmpty()) continue
+            val mime = it.optString("mimeType", "")
+            val isDir = mime == "application/vnd.google-apps.folder"
+            val ext = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val modMs = runCatching { Instant.parse(it.optString("modifiedTime", "")).toEpochMilli() }.getOrDefault(0L)
+            out.add(
+                CloudDriveDocItem(
+                    id = "${sourceId}_gd_$id",
+                    sourceId = sourceId,
+                    name = name,
+                    remotePath = if (normDir == "/") "/$name" else "$normDir/$name",
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else it.optString("size", "0").toLongOrNull() ?: it.optLong("size", 0L),
+                    modifiedMs = modMs,
+                    mimeType = mime.ifBlank { CloudDriveOpenApiParser.guessDocMimeType(ext, isDir) },
+                    extension = ext,
+                    providerFileId = id
+                )
+            )
+        }
+        out.sortedWith(compareByDescending<CloudDriveDocItem> { it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) })
+    }
+
+    fun parseDropboxFileListJson(json: String, sourceId: String, currentDir: String): Result<List<CloudDriveDocItem>> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        if (obj.has("error_summary")) error("Dropbox 接口错误：${obj.optString("error_summary")}")
+        val arr = obj.optJSONArray("entries") ?: JSONArray()
+        val normDir = DocScannerAlgorithms.normalizeRemoteDir(currentDir)
+        val out = mutableListOf<CloudDriveDocItem>()
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val name = it.optString("name", "").trim()
+            if (name.isEmpty()) continue
+            val isDir = it.optString(".tag", "") == "folder"
+            val pathDisplay = it.optString("path_display", if (normDir == "/") "/$name" else "$normDir/$name")
+            val ext = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val modMs = runCatching { Instant.parse(it.optString("server_modified", "")).toEpochMilli() }.getOrDefault(0L)
+            val id = it.optString("id", pathDisplay)
+            out.add(
+                CloudDriveDocItem(
+                    id = "${sourceId}_dbx_${id.hashCode()}",
+                    sourceId = sourceId,
+                    name = name,
+                    remotePath = DocScannerAlgorithms.normalizeRemoteDir(pathDisplay),
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else it.optLong("size", 0L),
+                    modifiedMs = modMs,
+                    mimeType = CloudDriveOpenApiParser.guessDocMimeType(ext, isDir),
+                    extension = ext,
+                    providerFileId = pathDisplay
+                )
+            )
+        }
+        out.sortedWith(compareByDescending<CloudDriveDocItem> { it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) })
+    }
+
+    fun parseQuarkOrDomesticCloudListJson(
+        json: String,
+        sourceId: String,
+        currentDir: String,
+        providerTag: String
+    ): Result<List<CloudDriveDocItem>> = runCatching {
+        val obj = JSONObject(json.ifBlank { "{}" })
+        val dataObj = obj.optJSONObject("data") ?: obj
+        val arr = dataObj.optJSONArray("list")
+            ?: dataObj.optJSONArray("fileList")
+            ?: dataObj.optJSONArray("data")
+            ?: JSONArray()
+        val normDir = DocScannerAlgorithms.normalizeRemoteDir(currentDir)
+        val out = mutableListOf<CloudDriveDocItem>()
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val fid = it.optString("fid", it.optString("id", it.optString("cid", it.optString("fileId", "")))).trim()
+            val name = it.optString("file_name", it.optString("name", it.optString("n", it.optString("fileName", "")))).trim()
+            if (name.isEmpty()) continue
+            val isDir = it.optBoolean("dir", false) ||
+                it.optInt("dir", 0) == 1 ||
+                it.optString("category", "") == "folder" ||
+                (it.has("cid") && !it.has("fid") && it.optLong("s", -1L) <= 0L)
+            val ext = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val size = if (isDir) 0L else it.optLong("size", it.optLong("s", 0L)).coerceAtLeast(0L)
+            val mod = it.optLong("updated_at", it.optLong("lastOpTime", it.optLong("te", 0L)))
+            out.add(
+                CloudDriveDocItem(
+                    id = "${sourceId}_${providerTag}_${fid.ifEmpty { name.hashCode().toString() }}",
+                    sourceId = sourceId,
+                    name = name,
+                    remotePath = if (normDir == "/") "/$name" else "$normDir/$name",
+                    isDirectory = isDir,
+                    sizeBytes = size,
+                    modifiedMs = if (mod in 1L..9_999_999_999L) mod * 1000L else mod,
+                    mimeType = CloudDriveOpenApiParser.guessDocMimeType(ext, isDir),
+                    extension = ext,
+                    providerFileId = fid
+                )
+            )
+        }
+        out.sortedWith(compareByDescending<CloudDriveDocItem> { it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) })
     }
 
     fun parseOneDriveFileListJson(

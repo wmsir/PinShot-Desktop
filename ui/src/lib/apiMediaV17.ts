@@ -16,12 +16,18 @@ import type { BilingualSubtitleCue } from './types';
 export interface VocalIsolationReport {
   inputPath: string;
   outputPath: string;
+  accompanimentOutputPath?: string;
   sampleRate: number;
   inputChannels: number;
   outputChannels: number;
   frameCount: number;
   durationMs: number;
   vocalPresenceRatio: number;
+}
+
+export interface VocalIsolationOptions {
+  accompanimentOutputPath?: string | null;
+  mode?: 'vocals' | 'accompaniment' | 'both';
 }
 
 export interface VocalIsolatedTranscribeParams {
@@ -39,11 +45,14 @@ export interface VocalIsolatedTranscribeParams {
 
 export async function isolateAudioVocalsWav(
   inputPath: string,
-  outputPath?: string | null
+  outputPath?: string | null,
+  options?: VocalIsolationOptions
 ): Promise<VocalIsolationReport> {
   return invoke<VocalIsolationReport>('isolate_audio_vocals_wav', {
     inputPath,
     outputPath: outputPath ?? null,
+    accompanimentOutputPath: options?.accompanimentOutputPath ?? null,
+    mode: options?.mode ?? null,
   });
 }
 
@@ -70,7 +79,17 @@ export async function startWhisperVocalIsolatedTranscribe(
 
 export interface AudioMetadataAndLyrics {
   filePath: string;
-  format: 'mp3' | 'flac' | 'm4a' | 'unknown' | string;
+  format:
+    | 'mp3'
+    | 'flac'
+    | 'm4a'
+    | 'ogg'
+    | 'opus'
+    | 'wav'
+    | 'ape'
+    | 'wv'
+    | 'unknown'
+    | string;
   title: string;
   artist: string;
   album: string;

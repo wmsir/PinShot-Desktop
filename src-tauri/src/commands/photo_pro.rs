@@ -14,21 +14,23 @@ use pinshot_platform::photo_pro::{
     decode_photo_archive_entry, decode_photo_pro_universal_bytes, decode_photo_pro_universal_file,
     decode_tiff_page_rgba, develop_raw_file_linear, develop_raw_rgba_linear,
     export_psd_layer_png_file, inspect_icc_color_profile, inspect_photo_archive,
-    inspect_psd_layers, inspect_tiff_page_count, is_supported_photo_archive_path,
-    lossless_rotate_jpeg_file, normalize_exif_datetime, parse_cad_vector_scene,
-    render_psd_layers_file_rgba, scan_gallery_folder_fast, set_gallery_item_rating_tag,
-    slice_image_social_grid_rgba, strip_exif_privacy_lossless, update_jpeg_exif_datetime_lossless,
-    AnimatedGifComposeOptions, ArchiveInspectResult, CadVectorScene, ColorProfileInfo,
-    GalleryFolderScanResult, GalleryItemUserMeta, MagazineCollageOptions, PrintSheetComposeOptions,
-    PrintSheetMetadata, PsdLayerInfo, RawDevelopParams, MAX_GALLERY_WALL_ITEMS,
+    inspect_psd_layers, inspect_tiff_page_count, is_lossless_metadata_photo_bytes,
+    is_supported_photo_archive_path, lossless_rotate_photo_file, normalize_exif_datetime,
+    parse_cad_vector_scene, render_psd_layers_file_rgba, scan_gallery_folder_fast,
+    set_gallery_item_rating_tag, slice_image_custom_grid_v18, slice_long_image_smart_pages_v18,
+    strip_exif_privacy_lossless, update_photo_exif_datetime_lossless, AnimatedGifComposeOptions,
+    ArchiveInspectResult, CadVectorScene, ColorProfileInfo, GalleryFolderScanResult,
+    GalleryItemUserMeta, MagazineCollageOptions, PrintSheetComposeOptions, PrintSheetMetadata,
+    PsdLayerInfo, RawDevelopParams, SmartLongPageOptionsV18, SocialGridSliceOptionsV18,
+    MAX_GALLERY_WALL_ITEMS,
 };
 use pinshot_platform::photo_v17_pro::{
     compose_multi_photo_animation_v17, decode_animation_frames_v17,
-    decode_photo_archive_entry_with_password, extract_animation_frames_to_dir_v17,
-    inspect_camera_raw_or_container_v17, inspect_photo_archive_with_password,
-    parse_cad_vector_scene_v17_file, probe_archive_encryption_file, render_psd_layers_v17_file,
-    AnimatedComposeV17Options, ArchiveEncryptionProbe, CadVectorSceneV17, CameraRawInspectV17,
-    PsdLayerNodeV17,
+    decode_photo_archive_entry_with_password, export_cad_to_svg_v18, export_cad_to_vector_pdf_v18,
+    extract_animation_frames_to_dir_v17, inspect_camera_raw_or_container_v17,
+    inspect_photo_archive_with_password, pack_multi_size_ico_v18, parse_cad_vector_scene_v17_file,
+    probe_archive_encryption_file, render_psd_layers_v17_file, AnimatedComposeV17Options,
+    ArchiveEncryptionProbe, CadVectorSceneV17, CameraRawInspectV17, PsdLayerNodeV17,
 };
 use pinshot_platform::{
     encode_photo_bytes, encode_rgba_png_fast, is_supported_photo_path,
@@ -129,8 +131,11 @@ fn validate_local_pro_photo_path(raw: &str) -> Result<PathBuf, String> {
             | "pam"
             | "heic"
             | "heif"
+            | "heics"
             | "hif"
             | "avif"
+            | "avifs"
+            | "cur"
             | "dng"
             | "cr2"
             | "cr3"
@@ -147,12 +152,6 @@ fn validate_local_pro_photo_path(raw: &str) -> Result<PathBuf, String> {
         return Err("该文件不属于受支持的图片或图纸格式".to_string());
     }
     Ok(pb)
-}
-
-fn is_jpeg_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe" | "jfif"))
 }
 
 #[tauri::command]
@@ -220,7 +219,7 @@ pub async fn photo_inspect_pro_metadata(file_path: String) -> Result<PhotoProMet
             .filter(|m| m.len() >= 4 && m.len() <= MAX_METADATA_READ_BYTES)
             .and_then(|_| fs::read(&pb).ok());
         if let Some(bytes) = maybe_bytes {
-            is_lossless_jpeg = bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8;
+            is_lossless_jpeg = is_lossless_metadata_photo_bytes(&bytes);
             color_profile = inspect_icc_color_profile(&bytes);
         }
 
@@ -257,10 +256,7 @@ pub async fn photo_lossless_rotate_jpeg(
 ) -> Result<u16, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let pb = validate_local_pro_photo_path(&file_path)?;
-        if !is_jpeg_extension(&pb) {
-            return Err("无损旋转仅支持 JPEG 照片文件".to_string());
-        }
-        lossless_rotate_jpeg_file(&pb, clockwise_degrees).map_err(|e| e.to_string())
+        lossless_rotate_photo_file(&pb, clockwise_degrees).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("执行无损旋转失败: {e}"))?
@@ -387,11 +383,8 @@ pub async fn photo_update_exif_datetime(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let pb = validate_local_pro_photo_path(&file_path)?;
-        if !is_jpeg_extension(&pb) {
-            return Err("无损修改拍摄时间仅支持 JPEG 照片文件".to_string());
-        }
         let normalized = normalize_exif_datetime(&datetime_text).map_err(|e| e.to_string())?;
-        update_jpeg_exif_datetime_lossless(&pb, &normalized).map_err(|e| e.to_string())?;
+        update_photo_exif_datetime_lossless(&pb, &normalized).map_err(|e| e.to_string())?;
         Ok::<String, String>(normalized)
     })
     .await
@@ -707,6 +700,14 @@ pub struct SliceSocialGridRequest {
     pub rows: u32,
     pub cols: u32,
     pub square_cells: Option<bool>,
+    #[serde(default)]
+    pub corner_radius_px: Option<u32>,
+    #[serde(default)]
+    pub outer_padding_px: Option<u32>,
+    #[serde(default)]
+    pub gap_px: Option<u32>,
+    #[serde(default)]
+    pub background_hex: Option<String>,
     pub output_format: Option<String>,
     pub quality: Option<u8>,
     pub file_prefix: Option<String>,
@@ -805,7 +806,10 @@ fn validate_local_archive_path(raw: &str) -> Result<PathBuf, String> {
         return Err("所选压缩包文件不存在或已被移动".to_string());
     }
     if !is_supported_photo_archive_path(&pb) {
-        return Err("仅支持 .zip / .cbz / .7z / .rar / .cbr 压缩图包格式".to_string());
+        return Err(
+            "仅支持 .zip / .cbz / .7z / .rar / .cbr / .epub / .tar / .tar.gz / .tgz / .tar.zst 图包与归档格式"
+                .to_string(),
+        );
     }
     Ok(pb)
 }
@@ -976,11 +980,19 @@ pub async fn photo_slice_social_grid(
             return Err("请先打开或选择一张待切分的原图".to_string());
         };
 
-        let tiles = slice_image_social_grid_rgba(
+        let tiles = slice_image_custom_grid_v18(
             &src_frame,
-            request.rows,
-            request.cols,
-            request.square_cells.unwrap_or(true),
+            &SocialGridSliceOptionsV18 {
+                rows: request.rows,
+                cols: request.cols,
+                square_cells: request.square_cells.unwrap_or(true),
+                corner_radius_px: request.corner_radius_px.unwrap_or(0),
+                outer_padding_px: request.outer_padding_px.unwrap_or(0),
+                gap_px: request.gap_px.unwrap_or(0),
+                background_hex: request
+                    .background_hex
+                    .unwrap_or_else(|| "#FFFFFF".to_string()),
+            },
         )
         .map_err(|e| e.to_string())?;
 
@@ -1369,6 +1381,8 @@ pub struct AnimationTimelineFrameDto {
     pub index: u32,
     pub delay_ms: u32,
     pub png_data_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1586,6 +1600,7 @@ pub async fn photo_decode_animation_timeline(
                 index: item.index,
                 delay_ms: item.delay_ms,
                 png_data_url: format!("data:image/png;base64,{}", BASE64_STD.encode(&png)),
+                label: item.label.clone(),
             });
         }
         Ok::<AnimationTimelineResponse, String>(AnimationTimelineResponse {
@@ -1719,4 +1734,318 @@ pub async fn photo_compose_animated_apng_webp(
     })
     .await
     .map_err(|e| format!("合成 24 位透明 APNG / 动态 WebP 失败: {e}"))?
+}
+
+// =============================================================================
+// PinShot v1.18.0 Deep Format & CAD / Grid Studio Parity Commands (Items #5, #9, #10)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportMultiSizeIcoRequest {
+    pub source_path: Option<String>,
+    pub frame_id: Option<String>,
+    pub sizes: Vec<u32>,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportMultiSizeIcoResult {
+    pub saved_path: String,
+    pub sizes: Vec<u32>,
+    pub layer_count: usize,
+    pub file_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SliceLongImagePagesRequest {
+    pub source_path: Option<String>,
+    pub frame_id: Option<String>,
+    pub aspect_preset: String, // "3:4" | "9:16" | "1:1" | "A4" | "custom"
+    pub custom_page_height: Option<u32>,
+    pub search_band_pct: Option<f32>,
+    pub corner_radius_px: Option<u32>,
+    pub outer_padding_px: Option<u32>,
+    pub background_hex: Option<String>,
+    pub output_format: Option<String>,
+    pub quality: Option<u8>,
+    pub file_prefix: Option<String>,
+    pub target_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SliceLongImagePagesResult {
+    pub target_dir: String,
+    pub aspect_preset: String,
+    pub page_count: u32,
+    pub cut_ys: Vec<u32>,
+    pub saved_paths: Vec<String>,
+    pub preview_tiles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportCadVectorRequest {
+    pub file_path: String,
+    pub output_format: String, // "svg" | "pdf"
+    pub active_layout: Option<String>,
+    pub visible_layers: Option<Vec<String>>,
+    pub light_paper: Option<bool>,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportCadVectorResult {
+    pub saved_path: String,
+    pub format: String,
+    pub bytes_written: u64,
+}
+
+#[tauri::command]
+pub async fn export_photo_multi_size_ico(
+    state: State<'_, AppState>,
+    request: ExportMultiSizeIcoRequest,
+) -> Result<ExportMultiSizeIcoResult, String> {
+    let maybe_mem = request
+        .frame_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|fid| state.load_frame_or_history(fid).map(|arc| (*arc).clone()));
+    let app_data_dir = state.app_data_dir.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let safe_target = crate::state::validate_export_target_path(
+            &request.target_path,
+            &["ico"],
+            &app_data_dir,
+        )?;
+        let src_frame = if let Some(raw_path) = request
+            .source_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pb = validate_local_pro_photo_path(raw_path)?;
+            decode_photo_pro_universal_file(&pb, 2048)
+                .map_err(|e| e.to_string())?
+                .frame
+        } else if let Some(mem) = maybe_mem {
+            mem
+        } else {
+            return Err("请先打开或选择一张图片后再生成多尺寸 ICO 图标".to_string());
+        };
+
+        let mut clean_sizes: Vec<u32> = request
+            .sizes
+            .into_iter()
+            .filter(|&s| (1..=256).contains(&s))
+            .collect();
+        if clean_sizes.is_empty() {
+            clean_sizes = vec![16, 32, 48, 64, 128, 256];
+        }
+        clean_sizes.sort_unstable();
+        clean_sizes.dedup();
+
+        let ico_bytes =
+            pack_multi_size_ico_v18(&src_frame, &clean_sizes).map_err(|e| e.to_string())?;
+        if let Some(parent) = safe_target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file_size_bytes = ico_bytes.len() as u64;
+        fs::write(&safe_target, &ico_bytes).map_err(|e| format!("保存多尺寸 ICO 文件失败: {e}"))?;
+
+        Ok::<ExportMultiSizeIcoResult, String>(ExportMultiSizeIcoResult {
+            saved_path: safe_target.to_string_lossy().into_owned(),
+            layer_count: clean_sizes.len(),
+            sizes: clean_sizes,
+            file_size_bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("生成多尺寸 ICO 图标失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_slice_long_image_smart_pages(
+    state: State<'_, AppState>,
+    request: SliceLongImagePagesRequest,
+) -> Result<SliceLongImagePagesResult, String> {
+    let maybe_mem = request
+        .frame_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|fid| state.load_frame_or_history(fid).map(|arc| (*arc).clone()));
+    let app_data_dir = state.app_data_dir.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let safe_dir =
+            crate::state::validate_export_target_dir(&request.target_dir, &app_data_dir)?;
+        let (src_frame, default_stem) = if let Some(raw_path) = request
+            .source_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pb = validate_local_pro_photo_path(raw_path)?;
+            let stem = pb
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("longpage")
+                .to_string();
+            let decoded = decode_photo_pro_universal_file(&pb, MAX_PHOTO_DECODE_DIMENSION)
+                .map_err(|e| e.to_string())?;
+            (decoded.frame, stem)
+        } else if let Some(mem) = maybe_mem {
+            (mem, "longpage".to_string())
+        } else {
+            return Err("请先打开或选择一张长图后再执行智能分页切图".to_string());
+        };
+
+        let opts = SmartLongPageOptionsV18 {
+            aspect_preset: request.aspect_preset.clone(),
+            custom_page_height: request.custom_page_height,
+            search_band_pct: request.search_band_pct.unwrap_or(0.12),
+            corner_radius_px: request.corner_radius_px.unwrap_or(0),
+            outer_padding_px: request.outer_padding_px.unwrap_or(0),
+            background_hex: request
+                .background_hex
+                .unwrap_or_else(|| "#FFFFFF".to_string()),
+        };
+        let pages = slice_long_image_smart_pages_v18(&src_frame, &opts).map_err(|e| e.to_string())?;
+
+        let use_jpg = request
+            .output_format
+            .as_deref()
+            .is_some_and(|f| matches!(f.trim().to_ascii_lowercase().as_str(), "jpg" | "jpeg"));
+        let (export_fmt, ext) = if use_jpg {
+            (pinshot_core::PhotoExportFormat::Jpeg, "jpg")
+        } else {
+            (pinshot_core::PhotoExportFormat::Png, "png")
+        };
+        let quality = request.quality.unwrap_or(95).clamp(60, 100);
+        let raw_prefix = request
+            .file_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_stem);
+        let clean_prefix = pinshot_core::sanitize_filename_segment(raw_prefix);
+        let prefix = if clean_prefix.is_empty() {
+            "page".to_string()
+        } else {
+            clean_prefix
+        };
+
+        let mut cut_ys = Vec::with_capacity(pages.len());
+        let mut saved_paths = Vec::with_capacity(pages.len());
+        let mut preview_tiles = Vec::with_capacity(pages.len());
+
+        for page in &pages {
+            cut_ys.push(page.end_y);
+            let fname = format!("{prefix}_p{:02}.{ext}", page.page_index_1based);
+            let out_path = resolve_unique_file_path(&safe_dir, &fname);
+            let encoded =
+                encode_photo_bytes(&page.frame, export_fmt, quality).map_err(|e| e.to_string())?;
+            fs::write(&out_path, &encoded).map_err(|e| format!("保存长图分页文件失败: {e}"))?;
+            saved_paths.push(out_path.to_string_lossy().into_owned());
+
+            let thumb_edge = 260u32;
+            let preview_frame = if page.frame.width > thumb_edge || page.frame.height > thumb_edge {
+                let s = f64::from(thumb_edge) / f64::from(page.frame.width.max(page.frame.height));
+                resize_rgba_bilinear_platform(
+                    &page.frame,
+                    ((f64::from(page.frame.width) * s).round() as u32).max(1),
+                    ((f64::from(page.frame.height) * s).round() as u32).max(1),
+                )
+            } else {
+                page.frame.clone()
+            };
+            let prev_jpg =
+                encode_photo_bytes(&preview_frame, pinshot_core::PhotoExportFormat::Jpeg, 86)
+                    .map_err(|e| e.to_string())?;
+            preview_tiles.push(format!(
+                "data:image/jpeg;base64,{}",
+                BASE64_STD.encode(&prev_jpg)
+            ));
+        }
+
+        Ok::<SliceLongImagePagesResult, String>(SliceLongImagePagesResult {
+            target_dir: safe_dir.to_string_lossy().into_owned(),
+            aspect_preset: request.aspect_preset,
+            page_count: pages.len() as u32,
+            cut_ys,
+            saved_paths,
+            preview_tiles,
+        })
+    })
+    .await
+    .map_err(|e| format!("执行长图智能防切字分页失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_photo_cad_vector(
+    state: State<'_, AppState>,
+    request: ExportCadVectorRequest,
+) -> Result<ExportCadVectorResult, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_pro_photo_path(&request.file_path)?;
+        let ext = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "dxf" | "dwg") {
+            return Err("仅支持从 .dxf 或 .dwg 图纸导出矢量文件".to_string());
+        }
+        let is_pdf = request.output_format.trim().eq_ignore_ascii_case("pdf");
+        let allowed_exts: &[&str] = if is_pdf { &["pdf"] } else { &["svg"] };
+        let safe_target = crate::state::validate_export_target_path(
+            &request.target_path,
+            allowed_exts,
+            &app_data_dir,
+        )?;
+        let scene = parse_cad_vector_scene_v17_file(&pb).map_err(|e| e.to_string())?;
+        let light_paper = request.light_paper.unwrap_or(true);
+
+        let payload: Vec<u8> = if is_pdf {
+            export_cad_to_vector_pdf_v18(
+                &scene,
+                request.active_layout.as_deref(),
+                request.visible_layers.as_deref(),
+                light_paper,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            export_cad_to_svg_v18(
+                &scene,
+                request.active_layout.as_deref(),
+                request.visible_layers.as_deref(),
+                light_paper,
+            )
+            .map_err(|e| e.to_string())?
+            .into_bytes()
+        };
+
+        if let Some(parent) = safe_target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
+        let bytes_written = payload.len() as u64;
+        fs::write(&safe_target, &payload).map_err(|e| format!("保存 CAD 矢量导出文件失败: {e}"))?;
+
+        Ok::<ExportCadVectorResult, String>(ExportCadVectorResult {
+            saved_path: safe_target.to_string_lossy().into_owned(),
+            format: if is_pdf { "PDF" } else { "SVG" }.to_string(),
+            bytes_written,
+        })
+    })
+    .await
+    .map_err(|e| format!("导出 CAD 无损矢量图失败: {e}"))?
 }

@@ -224,14 +224,58 @@ pub fn canonical_media_source_presets() -> Vec<MediaSourcePreset> {
         },
         MediaSourcePreset {
             id: "quark_drive".into(),
-            name: "夸克网盘（WebDAV 网关 / 本地同步）".into(),
+            name: "夸克网盘（开放授权 / WebDAV / 本地同步）".into(),
             kind: MediaSourceKind::QuarkDrive,
             category: "主流网盘".into(),
-            endpoint_placeholder: "http://127.0.0.1:5244/dav/夸克网盘 或本地同步路径".into(),
+            endpoint_placeholder: "https://drive-pc.quark.cn/1/clouddrive 或 WebDAV / 本地同步路径".into(),
             root_path_default: "/".into(),
-            account_label: "WebDAV 用户名".into(),
-            secret_label: "WebDAV 密码 / 应用密码".into(),
-            hint: "通过 OpenList / AList WebDAV 网关或夸克网盘本地同步目录接入，支持文档浏览、下载与一键上传。".into(),
+            account_label: "夸克账号备注 / WebDAV 用户名".into(),
+            secret_label: "Access Token / Cookie / WebDAV 密码".into(),
+            hint: "支持夸克网盘开放授权与令牌直连、OpenList / WebDAV 网关及本地同步目录，一键浏览、下载并同步文档。".into(),
+        },
+        MediaSourcePreset {
+            id: "tianyi_cloud".into(),
+            name: "天翼云盘（开放授权 / WebDAV）".into(),
+            kind: MediaSourceKind::CloudAlist,
+            category: "主流网盘".into(),
+            endpoint_placeholder: "https://cloud.189.cn/api/open 或 WebDAV 网关地址".into(),
+            root_path_default: "/".into(),
+            account_label: "天翼云盘账号备注 / WebDAV 用户名".into(),
+            secret_label: "Access Token / WebDAV 密码".into(),
+            hint: "支持天翼云盘 OAuth 2.0 授权直连或 WebDAV 桥接，支持 PDF、办公文档与扫描件高速下载及双向归档。".into(),
+        },
+        MediaSourcePreset {
+            id: "drive115".into(),
+            name: "115 网盘（开放平台 OAuth / WebDAV）".into(),
+            kind: MediaSourceKind::CloudAlist,
+            category: "主流网盘".into(),
+            endpoint_placeholder: "https://proapi.115.com/open 或 WebDAV 网关地址".into(),
+            root_path_default: "/".into(),
+            account_label: "115 账号备注 / WebDAV 用户名".into(),
+            secret_label: "Access Token / WebDAV 密码".into(),
+            hint: "直连 115 开放平台 OAuth 2.0 接口或通过 WebDAV 网关挂载，支持大文件文档检索与下载转换。".into(),
+        },
+        MediaSourcePreset {
+            id: "google_drive".into(),
+            name: "Google Drive（OAuth 2.0 开放接口）".into(),
+            kind: MediaSourceKind::CloudAlist,
+            category: "海外网盘".into(),
+            endpoint_placeholder: "https://www.googleapis.com/drive/v3".into(),
+            root_path_default: "/".into(),
+            account_label: "Google 账号邮箱（可选）".into(),
+            secret_label: "OAuth Access Token".into(),
+            hint: "通过标准 OAuth 2.0 PKCE 授权接入 Google Drive，直接浏览、下载与回传 PDF 和办公文档。".into(),
+        },
+        MediaSourcePreset {
+            id: "dropbox".into(),
+            name: "Dropbox（OAuth 2.0 开放接口）".into(),
+            kind: MediaSourceKind::CloudAlist,
+            category: "海外网盘".into(),
+            endpoint_placeholder: "https://api.dropboxapi.com/2".into(),
+            root_path_default: "/".into(),
+            account_label: "Dropbox 账号备注（可选）".into(),
+            secret_label: "OAuth Access Token".into(),
+            hint: "通过标准 OAuth 2.0 PKCE 授权接入 Dropbox，支持目录浏览、文档下载转换与云端保险箱同步。".into(),
         },
         MediaSourcePreset {
             id: "onedrive_cloud".into(),
@@ -277,9 +321,11 @@ pub fn classify_doc_cloud_category(name: &str, is_dir: bool) -> String {
     }
     match lowercase_extension(name).as_str() {
         "pdf" | "ofd" => "pdf".to_string(),
-        "doc" | "docx" | "rtf" | "txt" | "md" => "word".to_string(),
-        "xls" | "xlsx" | "csv" | "tsv" => "excel".to_string(),
-        "ppt" | "pptx" => "ppt".to_string(),
+        "doc" | "docx" | "wps" | "rtf" | "txt" | "md" | "epub" | "html" | "htm" => {
+            "word".to_string()
+        }
+        "xls" | "xlsx" | "et" | "csv" | "tsv" => "excel".to_string(),
+        "ppt" | "pptx" | "dps" => "ppt".to_string(),
         "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "heic" | "heif" => {
             "image".to_string()
         }
@@ -739,6 +785,13 @@ pub fn build_aliyun_create_folder_payload(
 // =============================================================================
 
 pub const ONEDRIVE_GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0/me/drive";
+pub const QUARK_OPENAPI_BASE: &str = "https://drive-pc.quark.cn/1/clouddrive";
+pub const TIANYI_OPENAPI_BASE: &str = "https://cloud.189.cn/api/open";
+pub const DRIVE115_OPENAPI_BASE: &str = "https://proapi.115.com/open";
+pub const GOOGLE_DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+pub const GOOGLE_DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
+pub const DROPBOX_API_BASE: &str = "https://api.dropboxapi.com/2";
+pub const DROPBOX_CONTENT_BASE: &str = "https://content.dropboxapi.com/2";
 pub const DOC_VAULT_REMOTE_DIR: &str = "/PinShot-DocVault";
 pub const DOC_VAULT_FOLDER_NAME: &str = "PinShot-DocVault";
 pub const DOC_VAULT_MANIFEST_NAME: &str = "_pinshot_vault_manifest.json";
@@ -749,6 +802,11 @@ pub enum CloudOAuthProvider {
     AliyunDrive,
     BaiduNetdisk,
     OneDrive,
+    QuarkDrive,
+    TianyiCloud,
+    Drive115,
+    GoogleDrive,
+    Dropbox,
 }
 
 impl CloudOAuthProvider {
@@ -757,13 +815,51 @@ impl CloudOAuthProvider {
             "aliyun" | "aliyun_drive" | "alipan" => Some(Self::AliyunDrive),
             "baidu" | "baidu_netdisk" => Some(Self::BaiduNetdisk),
             "onedrive" | "onedrive_cloud" | "microsoft" => Some(Self::OneDrive),
+            "quark" | "quark_drive" => Some(Self::QuarkDrive),
+            "tianyi" | "tianyi_cloud" | "cloud189" | "189" => Some(Self::TianyiCloud),
+            "115" | "drive115" | "drive_115" | "pan115" => Some(Self::Drive115),
+            "google" | "google_drive" | "gdrive" => Some(Self::GoogleDrive),
+            "dropbox" | "dbx" => Some(Self::Dropbox),
             _ => match kind {
                 MediaSourceKind::AliyunDrive => Some(Self::AliyunDrive),
                 MediaSourceKind::BaiduNetdisk => Some(Self::BaiduNetdisk),
                 MediaSourceKind::OneDrive => Some(Self::OneDrive),
+                MediaSourceKind::QuarkDrive => Some(Self::QuarkDrive),
                 _ => None,
             },
         }
+    }
+
+    pub fn from_source_config(source: &MediaSourceConfig) -> Option<Self> {
+        if let Some(p) = Self::from_str_or_kind(&source.preset_id, MediaSourceKind::LocalFolder) {
+            return Some(p);
+        }
+        let ep = source.endpoint.trim().to_ascii_lowercase();
+        if ep.contains("alipan.com") || ep.contains("aliyundrive.com") {
+            return Some(Self::AliyunDrive);
+        }
+        if ep.contains("pan.baidu.com") || ep.contains("baidu.com") {
+            return Some(Self::BaiduNetdisk);
+        }
+        if ep.contains("graph.microsoft.com") {
+            return Some(Self::OneDrive);
+        }
+        if ep.contains("quark.cn") {
+            return Some(Self::QuarkDrive);
+        }
+        if ep.contains("cloud.189.cn") || ep.contains("e.189.cn") {
+            return Some(Self::TianyiCloud);
+        }
+        if ep.contains("115.com") {
+            return Some(Self::Drive115);
+        }
+        if ep.contains("googleapis.com") {
+            return Some(Self::GoogleDrive);
+        }
+        if ep.contains("dropboxapi.com") || ep.contains("dropbox.com") {
+            return Some(Self::Dropbox);
+        }
+        Self::from_str_or_kind("", source.kind)
     }
 
     pub fn display_name(self) -> &'static str {
@@ -771,6 +867,24 @@ impl CloudOAuthProvider {
             Self::AliyunDrive => "阿里云盘",
             Self::BaiduNetdisk => "百度网盘",
             Self::OneDrive => "OneDrive",
+            Self::QuarkDrive => "夸克网盘",
+            Self::TianyiCloud => "天翼云盘",
+            Self::Drive115 => "115 网盘",
+            Self::GoogleDrive => "Google Drive",
+            Self::Dropbox => "Dropbox",
+        }
+    }
+
+    pub fn provider_tag(self) -> &'static str {
+        match self {
+            Self::AliyunDrive => "aliyun_drive",
+            Self::BaiduNetdisk => "baidu_netdisk",
+            Self::OneDrive => "onedrive",
+            Self::QuarkDrive => "quark_drive",
+            Self::TianyiCloud => "tianyi_cloud",
+            Self::Drive115 => "drive115",
+            Self::GoogleDrive => "google_drive",
+            Self::Dropbox => "dropbox",
         }
     }
 
@@ -779,6 +893,18 @@ impl CloudOAuthProvider {
             Self::AliyunDrive => "https://openapi.alipan.com/oauth/access_token",
             Self::BaiduNetdisk => "https://openapi.baidu.com/oauth/2.0/token",
             Self::OneDrive => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+            Self::QuarkDrive => "https://open-api.quark.cn/oauth/token",
+            Self::TianyiCloud => "https://open.e.189.cn/api/oauth2/accessToken.do",
+            Self::Drive115 => "https://passportapi.115.com/open/refreshToken",
+            Self::GoogleDrive => "https://oauth2.googleapis.com/token",
+            Self::Dropbox => "https://api.dropboxapi.com/oauth2/token",
+        }
+    }
+
+    pub fn code_exchange_endpoint(self) -> &'static str {
+        match self {
+            Self::Drive115 => "https://passportapi.115.com/open/authCodeToToken",
+            _ => self.token_endpoint(),
         }
     }
 }
@@ -863,6 +989,21 @@ pub fn build_cloud_oauth_authorize_url(
         ),
         CloudOAuthProvider::OneDrive => format!(
             "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id={enc_cid}&response_type=code&redirect_uri={enc_redir}&response_mode=query&scope=Files.ReadWrite%20offline_access%20User.Read&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+        CloudOAuthProvider::QuarkDrive => format!(
+            "https://open-api.quark.cn/oauth/authorize?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&scope=drive.read%20drive.write&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+        CloudOAuthProvider::TianyiCloud => format!(
+            "https://open.e.189.cn/api/oauth2/authorize.do?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+        CloudOAuthProvider::Drive115 => format!(
+            "https://passportapi.115.com/open/authorize?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+        CloudOAuthProvider::GoogleDrive => format!(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive&access_type=offline&prompt=consent&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+        CloudOAuthProvider::Dropbox => format!(
+            "https://www.dropbox.com/oauth2/authorize?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&token_access_type=offline&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
         ),
     };
     Ok(url)
@@ -984,24 +1125,28 @@ pub fn parse_oauth_token_response_json(
         return Err(format!("{}令牌换取失败（{err}）：{desc}", provider.display_name()));
     }
 
-    let access_token = val
+    let data_obj = val.get("data").filter(|d| d.is_object()).unwrap_or(&val);
+    let access_token = data_obj
         .get("access_token")
+        .or_else(|| val.get("access_token"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("{}未返回有效的 access_token", provider.display_name()))?
         .to_string();
 
-    let refresh_token = val
+    let refresh_token = data_obj
         .get("refresh_token")
+        .or_else(|| val.get("refresh_token"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_refresh_token.trim())
         .to_string();
 
-    let expires_in = val
+    let expires_in = data_obj
         .get("expires_in")
+        .or_else(|| val.get("expires_in"))
         .and_then(|v| {
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
@@ -1009,17 +1154,14 @@ pub fn parse_oauth_token_response_json(
         .unwrap_or(7200)
         .clamp(60, 86_400 * 90);
 
-    let token_type = val
+    let token_type = data_obj
         .get("token_type")
+        .or_else(|| val.get("token_type"))
         .and_then(|v| v.as_str())
         .unwrap_or("Bearer")
         .to_string();
 
-    let provider_tag = match provider {
-        CloudOAuthProvider::AliyunDrive => "aliyun_drive",
-        CloudOAuthProvider::BaiduNetdisk => "baidu_netdisk",
-        CloudOAuthProvider::OneDrive => "onedrive",
-    };
+    let provider_tag = provider.provider_tag();
 
     Ok(CloudOAuthTokenBundle {
         provider: provider_tag.to_string(),
@@ -1143,6 +1285,674 @@ pub fn parse_onedrive_file_list_json(
             modified_at,
             ext,
             category,
+            download_url,
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+// =============================================================================
+// v1.18 Item 18 — Quark / Tianyi / 115 / Google Drive / Dropbox / Emby Doc Helpers
+// =============================================================================
+
+/// Builds Quark Drive folder listing URL (`pdir_fid = "0"` for root).
+pub fn build_quark_list_url(pdir_fid: &str, size: u32) -> String {
+    let trimmed = pdir_fid.trim();
+    let fid = if trimmed.is_empty() || trimmed == "/" {
+        "0"
+    } else {
+        trimmed
+    };
+    format!(
+        "{QUARK_OPENAPI_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid={}&_page=1&_size={}&_sort=file_type:asc,updated_at:desc",
+        percent_encode_query_component(fid),
+        size.clamp(1, 200),
+    )
+}
+
+/// Builds Quark Drive file download payload (`{"fids":[fid]}`).
+pub fn build_quark_download_payload(fid: &str) -> serde_json::Value {
+    serde_json::json!({ "fids": [fid.trim()] })
+}
+
+/// Parses Quark Drive `/file/sort` JSON into `DocCloudEntry` items.
+pub fn parse_quark_file_list_json(
+    source_id: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析夸克网盘目录 JSON 失败: {e}"))?;
+    let status = val.get("status").and_then(|v| v.as_i64()).unwrap_or(200);
+    let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    if (status != 200 && status != 0) || code != 0 {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("请检查夸克网盘授权凭据");
+        return Err(format!("夸克网盘接口返回错误（{code}）：{msg}"));
+    }
+    let Some(list) = val.pointer("/data/list").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let fid = item.get("fid").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = item
+            .get("file_name")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if fid.is_empty() || name.is_empty() {
+            continue;
+        }
+        let is_dir = item
+            .get("dir")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| item.get("file_type").and_then(|v| v.as_i64()) == Some(0));
+        let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let modified_at = item
+            .get("updated_at")
+            .or_else(|| item.get("l_updated_at"))
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            lowercase_extension(name)
+        };
+        out.push(DocCloudEntry {
+            id: fid.to_string(),
+            source_id: source_id.to_string(),
+            name: name.to_string(),
+            path: fid.to_string(),
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category: classify_doc_cloud_category(name, is_dir),
+            download_url: String::new(),
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Extracts signed download URL from Quark Drive `/file/download` JSON.
+pub fn parse_quark_download_url_json(raw_json: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析夸克网盘下载链接失败: {e}"))?;
+    val.pointer("/data/0/download_url")
+        .or_else(|| val.pointer("/data/download_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_string)
+        .ok_or_else(|| "夸克网盘未返回有效的下载直链".to_string())
+}
+
+/// Builds Tianyi Cloud (天翼云盘) directory listing URL (`folderId = "-11"` for root).
+pub fn build_tianyi_list_url(folder_id: &str, page_size: u32) -> String {
+    let trimmed = folder_id.trim();
+    let fid = if trimmed.is_empty() || trimmed == "/" {
+        "-11"
+    } else {
+        trimmed
+    };
+    format!(
+        "{TIANYI_OPENAPI_BASE}/file/listFiles.action?folderId={}&pageSize={}&pageNum=1&mediaType=0&iconOption=5&orderBy=lastOpTime&descending=true",
+        percent_encode_query_component(fid),
+        page_size.clamp(1, 200),
+    )
+}
+
+/// Builds Tianyi Cloud file download URL query.
+pub fn build_tianyi_download_url(file_id: &str) -> String {
+    format!(
+        "{TIANYI_OPENAPI_BASE}/file/getFileDownloadUrl.action?fileId={}",
+        percent_encode_query_component(file_id.trim()),
+    )
+}
+
+/// Parses Tianyi Cloud `listFiles.action` JSON into `DocCloudEntry` items.
+pub fn parse_tianyi_file_list_json(
+    source_id: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析天翼云盘目录 JSON 失败: {e}"))?;
+    let res_code = val.get("res_code").and_then(|v| v.as_i64()).unwrap_or(0);
+    if res_code != 0 {
+        let msg = val
+            .get("res_message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("请检查天翼云盘授权凭据");
+        return Err(format!("天翼云盘接口返回错误（{res_code}）：{msg}"));
+    }
+    let mut out = Vec::new();
+    let root = val.get("fileListAO").unwrap_or(&val);
+    if let Some(folders) = root.get("folderList").and_then(|v| v.as_array()) {
+        for f in folders {
+            let id = f
+                .get("id")
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .unwrap_or_default();
+            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() || name.is_empty() {
+                continue;
+            }
+            let modified_at = f
+                .get("lastOpTime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(DocCloudEntry {
+                id: id.clone(),
+                source_id: source_id.to_string(),
+                name: name.to_string(),
+                path: id,
+                is_dir: true,
+                size_bytes: 0,
+                modified_at,
+                ext: String::new(),
+                category: "dir".to_string(),
+                download_url: String::new(),
+            });
+        }
+    }
+    if let Some(files) = root.get("fileList").and_then(|v| v.as_array()) {
+        for f in files {
+            let id = f
+                .get("id")
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .unwrap_or_default();
+            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() || name.is_empty() {
+                continue;
+            }
+            let size_bytes = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let modified_at = f
+                .get("lastOpTime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ext = lowercase_extension(name);
+            out.push(DocCloudEntry {
+                id: id.clone(),
+                source_id: source_id.to_string(),
+                name: name.to_string(),
+                path: id,
+                is_dir: false,
+                size_bytes,
+                modified_at,
+                ext,
+                category: classify_doc_cloud_category(name, false),
+                download_url: String::new(),
+            });
+        }
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Extracts signed download URL from Tianyi Cloud `getFileDownloadUrl.action` JSON.
+pub fn parse_tianyi_download_url_json(raw_json: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析天翼云盘下载链接失败: {e}"))?;
+    val.get("fileDownloadUrl")
+        .or_else(|| val.pointer("/data/fileDownloadUrl"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_string)
+        .ok_or_else(|| "天翼云盘未返回有效的下载直链".to_string())
+}
+
+/// Builds 115 Drive OpenAPI directory listing URL (`cid = "0"` for root).
+pub fn build_drive115_list_url(cid: &str, limit: u32) -> String {
+    let trimmed = cid.trim();
+    let dir_id = if trimmed.is_empty() || trimmed == "/" {
+        "0"
+    } else {
+        trimmed
+    };
+    format!(
+        "{DRIVE115_OPENAPI_BASE}/ufile/files?cid={}&limit={}&show_dir=1",
+        percent_encode_query_component(dir_id),
+        limit.clamp(1, 200),
+    )
+}
+
+/// Builds 115 Drive download request payload (`{"pick_code": "..."}`).
+pub fn build_drive115_download_payload(pick_code: &str) -> serde_json::Value {
+    serde_json::json!({ "pick_code": pick_code.trim() })
+}
+
+/// Parses 115 Drive OpenAPI `/ufile/files` JSON into `DocCloudEntry` items.
+pub fn parse_drive115_file_list_json(
+    source_id: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析 115 网盘目录 JSON 失败: {e}"))?;
+    if val.get("state").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = val
+            .get("message")
+            .or_else(|| val.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("请检查 115 网盘授权凭据");
+        return Err(format!("115 网盘接口返回错误：{msg}"));
+    }
+    let Some(list) = val.get("data").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let name = item
+            .get("fn")
+            .or_else(|| item.get("n"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let is_dir = item.get("fc").and_then(|v| v.as_str()) == Some("0")
+            || item.get("fid").is_none() && item.get("cid").is_some();
+        let fid = item
+            .get("fid")
+            .or_else(|| item.get("cid"))
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let pick_code = item
+            .get("pc")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let path_key = if !is_dir && !pick_code.is_empty() {
+            pick_code.clone()
+        } else {
+            fid.clone()
+        };
+        if path_key.is_empty() {
+            continue;
+        }
+        let size_bytes = item
+            .get("fs")
+            .or_else(|| item.get("s"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let modified_at = item
+            .get("upt")
+            .or_else(|| item.get("te"))
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            lowercase_extension(name)
+        };
+        out.push(DocCloudEntry {
+            id: if fid.is_empty() { path_key.clone() } else { fid },
+            source_id: source_id.to_string(),
+            name: name.to_string(),
+            path: path_key,
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category: classify_doc_cloud_category(name, is_dir),
+            download_url: String::new(),
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Extracts signed download URL from 115 Drive OpenAPI `/ufile/downurl` JSON.
+pub fn parse_drive115_download_url_json(raw_json: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析 115 网盘下载链接失败: {e}"))?;
+    if let Some(direct) = val
+        .pointer("/data/url/url")
+        .or_else(|| val.pointer("/data/url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    {
+        return Ok(direct.to_string());
+    }
+    if let Some(map) = val.get("data").and_then(|v| v.as_object()) {
+        for item in map.values() {
+            if let Some(u) = item
+                .pointer("/url/url")
+                .or_else(|| item.get("url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            {
+                return Ok(u.to_string());
+            }
+        }
+    }
+    Err("115 网盘未返回有效的下载直链".to_string())
+}
+
+/// Builds Google Drive v3 folder listing URL (`folder_id = "root"` for root).
+pub fn build_google_drive_list_url(folder_id: &str, page_size: u32) -> String {
+    let trimmed = folder_id.trim();
+    let fid = if trimmed.is_empty() || trimmed == "/" {
+        "root"
+    } else {
+        trimmed
+    };
+    let safe_fid: String = fid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let parent = if safe_fid.is_empty() {
+        "root".to_string()
+    } else {
+        safe_fid
+    };
+    let q = format!("'{parent}' in parents and trashed = false");
+    format!(
+        "{GOOGLE_DRIVE_API_BASE}/files?q={}&fields=files(id,name,mimeType,size,modifiedTime)&orderBy=folder,name&pageSize={}",
+        percent_encode_query_component(&q),
+        page_size.clamp(1, 200),
+    )
+}
+
+/// Builds Google Drive v3 media download URL.
+pub fn build_google_drive_download_url(file_id: &str) -> String {
+    format!(
+        "{GOOGLE_DRIVE_API_BASE}/files/{}?alt=media",
+        percent_encode_query_component(file_id.trim()),
+    )
+}
+
+/// Parses Google Drive v3 `/files` JSON into `DocCloudEntry` items.
+pub fn parse_google_drive_file_list_json(
+    source_id: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析 Google Drive 目录 JSON 失败: {e}"))?;
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("请检查 Google Drive 授权凭据");
+        return Err(format!("Google Drive 接口返回错误：{msg}"));
+    }
+    let Some(files) = val.get("files").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(files.len());
+    for item in files {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let mime = item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+        let is_dir = mime == "application/vnd.google-apps.folder";
+        let size_bytes = item
+            .get("size")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+            .unwrap_or(0);
+        let modified_at = item
+            .get("modifiedTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            lowercase_extension(name)
+        };
+        out.push(DocCloudEntry {
+            id: id.to_string(),
+            source_id: source_id.to_string(),
+            name: name.to_string(),
+            path: id.to_string(),
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category: classify_doc_cloud_category(name, is_dir),
+            download_url: String::new(),
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Builds Dropbox API v2 `/files/list_folder` request body.
+pub fn build_dropbox_list_payload(dir_path: &str) -> serde_json::Value {
+    let norm = normalize_cloud_dir_path(dir_path);
+    let path = if norm == "/" { String::new() } else { norm };
+    serde_json::json!({
+        "path": path,
+        "recursive": false,
+        "include_deleted": false,
+        "limit": 200,
+    })
+}
+
+/// Builds ASCII-safe `Dropbox-API-Arg` JSON header string for file download.
+pub fn build_dropbox_download_arg_header(remote_path: &str) -> String {
+    let norm = normalize_cloud_dir_path(remote_path);
+    escape_json_non_ascii(&serde_json::json!({ "path": norm }).to_string())
+}
+
+/// Builds ASCII-safe `Dropbox-API-Arg` JSON header string for file upload.
+pub fn build_dropbox_upload_arg_header(remote_dir: &str, file_name: &str) -> String {
+    let norm_dir = normalize_cloud_dir_path(remote_dir);
+    let full = if norm_dir == "/" {
+        format!("/{}", file_name.trim_matches('/'))
+    } else {
+        format!("{norm_dir}/{}", file_name.trim_matches('/'))
+    };
+    let payload = serde_json::json!({
+        "path": full,
+        "mode": "overwrite",
+        "autorename": true,
+        "mute": false,
+    });
+    escape_json_non_ascii(&payload.to_string())
+}
+
+fn escape_json_non_ascii(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
+/// Parses Dropbox API v2 `/files/list_folder` JSON into `DocCloudEntry` items.
+pub fn parse_dropbox_file_list_json(
+    source_id: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析 Dropbox 目录 JSON 失败: {e}"))?;
+    if let Some(summary) = val.get("error_summary").and_then(|v| v.as_str()) {
+        return Err(format!("Dropbox 接口返回错误：{summary}"));
+    }
+    let Some(entries) = val.get("entries").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for item in entries {
+        let tag = item.get(".tag").and_then(|v| v.as_str()).unwrap_or("");
+        let is_dir = tag == "folder";
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let path_display = item
+            .get("path_display")
+            .or_else(|| item.get("path_lower"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() || path_display.is_empty() {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(path_display)
+            .to_string();
+        let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let modified_at = item
+            .get("server_modified")
+            .or_else(|| item.get("client_modified"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            lowercase_extension(name)
+        };
+        out.push(DocCloudEntry {
+            id,
+            source_id: source_id.to_string(),
+            name: name.to_string(),
+            path: path_display.to_string(),
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category: classify_doc_cloud_category(name, is_dir),
+            download_url: String::new(),
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Builds Emby / Jellyfin document & book library listing URL.
+pub fn build_emby_doc_items_url(
+    base_url: &str,
+    user_id: &str,
+    parent_id: Option<&str>,
+    limit: u32,
+) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let safe_uid = sanitize_emby_path_segment(user_id);
+    let mut url = if safe_uid.is_empty() {
+        format!(
+            "{base}/Items?Recursive=false&IncludeItemTypes=Book,Photo,Folder,CollectionFolder,UserView&Fields=Path,MediaSources,DateCreated&Limit={}",
+            limit.clamp(1, 200)
+        )
+    } else {
+        format!(
+            "{base}/Users/{safe_uid}/Items?Recursive=false&IncludeItemTypes=Book,Photo,Folder,CollectionFolder,UserView&Fields=Path,MediaSources,DateCreated&Limit={}",
+            limit.clamp(1, 200)
+        )
+    };
+    if let Some(pid) = parent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "/")
+    {
+        let safe_pid = sanitize_emby_path_segment(pid);
+        if !safe_pid.is_empty() {
+            url.push_str(&format!("&ParentId={safe_pid}"));
+        }
+    }
+    url
+}
+
+/// Builds Emby / Jellyfin direct item download URL (`/Items/{id}/Download`).
+pub fn build_emby_item_download_url(base_url: &str, item_id: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let safe_id = sanitize_emby_path_segment(item_id);
+    format!("{base}/Items/{safe_id}/Download")
+}
+
+/// Parses Emby / Jellyfin `/Items` JSON into `DocCloudEntry` items (books, PDFs, photos, folders).
+pub fn parse_emby_doc_items_json(
+    source_id: &str,
+    base_url: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析媒体服务器文档列表失败: {e}"))?;
+    let Some(items) = val.get("Items").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let id = it.get("Id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = it.get("Name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let item_type = it.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+        let is_dir = it
+            .get("IsFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| matches!(item_type, "Folder" | "CollectionFolder" | "UserView"));
+        let raw_path = it.get("Path").and_then(|v| v.as_str()).unwrap_or("");
+        let display_name = if !is_dir && !raw_path.is_empty() {
+            Path::new(raw_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name)
+                .to_string()
+        } else {
+            name.to_string()
+        };
+        let size_bytes = it
+            .pointer("/MediaSources/0/Size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let modified_at = it
+            .get("DateCreated")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            lowercase_extension(&display_name)
+        };
+        let download_url = if is_dir {
+            String::new()
+        } else {
+            build_emby_item_download_url(base_url, id)
+        };
+        out.push(DocCloudEntry {
+            id: id.to_string(),
+            source_id: source_id.to_string(),
+            name: display_name.clone(),
+            path: id.to_string(),
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category: classify_doc_cloud_category(&display_name, is_dir),
             download_url,
         });
     }
@@ -2157,5 +2967,82 @@ mod tests {
             name: "conflict.xlsx".into(),
             is_conflict_lww: true,
         }));
+    }
+
+    #[test]
+    fn v18_extended_cloud_oauth_and_parsers_work() {
+        let presets = canonical_media_source_presets();
+        for expected in ["quark_drive", "tianyi_cloud", "drive115", "google_drive", "dropbox"] {
+            assert!(presets.iter().any(|p| p.id == expected));
+        }
+        assert_eq!(
+            CloudOAuthProvider::from_str_or_kind("google_drive", MediaSourceKind::CloudAlist),
+            Some(CloudOAuthProvider::GoogleDrive)
+        );
+        assert_eq!(
+            CloudOAuthProvider::from_str_or_kind("dropbox", MediaSourceKind::CloudAlist),
+            Some(CloudOAuthProvider::Dropbox)
+        );
+        assert_eq!(
+            CloudOAuthProvider::from_str_or_kind("tianyi_cloud", MediaSourceKind::CloudAlist),
+            Some(CloudOAuthProvider::TianyiCloud)
+        );
+        assert_eq!(
+            CloudOAuthProvider::from_str_or_kind("drive115", MediaSourceKind::CloudAlist),
+            Some(CloudOAuthProvider::Drive115)
+        );
+        assert_eq!(
+            CloudOAuthProvider::from_str_or_kind("quark_drive", MediaSourceKind::QuarkDrive),
+            Some(CloudOAuthProvider::QuarkDrive)
+        );
+
+        let q_entries = parse_quark_file_list_json(
+            "src_q",
+            r#"{"status":200,"code":0,"data":{"list":[{"fid":"q1","file_name":"合同.pdf","dir":false,"size":2048,"updated_at":1700000}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(q_entries.len(), 1);
+        assert_eq!(q_entries[0].category, "pdf");
+
+        let ty_entries = parse_tianyi_file_list_json(
+            "src_ty",
+            r#"{"res_code":0,"fileListAO":{"folderList":[{"id":10,"name":"文档"}],"fileList":[{"id":20,"name":"表.xlsx","size":4096}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(ty_entries.len(), 2);
+        assert!(ty_entries[0].is_dir);
+
+        let d115 = parse_drive115_file_list_json(
+            "src_115",
+            r#"{"state":true,"data":[{"fid":"99","fn":"书籍.epub","fc":"1","pc":"abc123","fs":8192}]}"#,
+        )
+        .unwrap();
+        assert_eq!(d115.len(), 1);
+        assert_eq!(d115[0].path, "abc123");
+
+        let gd = parse_google_drive_file_list_json(
+            "src_gd",
+            r#"{"files":[{"id":"gd1","name":"Paper.pdf","mimeType":"application/pdf","size":"12345"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(gd.len(), 1);
+        assert_eq!(gd[0].size_bytes, 12345);
+
+        let dbx = parse_dropbox_file_list_json(
+            "src_dbx",
+            r#"{"entries":[{".tag":"file","id":"id:1","name":"Notes.rtf","path_display":"/Notes.rtf","size":512}]}"#,
+        )
+        .unwrap();
+        assert_eq!(dbx.len(), 1);
+        assert_eq!(dbx[0].category, "word");
+
+        let emby_docs = parse_emby_doc_items_json(
+            "src_emby",
+            "http://nas:8096",
+            r#"{"Items":[{"Id":"bk1","Name":"ManualBook","Type":"Book","Path":"/books/Guide.pdf","MediaSources":[{"Size":9000}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(emby_docs.len(), 1);
+        assert!(emby_docs[0].download_url.ends_with("/Items/bk1/Download"));
     }
 }

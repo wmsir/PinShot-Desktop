@@ -28,7 +28,9 @@ const MAX_ARCHIVE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GB archive cont
 const MAX_ARCHIVE_ENTRY_BYTES: u64 = 64 * 1024 * 1024; // 64 MB single image entry cap
 const MAX_PRO_LONGTAIL_BYTES: u64 = 128 * 1024 * 1024;
 
-pub const SUPPORTED_PHOTO_ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz", "7z", "rar", "cbr"];
+pub const SUPPORTED_PHOTO_ARCHIVE_EXTENSIONS: &[&str] = &[
+    "zip", "cbz", "7z", "rar", "cbr", "epub", "tar", "tgz", "gz", "zst", "tzst",
+];
 
 const ARCHIVE_INNER_IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "bmp", "dib", "gif", "tif", "tiff", "ico",
@@ -61,13 +63,24 @@ fn encode_base64_std(input: &[u8]) -> String {
     out
 }
 
-/// Checks whether a local file path has a supported comic/photo archive extension.
+/// Checks whether a local file path has a supported comic/photo/ebook/tarball archive extension
+/// (`.zip`, `.cbz`, `.7z`, `.rar`, `.cbr`, `.epub`, `.tar`, `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`).
 pub fn is_supported_photo_archive_path(path: &Path) -> bool {
+    let Some(name_lower) = path.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tar.zst") {
+        return true;
+    }
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
             let lower = ext.trim().to_ascii_lowercase();
-            SUPPORTED_PHOTO_ARCHIVE_EXTENSIONS.contains(&lower.as_str())
+            matches!(
+                lower.as_str(),
+                "zip" | "cbz" | "7z" | "rar" | "cbr" | "epub" | "tar" | "tgz" | "tzst"
+            )
         })
 }
 
@@ -375,8 +388,496 @@ fn inspect_archive_via_os_tar(
     ))
 }
 
-/// Inspects a `.zip`, `.cbz`, `.7z`, `.rar`, or `.cbr` archive in memory / streaming mode
-/// without writing any temporary files to disk, returning natural-sorted image entries.
+// ---------- Pure-Rust EPUB (OPF Spine/Manifest) & TAR / TAR.GZ / TAR.ZST Direct Readers (v1.18, Item #8) ----------
+
+fn decode_percent_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex_str| u8::from_str_radix(hex_str, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_relative_zip_path(base_dir: &str, href: &str) -> String {
+    let clean_href = href.split('#').next().unwrap_or(href).split('?').next().unwrap_or(href);
+    let decoded = decode_percent_uri_path(clean_href).replace('\\', "/");
+    let combined = if decoded.starts_with('/') || base_dir.is_empty() {
+        decoded.trim_start_matches('/').to_string()
+    } else {
+        format!("{}/{decoded}", base_dir.trim_end_matches('/'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = tag.find(&needle) {
+            let rest = &tag[pos + needle.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_zip_text_entry_lossy(
+    archive: &mut zip::ZipArchive<BufReader<fs::File>>,
+    target_path: &str,
+) -> Option<String> {
+    let norm = target_path.replace('\\', "/");
+    let mut found_idx = None;
+    for i in 0..archive.len() {
+        if let Ok(zf) = archive.by_index(i) {
+            if zf.name() == target_path || zf.name().replace('\\', "/").eq_ignore_ascii_case(&norm)
+            {
+                found_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let idx = found_idx?;
+    let zf = archive.by_index(idx).ok()?;
+    let mut buf = Vec::new();
+    zf.take(4 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn inspect_epub_archive_entries(archive_path: &Path) -> PlatformResult<ArchiveInspectResult> {
+    let file = fs::File::open(archive_path)
+        .map_err(|e| PlatformError::Storage(format!("无法打开 EPUB 文件: {e}")))?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(file))
+        .map_err(|e| PlatformError::Image(format!("解析 EPUB 容器失败: {e}")))?;
+
+    // Map normalized zip paths -> (raw_name, comp_size, uncomp_size)
+    let mut all_zip_entries: std::collections::HashMap<String, (String, u64, u64)> =
+        std::collections::HashMap::new();
+    let cap = archive.len().min(20_000);
+    for i in 0..cap {
+        let Ok(zf) = archive.by_index(i) else {
+            continue;
+        };
+        if zf.is_dir() {
+            continue;
+        }
+        let raw = zf.name().to_string();
+        let norm = raw.replace('\\', "/").trim_start_matches('/').to_string();
+        all_zip_entries.insert(norm.to_ascii_lowercase(), (raw, zf.compressed_size(), zf.size()));
+    }
+
+    // 1. Locate OPF via META-INF/container.xml
+    let mut opf_path: Option<String> = read_zip_text_entry_lossy(&mut archive, "META-INF/container.xml")
+        .and_then(|xml| extract_xml_attr(&xml, "full-path"));
+    if opf_path.is_none() {
+        opf_path = all_zip_entries
+            .values()
+            .find(|(raw, _, _)| raw.to_ascii_lowercase().ends_with(".opf"))
+            .map(|(raw, _, _)| raw.clone());
+    }
+
+    let mut ordered_image_paths: Vec<String> = Vec::new();
+    let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(ref opf_p) = opf_path {
+        if let Some(opf_xml) = read_zip_text_entry_lossy(&mut archive, opf_p) {
+            let opf_norm = opf_p.replace('\\', "/");
+            let opf_dir = opf_norm
+                .rsplit_once('/')
+                .map_or("", |(d, _)| d);
+
+            let mut manifest_by_id: std::collections::HashMap<String, (String, String, bool)> =
+                std::collections::HashMap::new();
+            let mut manifest_image_order: Vec<String> = Vec::new();
+            let mut cover_images: Vec<String> = Vec::new();
+
+            // Parse <item ...> tags from <manifest>
+            let mut scan = opf_xml.as_str();
+            while let Some(pos) = scan.find("<item") {
+                let after = &scan[pos..];
+                let next_ch = after.as_bytes().get(5).copied().unwrap_or(b' ');
+                if !matches!(next_ch, b' ' | b'\t' | b'\r' | b'\n') {
+                    scan = &after[5..];
+                    continue;
+                }
+                let Some(end) = after.find('>') else {
+                    break;
+                };
+                let tag = &after[..=end];
+                scan = &after[end + 1..];
+                let id = extract_xml_attr(tag, "id").unwrap_or_default();
+                let href = extract_xml_attr(tag, "href").unwrap_or_default();
+                let media_type = extract_xml_attr(tag, "media-type")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let props = extract_xml_attr(tag, "properties")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if href.is_empty() {
+                    continue;
+                }
+                let resolved = resolve_relative_zip_path(opf_dir, &href);
+                let is_img = media_type.starts_with("image/")
+                    || validate_safe_archive_entry_name(&resolved).is_some();
+                let is_cover = props.contains("cover-image")
+                    || id.to_ascii_lowercase().contains("cover");
+                if is_img {
+                    if is_cover {
+                        cover_images.push(resolved.clone());
+                    }
+                    manifest_image_order.push(resolved.clone());
+                }
+                if !id.is_empty() {
+                    manifest_by_id.insert(id, (resolved, media_type, is_img));
+                }
+            }
+
+            // Cover images first
+            for cp in cover_images {
+                let low = cp.to_ascii_lowercase();
+                if seen_lower.insert(low) {
+                    ordered_image_paths.push(cp);
+                }
+            }
+
+            // Walk <spine> <itemref idref="..."/> in exact reading order
+            let mut s_scan = opf_xml.as_str();
+            let mut spine_ids = Vec::new();
+            while let Some(pos) = s_scan.find("<itemref") {
+                let after = &s_scan[pos..];
+                let Some(end) = after.find('>') else {
+                    break;
+                };
+                let tag = &after[..=end];
+                s_scan = &after[end + 1..];
+                if let Some(idref) = extract_xml_attr(tag, "idref") {
+                    spine_ids.push(idref);
+                }
+            }
+
+            for idref in spine_ids {
+                let Some((doc_path, media_type, is_img)) = manifest_by_id.get(&idref) else {
+                    continue;
+                };
+                if *is_img {
+                    let low = doc_path.to_ascii_lowercase();
+                    if seen_lower.insert(low) {
+                        ordered_image_paths.push(doc_path.clone());
+                    }
+                } else if media_type.contains("html") || media_type.contains("xml") || media_type.is_empty() {
+                    if let Some(xhtml) = read_zip_text_entry_lossy(&mut archive, doc_path) {
+                        let doc_dir = doc_path.rsplit_once('/').map_or("", |(d, _)| d);
+                        for needle in ["src=", "xlink:href=", "href="] {
+                            let mut hscan = xhtml.as_str();
+                            while let Some(p) = hscan.find(needle) {
+                                let rest = &hscan[p + needle.len()..];
+                                let q = rest.as_bytes().first().copied().unwrap_or(0);
+                                if q == b'"' || q == b'\'' {
+                                    let inner = &rest[1..];
+                                    if let Some(end) = inner.find(q as char) {
+                                        let href_val = &inner[..end];
+                                        let resolved = resolve_relative_zip_path(doc_dir, href_val);
+                                        if validate_safe_archive_entry_name(&resolved).is_some() {
+                                            let low = resolved.to_ascii_lowercase();
+                                            if seen_lower.insert(low) {
+                                                ordered_image_paths.push(resolved);
+                                            }
+                                        }
+                                        hscan = &inner[end + 1..];
+                                        continue;
+                                    }
+                                }
+                                hscan = rest;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Append remaining manifest images not already linked in spine
+            for mp in manifest_image_order {
+                let low = mp.to_ascii_lowercase();
+                if seen_lower.insert(low) {
+                    ordered_image_paths.push(mp);
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut folder_set = BTreeSet::new();
+    for resolved in ordered_image_paths {
+        let key = resolved.to_ascii_lowercase();
+        let Some((raw_name, comp_sz, uncomp_sz)) = all_zip_entries.get(&key) else {
+            continue;
+        };
+        let Some((dp, fp, fname, fmt)) = validate_safe_archive_entry_name(raw_name) else {
+            continue;
+        };
+        if !fp.is_empty() {
+            folder_set.insert(fp.clone());
+        }
+        entries.push(ArchivePhotoEntry {
+            index: entries.len(),
+            entry_path: raw_name.clone(),
+            display_path: dp,
+            folder_path: fp,
+            file_name: fname,
+            format_label: fmt,
+            compressed_bytes: *comp_sz,
+            uncompressed_bytes: *uncomp_sz,
+        });
+    }
+
+    if entries.is_empty() {
+        return inspect_zip_archive_entries(archive_path, "EPUB".to_string());
+    }
+
+    let mut folders: Vec<String> = folder_set.into_iter().collect();
+    folders.sort_by(|a, b| natural_cmp_str(a, b));
+    let archive_name = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("book.epub")
+        .to_string();
+    let total_images = entries.len();
+    Ok(ArchiveInspectResult {
+        archive_path: archive_path.to_string_lossy().into_owned(),
+        archive_name,
+        archive_format: "EPUB".to_string(),
+        total_images,
+        folders,
+        entries,
+    })
+}
+
+/// Decompresses an RFC 1952 GZIP stream (`1F 8B 08`) in pure Rust.
+pub fn decompress_gzip_stream_v18(bytes: &[u8], max_output: usize) -> Option<Vec<u8>> {
+    if bytes.len() < 18 || bytes[0] != 0x1F || bytes[1] != 0x8B || bytes[2] != 8 {
+        return None;
+    }
+    let flg = bytes[3];
+    let mut cur = 10usize;
+    if (flg & 0x04) != 0 {
+        let xlen = u16::from_le_bytes([*bytes.get(cur)?, *bytes.get(cur + 1)?]) as usize;
+        cur = cur.checked_add(2)?.checked_add(xlen)?;
+    }
+    if (flg & 0x08) != 0 {
+        while *bytes.get(cur)? != 0 {
+            cur += 1;
+        }
+        cur += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while *bytes.get(cur)? != 0 {
+            cur += 1;
+        }
+        cur += 1;
+    }
+    if (flg & 0x02) != 0 {
+        cur = cur.checked_add(2)?;
+    }
+    if cur + 8 > bytes.len() {
+        return None;
+    }
+    crate::photo_v17_pro::inflate_raw_deflate(&bytes[cur..bytes.len() - 8], max_output)
+}
+
+fn parse_tar_octal_or_base256(field: &[u8]) -> Option<u64> {
+    if field.is_empty() {
+        return Some(0);
+    }
+    if (field[0] & 0x80) != 0 {
+        let mut v = u64::from(field[0] & 0x7F);
+        for &b in &field[1..] {
+            v = (v << 8) | u64::from(b);
+        }
+        return Some(v);
+    }
+    let s = std::str::from_utf8(field)
+        .ok()?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(s, 8).ok()
+}
+
+fn parse_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn parse_pax_path_override(pax_data: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(pax_data);
+    for line in text.lines() {
+        if let Some(val) = line
+            .split_once(' ')
+            .and_then(|(_, kv)| kv.strip_prefix("path="))
+            .filter(|v| !v.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn parse_tar_records_v18(tar_bytes: &[u8]) -> Vec<(String, usize, usize)> {
+    // Returns (entry_name, data_offset, data_len)
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    let mut next_long_name: Option<String> = None;
+
+    while cur + 512 <= tar_bytes.len() && out.len() < 20_000 {
+        let hdr = &tar_bytes[cur..cur + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let size = parse_tar_octal_or_base256(&hdr[124..136]).unwrap_or(0) as usize;
+        let typeflag = hdr[156];
+        let data_start = cur + 512;
+        let Some(data_end) = data_start.checked_add(size).filter(|&e| e <= tar_bytes.len()) else {
+            break;
+        };
+        let padded = size.div_ceil(512) * 512;
+        cur = data_start.saturating_add(padded);
+
+        match typeflag {
+            b'L' => {
+                // GNU LongLink filename
+                next_long_name = Some(parse_tar_cstr(&tar_bytes[data_start..data_end]));
+                continue;
+            }
+            b'x' => {
+                // PAX extended header
+                if let Some(p) = parse_pax_path_override(&tar_bytes[data_start..data_end]) {
+                    next_long_name = Some(p);
+                }
+                continue;
+            }
+            b'0' | 0 => {
+                let name = if let Some(ov) = next_long_name.take() {
+                    ov
+                } else {
+                    let base = parse_tar_cstr(&hdr[0..100]);
+                    let prefix = parse_tar_cstr(&hdr[345..500]);
+                    if !prefix.is_empty() {
+                        format!("{prefix}/{base}")
+                    } else {
+                        base
+                    }
+                };
+                out.push((name, data_start, size));
+            }
+            _ => {
+                next_long_name = None;
+            }
+        }
+    }
+    out
+}
+
+fn is_tar_family_path(path: &Path) -> Option<&'static str> {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some("TAR.GZ")
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        Some("TAR.ZST")
+    } else if lower.ends_with(".tar") {
+        Some("TAR")
+    } else {
+        None
+    }
+}
+
+fn load_tar_bytes_in_memory_v18(archive_path: &Path) -> PlatformResult<(Vec<u8>, &'static str)> {
+    const MAX_TAR_DECOMP_BYTES: usize = 256 * 1024 * 1024;
+    let raw = fs::read(archive_path)
+        .map_err(|e| PlatformError::Storage(format!("读取归档文件失败: {e}")))?;
+    if raw.len() >= 4 && raw[0] == 0x1F && raw[1] == 0x8B {
+        let tar = decompress_gzip_stream_v18(&raw, MAX_TAR_DECOMP_BYTES)
+            .ok_or_else(|| PlatformError::Image("解压 .tar.gz / .tgz 归档失败".to_string()))?;
+        Ok((tar, "TAR.GZ"))
+    } else if raw.len() >= 4 && raw[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        let tar = crate::photo_v17_pro::decompress_zstd_v18(&raw, MAX_TAR_DECOMP_BYTES)
+            .ok_or_else(|| PlatformError::Image("解压 .tar.zst 归档失败".to_string()))?;
+        Ok((tar, "TAR.ZST"))
+    } else {
+        Ok((raw, "TAR"))
+    }
+}
+
+fn inspect_tar_archive_v18(archive_path: &Path) -> PlatformResult<ArchiveInspectResult> {
+    let (tar_bytes, fmt_label) = load_tar_bytes_in_memory_v18(archive_path)?;
+    let records = parse_tar_records_v18(&tar_bytes);
+    let mut entries = Vec::new();
+    for (raw_name, _, size) in records {
+        let Some((dp, fp, fname, fmt)) = validate_safe_archive_entry_name(&raw_name) else {
+            continue;
+        };
+        entries.push(ArchivePhotoEntry {
+            index: 0,
+            entry_path: raw_name,
+            display_path: dp,
+            folder_path: fp,
+            file_name: fname,
+            format_label: fmt,
+            compressed_bytes: 0,
+            uncompressed_bytes: size as u64,
+        });
+    }
+    Ok(sort_and_finalize_archive_entries(
+        archive_path,
+        fmt_label.to_string(),
+        entries,
+    ))
+}
+
+fn read_tar_single_entry_bytes_v18(archive_path: &Path, entry_path: &str) -> PlatformResult<Vec<u8>> {
+    let (tar_bytes, _) = load_tar_bytes_in_memory_v18(archive_path)?;
+    let records = parse_tar_records_v18(&tar_bytes);
+    let target_norm = entry_path.replace('\\', "/");
+    for (raw_name, off, size) in records {
+        if raw_name == entry_path || raw_name.replace('\\', "/") == target_norm {
+            if (size as u64) > MAX_ARCHIVE_ENTRY_BYTES {
+                return Err(PlatformError::Image("单张归档图片体积超过 64 MB 限制".to_string()));
+            }
+            return Ok(tar_bytes[off..off + size].to_vec());
+        }
+    }
+    Err(PlatformError::Image("未在 TAR 归档中找到指定图片条目".to_string()))
+}
+
+/// Inspects a `.zip`, `.cbz`, `.7z`, `.rar`, `.cbr`, `.epub`, `.tar`, `.tar.gz`/`.tgz`, or
+/// `.tar.zst` archive in memory / streaming mode without writing temporary files to disk.
 pub fn inspect_photo_archive(archive_path: &Path) -> PlatformResult<ArchiveInspectResult> {
     let meta = fs::metadata(archive_path)
         .map_err(|e| PlatformError::Storage(format!("无法访问压缩包文件: {e}")))?;
@@ -390,7 +891,7 @@ pub fn inspect_photo_archive(archive_path: &Path) -> PlatformResult<ArchiveInspe
     }
     if !is_supported_photo_archive_path(archive_path) {
         return Err(PlatformError::Image(
-            "仅支持直读 .zip / .cbz / .7z / .rar / .cbr 漫画与图包格式".to_string(),
+            "仅支持直读 .zip / .cbz / .7z / .rar / .cbr / .epub / .tar / .tar.gz / .tgz / .tar.zst 漫画与图包格式".to_string(),
         ));
     }
 
@@ -411,6 +912,17 @@ pub fn inspect_photo_archive(archive_path: &Path) -> PlatformResult<ArchiveInspe
         .map(str::to_ascii_uppercase)
         .unwrap_or_else(|| "ZIP".to_string());
 
+    // 1. EPUB OPF spine/manifest ordered reader
+    if ext_upper == "EPUB" {
+        return inspect_epub_archive_entries(archive_path);
+    }
+
+    // 2. Pure-Rust TAR / TAR.GZ / TGZ / TAR.ZST reader
+    if is_tar_family_path(archive_path).is_some() {
+        return inspect_tar_archive_v18(archive_path);
+    }
+
+    // 3. PKZIP / CBZ
     if is_pkzip_magic(archive_path) {
         return inspect_zip_archive_entries(archive_path, ext_upper);
     }
@@ -419,6 +931,14 @@ pub fn inspect_photo_archive(archive_path: &Path) -> PlatformResult<ArchiveInspe
             return Ok(res);
         }
     }
+
+    // 4. Pure-Rust 7z in-memory reader (BZip2 / PPMdH / BCJ / BCJ2 / LZMA / LZMA2) before OS tar fallback
+    if ext_upper == "7Z" {
+        if let Some(res) = crate::photo_v17_pro::inspect_7z_in_memory_v18(archive_path) {
+            return Ok(res);
+        }
+    }
+
     inspect_archive_via_os_tar(archive_path, ext_upper)
 }
 
@@ -443,9 +963,19 @@ fn read_zip_single_entry_bytes(archive_path: &Path, entry_path: &str) -> Platfor
     }
     .ok_or_else(|| PlatformError::Image("未在压缩包内找到指定图片条目".to_string()))?;
 
-    let zf = archive
-        .by_index(target_idx)
-        .map_err(|e| PlatformError::Image(format!("定位压缩包图片条目失败: {e}")))?;
+    let zf_res = archive.by_index(target_idx);
+    let zf = match zf_res {
+        Ok(f) => f,
+        Err(_) => {
+            // Extended pure-Rust ZIP decoder fallback for Deflate64 (9), BZip2 (12), LZMA (14), Zstd (93)
+            let zip_bytes = fs::read(archive_path)
+                .map_err(|e| PlatformError::Storage(format!("读取压缩包字节流失败: {e}")))?;
+            return crate::photo_v17_pro::decompress_zip_entry_unencrypted_v18(
+                &zip_bytes,
+                entry_path,
+            );
+        }
+    };
     if zf.size() > MAX_ARCHIVE_ENTRY_BYTES {
         return Err(PlatformError::Image(
             "单张压缩图片解压体积超过 64 MB 安全限制".to_string(),
@@ -547,8 +1077,23 @@ pub fn decode_photo_archive_entry(
     let (_, _, file_name, fmt_hint) = validate_safe_archive_entry_name(entry_path)
         .ok_or_else(|| PlatformError::Image("非法的压缩包内部图片路径".to_string()))?;
 
-    let raw_bytes = if is_pkzip_magic(archive_path) {
+    let raw_bytes = if is_tar_family_path(archive_path).is_some() {
+        read_tar_single_entry_bytes_v18(archive_path, entry_path)?
+    } else if is_pkzip_magic(archive_path) {
         read_zip_single_entry_bytes(archive_path, entry_path)?
+    } else if archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("7z"))
+    {
+        let maybe_7z = fs::read(archive_path)
+            .ok()
+            .and_then(|b| crate::photo_v17_pro::extract_7z_entry_in_memory_v18(&b, entry_path));
+        if let Some(b) = maybe_7z {
+            b
+        } else {
+            read_os_tar_single_entry_bytes(archive_path, entry_path)?
+        }
     } else {
         match read_zip_single_entry_bytes(archive_path, entry_path) {
             Ok(b) => b,
@@ -776,17 +1321,163 @@ pub struct SocialGridSliceTile {
     pub frame: RgbaFrame,
 }
 
-/// Splits a single image losslessly into a `2×2` (4-grid), `2×3` / `3×2` (6-grid), or `3×3`
-/// (9-grid) numbered tile sequence for social media feeds.
-pub fn slice_image_social_grid_rgba(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SocialGridSliceOptionsV18 {
+    pub rows: u32,             // 1..=12
+    pub cols: u32,             // 1..=12
+    pub square_cells: bool,
+    pub corner_radius_px: u32, // 0..=160 optional rounded corners per tile
+    pub outer_padding_px: u32, // 0..=160 optional poster frame padding per tile
+    pub gap_px: u32,           // 0..=120 optional gutter spacing trimmed between cells
+    pub background_hex: String,
+}
+
+impl Default for SocialGridSliceOptionsV18 {
+    fn default() -> Self {
+        Self {
+            rows: 3,
+            cols: 3,
+            square_cells: true,
+            corner_radius_px: 0,
+            outer_padding_px: 0,
+            gap_px: 0,
+            background_hex: "#FFFFFF".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmartLongPageOptionsV18 {
+    pub aspect_preset: String, // "3:4" | "9:16" | "1:1" | "A4" | "custom"
+    pub custom_page_height: Option<u32>,
+    pub search_band_pct: f32, // default 0.12 (±12%)
+    pub corner_radius_px: u32,
+    pub outer_padding_px: u32,
+    pub background_hex: String,
+}
+
+impl Default for SmartLongPageOptionsV18 {
+    fn default() -> Self {
+        Self {
+            aspect_preset: "3:4".to_string(),
+            custom_page_height: None,
+            search_band_pct: 0.12,
+            corner_radius_px: 0,
+            outer_padding_px: 0,
+            background_hex: "#FFFFFF".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SmartLongPageTile {
+    pub page_index_1based: u32,
+    pub start_y: u32,
+    pub end_y: u32,
+    pub cut_score: f32,
+    pub frame: RgbaFrame,
+}
+
+/// Applies optional anti-aliased rounded corners and outer poster frame padding to a tile.
+pub fn apply_rounded_poster_frame_v18(
+    tile: &RgbaFrame,
+    corner_radius_px: u32,
+    outer_padding_px: u32,
+    background_hex: &str,
+) -> PlatformResult<RgbaFrame> {
+    let rad = corner_radius_px.min(tile.width.min(tile.height) / 2);
+    let pad = outer_padding_px.min(160);
+    if rad == 0 && pad == 0 {
+        return Ok(tile.clone());
+    }
+    let transparent_bg = background_hex.trim().eq_ignore_ascii_case("transparent");
+    let bg_rgb = parse_hex_color_rgb(background_hex, [255, 255, 255]);
+    let bg_rgba = if transparent_bg {
+        [0u8, 0, 0, 0]
+    } else {
+        [bg_rgb[0], bg_rgb[1], bg_rgb[2], 255]
+    };
+
+    let out_w = tile.width.saturating_add(pad * 2);
+    let out_h = tile.height.saturating_add(pad * 2);
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for px in out.as_chunks_mut::<4>().0 {
+        *px = bg_rgba;
+    }
+
+    let tw = tile.width as f32;
+    let th = tile.height as f32;
+    let rf = rad as f32;
+
+    for y in 0..tile.height {
+        let fy = y as f32 + 0.5;
+        for x in 0..tile.width {
+            let fx = x as f32 + 0.5;
+            let cov = if rad == 0 {
+                1.0f32
+            } else {
+                let dx = if fx < rf {
+                    rf - fx
+                } else if fx > tw - rf {
+                    fx - (tw - rf)
+                } else {
+                    0.0
+                };
+                let dy = if fy < rf {
+                    rf - fy
+                } else if fy > th - rf {
+                    fy - (th - rf)
+                } else {
+                    0.0
+                };
+                if dx > 0.0 && dy > 0.0 {
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    (rf + 0.5 - dist).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            };
+            let si = ((y as usize) * (tile.width as usize) + (x as usize)) * 4;
+            let di = (((y + pad) as usize) * (out_w as usize) + ((x + pad) as usize)) * 4;
+            let sa = (f32::from(tile.rgba[si + 3]) * cov).round().clamp(0.0, 255.0) as u16;
+            if transparent_bg {
+                out[di] = tile.rgba[si];
+                out[di + 1] = tile.rgba[si + 1];
+                out[di + 2] = tile.rgba[si + 2];
+                out[di + 3] = sa as u8;
+            } else {
+                let inv = 255 - sa;
+                out[di] = ((u16::from(tile.rgba[si]) * sa + u16::from(bg_rgb[0]) * inv + 127)
+                    / 255) as u8;
+                out[di + 1] = ((u16::from(tile.rgba[si + 1]) * sa
+                    + u16::from(bg_rgb[1]) * inv
+                    + 127)
+                    / 255) as u8;
+                out[di + 2] = ((u16::from(tile.rgba[si + 2]) * sa
+                    + u16::from(bg_rgb[2]) * inv
+                    + 127)
+                    / 255) as u8;
+                out[di + 3] = 255;
+            }
+        }
+    }
+    RgbaFrame::new(out_w, out_h, out)
+}
+
+/// Splits a single image losslessly into a custom `N×M` (`1..=12 × 1..=12`) numbered grid,
+/// supporting `1×N` horizontal swipe cards, optional cell corner radius, outer poster padding,
+/// inter-cell gap spacing, and background hex color.
+pub fn slice_image_custom_grid_v18(
     src: &RgbaFrame,
-    rows: u32,
-    cols: u32,
-    square_cells: bool,
+    opts: &SocialGridSliceOptionsV18,
 ) -> PlatformResult<Vec<SocialGridSliceTile>> {
-    if !matches!((rows, cols), (2, 2) | (2, 3) | (3, 2) | (3, 3)) {
+    let rows = opts.rows;
+    let cols = opts.cols;
+    if !(1..=12).contains(&rows) || !(1..=12).contains(&cols) {
         return Err(PlatformError::Image(
-            "社交宫格切图仅支持 2×2（四宫格）、2×3 / 3×2（六宫格）或 3×3（九宫格）".to_string(),
+            "自定义宫格切图支持 1×1 至 12×12 任意行列组合（含 1×N 横滑卡片）".to_string(),
         ));
     }
     if src.width < cols * 4 || src.height < rows * 4 {
@@ -795,22 +1486,32 @@ pub fn slice_image_social_grid_rgba(
         ));
     }
 
-    let (crop_x, crop_y, cell_w, cell_h) = if square_cells {
-        let side = (src.width / cols).min(src.height / rows).max(1);
-        let total_w = side * cols;
-        let total_h = side * rows;
+    let safe_gap = opts
+        .gap_px
+        .min(120)
+        .min(if cols > 1 { src.width / (cols * 3) } else { 120 })
+        .min(if rows > 1 { src.height / (rows * 3) } else { 120 });
+    let usable_w = src.width.saturating_sub(safe_gap * cols.saturating_sub(1));
+    let usable_h = src.height.saturating_sub(safe_gap * rows.saturating_sub(1));
+
+    let (crop_x, crop_y, cell_w, cell_h) = if opts.square_cells {
+        let side = (usable_w / cols).min(usable_h / rows).max(1);
+        let total_w = side * cols + safe_gap * cols.saturating_sub(1);
+        let total_h = side * rows + safe_gap * rows.saturating_sub(1);
         (
-            (src.width - total_w) / 2,
-            (src.height - total_h) / 2,
+            src.width.saturating_sub(total_w) / 2,
+            src.height.saturating_sub(total_h) / 2,
             side,
             side,
         )
     } else {
-        let cw = (src.width / cols).max(1);
-        let ch = (src.height / rows).max(1);
+        let cw = (usable_w / cols).max(1);
+        let ch = (usable_h / rows).max(1);
+        let total_w = cw * cols + safe_gap * cols.saturating_sub(1);
+        let total_h = ch * rows + safe_gap * rows.saturating_sub(1);
         (
-            (src.width - cw * cols) / 2,
-            (src.height - ch * rows) / 2,
+            src.width.saturating_sub(total_w) / 2,
+            src.height.saturating_sub(total_h) / 2,
             cw,
             ch,
         )
@@ -820,24 +1521,213 @@ pub fn slice_image_social_grid_rgba(
     let mut seq = 1u32;
     for r in 0..rows {
         for c in 0..cols {
-            let tile = crop_rgba(
+            let raw_tile = crop_rgba(
                 src,
                 RectArea {
-                    x: (crop_x + c * cell_w) as i32,
-                    y: (crop_y + r * cell_h) as i32,
+                    x: (crop_x + c * (cell_w + safe_gap)) as i32,
+                    y: (crop_y + r * (cell_h + safe_gap)) as i32,
                     width: cell_w,
                     height: cell_h,
                 },
+            )?;
+            let framed = apply_rounded_poster_frame_v18(
+                &raw_tile,
+                opts.corner_radius_px,
+                opts.outer_padding_px,
+                &opts.background_hex,
             )?;
             tiles.push(SocialGridSliceTile {
                 index_1based: seq,
                 row: r,
                 col: c,
-                frame: tile,
+                frame: framed,
             });
             seq += 1;
         }
     }
+    Ok(tiles)
+}
+
+/// Splits a single image losslessly into an arbitrary `rows × cols` (`1..=12 × 1..=12`) numbered
+/// tile sequence (including `2×2`, `2×3`, `3×3`, `1×N` swipe cards, etc.).
+pub fn slice_image_social_grid_rgba(
+    src: &RgbaFrame,
+    rows: u32,
+    cols: u32,
+    square_cells: bool,
+) -> PlatformResult<Vec<SocialGridSliceTile>> {
+    slice_image_custom_grid_v18(
+        src,
+        &SocialGridSliceOptionsV18 {
+            rows,
+            cols,
+            square_cells,
+            ..Default::default()
+        },
+    )
+}
+
+/// Smart seam-aware Long-Image Auto-Paging Cutter: splits tall scrolling captures by target aspect
+/// ratio (`3:4`, `9:16`, `1:1`, `A4`, or `custom`) while searching `±12%` around each ideal cut Y
+/// for the lowest horizontal gradient & uniform-color seam so text lines are never cut in half!
+pub fn slice_long_image_smart_pages_v18(
+    src: &RgbaFrame,
+    opts: &SmartLongPageOptionsV18,
+) -> PlatformResult<Vec<SmartLongPageTile>> {
+    if src.width < 16 || src.height < 16 {
+        return Err(PlatformError::Image("原图尺寸过小，无法执行智能分页切图".to_string()));
+    }
+    let w = src.width as usize;
+    let h = src.height as usize;
+
+    let ideal_h: u32 = match opts.aspect_preset.trim().to_ascii_uppercase().as_str() {
+        "9:16" => ((f64::from(src.width) * 16.0) / 9.0).round() as u32,
+        "1:1" => src.width,
+        "A4" => (f64::from(src.width) * 1.414_213_56).round() as u32,
+        "CUSTOM" => opts
+            .custom_page_height
+            .unwrap_or((src.width * 4) / 3)
+            .clamp(64, src.height),
+        _ => ((f64::from(src.width) * 4.0) / 3.0).round() as u32, // "3:4" default
+    }
+    .max(64);
+
+    // Precompute horizontal gradient + row variance + vertical transition energy for every scanline
+    let mut row_energy = vec![0.0f32; h];
+    let step_x = (w / 512).max(1);
+    for (y, energy_slot) in row_energy.iter_mut().enumerate() {
+        let row_off = y * w * 4;
+        let mut grad_sum = 0.0f32;
+        let mut v_grad_sum = 0.0f32;
+        let mut mean_r = 0.0f32;
+        let mut mean_g = 0.0f32;
+        let mut mean_b = 0.0f32;
+        let mut samples = 0usize;
+        let mut prev_luma = 0.0f32;
+
+        let mut x = 0usize;
+        while x < w {
+            let i = row_off + x * 4;
+            let r = f32::from(src.rgba[i]);
+            let g = f32::from(src.rgba[i + 1]);
+            let b = f32::from(src.rgba[i + 2]);
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            if samples > 0 {
+                grad_sum += (luma - prev_luma).abs();
+            }
+            if y > 0 {
+                let up = (y - 1) * w * 4 + x * 4;
+                let ul = 0.299 * f32::from(src.rgba[up])
+                    + 0.587 * f32::from(src.rgba[up + 1])
+                    + 0.114 * f32::from(src.rgba[up + 2]);
+                v_grad_sum += (luma - ul).abs();
+            }
+            mean_r += r;
+            mean_g += g;
+            mean_b += b;
+            prev_luma = luma;
+            samples += 1;
+            x += step_x;
+        }
+        let inv = 1.0 / (samples.max(1) as f32);
+        mean_r *= inv;
+        mean_g *= inv;
+        mean_b *= inv;
+
+        let mut var_sum = 0.0f32;
+        x = 0;
+        while x < w {
+            let i = row_off + x * 4;
+            var_sum += (f32::from(src.rgba[i]) - mean_r).abs()
+                + (f32::from(src.rgba[i + 1]) - mean_g).abs()
+                + (f32::from(src.rgba[i + 2]) - mean_b).abs();
+            x += step_x;
+        }
+        *energy_slot =
+            (grad_sum * inv) * 2.2 + (var_sum * inv) * 0.65 + (v_grad_sum * inv) * 0.35;
+    }
+
+    let band_pct = opts.search_band_pct.clamp(0.02, 0.25);
+    let band = ((ideal_h as f32) * band_pct).round() as u32;
+    let mut tiles = Vec::new();
+    let mut cur_y = 0u32;
+    let mut page_idx = 1u32;
+
+    while cur_y < src.height && tiles.len() < 120 {
+        let remaining = src.height - cur_y;
+        if remaining <= ideal_h.saturating_add(band / 2) {
+            let raw = crop_rgba(
+                src,
+                RectArea {
+                    x: 0,
+                    y: cur_y as i32,
+                    width: src.width,
+                    height: remaining,
+                },
+            )?;
+            let framed = apply_rounded_poster_frame_v18(
+                &raw,
+                opts.corner_radius_px,
+                opts.outer_padding_px,
+                &opts.background_hex,
+            )?;
+            tiles.push(SmartLongPageTile {
+                page_index_1based: page_idx,
+                start_y: cur_y,
+                end_y: src.height,
+                cut_score: 0.0,
+                frame: framed,
+            });
+            break;
+        }
+
+        let target_y = cur_y.saturating_add(ideal_h);
+        let lo = target_y.saturating_sub(band).max(cur_y + 32);
+        let hi = target_y.saturating_add(band).min(src.height.saturating_sub(16));
+
+        let mut best_y = target_y.clamp(lo, hi);
+        let mut best_cost = f32::INFINITY;
+        let mut best_energy = 0.0f32;
+        let norm_band = band.max(1) as f32;
+
+        for y in lo..=hi {
+            let e = row_energy[y as usize];
+            let dist_penalty = ((y as f32 - target_y as f32).abs() / norm_band) * 0.4;
+            let cost = e + dist_penalty;
+            if cost < best_cost {
+                best_cost = cost;
+                best_energy = e;
+                best_y = y;
+            }
+        }
+
+        let slice_h = best_y.saturating_sub(cur_y).max(1);
+        let raw = crop_rgba(
+            src,
+            RectArea {
+                x: 0,
+                y: cur_y as i32,
+                width: src.width,
+                height: slice_h,
+            },
+        )?;
+        let framed = apply_rounded_poster_frame_v18(
+            &raw,
+            opts.corner_radius_px,
+            opts.outer_padding_px,
+            &opts.background_hex,
+        )?;
+        tiles.push(SmartLongPageTile {
+            page_index_1based: page_idx,
+            start_y: cur_y,
+            end_y: best_y,
+            cut_score: best_energy,
+            frame: framed,
+        });
+        cur_y = best_y;
+        page_idx += 1;
+    }
+
     Ok(tiles)
 }
 
@@ -3562,5 +4452,70 @@ mod tests {
         assert_eq!(tga_decoded.format_label, "TGA");
         assert_eq!((tga_decoded.frame.width, tga_decoded.frame.height), (2, 2));
         assert_eq!(&tga_decoded.frame.rgba[0..4], &[240, 120, 30, 255]);
+    }
+
+    #[test]
+    fn custom_nxm_grid_smart_long_image_paging_and_tar_epub_reader_v18() {
+        // 1. Custom 1x5 horizontal swipe card grid with rounded corners & poster padding
+        let wide = make_solid_frame(500, 100, [40, 120, 220, 255]);
+        let swipe = slice_image_custom_grid_v18(
+            &wide,
+            &SocialGridSliceOptionsV18 {
+                rows: 1,
+                cols: 5,
+                square_cells: true,
+                corner_radius_px: 12,
+                outer_padding_px: 8,
+                gap_px: 4,
+                background_hex: "#FFFFFF".to_string(),
+            },
+        )
+        .expect("1x5 swipe cards");
+        assert_eq!(swipe.len(), 5);
+        assert_eq!(swipe[0].frame.width, swipe[0].frame.height);
+        // Outer top-left corner pixel is poster background white
+        assert_eq!(&swipe[0].frame.rgba[0..4], &[255, 255, 255, 255]);
+
+        // 2. Smart seam-aware Long-Image Auto-Paging Cutter avoids cutting through high-contrast text bands
+        let (lw, lh) = (120u32, 360u32);
+        let mut tall_rgba = vec![255u8; (lw as usize) * (lh as usize) * 4];
+        // Draw dense high-contrast text stripes around y = 150..165, leaving y = 172..182 pure white!
+        for y in 150..166u32 {
+            for x in 10..110u32 {
+                if ((x + y) & 1) == 0 {
+                    let o = ((y * lw + x) * 4) as usize;
+                    tall_rgba[o..o + 4].copy_from_slice(&[15, 15, 15, 255]);
+                }
+            }
+        }
+        let tall_frame = RgbaFrame::new(lw, lh, tall_rgba).unwrap();
+        let pages = slice_long_image_smart_pages_v18(
+            &tall_frame,
+            &SmartLongPageOptionsV18 {
+                aspect_preset: "3:4".to_string(), // ideal_h = 160 -> sits right inside noisy band 150..165!
+                search_band_pct: 0.12,            // searches 141..179 -> picks blank white seam!
+                ..Default::default()
+            },
+        )
+        .expect("smart long paging");
+        assert!(pages.len() >= 2);
+        let first_cut = pages[0].end_y;
+        assert!(
+            !(150..=165).contains(&first_cut),
+            "expected seam-aware cut to avoid noisy text band 150..=165, got y={first_cut}"
+        );
+
+        // 3. Pure-Rust TAR parser roundtrip
+        let mut tar = vec![0u8; 1024 + 512];
+        let name = b"pages/01.png";
+        tar[..name.len()].copy_from_slice(name);
+        let size_oct = format!("{:011o}\0", 4);
+        tar[124..136].copy_from_slice(size_oct.as_bytes());
+        tar[156] = b'0';
+        tar[512..516].copy_from_slice(&[0x89, b'P', b'N', b'G']);
+        let recs = parse_tar_records_v18(&tar);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].0, "pages/01.png");
+        assert_eq!(recs[0].2, 4);
     }
 }

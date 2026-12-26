@@ -1,12 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import Icon from '../components/Icon.svelte';
   import {
     closeQuickAccessOverlay,
+    copyTextToClipboard,
     dismissQuickAccessItem,
     frameUrl,
     getAppSettings,
     getQuickAccessItems,
+    isTauriRuntime,
+    mediaUrl,
     quickAccessAnnotateItem,
     quickAccessCopyItem,
     quickAccessDeleteItem,
@@ -16,15 +20,17 @@
     quickAccessRevealItem,
     quickAccessSaveItem,
     quickAccessUploadItem,
+    runOcrOnPng,
     startQuickAccessFileDrag,
     subscribeEvent,
+    uploadOfficialCloudShareBinary,
   } from '../lib/api';
   import {
     dragOutCaptureFile,
     listAnnotationProjectKeys,
     openAnnotationProjectInAnnotator,
   } from '../lib/apiCaptureUltimate';
-  import type { AppSettings, QuickAccessItem } from '../lib/types';
+  import type { AppSettings, OcrResultData, QuickAccessItem } from '../lib/types';
 
   type QuickAccessItemExt = QuickAccessItem & {
     mediaKind?: 'image' | 'video' | 'gif';
@@ -48,11 +54,17 @@
   let suppressNextClick = false;
   let dragCleanup: (() => void) | null = null;
   let editableKeySet = $state<Set<string>>(new Set());
+  let previewImgEl = $state<HTMLImageElement | null>(null);
+  let previewVideoEl = $state<HTMLVideoElement | null>(null);
+  let activeVideoMediaUrl = $state('');
+  let activeVideoPlaying = $state(false);
+  let mediaResolveSeq = 0;
 
   const activeItem = $derived<QuickAccessItemExt | null>(
     items.length > 0 ? items[Math.min(activeIndex, items.length - 1)] : null
   );
   const activeIsMedia = $derived(activeItem ? isVideoOrGif(activeItem) : false);
+  const activeIsVideo = $derived(activeItem ? isPlayableVideoItem(activeItem) : false);
   const activeHasEditableLayers = $derived(
     activeItem && !activeIsMedia ? itemHasEditableProject(activeItem) : false
   );
@@ -62,10 +74,100 @@
       : 100
   );
 
+  function isPlayableVideoItem(item: QuickAccessItemExt): boolean {
+    if (item.mediaKind === 'video') return true;
+    const fmt = (item.formatLabel || '').trim().toUpperCase();
+    if (fmt === 'MP4' || fmt === 'WEBM' || fmt === 'MOV') return true;
+    return /\.(mp4|webm|mov)$/i.test((item.savedPath || '').trim());
+  }
+
   function isVideoOrGif(item: QuickAccessItemExt): boolean {
     if (item.mediaKind === 'video' || item.mediaKind === 'gif') return true;
     const fmt = (item.formatLabel || '').trim().toUpperCase();
-    return fmt === 'MP4' || fmt === 'WEBM' || fmt === 'MOV' || fmt === 'GIF';
+    if (fmt === 'MP4' || fmt === 'WEBM' || fmt === 'MOV' || fmt === 'GIF') return true;
+    return /\.(mp4|webm|mov|gif)$/i.test((item.savedPath || '').trim());
+  }
+
+  function detectMediaMimeType(item: QuickAccessItemExt): string {
+    const path = (item.savedPath || '').trim().toLowerCase();
+    const fmt = (item.formatLabel || '').trim().toUpperCase();
+    if (path.endsWith('.webm') || fmt === 'WEBM') return 'video/webm';
+    if (path.endsWith('.mov') || fmt === 'MOV') return 'video/quicktime';
+    if (path.endsWith('.gif') || fmt === 'GIF' || item.mediaKind === 'gif') return 'image/gif';
+    if (path.endsWith('.mp4') || fmt === 'MP4' || item.mediaKind === 'video') return 'video/mp4';
+    return 'image/png';
+  }
+
+  $effect(() => {
+    const current = activeItem;
+    const seq = ++mediaResolveSeq;
+    activeVideoPlaying = false;
+    if (!current || !isPlayableVideoItem(current) || !current.savedPath || !isTauriRuntime()) {
+      activeVideoMediaUrl = '';
+      return;
+    }
+    void invoke<string>('resolve_quick_access_media_id', { itemId: current.id })
+      .then((mid) => {
+        if (seq === mediaResolveSeq && mid) {
+          activeVideoMediaUrl = mediaUrl(mid);
+        }
+      })
+      .catch(() => {
+        if (seq === mediaResolveSeq) {
+          activeVideoMediaUrl = '';
+        }
+      });
+  });
+
+  function toggleInlineVideoPlayback(e: MouseEvent): void {
+    e.stopPropagation();
+    const video = previewVideoEl;
+    if (!video) return;
+    resetCountdown();
+    if (video.paused) {
+      void video.play().catch(() => {});
+      activeVideoPlaying = true;
+    } else {
+      video.pause();
+      activeVideoPlaying = false;
+    }
+  }
+
+  async function captureActiveMediaCanvasPng(): Promise<{ pngBase64: string; pngBytes: Uint8Array } | null> {
+    const video = previewVideoEl;
+    const img = previewImgEl;
+    let srcEl: HTMLVideoElement | HTMLImageElement | null = null;
+    let w = 0;
+    let h = 0;
+    if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+      srcEl = video;
+      w = video.videoWidth;
+      h = video.videoHeight;
+    } else if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      srcEl = img;
+      w = img.naturalWidth;
+      h = img.naturalHeight;
+    }
+    if (!srcEl || w <= 0 || h <= 0) return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(srcEl, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/png');
+      const pngBase64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      const pngBytes = blob ? new Uint8Array(await blob.arrayBuffer()) : new Uint8Array(0);
+      return { pngBase64, pngBytes };
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 
   function mediaBadgeLabel(item: QuickAccessItemExt): string {
@@ -284,19 +386,76 @@
   }
 
   async function handleOcr(): Promise<void> {
-    if (!activeItem || activeIsMedia) return;
-    const id = activeItem.id;
+    if (!activeItem) return;
+    const target = activeItem;
     await runAction('ocr', async () => {
-      await quickAccessOcrItem(id);
+      if (isVideoOrGif(target)) {
+        const captured = await captureActiveMediaCanvasPng();
+        if (captured && captured.pngBase64) {
+          let result: OcrResultData | null = null;
+          try {
+            result = await invoke<OcrResultData>('recognize_base64_frame_offline', {
+              pngBase64: captured.pngBase64,
+              sourceLabel: target.title || '视频/动图当前帧',
+              openWindow: true,
+            });
+          } catch {
+            if (captured.pngBytes.length > 0) {
+              result = await runOcrOnPng(captured.pngBytes);
+            }
+          }
+          if (result) {
+            if (result.fullText && result.fullText.trim()) {
+              await copyTextToClipboard(result.fullText).catch(() => {});
+              showFeedback(`已提取当前帧 ${result.charCount} 字并打开识字窗`);
+            } else {
+              showFeedback('当前帧未检测到文字内容');
+            }
+            return;
+          }
+        }
+      }
+      await quickAccessOcrItem(target.id);
       showFeedback('文字识别结果已打开');
     });
   }
 
   async function handleUpload(): Promise<void> {
     if (!activeItem) return;
-    const id = activeItem.id;
+    const target = activeItem;
     await runAction('upload', async () => {
-      await quickAccessUploadItem(id);
+      if (isVideoOrGif(target) && target.savedPath) {
+        const mimeType = detectMediaMimeType(target);
+        try {
+          const shareRes = await uploadOfficialCloudShareBinary({
+            title: target.title || '瞬贴录屏云分享',
+            mimeType,
+            filePath: target.savedPath,
+            width: target.width,
+            height: target.height,
+            allowDownload: true,
+            expiresHours: 168,
+            copyToClipboard: true,
+          });
+          if (shareRes.shareUrl) {
+            if (!shareRes.copiedToClipboard) {
+              await copyTextToClipboard(shareRes.shareUrl).catch(() => {});
+            }
+            showFeedback('可播放云分享链接已复制');
+            return;
+          }
+        } catch (cloudErr) {
+          // Fallback to configured custom cloud/NAS share upload for large files (>20MB)
+          try {
+            await quickAccessUploadItem(target.id);
+            showFeedback('已上传云端并复制分享链接');
+            return;
+          } catch {
+            throw cloudErr;
+          }
+        }
+      }
+      await quickAccessUploadItem(target.id);
       showFeedback('已上传并复制链接');
     });
   }
@@ -620,53 +779,90 @@
         {/each}
       </div>
     {:else}
-      <button
-        type="button"
-        class="qa-preview"
-        aria-label={activeIsMedia
-          ? '按住缩略图可直拖发送文件，单击进入视频剪辑'
-          : activeHasEditableLayers
-            ? '按住缩略图可直拖发送文件，单击二次编辑图层'
-            : '按住缩略图可直拖发送文件，单击进入标注与美化'}
-        onpointerdown={(e) => handleThumbPointerDown(e, activeItem.id)}
-        onclick={() => void handlePrimaryEdit(activeItem)}
-      >
-        <img
-          src={frameUrl(activeItem.frameId)}
-          alt={activeItem.title}
-          class="qa-thumb"
-          draggable="false"
-        />
+      <div class="qa-preview-wrap">
+        <button
+          type="button"
+          class="qa-preview"
+          aria-label={activeIsMedia
+            ? '按住缩略图可直拖发送文件，单击进入视频剪辑'
+            : activeHasEditableLayers
+              ? '按住缩略图可直拖发送文件，单击二次编辑图层'
+              : '按住缩略图可直拖发送文件，单击进入标注与美化'}
+          onpointerdown={(e) => handleThumbPointerDown(e, activeItem.id)}
+          onclick={() => void handlePrimaryEdit(activeItem)}
+        >
+          {#if activeIsVideo && activeVideoMediaUrl}
+            <video
+              bind:this={previewVideoEl}
+              src={activeVideoMediaUrl}
+              poster={frameUrl(activeItem.frameId)}
+              crossorigin="anonymous"
+              class="qa-thumb"
+              muted
+              loop
+              playsinline
+              draggable="false"
+              onplay={() => {
+                activeVideoPlaying = true;
+              }}
+              onpause={() => {
+                activeVideoPlaying = false;
+              }}
+            ></video>
+          {:else}
+            <img
+              bind:this={previewImgEl}
+              src={frameUrl(activeItem.frameId)}
+              crossorigin="anonymous"
+              alt={activeItem.title}
+              class="qa-thumb"
+              draggable="false"
+            />
+          {/if}
 
-        {#if activeIsMedia}
-          <span class="qa-media-badge">
-            <Icon name="play" size={11} />
-            <span>{mediaBadgeLabel(activeItem)}</span>
-            {#if formatDurationLabel(activeItem.durationSec)}
-              <span class="mono">{formatDurationLabel(activeItem.durationSec)}</span>
-            {/if}
-          </span>
-        {:else if activeHasEditableLayers}
-          <span class="qa-layer-badge" title="已保存纯净底图与非破坏矢量标注图层">
-            <Icon name="layers" size={11} />
-            <span>图层可改</span>
-          </span>
-        {/if}
+          {#if activeIsMedia}
+            <span class="qa-media-badge">
+              <Icon name="play" size={11} />
+              <span>{mediaBadgeLabel(activeItem)}</span>
+              {#if formatDurationLabel(activeItem.durationSec)}
+                <span class="mono">{formatDurationLabel(activeItem.durationSec)}</span>
+              {/if}
+            </span>
+          {:else if activeHasEditableLayers}
+            <span class="qa-layer-badge" title="已保存纯净底图与非破坏矢量标注图层">
+              <Icon name="layers" size={11} />
+              <span>图层可改</span>
+            </span>
+          {/if}
 
-        <span class="qa-preview-hint">
-          <span class="qa-grip-dots" aria-hidden="true">⠿</span>
-          <span>
-            {activeIsMedia
-              ? '按住缩略图可直拖发送文件 · 点击剪辑'
-              : activeHasEditableLayers
-                ? '按住缩略图可直拖发送文件 · 点击二次编辑图层'
-                : '按住缩略图可直拖发送文件 · 点击标注'}
+          <span class="qa-preview-hint">
+            <span class="qa-grip-dots" aria-hidden="true">⠿</span>
+            <span>
+              {activeIsMedia
+                ? '按住缩略图可直拖发送文件 · 点击剪辑'
+                : activeHasEditableLayers
+                  ? '按住缩略图可直拖发送文件 · 点击二次编辑图层'
+                  : '按住缩略图可直拖发送文件 · 点击标注'}
+            </span>
           </span>
-        </span>
-        {#if autoDismissSec > 0 && !lockedOpen}
-          <span class="qa-progress" style:width={`${progressPct}%`} aria-hidden="true"></span>
+          {#if autoDismissSec > 0 && !lockedOpen}
+            <span class="qa-progress" style:width={`${progressPct}%`} aria-hidden="true"></span>
+          {/if}
+        </button>
+
+        {#if activeIsVideo && activeVideoMediaUrl}
+          <button
+            type="button"
+            class="qa-video-play-btn"
+            title={activeVideoPlaying ? '暂停当前帧以便精准识字' : '预览播放视频'}
+            aria-label={activeVideoPlaying ? '暂停视频预览' : '播放视频预览'}
+            onclick={toggleInlineVideoPlayback}
+          >
+            <Icon name={activeVideoPlaying ? 'pause' : 'play'} size={11} />
+            <span>{activeVideoPlaying ? '暂停定帧' : '预览播放'}</span>
+          </button>
         {/if}
-      </button>
+      </div>
 
       <div class="qa-actions-primary" role="toolbar" aria-label="快捷操作">
         <button
@@ -741,24 +937,24 @@
         <button
           type="button"
           class="sub-btn"
-          disabled={Boolean(busyAction) || activeIsMedia}
-          title={activeIsMedia ? '仅支持图片离线识字' : '离线识字提取文字'}
-          aria-label="离线识字提取文字"
+          disabled={Boolean(busyAction)}
+          title={activeIsMedia ? '识别当前视频/动图画面文字' : '离线识字提取文字'}
+          aria-label={activeIsMedia ? '识别当前视频或动图画面文字' : '离线识字提取文字'}
           onclick={handleOcr}
         >
           <Icon name="scan-text" size={12} />
-          <span>识字</span>
+          <span>{activeIsMedia ? '帧识字' : '识字'}</span>
         </button>
         <button
           type="button"
           class="sub-btn"
-          disabled={Boolean(busyAction) || activeIsMedia}
-          title={activeIsMedia ? '仅支持图片快捷上传图床' : '上传图床并复制链接'}
-          aria-label="上传图床并复制链接"
+          disabled={Boolean(busyAction)}
+          title={activeIsMedia ? '一键生成可播放云分享链接并复制' : '上传图床并复制链接'}
+          aria-label={activeIsMedia ? '一键生成视频或动图云分享链接并复制' : '上传图床并复制链接'}
           onclick={handleUpload}
         >
           <Icon name="upload" size={12} />
-          <span>上传</span>
+          <span>{activeIsMedia ? '云分享' : '上传'}</span>
         </button>
         <button
           type="button"
@@ -933,6 +1129,36 @@
   .icon-btn:disabled {
     opacity: 0.35;
     cursor: default;
+  }
+
+  .qa-preview-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 118px;
+    display: flex;
+  }
+
+  .qa-video-play-btn {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    background: rgba(15, 23, 42, 0.86);
+    color: #e0f2fe;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .qa-video-play-btn:hover {
+    background: rgba(14, 165, 233, 0.35);
+    color: #ffffff;
   }
 
   .qa-preview {

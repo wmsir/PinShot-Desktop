@@ -11,6 +11,10 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
     case baiduNetdisk = "baidu_netdisk"
     case oneDrive = "one_drive"
     case quarkDrive = "quark_drive"
+    case tianyiCloud = "tianyi_cloud"
+    case drive115 = "drive_115"
+    case googleDrive = "google_drive"
+    case dropbox = "dropbox"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -40,6 +44,14 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
             self = .oneDrive
         case "quark", "quarkdrive", "quark_drive":
             self = .quarkDrive
+        case "tianyi", "tianyicloud", "tianyi_cloud", "cloud189", "189":
+            self = .tianyiCloud
+        case "115", "drive115", "drive_115", "pan115", "115drive":
+            self = .drive115
+        case "google", "gdrive", "googledrive", "google_drive":
+            self = .googleDrive
+        case "dropbox", "dbx":
+            self = .dropbox
         default:
             // Preserve forward/backward compatibility instead of failing entire source list decode
             self = .webDav
@@ -62,7 +74,11 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
         case .aliyunDrive: return "阿里云盘（官方直连）"
         case .baiduNetdisk: return "百度网盘（官方直连）"
         case .oneDrive: return "OneDrive（官方直连）"
-        case .quarkDrive: return "夸克网盘（WebDAV 桥接）"
+        case .quarkDrive: return "夸克网盘（直连 / WebDAV）"
+        case .tianyiCloud: return "天翼云盘（官方直连）"
+        case .drive115: return "115 网盘（官方直连）"
+        case .googleDrive: return "Google Drive（官方直连）"
+        case .dropbox: return "Dropbox（官方直连）"
         }
     }
 
@@ -78,16 +94,15 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
         case .baiduNetdisk: return "百度网盘"
         case .oneDrive: return "OneDrive"
         case .quarkDrive: return "夸克网盘"
+        case .tianyiCloud: return "天翼云盘"
+        case .drive115: return "115网盘"
+        case .googleDrive: return "Google Drive"
+        case .dropbox: return "Dropbox"
         }
     }
 
     public var supportsDocCloudBrowse: Bool {
-        switch self {
-        case .localFiles, .webDav, .cloudAlist, .aliyunDrive, .baiduNetdisk, .oneDrive, .quarkDrive:
-            return true
-        case .smb, .emby, .jellyfin:
-            return false
-        }
+        true
     }
 
     public var isWebDavCompatible: Bool {
@@ -322,6 +337,42 @@ public enum MediaSourceScraper {
         let seg = isAudio ? "Audio" : "Videos"
         // Authenticate exclusively via X-Emby-Token request header (never leak api_key in URL/logs)
         return "\(base)/\(seg)/\(itemId)/stream?static=true"
+    }
+
+    public static func buildEmbyDownloadURL(baseEndpoint: String, itemId: String, apiKey: String = "") -> URL? {
+        guard isValidEmbyId(itemId) else { return nil }
+        let base = baseEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var comps = URLComponents(string: "\(base)/Items/\(itemId)/Download"),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanKey.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "api_key", value: cleanKey)]
+        }
+        return comps.url
+    }
+
+    public static func buildEmbyDocBrowseURL(baseEndpoint: String, userId: String, parentId: String = "") -> URL? {
+        guard isValidEmbyId(userId) else { return nil }
+        let base = baseEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var comps = URLComponents(string: "\(base)/Users/\(userId)/Items"),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "Fields", value: "Path,MediaSources,DateCreated,Size"),
+            URLQueryItem(name: "Limit", value: "200")
+        ]
+        if isValidEmbyId(parentId) {
+            items.append(URLQueryItem(name: "ParentId", value: parentId))
+        } else {
+            items.append(URLQueryItem(name: "Recursive", value: "true"))
+        }
+        comps.queryItems = items
+        return comps.url
     }
 
     public static func parseEmbyItemsJSON(_ data: Data, source: MediaSourceConfig) -> [MediaPosterItem] {

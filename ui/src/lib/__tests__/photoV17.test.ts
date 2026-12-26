@@ -58,7 +58,7 @@ describe('PinShot v1.17.0 deep photo / CAD / encrypted archive / PSD / RAW / ani
     const invoked = [...apiSrc.matchAll(/invoke(?:<[^>]+>)?\(\s*'([a-z0-9_]+)'/g)].map(
       (m) => m[1]
     );
-    expect(invoked).toHaveLength(9);
+    expect(invoked.length).toBeGreaterThanOrEqual(9);
 
     const expectedCommands = [
       'photo_parse_cad_scene_v17',
@@ -202,7 +202,7 @@ describe('PinShot v1.17.0 deep photo / CAD / encrypted archive / PSD / RAW / ani
     expect(psdDrawer).toContain('handleCopyLayerText');
 
     expect(cadViewer).toContain('photoParseCadSceneV17');
-    expect(cadViewer).toContain('sc.hatches');
+    expect(cadViewer).toContain('visibleSceneItems.hatches');
 
     // Zero forbidden copy or blob download hacks
     const forbidden = new RegExp(

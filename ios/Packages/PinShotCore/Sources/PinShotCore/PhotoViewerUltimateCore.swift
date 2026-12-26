@@ -394,6 +394,12 @@ public enum ZipDirectArchiveReader {
                 return .success(inflated)
             }
             return .failure(makeError(417, "解压 DEFLATE 图像流失败"))
+        case 9, 12, 14, 93:
+            return ExtendedArchiveDecoderV18.decompressZipMethodV18(
+                payload,
+                method: method,
+                expectedSize: expectedUncompressedSize
+            )
         default:
             return .failure(makeError(418, "暂不支持该压缩算法类型（method=\(method)）"))
         }
@@ -467,8 +473,9 @@ public enum ZipDirectArchiveReader {
                 continue
             }
             let ext = (lastComp as NSString).pathExtension.lowercased()
+            let supportedMethods: Set<UInt16> = [0, 8, 9, 12, 14, 93]
             guard supportedImageExtensions.contains(ext),
-                  (method == 0 || method == 8),
+                  supportedMethods.contains(method),
                   uncompSize > 0,
                   uncompSize <= maxSingleEntryUncompressedBytes,
                   compSize >= 0,

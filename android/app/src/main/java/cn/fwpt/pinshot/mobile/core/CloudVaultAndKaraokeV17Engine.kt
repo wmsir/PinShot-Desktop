@@ -61,6 +61,79 @@ data class VaultShareLinkInfo(
     val expiresAtMs: Long
 )
 
+data class VaultCollectionShareInfo(
+    val shareId: String,
+    val shareUrl: String,
+    val title: String,
+    val folderPath: String,
+    val hasPassword: Boolean,
+    val expiresAtMs: Long,
+    val itemCount: Int
+)
+
+data class VaultCollectionPublicItem(
+    val itemId: String,
+    val name: String,
+    val sizeBytes: Long,
+    val mimeType: String,
+    val extension: String
+)
+
+data class VaultCollectionPublicView(
+    val shareId: String,
+    val title: String,
+    val folderPath: String,
+    val requiresPassword: Boolean,
+    val unlocked: Boolean,
+    val expiresAtMs: Long,
+    val items: List<VaultCollectionPublicItem>
+)
+
+data class DecodedWavAudio(
+    val sampleRateHz: Int,
+    val channels: Int,
+    val bitsPerSample: Int,
+    val isFloat: Boolean,
+    val stereoPcm16: ShortArray
+)
+
+val VAULT_ALLOWED_EXT_MIMES_V18: Map<String, String> = mapOf(
+    // Archives
+    "zip" to "application/zip",
+    "7z" to "application/x-7z-compressed",
+    "rar" to "application/vnd.rar",
+    "tar" to "application/x-tar",
+    "gz" to "application/gzip",
+    "tgz" to "application/gzip",
+    // Design / CAD / RAW / Photo
+    "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "png" to "image/png",
+    "webp" to "image/webp", "gif" to "image/gif", "bmp" to "image/bmp",
+    "psd" to "image/vnd.adobe.photoshop", "psb" to "image/vnd.adobe.photoshop",
+    "dwg" to "image/vnd.dwg", "dxf" to "image/vnd.dxf",
+    "heic" to "image/heic", "heif" to "image/heif", "avif" to "image/avif", "jxl" to "image/jxl",
+    "svg" to "image/svg+xml", "ico" to "image/x-icon",
+    "tif" to "image/tiff", "tiff" to "image/tiff",
+    "exr" to "image/x-exr", "hdr" to "image/vnd.radiance",
+    "dng" to "image/x-adobe-dng", "cr2" to "image/x-canon-cr2", "cr3" to "image/x-canon-cr3",
+    "nef" to "image/x-nikon-nef", "arw" to "image/x-sony-arw", "orf" to "image/x-olympus-orf",
+    "rw2" to "image/x-panasonic-rw2", "raf" to "image/x-fuji-raf",
+    // Docs & Books
+    "pdf" to "application/pdf", "ofd" to "application/ofd",
+    "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "doc" to "application/msword", "xls" to "application/vnd.ms-excel", "ppt" to "application/vnd.ms-powerpoint",
+    "wps" to "application/vnd.ms-works", "et" to "application/vnd.ms-excel", "dps" to "application/vnd.ms-powerpoint",
+    "rtf" to "application/rtf", "epub" to "application/epub+zip",
+    "html" to "text/html; charset=utf-8", "htm" to "text/html; charset=utf-8",
+    "txt" to "text/plain; charset=utf-8", "md" to "text/markdown; charset=utf-8",
+    "csv" to "text/csv; charset=utf-8", "vcf" to "text/vcard; charset=utf-8",
+    // Audio & Video
+    "mp3" to "audio/mpeg", "flac" to "audio/flac", "m4a" to "audio/mp4",
+    "wav" to "audio/wav", "ogg" to "audio/ogg", "opus" to "audio/opus",
+    "mp4" to "video/mp4", "webm" to "video/webm", "mov" to "video/quicktime", "mkv" to "video/x-matroska"
+)
+
 data class VaultOcrSearchHit(
     val itemId: String,
     val fileName: String,
@@ -537,6 +610,201 @@ object CloudVaultV17Client {
         }
     }
 
+    fun isVaultFileExtensionAllowed(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext.isNotEmpty() && ext in VAULT_ALLOWED_EXT_MIMES_V18
+    }
+
+    fun guessVaultMimeType(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return VAULT_ALLOWED_EXT_MIMES_V18[ext] ?: "application/octet-stream"
+    }
+
+    fun parseCollectionShareInfoJson(json: JSONObject, fallbackFolder: String = "/"): VaultCollectionShareInfo =
+        VaultCollectionShareInfo(
+            shareId = json.optString("shareId", json.optString("id", "")),
+            shareUrl = json.optString("shareUrl", json.optString("url", "")),
+            title = json.optString("title", fallbackFolder.trim('/').ifBlank { "文件夹合集" }),
+            folderPath = json.optString("folderPath", fallbackFolder),
+            hasPassword = json.optBoolean("hasPassword", false),
+            expiresAtMs = json.optLong("expiresAt", 0L),
+            itemCount = json.optInt("itemCount", 0)
+        )
+
+    fun parseCollectionPublicViewJson(json: JSONObject): VaultCollectionPublicView {
+        val arr = json.optJSONArray("items") ?: JSONArray()
+        val items = buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val nm = o.optString("name", o.optString("fileName", ""))
+                add(
+                    VaultCollectionPublicItem(
+                        itemId = o.optString("itemId", o.optString("id", "")),
+                        name = nm,
+                        sizeBytes = o.optLong("sizeBytes", o.optLong("size", 0L)),
+                        mimeType = o.optString("mimeType", guessVaultMimeType(nm)),
+                        extension = nm.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    )
+                )
+            }
+        }
+        return VaultCollectionPublicView(
+            shareId = json.optString("shareId", ""),
+            title = json.optString("title", "云文档合集"),
+            folderPath = json.optString("folderPath", "/"),
+            requiresPassword = json.optBoolean("requiresPassword", json.optBoolean("hasPassword", false)),
+            unlocked = json.optBoolean("unlocked", items.isNotEmpty()),
+            expiresAtMs = json.optLong("expiresAt", 0L),
+            items = items
+        )
+    }
+
+    suspend fun createFolderCollectionShare(
+        accessToken: String,
+        folderPath: String,
+        itemIds: List<String> = emptyList(),
+        title: String = "",
+        password: String = "",
+        expiresInHours: Int = 72,
+        apiBase: String = DEFAULT_API_BASE
+    ): Result<VaultCollectionShareInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().apply {
+                put("folderPath", folderPath.ifBlank { "/" })
+                if (itemIds.isNotEmpty()) put("itemIds", JSONArray(itemIds))
+                if (title.isNotBlank()) put("title", title.trim())
+                if (password.isNotBlank()) put("password", password.trim())
+                put("expiresInHours", expiresInHours.coerceIn(1, 720))
+            }.toString()
+            val req = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/api/v1/vault/collections/share")
+                .header("Authorization", "Bearer ${accessToken.trim()}")
+                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            val json = httpClient.newCall(req).execute().use { resp ->
+                parseApiJson(resp.code, resp.body?.string().orEmpty(), "创建文件夹合集分享")
+            }
+            parseCollectionShareInfoJson(json, folderPath)
+        }
+    }
+
+    suspend fun listFolderCollectionShares(
+        accessToken: String,
+        apiBase: String = DEFAULT_API_BASE
+    ): Result<List<VaultCollectionShareInfo>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/api/v1/vault/collections")
+                .header("Authorization", "Bearer ${accessToken.trim()}")
+                .get()
+                .build()
+            val json = httpClient.newCall(req).execute().use { resp ->
+                parseApiJson(resp.code, resp.body?.string().orEmpty(), "获取合集分享列表")
+            }
+            val arr = json.optJSONArray("collections") ?: json.optJSONArray("shares") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(parseCollectionShareInfoJson(it)) }
+                }
+            }
+        }
+    }
+
+    suspend fun revokeFolderCollectionShare(
+        accessToken: String,
+        shareId: String,
+        apiBase: String = DEFAULT_API_BASE
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val enc = URLEncoder.encode(shareId.trim(), "UTF-8")
+            val req = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/api/v1/vault/collections/$enc")
+                .header("Authorization", "Bearer ${accessToken.trim()}")
+                .delete()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                parseApiJson(resp.code, resp.body?.string().orEmpty(), "撤销合集分享")
+                Unit
+            }
+        }
+    }
+
+    suspend fun unlockFolderCollectionShare(
+        shareId: String,
+        password: String,
+        apiBase: String = DEFAULT_API_BASE
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val enc = URLEncoder.encode(shareId.trim(), "UTF-8")
+            val body = JSONObject().apply { put("password", password) }.toString()
+            val req = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/api/v1/vault/collections/$enc/unlock")
+                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            val json = httpClient.newCall(req).execute().use { resp ->
+                parseApiJson(resp.code, resp.body?.string().orEmpty(), "解锁合集分享")
+            }
+            json.optString("unlockToken", json.optString("token", ""))
+                .also { require(it.isNotEmpty()) { "未返回有效的解锁令牌" } }
+        }
+    }
+
+    suspend fun getPublicCollectionShare(
+        shareId: String,
+        unlockToken: String = "",
+        apiBase: String = DEFAULT_API_BASE
+    ): Result<VaultCollectionPublicView> = withContext(Dispatchers.IO) {
+        runCatching {
+            val enc = URLEncoder.encode(shareId.trim(), "UTF-8")
+            val reqBuilder = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/api/v1/vault/collections/$enc")
+                .get()
+            if (unlockToken.isNotBlank()) reqBuilder.header("X-Collection-Unlock", unlockToken.trim())
+            val json = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                parseApiJson(resp.code, resp.body?.string().orEmpty(), "获取合集分享详情")
+            }
+            parseCollectionPublicViewJson(json)
+        }
+    }
+
+    suspend fun downloadCollectionItemContent(
+        shareId: String,
+        itemId: String,
+        unlockToken: String = "",
+        apiBase: String = DEFAULT_API_BASE
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encShare = URLEncoder.encode(shareId.trim(), "UTF-8")
+            val encItem = URLEncoder.encode(itemId.trim(), "UTF-8")
+            val reqBuilder = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/api/v1/vault/collections/$encShare/items/$encItem/content")
+                .get()
+            if (unlockToken.isNotBlank()) reqBuilder.header("X-Collection-Unlock", unlockToken.trim())
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) parseApiJson(resp.code, resp.body?.string().orEmpty(), "下载合集内文件")
+                resp.body?.bytes() ?: error("空文件流")
+            }
+        }
+    }
+
+    suspend fun downloadCollectionArchiveZip(
+        shareId: String,
+        unlockToken: String = "",
+        apiBase: String = DEFAULT_API_BASE
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val enc = URLEncoder.encode(shareId.trim(), "UTF-8")
+            val reqBuilder = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/api/v1/vault/collections/$enc/archive.zip")
+                .get()
+            if (unlockToken.isNotBlank()) reqBuilder.header("X-Collection-Unlock", unlockToken.trim())
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) parseApiJson(resp.code, resp.body?.string().orEmpty(), "打包下载合集 ZIP")
+                resp.body?.bytes() ?: error("空压缩流")
+            }
+        }
+    }
+
     private fun parseApiJson(statusCode: Int, rawBody: String, action: String): JSONObject {
         val trimmed = rawBody.trim()
         val parsed = if (trimmed.startsWith("{")) runCatching { JSONObject(trimmed) }.getOrNull() else null
@@ -612,6 +880,117 @@ object VocalIsolationDspEngine {
             i += 2
         }
         return out
+    }
+
+    /**
+     * Universal WAV decoder supporting 8/16/24/32-bit PCM (`formatTag == 1`),
+     * 32-bit IEEE Float (`formatTag == 3`), and `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`).
+     */
+    fun decodeUniversalWav(wavBytes: ByteArray): Result<DecodedWavAudio> = runCatching {
+        require(wavBytes.size >= 44 &&
+            String(wavBytes, 0, 4, StandardCharsets.US_ASCII) == "RIFF" &&
+            String(wavBytes, 8, 4, StandardCharsets.US_ASCII) == "WAVE"
+        ) { "无效的 WAV RIFF 容器" }
+
+        var formatTag = 1
+        var channels = 2
+        var sampleRate = 44100
+        var bitsPerSample = 16
+        var isFloat = false
+        var dataOffset = -1
+        var dataSize = 0
+
+        var pos = 12
+        while (pos + 8 <= wavBytes.size) {
+            val id = String(wavBytes, pos, 4, StandardCharsets.US_ASCII)
+            val sz = readLe32Int(wavBytes, pos + 4)
+            pos += 8
+            if (sz < 0 || pos + sz > wavBytes.size) break
+            when (id) {
+                "fmt " -> if (sz >= 16) {
+                    formatTag = (wavBytes[pos].toInt() and 0xFF) or ((wavBytes[pos + 1].toInt() and 0xFF) shl 8)
+                    channels = ((wavBytes[pos + 2].toInt() and 0xFF) or ((wavBytes[pos + 3].toInt() and 0xFF) shl 8)).coerceIn(1, 8)
+                    sampleRate = readLe32Int(wavBytes, pos + 4).coerceIn(8000, 384000)
+                    bitsPerSample = (wavBytes[pos + 14].toInt() and 0xFF) or ((wavBytes[pos + 15].toInt() and 0xFF) shl 8)
+                    isFloat = formatTag == 3
+                    if (formatTag == 0xFFFE && sz >= 40) {
+                        val subTag = (wavBytes[pos + 24].toInt() and 0xFF) or ((wavBytes[pos + 25].toInt() and 0xFF) shl 8)
+                        isFloat = subTag == 3
+                        formatTag = subTag
+                    }
+                    require(formatTag == 1 || formatTag == 3) { "不支持的 WAV 编码格式: 0x${formatTag.toString(16)}" }
+                }
+                "data" -> {
+                    dataOffset = pos
+                    dataSize = sz
+                    break
+                }
+            }
+            pos += sz + (sz and 1)
+        }
+        require(dataOffset >= 0 && dataSize > 0) { "WAV 文件缺少有效音频数据块" }
+
+        val bytesPerSample = max(1, bitsPerSample / 8)
+        val frameStride = bytesPerSample * channels
+        val totalFrames = dataSize / frameStride
+        val stereo = ShortArray(totalFrames * 2)
+
+        fun readSampleNorm(byteIdx: Int): Float = when {
+            isFloat && bitsPerSample == 32 -> ByteBuffer.wrap(wavBytes, byteIdx, 4).order(ByteOrder.LITTLE_ENDIAN).float.coerceIn(-1f, 1f)
+            bitsPerSample == 8 -> (((wavBytes[byteIdx].toInt() and 0xFF) - 128) / 128f).coerceIn(-1f, 1f)
+            bitsPerSample == 16 -> {
+                val s = ((wavBytes[byteIdx].toInt() and 0xFF) or ((wavBytes[byteIdx + 1].toInt() and 0xFF) shl 8)).toShort()
+                s / 32768f
+            }
+            bitsPerSample == 24 -> {
+                var v = (wavBytes[byteIdx].toInt() and 0xFF) or
+                    ((wavBytes[byteIdx + 1].toInt() and 0xFF) shl 8) or
+                    ((wavBytes[byteIdx + 2].toInt() and 0xFF) shl 16)
+                if ((v and 0x800000) != 0) v = v or 0xFF000000.toInt()
+                (v / 8388608f).coerceIn(-1f, 1f)
+            }
+            bitsPerSample == 32 -> (readLe32Int(wavBytes, byteIdx) / 2147483648f).coerceIn(-1f, 1f)
+            else -> 0f
+        }
+
+        for (f in 0 until totalFrames) {
+            val base = dataOffset + f * frameStride
+            val l = readSampleNorm(base)
+            val r = if (channels >= 2) readSampleNorm(base + bytesPerSample) else l
+            stereo[f * 2] = (l * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+            stereo[f * 2 + 1] = (r * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+        DecodedWavAudio(sampleRate, channels, bitsPerSample, isFloat, stereo)
+    }
+
+    fun encodeStereoWav16(interleavedStereo: ShortArray, sampleRateHz: Int = 44100): ByteArray {
+        val dataBytes = interleavedStereo.size * 2
+        val out = ByteArrayOutputStream(44 + dataBytes)
+        out.write("RIFF".toByteArray(StandardCharsets.US_ASCII))
+        out.write(le32Bytes(36 + dataBytes))
+        out.write("WAVE".toByteArray(StandardCharsets.US_ASCII))
+        out.write("fmt ".toByteArray(StandardCharsets.US_ASCII))
+        out.write(le32Bytes(16))
+        out.write(byteArrayOf(1, 0, 2, 0)) // PCM, 2ch
+        out.write(le32Bytes(sampleRateHz))
+        out.write(le32Bytes(sampleRateHz * 4))
+        out.write(byteArrayOf(4, 0, 16, 0))
+        out.write("data".toByteArray(StandardCharsets.US_ASCII))
+        out.write(le32Bytes(dataBytes))
+        val bb = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (s in interleavedStereo) bb.putShort(s)
+        out.write(bb.array())
+        return out.toByteArray()
+    }
+
+    fun isolateVocalsFromWavBytes(
+        wavBytes: ByteArray,
+        mode: VocalIsolationMode,
+        strength: Float = 0.92f
+    ): Result<ByteArray> = runCatching {
+        val decoded = decodeUniversalWav(wavBytes).getOrThrow()
+        val processed = processStereoPcm16(decoded.stereoPcm16, decoded.sampleRateHz, mode, strength)
+        encodeStereoWav16(processed, decoded.sampleRateHz)
     }
 }
 
@@ -781,21 +1160,346 @@ object KaraokeWordSweepEngine {
 // ============================================================================
 
 object AudioMetadataTagEditor {
-    fun readTags(bytes: ByteArray): Result<AudioMetadataTags> = runCatching {
+    fun readTags(bytes: ByteArray, fileNameHint: String = ""): Result<AudioMetadataTags> = runCatching {
+        val ext = fileNameHint.substringAfterLast('.', "").lowercase(Locale.ROOT)
         when {
             bytes.size >= 4 && String(bytes, 0, 4, StandardCharsets.US_ASCII) == "fLaC" -> readFlacTags(bytes)
             bytes.size >= 12 && String(bytes, 4, 4, StandardCharsets.US_ASCII) == "ftyp" -> readM4aTags(bytes)
+            bytes.size >= 4 && String(bytes, 0, 4, StandardCharsets.US_ASCII) == "OggS" -> readOggOrOpusTags(bytes)
+            bytes.size >= 12 && String(bytes, 0, 4, StandardCharsets.US_ASCII) == "RIFF" &&
+                String(bytes, 8, 4, StandardCharsets.US_ASCII) == "WAVE" -> readWavTags(bytes)
+            ext == "ape" || ext == "wv" || hasApeV2Footer(bytes) ||
+                (bytes.size >= 4 && (String(bytes, 0, 4, StandardCharsets.US_ASCII) == "MAC " || String(bytes, 0, 4, StandardCharsets.US_ASCII) == "wvpk")) ->
+                readApeV2Tags(bytes, if (ext == "wv" || (bytes.size >= 4 && String(bytes, 0, 4, StandardCharsets.US_ASCII) == "wvpk")) "WV" else "APE")
             bytes.size >= 10 && String(bytes, 0, 3, StandardCharsets.US_ASCII) == "ID3" -> readMp3Id3v2Tags(bytes)
-            else -> AudioMetadataTags(format = "MP3")
+            else -> AudioMetadataTags(format = ext.uppercase(Locale.ROOT).ifBlank { "MP3" })
         }
     }
 
-    fun writeTags(bytes: ByteArray, tags: AudioMetadataTags): Result<ByteArray> = runCatching {
+    fun writeTags(bytes: ByteArray, tags: AudioMetadataTags, fileNameHint: String = ""): Result<ByteArray> = runCatching {
+        val ext = fileNameHint.substringAfterLast('.', "").lowercase(Locale.ROOT)
         when {
             bytes.size >= 4 && String(bytes, 0, 4, StandardCharsets.US_ASCII) == "fLaC" -> writeFlacTags(bytes, tags)
             bytes.size >= 12 && String(bytes, 4, 4, StandardCharsets.US_ASCII) == "ftyp" -> writeM4aTags(bytes, tags)
+            bytes.size >= 4 && String(bytes, 0, 4, StandardCharsets.US_ASCII) == "OggS" -> writeOggOrOpusTags(bytes, tags)
+            bytes.size >= 12 && String(bytes, 0, 4, StandardCharsets.US_ASCII) == "RIFF" &&
+                String(bytes, 8, 4, StandardCharsets.US_ASCII) == "WAVE" -> writeWavTags(bytes, tags)
+            ext == "ape" || ext == "wv" || hasApeV2Footer(bytes) ||
+                (bytes.size >= 4 && (String(bytes, 0, 4, StandardCharsets.US_ASCII) == "MAC " || String(bytes, 0, 4, StandardCharsets.US_ASCII) == "wvpk")) ->
+                writeApeV2Tags(bytes, tags)
             else -> writeMp3Id3v2Tags(bytes, tags)
         }
+    }
+
+    // --- OGG (Vorbis Comment) & OPUS (OpusTags) with exact Ogg CRC32 ---
+    private val OGG_CRC_TABLE: IntArray by lazy {
+        IntArray(256) { i ->
+            var r = i shl 24
+            for (k in 0 until 8) {
+                r = if ((r and 0x80000000.toInt()) != 0) (r shl 1) xor 0x04C11DB7 else (r shl 1)
+            }
+            r
+        }
+    }
+
+    private fun computeOggCrc32(page: ByteArray, start: Int, len: Int): Int {
+        var crc = 0
+        for (i in 0 until len) {
+            val b = if (i in 22..25) 0 else (page[start + i].toInt() and 0xFF)
+            crc = (crc shl 8) xor OGG_CRC_TABLE[((crc ushr 24) xor b) and 0xFF]
+        }
+        return crc
+    }
+
+    private fun readOggOrOpusTags(bytes: ByteArray): AudioMetadataTags {
+        var pos = 0
+        var format = "OGG"
+        var title = ""; var artist = ""; var album = ""; var year = ""; var lyrics = ""
+        while (pos + 27 <= bytes.size && String(bytes, pos, 4, StandardCharsets.US_ASCII) == "OggS") {
+            val segCount = bytes[pos + 26].toInt() and 0xFF
+            val hdrLen = 27 + segCount
+            if (pos + hdrLen > bytes.size) break
+            var bodyLen = 0
+            for (s in 0 until segCount) bodyLen += bytes[pos + 27 + s].toInt() and 0xFF
+            val bodyStart = pos + hdrLen
+            if (bodyStart + bodyLen > bytes.size) break
+
+            val isOpusTags = bodyLen >= 8 && String(bytes, bodyStart, 8, StandardCharsets.US_ASCII) == "OpusTags"
+            val isVorbisComment = bodyLen >= 7 && bytes[bodyStart] == 0x03.toByte() &&
+                String(bytes, bodyStart + 1, 6, StandardCharsets.US_ASCII) == "vorbis"
+            if (isOpusTags) format = "OPUS"
+            if (isOpusTags || isVorbisComment) {
+                var bp = bodyStart + if (isOpusTags) 8 else 7
+                val bEnd = bodyStart + bodyLen
+                if (bp + 4 <= bEnd) {
+                    val vLen = readLe32Int(bytes, bp); bp += 4 + max(0, vLen)
+                    if (bp + 4 <= bEnd) {
+                        val cnt = readLe32Int(bytes, bp); bp += 4
+                        for (i in 0 until cnt) {
+                            if (bp + 4 > bEnd) break
+                            val cLen = readLe32Int(bytes, bp); bp += 4
+                            if (cLen < 0 || bp + cLen > bEnd) break
+                            val kv = String(bytes, bp, cLen, StandardCharsets.UTF_8)
+                            bp += cLen
+                            val eq = kv.indexOf('=')
+                            if (eq > 0) {
+                                when (kv.substring(0, eq).uppercase(Locale.ROOT)) {
+                                    "TITLE" -> title = kv.substring(eq + 1)
+                                    "ARTIST" -> artist = kv.substring(eq + 1)
+                                    "ALBUM" -> album = kv.substring(eq + 1)
+                                    "DATE", "YEAR" -> year = kv.substring(eq + 1)
+                                    "LYRICS", "UNSYNCEDLYRICS" -> lyrics = kv.substring(eq + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+                break
+            }
+            pos = bodyStart + bodyLen
+        }
+        return AudioMetadataTags(format, title, artist, album, year, lyrics)
+    }
+
+    private fun writeOggOrOpusTags(bytes: ByteArray, tags: AudioMetadataTags): ByteArray {
+        val out = ByteArrayOutputStream(bytes.size + 512)
+        var pos = 0
+        var replaced = false
+        while (pos + 27 <= bytes.size && String(bytes, pos, 4, StandardCharsets.US_ASCII) == "OggS") {
+            val segCount = bytes[pos + 26].toInt() and 0xFF
+            val hdrLen = 27 + segCount
+            if (pos + hdrLen > bytes.size) { out.write(bytes, pos, bytes.size - pos); break }
+            var bodyLen = 0
+            for (s in 0 until segCount) bodyLen += bytes[pos + 27 + s].toInt() and 0xFF
+            val bodyStart = pos + hdrLen
+            val pageEnd = bodyStart + bodyLen
+            if (pageEnd > bytes.size) { out.write(bytes, pos, bytes.size - pos); break }
+
+            val isOpusTags = bodyLen >= 8 && String(bytes, bodyStart, 8, StandardCharsets.US_ASCII) == "OpusTags"
+            val isVorbisComment = bodyLen >= 7 && bytes[bodyStart] == 0x03.toByte() &&
+                String(bytes, bodyStart + 1, 6, StandardCharsets.US_ASCII) == "vorbis"
+
+            if (!replaced && (isOpusTags || isVorbisComment)) {
+                replaced = true
+                val comments = buildList {
+                    if (tags.title.isNotEmpty()) add("TITLE=${tags.title}")
+                    if (tags.artist.isNotEmpty()) add("ARTIST=${tags.artist}")
+                    if (tags.album.isNotEmpty()) add("ALBUM=${tags.album}")
+                    if (tags.year.isNotEmpty()) add("DATE=${tags.year}")
+                    if (tags.lyrics.isNotEmpty()) add("LYRICS=${tags.lyrics}")
+                }
+                val newBody = ByteArrayOutputStream().apply {
+                    if (isOpusTags) write("OpusTags".toByteArray(StandardCharsets.US_ASCII))
+                    else { write(0x03); write("vorbis".toByteArray(StandardCharsets.US_ASCII)) }
+                    val vendor = "PinShot".toByteArray(StandardCharsets.UTF_8)
+                    write(le32Bytes(vendor.size)); write(vendor)
+                    write(le32Bytes(comments.size))
+                    for (c in comments) { val cb = c.toByteArray(StandardCharsets.UTF_8); write(le32Bytes(cb.size)); write(cb) }
+                    if (isVorbisComment) write(1) // framing bit
+                }.toByteArray()
+
+                val lacing = ByteArrayOutputStream()
+                var rem = newBody.size
+                while (rem >= 255) { lacing.write(255); rem -= 255 }
+                lacing.write(rem)
+                val laceBytes = lacing.toByteArray()
+
+                val page = ByteArrayOutputStream(27 + laceBytes.size + newBody.size).apply {
+                    write(bytes, pos, 22) // OggS header up to CRC
+                    write(ByteArray(4))   // zero CRC placeholder
+                    write(laceBytes.size)
+                    write(laceBytes)
+                    write(newBody)
+                }.toByteArray()
+                val crc = computeOggCrc32(page, 0, page.size)
+                System.arraycopy(le32Bytes(crc), 0, page, 22, 4)
+                out.write(page)
+            } else {
+                out.write(bytes, pos, pageEnd - pos)
+            }
+            pos = pageEnd
+        }
+        if (pos < bytes.size) out.write(bytes, pos, bytes.size - pos)
+        return out.toByteArray()
+    }
+
+    // --- WAV (RIFF LIST-INFO + id3 ID3v2.4 USLT) ---
+    private fun readWavTags(bytes: ByteArray): AudioMetadataTags {
+        var title = ""; var artist = ""; var album = ""; var year = ""; var lyrics = ""
+        var pos = 12
+        while (pos + 8 <= bytes.size) {
+            val id = String(bytes, pos, 4, StandardCharsets.US_ASCII)
+            val sz = readLe32Int(bytes, pos + 4)
+            pos += 8
+            if (sz < 0 || pos + sz > bytes.size) break
+            if (id == "LIST" && sz >= 4 && String(bytes, pos, 4, StandardCharsets.US_ASCII) == "INFO") {
+                var ip = pos + 4
+                val iEnd = pos + sz
+                while (ip + 8 <= iEnd) {
+                    val subId = String(bytes, ip, 4, StandardCharsets.US_ASCII)
+                    val subSz = readLe32Int(bytes, ip + 4)
+                    ip += 8
+                    if (subSz < 0 || ip + subSz > iEnd) break
+                    val txt = String(bytes, ip, subSz, StandardCharsets.UTF_8).trim('\u0000', ' ')
+                    when (subId) {
+                        "INAM" -> title = txt
+                        "IART" -> artist = txt
+                        "IPRD" -> album = txt
+                        "ICRD" -> year = txt
+                    }
+                    ip += subSz + (subSz and 1)
+                }
+            } else if ((id.equals("id3 ", ignoreCase = true) || id == "ID3 ") && sz >= 10) {
+                val id3 = readMp3Id3v2Tags(bytes.copyOfRange(pos, pos + sz))
+                if (title.isEmpty()) title = id3.title
+                if (artist.isEmpty()) artist = id3.artist
+                if (album.isEmpty()) album = id3.album
+                if (year.isEmpty()) year = id3.year
+                if (id3.lyrics.isNotEmpty()) lyrics = id3.lyrics
+            }
+            pos += sz + (sz and 1)
+        }
+        return AudioMetadataTags("WAV", title, artist, album, year, lyrics)
+    }
+
+    private fun writeWavTags(bytes: ByteArray, tags: AudioMetadataTags): ByteArray {
+        val body = ByteArrayOutputStream(bytes.size + 512)
+        var pos = 12
+        while (pos + 8 <= bytes.size) {
+            val id = String(bytes, pos, 4, StandardCharsets.US_ASCII)
+            val sz = readLe32Int(bytes, pos + 4)
+            val padded = sz + (sz and 1)
+            if (sz < 0 || pos + 8 + padded > bytes.size) break
+            val isOldInfo = id == "LIST" && sz >= 4 && String(bytes, pos + 8, 4, StandardCharsets.US_ASCII) == "INFO"
+            val isOldId3 = id.equals("id3 ", ignoreCase = true)
+            if (!isOldInfo && !isOldId3) {
+                body.write(bytes, pos, 8 + padded)
+            }
+            pos += 8 + padded
+        }
+
+        // Write LIST-INFO chunk
+        val infoBody = ByteArrayOutputStream().apply {
+            write("INFO".toByteArray(StandardCharsets.US_ASCII))
+            fun addInfo(fourCc: String, value: String) {
+                if (value.isEmpty()) return
+                val payload = value.toByteArray(StandardCharsets.UTF_8) + byteArrayOf(0)
+                write(fourCc.toByteArray(StandardCharsets.US_ASCII))
+                write(le32Bytes(payload.size))
+                write(payload)
+                if ((payload.size and 1) == 1) write(0)
+            }
+            addInfo("INAM", tags.title)
+            addInfo("IART", tags.artist)
+            addInfo("IPRD", tags.album)
+            addInfo("ICRD", tags.year)
+        }.toByteArray()
+        if (infoBody.size > 4) {
+            body.write("LIST".toByteArray(StandardCharsets.US_ASCII))
+            body.write(le32Bytes(infoBody.size))
+            body.write(infoBody)
+            if ((infoBody.size and 1) == 1) body.write(0)
+        }
+
+        // Write `id3 ` ID3v2.4 chunk carrying full UTF-8 metadata + USLT embedded LRC lyrics
+        val id3Chunk = writeMp3Id3v2Tags(ByteArray(0), tags)
+        body.write("id3 ".toByteArray(StandardCharsets.US_ASCII))
+        body.write(le32Bytes(id3Chunk.size))
+        body.write(id3Chunk)
+        if ((id3Chunk.size and 1) == 1) body.write(0)
+
+        val bodyArr = body.toByteArray()
+        return ByteArrayOutputStream(12 + bodyArr.size).apply {
+            write("RIFF".toByteArray(StandardCharsets.US_ASCII))
+            write(le32Bytes(4 + bodyArr.size))
+            write("WAVE".toByteArray(StandardCharsets.US_ASCII))
+            write(bodyArr)
+        }.toByteArray()
+    }
+
+    // --- APE & WavPack (.ape / .wv) APEv2 Header/Footer Tag Read & Write ---
+    private fun hasApeV2Footer(bytes: ByteArray): Boolean =
+        bytes.size >= 32 && String(bytes, bytes.size - 32, 8, StandardCharsets.US_ASCII) == "APETAGEX"
+
+    private fun readApeV2Tags(bytes: ByteArray, formatLabel: String): AudioMetadataTags {
+        if (!hasApeV2Footer(bytes)) return AudioMetadataTags(format = formatLabel)
+        val footerOff = bytes.size - 32
+        val tagSize = readLe32Int(bytes, footerOff + 12) // items + footer (32)
+        val itemCount = readLe32Int(bytes, footerOff + 16).coerceIn(0, 512)
+        val itemsStart = bytes.size - tagSize
+        if (itemsStart < 0 || itemsStart > footerOff) return AudioMetadataTags(format = formatLabel)
+
+        var pos = itemsStart
+        var title = ""; var artist = ""; var album = ""; var year = ""; var lyrics = ""
+        for (i in 0 until itemCount) {
+            if (pos + 9 > footerOff) break
+            val valLen = readLe32Int(bytes, pos)
+            pos += 8 // skip size + flags
+            var keyEnd = pos
+            while (keyEnd < footerOff && bytes[keyEnd] != 0.toByte()) keyEnd++
+            val key = String(bytes, pos, keyEnd - pos, StandardCharsets.US_ASCII).uppercase(Locale.ROOT)
+            pos = keyEnd + 1
+            if (valLen < 0 || pos + valLen > footerOff) break
+            val value = String(bytes, pos, valLen, StandardCharsets.UTF_8)
+            pos += valLen
+            when (key) {
+                "TITLE" -> title = value
+                "ARTIST" -> artist = value
+                "ALBUM" -> album = value
+                "YEAR", "DATE" -> year = value
+                "LYRICS", "UNSYNCEDLYRICS" -> lyrics = value
+            }
+        }
+        return AudioMetadataTags(formatLabel, title, artist, album, year, lyrics)
+    }
+
+    private fun writeApeV2Tags(bytes: ByteArray, tags: AudioMetadataTags): ByteArray {
+        // Strip existing APEv2 tag (footer + items + optional 32-byte header)
+        var audioLen = bytes.size
+        if (hasApeV2Footer(bytes)) {
+            val footerOff = bytes.size - 32
+            val tagSize = readLe32Int(bytes, footerOff + 12)
+            val flags = readLe32Int(bytes, footerOff + 20)
+            val hasHeader = (flags and (1 shl 31)) != 0
+            val totalTag = tagSize + if (hasHeader) 32 else 0
+            if (totalTag in 32..bytes.size) audioLen = bytes.size - totalTag
+        }
+
+        val items = buildList {
+            if (tags.title.isNotEmpty()) add("Title" to tags.title)
+            if (tags.artist.isNotEmpty()) add("Artist" to tags.artist)
+            if (tags.album.isNotEmpty()) add("Album" to tags.album)
+            if (tags.year.isNotEmpty()) add("Year" to tags.year)
+            if (tags.lyrics.isNotEmpty()) add("Lyrics" to tags.lyrics)
+        }
+        val itemsOut = ByteArrayOutputStream()
+        for ((k, v) in items) {
+            val vb = v.toByteArray(StandardCharsets.UTF_8)
+            itemsOut.write(le32Bytes(vb.size))
+            itemsOut.write(le32Bytes(0)) // UTF-8 text item
+            itemsOut.write(k.toByteArray(StandardCharsets.US_ASCII))
+            itemsOut.write(0)
+            itemsOut.write(vb)
+        }
+        val itemsBytes = itemsOut.toByteArray()
+        val tagSize = itemsBytes.size + 32
+        fun buildHeaderOrFooter(isHeader: Boolean): ByteArray {
+            val flags = (1 shl 31) or (if (isHeader) (1 shl 29) else 0)
+            return ByteArrayOutputStream(32).apply {
+                write("APETAGEX".toByteArray(StandardCharsets.US_ASCII))
+                write(le32Bytes(2000))
+                write(le32Bytes(tagSize))
+                write(le32Bytes(items.size))
+                write(le32Bytes(flags))
+                write(ByteArray(8))
+            }.toByteArray()
+        }
+        return ByteArrayOutputStream(audioLen + 64 + itemsBytes.size).apply {
+            write(bytes, 0, audioLen)
+            write(buildHeaderOrFooter(isHeader = true))
+            write(itemsBytes)
+            write(buildHeaderOrFooter(isHeader = false))
+        }.toByteArray()
     }
 
     // --- MP3 ID3v2.3 ---

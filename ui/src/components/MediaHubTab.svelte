@@ -7,6 +7,7 @@
   import { preferredScrollBehavior } from '../lib/uiUtils';
   import {
     autoMatchCompanionLyrics,
+    isolateAudioVocalsWav,
     ocrBitmapSubtitlesToSrt,
     parseBitmapSubtitlesFile,
     pickLocalBitmapSubtitleFile,
@@ -344,6 +345,7 @@
   let smoothPositionMs = $state(0);
   let karaokeRafId = 0;
   let tagModalOpen = $state(false);
+  let vocalSeparating = $state(false);
   let bitmapSubFormat = $state('');
   let bitmapSubPath = $state('');
   let bitmapSubCues = $state.raw<BitmapSubtitleCuePayload[]>([]);
@@ -1320,6 +1322,24 @@
           ? '人声清唱增强（中置人声提纯）'
           : '原声立体声';
     flashHud(`人声模式：${label}`);
+  }
+
+  async function handleExportVocalAndAccompaniment(): Promise<void> {
+    const src = session?.filePathOrUri?.trim() || '';
+    if (!src || src.startsWith('http') || vocalSeparating) return;
+    vocalSeparating = true;
+    flashHud('正在离线分离人声与伴奏音轨…');
+    try {
+      const rep = await isolateAudioVocalsWav(src, null, { mode: 'both' });
+      const msg = rep.accompanimentOutputPath
+        ? `已分离人声与伴奏音轨（${Math.round(rep.durationMs / 1000)}s · ${rep.sampleRate}Hz）`
+        : `已提取人声音轨（${Math.round(rep.durationMs / 1000)}s · ${rep.sampleRate}Hz）`;
+      flashHud(msg);
+    } catch (err) {
+      flashHud(err instanceof Error ? err.message : String(err));
+    } finally {
+      vocalSeparating = false;
+    }
   }
 
   function formatOffsetSecLabel(ms: number): string {
@@ -3623,6 +3643,16 @@
                       >
                         <Icon name="edit" size={11} />
                         <span>标签 / 封面</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="mini-chip"
+                        disabled={vocalSeparating}
+                        aria-label="离线分离并导出人声与伴奏 WAV 音轨"
+                        onclick={() => void handleExportVocalAndAccompaniment()}
+                      >
+                        <Icon name={vocalSeparating ? 'loader' : 'sparkles'} size={11} />
+                        <span>{vocalSeparating ? '分离中…' : '导出人声/伴奏'}</span>
                       </button>
                     {/if}
                   </div>

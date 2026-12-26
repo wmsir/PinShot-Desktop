@@ -4,10 +4,37 @@
 //!   `IEnumFORMATETC` + `IDropSource` + `DoDragDrop`), zero extra crates.
 //! - macOS: Native AppKit `NSDraggingSession` drag-out with scaled thumbnail preview (falling
 //!   back to pasteboard copy / Finder reveal only if a native drag session cannot be started).
-//! - Linux / other: Returns a clear user-facing fallback error.
+//! - Linux: Exports RFC 2483 `text/uri-list` file URIs via `wl-copy` (Wayland) or
+//!   `xclip`/`xsel` (X11) with a temp URI staging helper so files paste/drop cleanly into apps.
 
 use crate::common::{PlatformError, PlatformResult};
+use std::fmt::Write as _;
 use std::path::Path;
+
+/// Encodes a local path as an RFC 2483 `text/uri-list` entry (`file:///...\r\n`).
+pub fn build_file_uri_list(file_path: &Path) -> PlatformResult<String> {
+    let raw = file_path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PlatformError::Image("拖拽文件路径不能为空".to_string()));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    encoded.push_str("file://");
+    if !normalized.starts_with('/') {
+        encoded.push('/');
+    }
+    for byte in normalized.as_bytes() {
+        let b = *byte;
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~' | b':') {
+            encoded.push(b as char);
+        } else {
+            let _ = write!(encoded, "%{b:02X}");
+        }
+    }
+    encoded.push_str("\r\n");
+    Ok(encoded)
+}
 
 /// Builds a `CF_HDROP` payload (`DROPFILES` header followed by a UTF-16LE double-NUL-terminated
 /// path string). Verbatim `\\?\` prefixes are stripped so drop targets accept the path cleanly.
@@ -66,10 +93,110 @@ pub fn start_native_file_drag(file_path: &Path) -> PlatformResult<()> {
         macos_drag::start_macos_file_drag(file_path)
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_drag::start_linux_file_drag(file_path)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         Err(PlatformError::Image(
             "当前系统暂不支持拖拽导出文件，请使用复制或保存".to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_drag {
+    use super::build_file_uri_list;
+    use crate::common::{PlatformError, PlatformResult};
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    fn write_temp_uri_staging_file(uri_list: &str) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join("pinshot-drag-uri");
+        fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("latest.uri-list");
+        fs::write(&path, uri_list).ok()?;
+        Some(path)
+    }
+
+    fn pipe_to_command(bin: &str, args: &[&str], payload: &[u8]) -> bool {
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let write_failed = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(payload).is_err());
+        if write_failed {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+
+    pub fn start_linux_file_drag(file_path: &Path) -> PlatformResult<()> {
+        let canonical =
+            fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+        let uri_list = build_file_uri_list(&canonical)?;
+        let _staged = write_temp_uri_staging_file(&uri_list);
+
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY")
+            .is_some_and(|v| !v.is_empty())
+            || std::env::var("XDG_SESSION_TYPE")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"));
+
+        if is_wayland
+            && pipe_to_command("wl-copy", &["--type", "text/uri-list"], uri_list.as_bytes())
+        {
+            return Ok(());
+        }
+
+        // X11 clipboard text/uri-list via xclip (also works under XWayland)
+        if pipe_to_command(
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/uri-list", "-i"],
+            uri_list.as_bytes(),
+        ) {
+            return Ok(());
+        }
+
+        // Wayland fallback when session env var wasn't explicitly set
+        if !is_wayland
+            && pipe_to_command("wl-copy", &["--type", "text/uri-list"], uri_list.as_bytes())
+        {
+            return Ok(());
+        }
+
+        // xsel fallback carrying clean file:// URI
+        if pipe_to_command(
+            "xsel",
+            &["--clipboard", "--input"],
+            uri_list.trim_end().as_bytes(),
+        ) {
+            return Ok(());
+        }
+
+        // Final fallback: reveal parent folder via xdg-open so user can drag directly
+        if canonical
+            .parent()
+            .is_some_and(|parent| Command::new("xdg-open").arg(parent).spawn().is_ok())
+        {
+            return Ok(());
+        }
+
+        Err(PlatformError::Image(
+            "未能导出文件 URI，请安装 wl-copy 或 xclip 后重试".to_string(),
         ))
     }
 }

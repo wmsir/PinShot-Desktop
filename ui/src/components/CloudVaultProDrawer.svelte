@@ -112,6 +112,28 @@
   let shareMaxViews = $state(0);
   let shareResult = $state<VaultV17ShareResult | null>(null);
 
+  // Folder / Multi-File Collection Share modal
+  interface VaultCollectionShareEntry {
+    shareId: string;
+    shareUrl: string;
+    title: string;
+    folderPath: string;
+    hasPassword: boolean;
+    createdAt: number;
+    expiresAt: number;
+    itemCount: number;
+    viewCount?: number;
+  }
+  let showColShareModal = $state(false);
+  let colShareFolder = $state('/');
+  let colShareItemIds = $state<string[]>([]);
+  let colShareTitle = $state('');
+  let colSharePassword = $state('');
+  let colShareExpiresHours = $state(168);
+  let colShareResult = $state<VaultCollectionShareEntry | null>(null);
+  let colShareList = $state<VaultCollectionShareEntry[]>([]);
+  let loadingColShares = $state(false);
+
   // OCR / Tags metadata modal
   let metaTarget = $state<VaultV17Item | null>(null);
   let metaOcrDraft = $state('');
@@ -227,6 +249,10 @@
   function handleKeydown(e: KeyboardEvent): void {
     if (!open) return;
     if (e.key === 'Escape') {
+      if (showColShareModal) {
+        showColShareModal = false;
+        return;
+      }
       if (shareTarget) {
         shareTarget = null;
         return;
@@ -534,6 +560,136 @@
     }
   }
 
+  function resolveApiBase(): string {
+    return String(serverUrl || DEFAULT_VAULT_SERVER_URL).trim().replace(/\/+$/, '');
+  }
+
+  async function refreshCollectionShares(): Promise<void> {
+    if (!accessToken) return;
+    loadingColShares = true;
+    try {
+      const res = await fetch(`${resolveApiBase()}/api/v1/vault/collections`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        cache: 'no-store',
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        collections?: VaultCollectionShareEntry[];
+      };
+      if (res.ok && data.ok !== false && Array.isArray(data.collections)) {
+        colShareList = data.collections;
+      }
+    } catch {
+      // ignore transient refresh failure
+    } finally {
+      loadingColShares = false;
+    }
+  }
+
+  function openCollectionShareModal(folderPath: string, explicitItemIds: string[] = []): void {
+    colShareFolder = folderPath || '/';
+    colShareItemIds = [...explicitItemIds];
+    colShareTitle =
+      explicitItemIds.length > 0
+        ? `云空间精选合集（${explicitItemIds.length} 份文档）`
+        : folderPath === '/'
+          ? '云空间根目录合集'
+          : `${folderPath.split('/').filter(Boolean).pop() || '文件夹'} 合集`;
+    colSharePassword = '';
+    colShareExpiresHours = 168;
+    colShareResult = null;
+    showColShareModal = true;
+    void refreshCollectionShares();
+  }
+
+  async function submitCollectionShare(): Promise<void> {
+    if (!accessToken) return;
+    busyText = '正在创建文件夹合集分享链接…';
+    errorText = '';
+    try {
+      const res = await fetch(`${resolveApiBase()}/api/v1/vault/collections/share`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          folderPath: colShareFolder,
+          itemIds: colShareItemIds.length > 0 ? colShareItemIds : undefined,
+          title: colShareTitle.trim() || undefined,
+          password: colSharePassword.trim() || undefined,
+          expiresInHours: Number(colShareExpiresHours || 168),
+        }),
+        cache: 'no-store',
+      });
+      const data = (await res.json()) as VaultCollectionShareEntry & {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || `创建合集分享失败（HTTP ${res.status}）`);
+      }
+      colShareResult = data;
+      notify(`已生成合集分享链接（包含 ${data.itemCount} 份文档）`);
+      void refreshCollectionShares();
+    } catch (err) {
+      errorText = err instanceof Error ? err.message : '创建合集分享失败';
+    } finally {
+      busyText = '';
+    }
+  }
+
+  async function copyCollectionShareLink(entry: VaultCollectionShareEntry, withPwd = false): Promise<void> {
+    const lines = [`${entry.title}`, `网页预览与打包链接：${entry.shareUrl}`];
+    if (withPwd && colSharePassword.trim()) {
+      lines.push(`提取码：${colSharePassword.trim()}`);
+    }
+    const text = withPwd && colSharePassword.trim() ? lines.join('\n') : entry.shareUrl;
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(withPwd && colSharePassword.trim() ? '已复制合集链接与提取码' : '已复制合集分享链接');
+    } catch {
+      notify(`合集链接：${entry.shareUrl}`);
+    }
+  }
+
+  async function revokeCollectionShare(shareId: string): Promise<void> {
+    if (!accessToken || !shareId) return;
+    busyText = '正在取消合集分享…';
+    errorText = '';
+    try {
+      const res = await fetch(
+        `${resolveApiBase()}/api/v1/vault/collections/${encodeURIComponent(shareId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          cache: 'no-store',
+        }
+      );
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || '取消合集分享失败');
+      }
+      if (colShareResult?.shareId === shareId) {
+        colShareResult = null;
+      }
+      notify('已取消该合集分享链接');
+      await refreshCollectionShares();
+    } catch (err) {
+      errorText = err instanceof Error ? err.message : '取消合集分享失败';
+    } finally {
+      busyText = '';
+    }
+  }
+
   function openMetaModal(item: VaultV17Item): void {
     metaTarget = item;
     metaOcrDraft = item.ocrText || '';
@@ -767,7 +923,7 @@
 
             <ul class="folder-list">
               {#each allFolders as fp (fp)}
-                <li>
+                <li class="folder-row">
                   <button
                     type="button"
                     class="folder-btn"
@@ -776,6 +932,15 @@
                   >
                     <Icon name="folder" size={14} />
                     <span class="folder-label">{fp === '/' ? '全部文档根目录' : fp}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-icon folder-share-btn"
+                    onclick={() => openCollectionShareModal(fp)}
+                    aria-label={`分享文件夹 ${fp === '/' ? '根目录' : fp} 合集`}
+                    title="生成文件夹合集分享链接"
+                  >
+                    <Icon name="globe" size={12} />
                   </button>
                 </li>
               {/each}
@@ -863,7 +1028,7 @@
                 {:else}
                   <div class="drop-idle">
                     <Icon name="upload" size={18} />
-                    <span>拖拽文件到此上传至 <code>{currentFolder}</code>（支持单文件最高 500 MB · 4 MB 断点续传 · 相同文件秒传）</span>
+                    <span>拖拽全格式文件到此上传至 <code>{currentFolder}</code>（文档/设计/CAD/RAW/音视频/压缩包 · 单文件最高 500 MB · 秒传）</span>
                     <button
                       type="button"
                       class="btn btn-primary btn-sm"
@@ -895,10 +1060,30 @@
                 </span>
               </label>
 
-              {#if selectedIds.length > 0}
-                <div class="batch-actions">
+              <div class="batch-actions">
+                {#if !viewTrash && selectedIds.length === 0}
+                  <button
+                    type="button"
+                    class="btn btn-soft btn-sm"
+                    onclick={() => openCollectionShareModal(currentFolder)}
+                    aria-label="分享当前文件夹合集链接"
+                  >
+                    <Icon name="globe" size={12} />
+                    <span>分享目录合集</span>
+                  </button>
+                {/if}
+                {#if selectedIds.length > 0}
                   <span class="batch-count">已选 {selectedIds.length} 项</span>
                   {#if !viewTrash}
+                    <button
+                      type="button"
+                      class="btn btn-soft btn-sm"
+                      onclick={() => openCollectionShareModal(currentFolder, selectedIds)}
+                      aria-label="生成选中文件合集分享链接"
+                    >
+                      <Icon name="globe" size={12} />
+                      <span>分享选中合集</span>
+                    </button>
                     <button
                       type="button"
                       class="btn btn-secondary btn-sm"
@@ -916,8 +1101,8 @@
                     <Icon name="download" size={12} />
                     <span>批量打包 ZIP</span>
                   </button>
-                </div>
-              {/if}
+                {/if}
+              </div>
             </div>
 
             <!-- File List -->
@@ -1189,6 +1374,89 @@
         </div>
       {/if}
 
+      <!-- Sub-Modal: Folder / Multi-File Collection Share -->
+      {#if showColShareModal}
+        <div class="sub-modal-scrim" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) showColShareModal = false; }}>
+          <div class="sub-modal-card wide" role="dialog" aria-modal="true" aria-label="文件夹与多文件合集分享">
+            <h3>
+              {colShareItemIds.length > 0
+                ? `多文件合集分享（${colShareItemIds.length} 份）`
+                : `文件夹合集分享 · ${colShareFolder}`}
+            </h3>
+            <p class="modal-hint">访客无需安装客户端，打开链接即可在浏览器免下载在线预览办公文档、图纸、音视频，并可一键打包下载全部 ZIP。</p>
+            {#if !colShareResult}
+              <div class="field-stack">
+                <label class="field-label">
+                  <span>合集标题</span>
+                  <input type="text" class="modal-input" bind:value={colShareTitle} placeholder="输入分享合集标题" />
+                </label>
+                <div class="two-col">
+                  <label class="field-label">
+                    <span>提取码（留空为公开免密）</span>
+                    <input type="text" class="modal-input" bind:value={colSharePassword} placeholder="选填，例如 4–8 位提取码" />
+                  </label>
+                  <label class="field-label">
+                    <span>有效时长（小时，1–720）</span>
+                    <input type="number" min="1" max="720" class="modal-input" bind:value={colShareExpiresHours} />
+                  </label>
+                </div>
+              </div>
+              <div class="sub-modal-foot">
+                <button type="button" class="btn btn-secondary btn-sm" onclick={() => (showColShareModal = false)}>取消</button>
+                <button type="button" class="btn btn-primary btn-sm" onclick={() => void submitCollectionShare()}>生成合集分享链接</button>
+              </div>
+            {:else}
+              <div class="share-done-box">
+                <div class="mono share-url-box selectable">{colShareResult.shareUrl}</div>
+                <div class="modal-hint">
+                  共 {colShareResult.itemCount} 份文档 · 有效期至 {formatTime(colShareResult.expiresAt)}
+                  {colShareResult.hasPassword ? ' · 已启用提取码保护' : ' · 公开免密'}
+                </div>
+              </div>
+              <div class="sub-modal-foot">
+                <button type="button" class="btn btn-secondary btn-sm" onclick={() => void openExternalUrl(colShareResult!.shareUrl)}>浏览器打开</button>
+                {#if colSharePassword.trim()}
+                  <button type="button" class="btn btn-soft btn-sm" onclick={() => void copyCollectionShareLink(colShareResult!, true)}>复制链接与提取码</button>
+                {/if}
+                <button type="button" class="btn btn-primary btn-sm" onclick={() => void copyCollectionShareLink(colShareResult!, false)}>
+                  <Icon name="copy" size={13} />
+                  <span>复制链接</span>
+                </button>
+              </div>
+            {/if}
+
+            {#if loadingColShares || colShareList.length > 0}
+              <div class="col-manage-section">
+                <div class="side-head">
+                  <strong>已创建的有效合集分享（{colShareList.length}）</strong>
+                </div>
+                {#if loadingColShares}
+                  <p class="modal-hint">正在加载合集分享记录…</p>
+                {:else}
+                  <ul class="ver-list">
+                    {#each colShareList as col (col.shareId)}
+                      <li class="ver-row">
+                        <div>
+                          <strong>{col.title}</strong>
+                          <div class="mono ver-meta">
+                            {col.folderPath} · {col.itemCount} 份 · 到期 {formatTime(col.expiresAt)}
+                            {col.hasPassword ? ' · 需提取码' : ''}
+                          </div>
+                        </div>
+                        <div style="display:flex;gap:6px;">
+                          <button type="button" class="btn btn-soft btn-sm" onclick={() => void copyCollectionShareLink(col, false)}>复制</button>
+                          <button type="button" class="btn btn-danger btn-sm" onclick={() => void revokeCollectionShare(col.shareId)}>撤销</button>
+                        </div>
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
       <!-- Sub-Modal: OCR Full-Text & Tags Editor -->
       {#if metaTarget}
         <div class="sub-modal-scrim" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) metaTarget = null; }}>
@@ -1452,6 +1720,35 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+  }
+
+  .folder-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .folder-row .folder-btn {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .folder-share-btn {
+    opacity: 0.65;
+    flex-shrink: 0;
+  }
+
+  .folder-row:hover .folder-share-btn {
+    opacity: 1;
+  }
+
+  .col-manage-section {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .folder-btn {

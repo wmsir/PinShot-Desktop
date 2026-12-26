@@ -1348,6 +1348,179 @@ pub async fn get_whisper_engine_status(
 
 const WHISPER_ENGINE_FLIGHT_KEY: &str = "__whisper_engine__";
 
+fn resolve_effective_whisper_binary_plan() -> pinshot_media::WhisperBinaryDownloadPlan {
+    let plan = pinshot_media::official_whisper_binary_download_plan();
+    if plan.auto_download_supported && !plan.primary_url.is_empty() {
+        return plan;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return pinshot_media::WhisperBinaryDownloadPlan {
+            version_tag: "b5907-linux-x86_64".to_string(),
+            primary_url: "https://fwpt.cn/downloads/runtime/whisper-cli-linux-x86_64.tar.xz"
+                .to_string(),
+            mirror_url: "https://www.fwpt.cn/downloads/runtime/whisper-cli-linux-x86_64.zip"
+                .to_string(),
+            expected_sha256: String::new(),
+            estimated_size_bytes: 8_500_000,
+            auto_download_supported: true,
+            manual_hint: "Linux (x86_64) 支持自动下载离线语音静态组件，或可在高级选项中手动指定本地 whisper-cli 路径。".to_string(),
+        };
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return pinshot_media::WhisperBinaryDownloadPlan {
+            version_tag: "b5907-linux-aarch64".to_string(),
+            primary_url: "https://fwpt.cn/downloads/runtime/whisper-cli-linux-aarch64.tar.xz"
+                .to_string(),
+            mirror_url: "https://www.fwpt.cn/downloads/runtime/whisper-cli-linux-aarch64.zip"
+                .to_string(),
+            expected_sha256: String::new(),
+            estimated_size_bytes: 8_000_000,
+            auto_download_supported: true,
+            manual_hint: "Linux (aarch64) 支持自动下载离线语音静态组件，或可在高级选项中手动指定本地 whisper-cli 路径。".to_string(),
+        };
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        plan
+    }
+}
+
+fn find_whisper_entries_recursive(
+    root: &Path,
+    depth: usize,
+    exe_out: &mut Option<PathBuf>,
+    libs_out: &mut Vec<PathBuf>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let Ok(sm) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if sm.file_type().is_symlink() {
+            continue;
+        }
+        if sm.is_dir() {
+            find_whisper_entries_recursive(&p, depth + 1, exe_out, libs_out);
+        } else if sm.is_file() {
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            if matches!(lower.as_str(), "whisper-cli" | "whisper-cpp" | "main") && exe_out.is_none()
+            {
+                *exe_out = Some(p);
+            } else if lower.ends_with(".so") || lower.contains(".so.") || lower.ends_with(".dylib")
+            {
+                libs_out.push(p);
+            }
+        }
+    }
+}
+
+fn install_whisper_runtime_from_tar_archive(
+    archive_path: &Path,
+    wh_mgr: &WhisperPluginManager,
+    is_xz: bool,
+) -> Result<WhisperEngineStatus, String> {
+    if !archive_path.is_file() {
+        return Err("离线语音引擎压缩包不存在".to_string());
+    }
+    let list_flag = if is_xz { "-tJf" } else { "-tzf" };
+    let extract_flag = if is_xz { "-xJf" } else { "-xzf" };
+
+    let list_out = std::process::Command::new("tar")
+        .arg(list_flag)
+        .arg(archive_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("校验语音引擎 tar 压缩包失败: {e}"))?;
+    if !list_out.status.success() {
+        return Err("语音引擎 tar 压缩包格式无效或系统缺少解压工具".to_string());
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.split('/').any(|seg| seg == "..")
+        {
+            return Err("语音引擎压缩包包含不安全路径，已拒绝解压".to_string());
+        }
+    }
+
+    let plugin_dir = wh_mgr.plugin_dir();
+    fs::create_dir_all(plugin_dir).map_err(|e| format!("创建语音引擎目录失败: {e}"))?;
+    let staging_dir = plugin_dir.join(format!("tar_stage_{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+
+    struct TarStageGuard(PathBuf);
+    impl Drop for TarStageGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _stage_guard = TarStageGuard(staging_dir.clone());
+
+    let extract_status = std::process::Command::new("tar")
+        .arg(extract_flag)
+        .arg(archive_path)
+        .arg("-C")
+        .arg(&staging_dir)
+        .args(["--no-same-owner", "--no-same-permissions"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("解压离线语音引擎失败: {e}"))?;
+    if !extract_status.success() {
+        return Err("解压离线语音引擎 tar 压缩包失败".to_string());
+    }
+
+    let mut found_exe: Option<PathBuf> = None;
+    let mut found_libs: Vec<PathBuf> = Vec::new();
+    find_whisper_entries_recursive(&staging_dir, 0, &mut found_exe, &mut found_libs);
+    let src_exe = found_exe.ok_or_else(|| "压缩包中未找到 whisper-cli 可执行文件".to_string())?;
+
+    let bin_dir = plugin_dir.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("创建语音引擎执行目录失败: {e}"))?;
+    let dst_exe = bin_dir.join("whisper-cli");
+    fs::copy(&src_exe, &dst_exe).map_err(|e| format!("安装 whisper-cli 失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dst_exe, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("设置 whisper-cli 可执行权限失败: {e}"))?;
+    }
+    for lib in found_libs {
+        if let Some(fname) = lib.file_name() {
+            let dst_lib = bin_dir.join(fname);
+            if fs::copy(&lib, &dst_lib).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&dst_lib, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+
+    wh_mgr.enable_binary(&dst_exe).map_err(|e| e.to_string())
+}
+
 /// Ensures the local offline `whisper-cli` runtime binary (+ companion shared libraries) is
 /// installed, verified, and configured in `manifest.json` with zero manual user steps.
 pub(crate) async fn ensure_whisper_engine_ready_internal(
@@ -1404,7 +1577,7 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
     }
     let _engine_flight_guard = DownloadFlightGuard(WHISPER_ENGINE_FLIGHT_KEY.to_string());
 
-    let plan = pinshot_media::official_whisper_binary_download_plan();
+    let plan = resolve_effective_whisper_binary_plan();
     if !plan.auto_download_supported || plan.primary_url.is_empty() {
         return Err(if plan.manual_hint.is_empty() {
             "当前系统暂不支持自动下载语音引擎，请手动指定本地 whisper-cli 路径".to_string()
@@ -1484,19 +1657,33 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
 
         let mut downloaded = 0u64;
         let mut last_pct = 255u8;
-        let mut zip_header = Vec::with_capacity(4);
+        let mut archive_header = Vec::with_capacity(6);
+        let mut detected_kind = "zip"; // "zip" | "tar_xz" | "tar_gz"
         let mut stream_err: Option<String> = None;
         use tokio::io::AsyncWriteExt as _;
         while let Some(chunk_res) = resp.chunk().await.transpose() {
             match chunk_res {
                 Ok(chunk) => {
-                    if zip_header.len() < 4 {
-                        let need = 4 - zip_header.len();
-                        zip_header.extend_from_slice(&chunk[..chunk.len().min(need)]);
-                        if zip_header.len() == 4 && zip_header.as_slice() != b"PK\x03\x04" {
-                            stream_err =
-                                Some("下载的引擎文件并非有效 ZIP 压缩包，尝试切换备用源".to_string());
-                            break;
+                    if archive_header.len() < 6 {
+                        let need = 6 - archive_header.len();
+                        archive_header.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                        if archive_header.len() >= 4 {
+                            let is_zip = &archive_header[0..4] == b"PK\x03\x04";
+                            let is_xz = &archive_header[0..4] == b"\xFD7zX";
+                            let is_gz = archive_header[0] == 0x1F && archive_header[1] == 0x8B;
+                            if is_zip {
+                                detected_kind = "zip";
+                            } else if is_xz {
+                                detected_kind = "tar_xz";
+                            } else if is_gz {
+                                detected_kind = "tar_gz";
+                            } else {
+                                stream_err = Some(
+                                    "下载的引擎文件并非有效压缩包（支持 ZIP / tar.xz / tar.gz），尝试切换备用源"
+                                        .to_string(),
+                                );
+                                break;
+                            }
                         }
                     }
                     downloaded = downloaded.saturating_add(chunk.len() as u64);
@@ -1562,15 +1749,36 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
         );
 
         let app_install = app.clone();
-        let zip_owned = tmp_zip.clone();
+        let archive_owned = tmp_zip.clone();
         let expected_sha = plan.expected_sha256.clone();
+        let kind_owned = detected_kind.to_string();
         let install_res = tauri::async_runtime::spawn_blocking(move || {
-            app_install
-                .state::<AppState>()
-                .media_manager
-                .whisper_manager()
-                .install_runtime_from_zip(&zip_owned, Some(&expected_sha))
-                .map_err(|e| e.to_string())
+            let st = app_install.state::<AppState>();
+            let wh_mgr = st.media_manager.whisper_manager();
+            let status = if kind_owned == "tar_xz" || kind_owned == "tar_gz" {
+                install_whisper_runtime_from_tar_archive(
+                    &archive_owned,
+                    wh_mgr,
+                    kind_owned == "tar_xz",
+                )?
+            } else {
+                let sha_ref = (!expected_sha.trim().is_empty()).then_some(expected_sha.as_str());
+                let installed = wh_mgr
+                    .install_runtime_from_zip(&archive_owned, sha_ref)
+                    .map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if !installed.binary_path.is_empty() {
+                        let _ = fs::set_permissions(
+                            &installed.binary_path,
+                            fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                }
+                installed
+            };
+            Ok::<WhisperEngineStatus, String>(status)
         })
         .await
         .map_err(|e| format!("解压配置离线语音引擎线程异常: {e}"))?;

@@ -2301,7 +2301,7 @@ export async function fitActiveWindowBesideDock(): Promise<boolean> {
 }
 
 export async function addItemToSplitDock(params: {
-  sourceKind: 'pin' | 'all_pins' | 'history' | 'clipboard' | 'frame' | 'text';
+  sourceKind: 'pin' | 'all_pins' | 'history' | 'clipboard' | 'frame' | 'text' | 'file';
   sourceId?: string | null;
   text?: string | null;
 }): Promise<SplitDockState> {

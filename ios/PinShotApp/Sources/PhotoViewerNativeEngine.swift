@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreLocation
 import CoreVideo
 import CryptoKit
@@ -896,5 +897,128 @@ enum PhotoViewerNativeEngine {
             )
         }
         return PhotoViewerAlgorithms.groupDuplicates(probes: probes, maxHamming: maxHamming)
+    }
+
+    // MARK: - 6. Photo & Audio Ultimate v1.18 Native Bridges (#5, #6, #7, #8, #9, #10, #21)
+
+    static func exportMultiSizeIco(from image: UIImage, sizes: [Int] = [16, 32, 48, 64, 128, 256]) -> Result<Data, Error> {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1024)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else {
+            return .failure(NSError(domain: "PinShotPhotoV18", code: 1, userInfo: [NSLocalizedDescriptionKey: "读取图像像素失败"]))
+        }
+        return PhotoUltimateV18Core.packMultiSizeIcoV18(
+            rgba: RgbaBufferV17(rgba: [UInt8](rgba), width: w, height: h),
+            sizes: sizes
+        )
+    }
+
+    static func unpackMultiFrameVisual(data: Data, fileName: String) -> Result<MultiFrameUnpackResultV18, Error> {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if ext == "ico" || ext == "cur" {
+            return PhotoUltimateV18Core.unpackIcoOrCurV18(data)
+        }
+        if ext == "tif" || ext == "tiff" {
+            return PhotoUltimateV18Core.unpackMultiPageTiffV18(data)
+        }
+        if ext == "heic" || ext == "heif" || ext == "heics" || ext == "avif" || ext == "avifs" {
+            return PhotoUltimateV18Core.inspectAnimatedHeicOrAvifV18(data)
+        }
+        let fmt = PhotoUltimateV18Core.detectLosslessFormatV18(data)
+        if fmt == .tiff { return PhotoUltimateV18Core.unpackMultiPageTiffV18(data) }
+        if fmt == .heic || fmt == .avif { return PhotoUltimateV18Core.inspectAnimatedHeicOrAvifV18(data) }
+        return PhotoUltimateV18Core.unpackIcoOrCurV18(data)
+    }
+
+    static func decodeHdr32PsdOrExrToUIImage(data: Data, fileName: String, exposureEv: Double = 0.0) -> Result<(image: UIImage, info: HdrDecodedImageV18), Error> {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let decodedRes: Result<HdrDecodedImageV18, Error>
+        if ext == "exr" || (data.count >= 4 && data[data.startIndex] == 0x76 && data[data.index(after: data.startIndex)] == 0x2F) {
+            decodedRes = PhotoUltimateV18Core.decodeOpenExrV18(data, exposureEv: exposureEv)
+        } else {
+            decodedRes = PhotoUltimateV18Core.decodeHdr32BitPsdOrPsbV18(data, exposureEv: exposureEv)
+        }
+        switch decodedRes {
+        case .failure(let err): return .failure(err)
+        case .success(let info):
+            guard let img = StudioImageEngine.image(
+                fromRgba: Data(info.toneMappedSrgb.rgba),
+                width: info.toneMappedSrgb.width,
+                height: info.toneMappedSrgb.height
+            ) else {
+                return .failure(NSError(domain: "PinShotPhotoV18", code: 2, userInfo: [NSLocalizedDescriptionKey: "HDR 色调映射结果渲染失败"]))
+            }
+            return .success((img, info))
+        }
+    }
+
+    static func sliceCustomGridImages(image: UIImage, config: CustomGridSliceConfigV18) -> (tiles: [UIImage], poster: UIImage)? {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1800)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return nil }
+        let res = PhotoUltimateV18Core.sliceCustomGridV18(
+            rgba: RgbaBufferV17(rgba: [UInt8](rgba), width: w, height: h),
+            config: config
+        )
+        let tileImgs = res.tiles.compactMap { StudioImageEngine.image(fromRgba: Data($0.rgba), width: $0.width, height: $0.height) }
+        guard let poster = StudioImageEngine.image(fromRgba: Data(res.posterFrame.rgba), width: res.posterFrame.width, height: res.posterFrame.height) else {
+            return nil
+        }
+        return (tileImgs, poster)
+    }
+
+    static func sliceLongImageSmartPages(image: UIImage, aspect: LongImagePageAspectV18) -> (cutYs: [Int], pages: [UIImage])? {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 2600)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return nil }
+        let res = PhotoUltimateV18Core.sliceLongImageSmartPagesV18(
+            rgba: RgbaBufferV17(rgba: [UInt8](rgba), width: w, height: h),
+            aspect: aspect
+        )
+        let pageImgs = res.pages.compactMap { StudioImageEngine.image(fromRgba: Data($0.rgba), width: $0.width, height: $0.height) }
+        return (res.cutYs, pageImgs)
+    }
+
+    static func isolateVocalsFromAudioFileURL(
+        _ url: URL,
+        mode: VocalIsolationModeV17,
+        strength: Double = 0.92
+    ) -> Result<Data, Error> {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let ext = url.pathExtension.lowercased()
+        if ext == "wav", let raw = try? Data(contentsOf: url) {
+            return CloudVaultAndKaraokeV17Core.isolateVocalsFromWavDataV18(raw, mode: mode, strength: strength)
+        }
+        // Compressed audio (.mp3 / .m4a / .aac / .flac / .caf) -> decode to stereo PCM16 via AVAudioFile
+        do {
+            let file = try AVAudioFile(forReading: url)
+            let sampleRate = Int(file.processingFormat.sampleRate)
+            let frameCount = AVAudioFrameCount(min(file.length, 44_100 * 600))
+            guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
+                return .failure(NSError(domain: "PinShotAudioV18", code: 10, userInfo: [NSLocalizedDescriptionKey: "音频缓冲区创建失败"]))
+            }
+            try file.read(into: pcmBuf)
+            let frames = Int(pcmBuf.frameLength)
+            guard frames > 0, let floatData = pcmBuf.floatChannelData else {
+                return .failure(NSError(domain: "PinShotAudioV18", code: 11, userInfo: [NSLocalizedDescriptionKey: "无法读取压缩音频 PCM 采样"]))
+            }
+            let chCount = Int(file.processingFormat.channelCount)
+            var stereo = [Int16](repeating: 0, count: frames * 2)
+            let leftPtr = floatData[0]
+            let rightPtr = chCount >= 2 ? floatData[1] : floatData[0]
+            for i in 0..<frames {
+                let l = max(-1.0, min(1.0, Double(leftPtr[i])))
+                let r = max(-1.0, min(1.0, Double(rightPtr[i])))
+                stereo[i * 2] = Int16(Int((l * 32767.0).rounded()))
+                stereo[i * 2 + 1] = Int16(Int((r * 32767.0).rounded()))
+            }
+            let processed = CloudVaultAndKaraokeV17Core.processStereoPcm16(
+                interleaved: stereo,
+                sampleRateHz: max(8000, sampleRate),
+                mode: mode,
+                strength: strength
+            )
+            return .success(CloudVaultAndKaraokeV17Core.encodeStereoPcm16WavV18(interleaved: processed, sampleRateHz: max(8000, sampleRate)))
+        } catch {
+            return .failure(NSError(domain: "PinShotAudioV18", code: 12, userInfo: [NSLocalizedDescriptionKey: "解码压缩音频失败：\(error.localizedDescription)"]))
+        }
     }
 }

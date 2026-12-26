@@ -14,45 +14,56 @@ use pinshot_core::doc_scanner::{
     compose_mistake_practice_exam_pdf, compress_and_watermark_pdf_bytes,
     compute_document_sha256_hex, compute_myers_contract_diff, convert_office_to_pdf_bytes,
     crop_and_clean_exam_question_rgba, decrypt_pdf_14_bytes, decurve_book_page_rgba,
-    detect_countable_objects_rgba, detect_document_quad_rgba, encode_rgba_to_jpeg,
-    encrypt_existing_pdf_bytes, erase_edge_fingers_rgba, evaluate_page_turn_auto_shutter,
-    extract_business_card_fields, extract_docx_plain_text, extract_inline_figure_jpegs,
-    extract_native_pdf_rich_pages, extract_structured_fields,
+    detect_countable_objects_rgba, detect_document_quad_rgba, dewarp_curved_book_page_v18,
+    encode_rgba_to_jpeg, encrypt_existing_pdf_bytes, erase_edge_fingers_rgba,
+    evaluate_page_turn_auto_shutter, export_merged_tables_to_xlsx_v18,
+    export_pdf_text_pages_to_rich_doc_v18, extract_business_card_fields, extract_docx_plain_text,
+    extract_inline_figure_jpegs, extract_native_pdf_rich_pages, extract_structured_fields,
     extract_translatable_blocks_from_ocr_boxes, extract_translatable_blocks_from_rich_page,
     inspect_pdf_acroform_fields, inspect_pdf_security, md5_hex_bytes,
     merge_anti_glare_dual_shots_rgba, merge_pdfs_bytes, order_boxes_multi_column,
     parse_formula_text_to_item, parse_invoice_from_text, perspective_warp_rgba,
     recognize_math_chem_formulas, reconstruct_paragraphs, reconstruct_table_from_boxes,
-    render_counted_objects_proof_rgba, rotate_rgba_90_multiples,
+    remove_edge_fingers_v18, render_counted_objects_proof_rgba, rotate_rgba_90_multiples,
     segment_exam_questions_from_boxes, sha1_hex_bytes, split_book_spread_rgba,
     split_pdf_by_range_bytes, table_to_csv_bytes, table_to_markdown,
     validate_and_summarize_invoices, AntiGlareMergeStats, BatchInvoiceReport, BookPageFrame,
     BusinessCardExtractResult, BusinessCardFields, ContractDiffReport, CountedObjectMarker,
     DocLayoutTranslationBlock, DocOcrLineBox, DocPoint, DocQuad, DocRecognizedTable, DocScanFilter,
     DocStructuredField, DocTranslatedBlockPair, ExamAnswerSpacing, FormulaRecognitionResult,
-    IdCardLayoutKind, MistakeBankIndex, MistakeBankItem, ObjectCountPreset, ObjectCountResult,
-    PageTurnShutterState, PageTurnShutterVerdict, ParsedInvoiceItem, PdfAcroFormField,
-    PdfFormFillItem, PdfSecuritySummary, PdfStraddleSealSpec, PdfTranslationExportMode,
-    PdfVisualPageEdit, PdfVisualPagePreview, PptxLayoutMode, RecognizedFormulaItem,
-    SegmentedExamQuestion, MAX_DOC_EXPORT_PAGES,
+    IdCardLayoutKind, MergedXlsxModeV18, MistakeBankIndex, MistakeBankItem, ObjectCountPreset,
+    ObjectCountResult, PageTurnShutterState, PageTurnShutterVerdict, ParsedInvoiceItem,
+    PdfAcroFormField, PdfFormFillItem, PdfSecuritySummary, PdfStraddleSealSpec,
+    PdfTranslationExportMode, PdfVisualPageEdit, PdfVisualPagePreview, PptxLayoutMode,
+    RecognizedFormulaItem, SegmentedExamQuestion, MAX_DOC_EXPORT_PAGES,
 };
 use pinshot_core::media_sources::{
     build_aliyun_complete_upload_payload, build_aliyun_create_folder_payload,
     build_aliyun_create_upload_payload, build_aliyun_download_url_payload,
     build_aliyun_list_payload, build_baidu_chunk_upload_url, build_baidu_create_form,
     build_baidu_filemetas_url, build_baidu_list_url, build_baidu_precreate_form,
-    build_cloud_oauth_authorize_url, build_oauth_code_exchange_params,
+    build_cloud_oauth_authorize_url, build_drive115_download_payload, build_drive115_list_url,
+    build_dropbox_download_arg_header, build_dropbox_list_payload, build_dropbox_upload_arg_header,
+    build_emby_doc_items_url, build_emby_item_download_url, build_google_drive_download_url,
+    build_google_drive_list_url, build_oauth_code_exchange_params,
     build_oauth_refresh_token_params, build_onedrive_children_url, build_onedrive_download_url,
-    build_onedrive_upload_url, classify_doc_cloud_category, generate_pkce_verifier_and_challenge,
-    normalize_cloud_dir_path, parse_aliyun_create_upload_json, parse_aliyun_download_url_json,
-    parse_aliyun_drive_info_json, parse_aliyun_file_list_json, parse_baidu_dlink_json,
-    parse_baidu_file_list_json, parse_baidu_precreate_upload_id_json,
-    parse_cloud_modified_epoch_sec, parse_oauth_loopback_request_line,
-    parse_oauth_token_response_json, parse_onedrive_file_list_json, parse_webdav_propfind_xml,
+    build_onedrive_upload_url, build_quark_download_payload, build_quark_list_url,
+    build_tianyi_download_url, build_tianyi_list_url, classify_doc_cloud_category,
+    generate_pkce_verifier_and_challenge, normalize_cloud_dir_path, normalize_smb_unc_path,
+    parse_aliyun_create_upload_json, parse_aliyun_download_url_json, parse_aliyun_drive_info_json,
+    parse_aliyun_file_list_json, parse_baidu_dlink_json, parse_baidu_file_list_json,
+    parse_baidu_precreate_upload_id_json, parse_cloud_modified_epoch_sec,
+    parse_drive115_download_url_json, parse_drive115_file_list_json, parse_dropbox_file_list_json,
+    parse_emby_doc_items_json, parse_google_drive_file_list_json,
+    parse_oauth_loopback_request_line, parse_oauth_token_response_json,
+    parse_onedrive_file_list_json, parse_quark_download_url_json, parse_quark_file_list_json,
+    parse_tianyi_download_url_json, parse_tianyi_file_list_json, parse_webdav_propfind_xml,
     percent_encode_query_component, plan_doc_vault_bidirectional_sync, CloudOAuthProvider,
     CloudOAuthTokenBundle, DocCloudEntry, DocVaultManifest, DocVaultSyncFileMeta, DocVaultSyncOp,
     MediaSourceConfig, MediaSourceKind, ALIYUN_OPENAPI_BASE, BAIDU_XPAN_BASE,
-    DOC_VAULT_FOLDER_NAME, DOC_VAULT_MANIFEST_NAME, DOC_VAULT_REMOTE_DIR,
+    DOC_VAULT_FOLDER_NAME, DOC_VAULT_MANIFEST_NAME, DOC_VAULT_REMOTE_DIR, DRIVE115_OPENAPI_BASE,
+    DROPBOX_API_BASE, DROPBOX_CONTENT_BASE, GOOGLE_DRIVE_API_BASE, GOOGLE_DRIVE_UPLOAD_BASE,
+    QUARK_OPENAPI_BASE,
 };
 use pinshot_core::{
     clean_cjk_ocr_spaces, is_safe_http_url, lowercase_extension, ImageExportFormat, APP_VERSION,
@@ -1828,13 +1839,33 @@ pub async fn doc_office_to_pdf(office_path: String, target_path: String) -> Resu
         let ext = lowercase_extension(&office_path);
         if !matches!(
             ext.as_str(),
-            "docx" | "xlsx" | "pptx" | "md" | "markdown" | "txt" | "csv"
+            "docx"
+                | "xlsx"
+                | "pptx"
+                | "doc"
+                | "xls"
+                | "ppt"
+                | "wps"
+                | "et"
+                | "dps"
+                | "rtf"
+                | "epub"
+                | "html"
+                | "htm"
+                | "xhtml"
+                | "md"
+                | "markdown"
+                | "txt"
+                | "csv"
         ) {
             return Err(format!(
-                "暂不支持转换 `.{ext}` 文件，请选择 Word (.docx)、Excel (.xlsx)、PPT (.pptx) 或文本文件"
+                "暂不支持转换 `.{ext}` 文件，支持 Word/Excel/PPT/WPS/RTF/EPUB/HTML/Markdown/文本等格式"
             ));
         }
-        let pdf_bytes = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx") {
+        let pdf_bytes = if matches!(
+            ext.as_str(),
+            "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" | "wps" | "et" | "dps" | "rtf"
+        ) {
             match try_convert_office_via_headless_cli(&src_pb) {
                 Some(native_pdf) => native_pdf,
                 None => convert_office_to_pdf_bytes(&raw_bytes, &ext)?,
@@ -2266,10 +2297,18 @@ async fn exchange_or_refresh_oauth_token(
     fallback_refresh: &str,
     client_id: &str,
     client_secret: &str,
+    is_code_exchange: bool,
 ) -> Result<CloudOAuthTokenBundle, String> {
     let client = shared_doc_openapi_client()?;
-    let endpoint = provider.token_endpoint();
-    let resp = if provider == CloudOAuthProvider::AliyunDrive {
+    let endpoint = if is_code_exchange {
+        provider.code_exchange_endpoint()
+    } else {
+        provider.token_endpoint()
+    };
+    let resp = if matches!(
+        provider,
+        CloudOAuthProvider::AliyunDrive | CloudOAuthProvider::QuarkDrive
+    ) {
         let mut json_map = serde_json::Map::new();
         for (k, v) in params {
             json_map.insert(k.clone(), serde_json::Value::String(v.clone()));
@@ -2341,6 +2380,7 @@ async fn load_source_and_valid_secret(
                             &bundle.refresh_token,
                             &bundle.client_id,
                             &bundle.client_secret,
+                            false,
                         )
                         .await
                         {
@@ -2374,17 +2414,23 @@ pub async fn doc_cloud_oauth_authorize(
     client_secret: Option<String>,
     timeout_sec: Option<u64>,
 ) -> Result<DocCloudOAuthResult, String> {
-    let source_kind = state
+    let source_opt = state
         .media_sources
         .lock()
         .map_err(|_| "media sources lock poisoned".to_string())?
         .iter()
         .find(|s| s.id == source_id)
+        .cloned();
+    let source_kind = source_opt
+        .as_ref()
         .map(|s| s.kind)
         .unwrap_or(MediaSourceKind::AliyunDrive);
 
     let oauth_provider = CloudOAuthProvider::from_str_or_kind(&provider, source_kind)
-        .ok_or_else(|| "网页一键授权仅支持阿里云盘、百度网盘与 OneDrive".to_string())?;
+        .or_else(|| source_opt.as_ref().and_then(CloudOAuthProvider::from_source_config))
+        .ok_or_else(|| {
+            "网页一键授权支持阿里云盘、百度网盘、OneDrive、夸克网盘、天翼云盘、115 网盘、Google Drive 与 Dropbox".to_string()
+        })?;
     let cid = client_id.trim().to_string();
     let csec = client_secret.unwrap_or_default().trim().to_string();
 
@@ -2463,6 +2509,7 @@ pub async fn doc_cloud_oauth_authorize(
         "",
         &cid,
         &csec,
+        true,
     )
     .await?;
 
@@ -2589,6 +2636,57 @@ fn is_onedrive_graph_source(source: &MediaSourceConfig) -> bool {
     ep.is_empty() || ep.contains("graph.microsoft.com")
 }
 
+fn is_quark_openapi_source(source: &MediaSourceConfig) -> bool {
+    let ep = source.endpoint.trim().to_ascii_lowercase();
+    if ep.contains("quark.cn") {
+        return true;
+    }
+    (source.kind == MediaSourceKind::QuarkDrive || source.preset_id == "quark_drive")
+        && ep.is_empty()
+}
+
+fn is_tianyi_openapi_source(source: &MediaSourceConfig) -> bool {
+    let ep = source.endpoint.trim().to_ascii_lowercase();
+    if ep.contains("cloud.189.cn") || ep.contains("e.189.cn") {
+        return true;
+    }
+    source.preset_id == "tianyi_cloud" && ep.is_empty()
+}
+
+fn is_drive115_openapi_source(source: &MediaSourceConfig) -> bool {
+    let ep = source.endpoint.trim().to_ascii_lowercase();
+    if ep.contains("115.com") {
+        return true;
+    }
+    source.preset_id == "drive115" && ep.is_empty()
+}
+
+fn is_google_drive_source(source: &MediaSourceConfig) -> bool {
+    let ep = source.endpoint.trim().to_ascii_lowercase();
+    if ep.contains("googleapis.com") {
+        return true;
+    }
+    source.preset_id == "google_drive" && ep.is_empty()
+}
+
+fn is_dropbox_source(source: &MediaSourceConfig) -> bool {
+    let ep = source.endpoint.trim().to_ascii_lowercase();
+    if ep.contains("dropboxapi.com") || ep.contains("dropbox.com") {
+        return true;
+    }
+    source.preset_id == "dropbox" && ep.is_empty()
+}
+
+fn resolve_local_or_smb_base_path(source: &MediaSourceConfig) -> Result<PathBuf, String> {
+    let ep = source.endpoint.trim();
+    if source.kind == MediaSourceKind::Smb {
+        let unc = normalize_smb_unc_path(ep)?;
+        Ok(PathBuf::from(unc))
+    } else {
+        Ok(PathBuf::from(ep))
+    }
+}
+
 async fn read_bounded_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -2700,7 +2798,29 @@ async fn cloud_list_dir_with_source(
     effective_dir: &str,
 ) -> Result<Vec<DocCloudEntry>, String> {
     if matches!(source.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
-        return Err("媒体服务器不支持文档目录浏览，请选择网盘、WebDAV、SMB 或本地目录".to_string());
+        let ep = source.endpoint.trim();
+        if !ep.starts_with("http://") && !ep.starts_with("https://") {
+            return Err("媒体服务器地址必须为有效的 http:// 或 https:// 地址".to_string());
+        }
+        let parent = (effective_dir != "/" && !effective_dir.trim().is_empty())
+            .then_some(effective_dir);
+        let url = build_emby_doc_items_url(ep, &source.username, parent, 200);
+        let client = shared_doc_lan_http_client();
+        let mut req = client.get(&url);
+        if !secret.trim().is_empty() && !has_crlf(secret) {
+            req = req.header("X-Emby-Token", secret.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("浏览媒体服务器文档目录失败: {e}"))?;
+        let status = resp.status();
+        let raw = String::from_utf8_lossy(&read_bounded_bytes(resp, MAX_CLOUD_JSON_BYTES).await?)
+            .into_owned();
+        if !status.is_success() {
+            return Err(format!("媒体服务器目录接口返回 HTTP {status}"));
+        }
+        return parse_emby_doc_items_json(&source.id, ep, &raw);
     }
 
     // 1. Aliyun Drive OpenAPI
@@ -2774,12 +2894,131 @@ async fn cloud_list_dir_with_source(
         return parse_onedrive_file_list_json(&source.id, effective_dir, &raw);
     }
 
+    // 3b. Quark Drive OpenAPI
+    if is_quark_openapi_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("请先完成夸克网盘授权或填写有效的访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let url = build_quark_list_url(effective_dir, 200);
+        let mut req = client.get(&url).header("Referer", "https://pan.quark.cn/");
+        if secret.contains('=') {
+            req = req.header("Cookie", secret.trim());
+        } else {
+            req = req.header("Authorization", format!("Bearer {}", secret.trim()));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("浏览夸克网盘目录失败: {e}"))?;
+        let status = resp.status();
+        let raw = String::from_utf8_lossy(&read_bounded_bytes(resp, MAX_CLOUD_JSON_BYTES).await?)
+            .into_owned();
+        if !status.is_success() {
+            return Err(format!("夸克网盘目录接口返回 HTTP {status}"));
+        }
+        return parse_quark_file_list_json(&source.id, &raw);
+    }
+
+    // 3c. Tianyi Cloud OpenAPI
+    if is_tianyi_openapi_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("请先完成天翼云盘授权或填写有效的访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let url = build_tianyi_list_url(effective_dir, 200);
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .header("Accept", "application/json;charset=UTF-8")
+            .send()
+            .await
+            .map_err(|e| format!("浏览天翼云盘目录失败: {e}"))?;
+        let status = resp.status();
+        let raw = String::from_utf8_lossy(&read_bounded_bytes(resp, MAX_CLOUD_JSON_BYTES).await?)
+            .into_owned();
+        if !status.is_success() {
+            return Err(format!("天翼云盘目录接口返回 HTTP {status}"));
+        }
+        return parse_tianyi_file_list_json(&source.id, &raw);
+    }
+
+    // 3d. 115 Drive OpenAPI
+    if is_drive115_openapi_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("请先完成 115 网盘授权或填写有效的访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let url = build_drive115_list_url(effective_dir, 200);
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .send()
+            .await
+            .map_err(|e| format!("浏览 115 网盘目录失败: {e}"))?;
+        let status = resp.status();
+        let raw = String::from_utf8_lossy(&read_bounded_bytes(resp, MAX_CLOUD_JSON_BYTES).await?)
+            .into_owned();
+        if !status.is_success() {
+            return Err(format!("115 网盘目录接口返回 HTTP {status}"));
+        }
+        return parse_drive115_file_list_json(&source.id, &raw);
+    }
+
+    // 3e. Google Drive API v3
+    if is_google_drive_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("请先完成 Google Drive 授权或填写有效的访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let url = build_google_drive_list_url(effective_dir, 200);
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .send()
+            .await
+            .map_err(|e| format!("浏览 Google Drive 目录失败: {e}"))?;
+        let status = resp.status();
+        let raw = String::from_utf8_lossy(&read_bounded_bytes(resp, MAX_CLOUD_JSON_BYTES).await?)
+            .into_owned();
+        if !status.is_success() {
+            return Err(format!("Google Drive 目录接口返回 HTTP {status}"));
+        }
+        return parse_google_drive_file_list_json(&source.id, &raw);
+    }
+
+    // 3f. Dropbox API v2
+    if is_dropbox_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("请先完成 Dropbox 授权或填写有效的访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let payload = build_dropbox_list_payload(effective_dir);
+        let resp = client
+            .post(format!("{DROPBOX_API_BASE}/files/list_folder"))
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("浏览 Dropbox 目录失败: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 409 {
+            return Ok(Vec::new());
+        }
+        let raw = String::from_utf8_lossy(&read_bounded_bytes(resp, MAX_CLOUD_JSON_BYTES).await?)
+            .into_owned();
+        if !status.is_success() {
+            return Err(format!("Dropbox 目录接口返回 HTTP {status}"));
+        }
+        return parse_dropbox_file_list_json(&source.id, &raw);
+    }
+
     // 4. Local Folder / SMB / Local Synced Cloud Folder
     let ep = source.endpoint.trim();
     if matches!(source.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb)
         || (!ep.starts_with("http://") && !ep.starts_with("https://"))
     {
-        let base = PathBuf::from(ep);
+        let base = resolve_local_or_smb_base_path(source)?;
         let sid = source.id.clone();
         let dir_owned = effective_dir.to_string();
         return tauri::async_runtime::spawn_blocking(move || {
@@ -2878,6 +3117,24 @@ async fn cloud_download_bytes_with_source(
     remote_path: &str,
     file_name: &str,
 ) -> Result<Vec<u8>, String> {
+    if matches!(source.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
+        let ep = source.endpoint.trim();
+        let dl_url = build_emby_item_download_url(ep, remote_path);
+        let client = shared_doc_lan_http_client();
+        let mut req = client.get(&dl_url);
+        if !secret.trim().is_empty() && !has_crlf(secret) {
+            req = req.header("X-Emby-Token", secret.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("从媒体服务器下载文档失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("媒体服务器文档下载返回 HTTP {}", resp.status()));
+        }
+        return read_bounded_bytes(resp, MAX_CLOUD_FILE_BYTES).await;
+    }
+
     if is_aliyun_openapi_source(source) {
         if secret.trim().is_empty() || has_crlf(secret) {
             return Err("缺少有效的阿里云盘访问令牌".to_string());
@@ -2990,11 +3247,138 @@ async fn cloud_download_bytes_with_source(
         return read_bounded_bytes(resp, MAX_CLOUD_FILE_BYTES).await;
     }
 
+    if is_quark_openapi_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("缺少有效的夸克网盘访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let payload = build_quark_download_payload(remote_path);
+        let mut req = client
+            .post(format!("{QUARK_OPENAPI_BASE}/file/download?pr=ucpro&fr=pc"))
+            .header("Referer", "https://pan.quark.cn/")
+            .json(&payload);
+        if secret.contains('=') {
+            req = req.header("Cookie", secret.trim());
+        } else {
+            req = req.header("Authorization", format!("Bearer {}", secret.trim()));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("获取夸克网盘下载直链失败: {e}"))?;
+        let raw =
+            String::from_utf8_lossy(&read_bounded_bytes(resp, 1024 * 1024).await?).into_owned();
+        let dl_url = parse_quark_download_url_json(&raw)?;
+        let mut dl_req = client.get(&dl_url).header("Referer", "https://pan.quark.cn/");
+        if secret.contains('=') {
+            dl_req = dl_req.header("Cookie", secret.trim());
+        }
+        let file_resp = dl_req
+            .send()
+            .await
+            .map_err(|e| format!("下载夸克网盘文件失败: {e}"))?;
+        if !file_resp.status().is_success() {
+            return Err(format!("夸克网盘下载返回 HTTP {}", file_resp.status()));
+        }
+        return read_bounded_bytes(file_resp, MAX_CLOUD_FILE_BYTES).await;
+    }
+
+    if is_tianyi_openapi_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("缺少有效的天翼云盘访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let meta_url = build_tianyi_download_url(remote_path);
+        let resp = client
+            .get(&meta_url)
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .header("Accept", "application/json;charset=UTF-8")
+            .send()
+            .await
+            .map_err(|e| format!("获取天翼云盘下载直链失败: {e}"))?;
+        let raw =
+            String::from_utf8_lossy(&read_bounded_bytes(resp, 1024 * 1024).await?).into_owned();
+        let dl_url = parse_tianyi_download_url_json(&raw)?;
+        let file_resp = client
+            .get(&dl_url)
+            .send()
+            .await
+            .map_err(|e| format!("下载天翼云盘文件失败: {e}"))?;
+        if !file_resp.status().is_success() {
+            return Err(format!("天翼云盘下载返回 HTTP {}", file_resp.status()));
+        }
+        return read_bounded_bytes(file_resp, MAX_CLOUD_FILE_BYTES).await;
+    }
+
+    if is_drive115_openapi_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("缺少有效的 115 网盘访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let payload = build_drive115_download_payload(remote_path);
+        let resp = client
+            .post(format!("{DRIVE115_OPENAPI_BASE}/ufile/downurl"))
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("获取 115 网盘下载直链失败: {e}"))?;
+        let raw =
+            String::from_utf8_lossy(&read_bounded_bytes(resp, 1024 * 1024).await?).into_owned();
+        let dl_url = parse_drive115_download_url_json(&raw)?;
+        let file_resp = client
+            .get(&dl_url)
+            .send()
+            .await
+            .map_err(|e| format!("下载 115 网盘文件失败: {e}"))?;
+        if !file_resp.status().is_success() {
+            return Err(format!("115 网盘下载返回 HTTP {}", file_resp.status()));
+        }
+        return read_bounded_bytes(file_resp, MAX_CLOUD_FILE_BYTES).await;
+    }
+
+    if is_google_drive_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("缺少有效的 Google Drive 访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let url = build_google_drive_download_url(remote_path);
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .send()
+            .await
+            .map_err(|e| format!("下载 Google Drive 文件失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Google Drive 下载返回 HTTP {}", resp.status()));
+        }
+        return read_bounded_bytes(resp, MAX_CLOUD_FILE_BYTES).await;
+    }
+
+    if is_dropbox_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("缺少有效的 Dropbox 访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let arg = build_dropbox_download_arg_header(remote_path);
+        let resp = client
+            .post(format!("{DROPBOX_CONTENT_BASE}/files/download"))
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .header("Dropbox-API-Arg", arg)
+            .send()
+            .await
+            .map_err(|e| format!("下载 Dropbox 文件失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Dropbox 下载返回 HTTP {}", resp.status()));
+        }
+        return read_bounded_bytes(resp, MAX_CLOUD_FILE_BYTES).await;
+    }
+
     let ep = source.endpoint.trim();
     if matches!(source.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb)
         || (!ep.starts_with("http://") && !ep.starts_with("https://"))
     {
-        let base = PathBuf::from(ep);
+        let base = resolve_local_or_smb_base_path(source)?;
         let r_owned = remote_path.to_string();
         return tauri::async_runtime::spawn_blocking(move || {
             let src = resolve_safe_local_doc_path(&base, &r_owned)?;
@@ -3205,11 +3589,85 @@ async fn cloud_upload_bytes_with_source(
         return Ok(format!("已成功上传至 OneDrive：{file_name}"));
     }
 
+    if matches!(source.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
+        return Err("媒体服务器仅支持文档浏览与下载，暂不支持直接上传文件".to_string());
+    }
+
+    if is_google_drive_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("缺少有效的 Google Drive 访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let parent = remote_dir.trim();
+        let meta = if parent.is_empty() || parent == "/" || parent == "root" {
+            serde_json::json!({ "name": file_name })
+        } else {
+            serde_json::json!({ "name": file_name, "parents": [parent] })
+        };
+        let boundary = "pinshot_gdrive_v18_boundary";
+        let mut body = Vec::with_capacity(file_bytes.len() + 512);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n",
+                meta
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let resp = client
+            .post(format!("{GOOGLE_DRIVE_UPLOAD_BASE}/files?uploadType=multipart"))
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .header(
+                "Content-Type",
+                format!("multipart/related; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("上传至 Google Drive 失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Google Drive 上传返回 HTTP {}", resp.status()));
+        }
+        return Ok(format!("已成功上传至 Google Drive：{file_name}"));
+    }
+
+    if is_dropbox_source(source) {
+        if secret.trim().is_empty() || has_crlf(secret) {
+            return Err("缺少有效的 Dropbox 访问令牌".to_string());
+        }
+        let client = shared_doc_openapi_client()?;
+        let arg = build_dropbox_upload_arg_header(remote_dir, file_name);
+        let resp = client
+            .post(format!("{DROPBOX_CONTENT_BASE}/files/upload"))
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .header("Dropbox-API-Arg", arg)
+            .header("Content-Type", "application/octet-stream")
+            .body(file_bytes)
+            .send()
+            .await
+            .map_err(|e| format!("上传至 Dropbox 失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Dropbox 上传返回 HTTP {}", resp.status()));
+        }
+        return Ok(format!("已成功上传至 Dropbox：{file_name}"));
+    }
+
+    if is_quark_openapi_source(source)
+        || is_tianyi_openapi_source(source)
+        || is_drive115_openapi_source(source)
+    {
+        return Err(
+            "该网盘直连模式当前仅支持目录浏览与高速下载；如需回传文件，请改用 WebDAV 网关或本地同步目录"
+                .to_string(),
+        );
+    }
+
     let ep = source.endpoint.trim();
     if matches!(source.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb)
         || (!ep.starts_with("http://") && !ep.starts_with("https://"))
     {
-        let base = PathBuf::from(ep);
+        let base = resolve_local_or_smb_base_path(source)?;
         let rdir = remote_dir.to_string();
         let fname = file_name.to_string();
         return tauri::async_runtime::spawn_blocking(move || {
@@ -3314,15 +3772,47 @@ async fn ensure_remote_doc_vault_dir(
         return Ok(vault);
     }
 
-    if is_onedrive_graph_source(source) {
+    if is_onedrive_graph_source(source) || is_dropbox_source(source) {
         return Ok(DOC_VAULT_REMOTE_DIR.to_string());
+    }
+
+    if is_google_drive_source(source) {
+        let root_items = cloud_list_dir_with_source(source, secret, "root").await?;
+        if let Some(found) = root_items
+            .into_iter()
+            .find(|e| e.is_dir && e.name == DOC_VAULT_FOLDER_NAME)
+        {
+            return Ok(found.id);
+        }
+        let client = shared_doc_openapi_client()?;
+        let resp = client
+            .post(format!("{GOOGLE_DRIVE_API_BASE}/files"))
+            .header("Authorization", format!("Bearer {}", secret.trim()))
+            .json(&serde_json::json!({
+                "name": DOC_VAULT_FOLDER_NAME,
+                "mimeType": "application/vnd.google-apps.folder",
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("创建 Google Drive 文档保险箱目录失败: {e}"))?;
+        let raw =
+            String::from_utf8_lossy(&read_bounded_bytes(resp, 1024 * 1024).await?).into_owned();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        if let Some(fid) = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(fid.to_string());
+        }
+        return Err("未能创建或定位 Google Drive 文档同步目录".to_string());
     }
 
     let ep = source.endpoint.trim();
     if matches!(source.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb)
         || (!ep.starts_with("http://") && !ep.starts_with("https://"))
     {
-        let base = PathBuf::from(ep);
+        let base = resolve_local_or_smb_base_path(source)?;
         let _ = fs::create_dir_all(base.join(DOC_VAULT_FOLDER_NAME));
         return Ok(DOC_VAULT_FOLDER_NAME.to_string());
     }
@@ -5384,4 +5874,205 @@ pub async fn doc_evaluate_page_turn_shutter(
         verdict,
         captured_page,
     })
+}
+
+// =============================================================================
+// v1.18 Item 13, 15, 16 Commands — Rich Doc Export, 3D Dewarp/Finger Removal, Multi-Table Merge
+// =============================================================================
+
+#[tauri::command]
+pub async fn convert_pdf_to_rich_doc_v18(
+    state: State<'_, AppState>,
+    pdf_path: String,
+    password: Option<String>,
+    format: String,
+    target_path: String,
+) -> Result<String, String> {
+    let fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+    let (norm_fmt, allowed_exts): (&str, &[&str]) = match fmt.as_str() {
+        "epub" => ("epub", &["epub"]),
+        "html" | "htm" => ("html", &["html", "htm"]),
+        "rtf" => ("rtf", &["rtf"]),
+        _ => {
+            return Err("仅支持将 PDF 导出为 EPUB (.epub)、HTML (.html) 或 RTF (.rtf) 格式".to_string());
+        }
+    };
+    let safe_target = validate_standalone_export_path(&target_path, allowed_exts)?;
+    let app_data_dir = state.app_data_dir.clone();
+    let ocr_opts = state.default_ocr_options();
+    let fmt_owned = norm_fmt.to_string();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = load_unlocked_pdf_bytes(&pdf_path, password.as_deref())?;
+        let stem = Path::new(&pdf_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("PDF转换文档")
+            .to_string();
+        let mut page_texts = extract_pdf_text_pages(&bytes);
+        let has_text = page_texts.iter().any(|t| !t.trim().is_empty());
+        if !has_text {
+            let rendered = extract_pdf_page_jpegs_or_render(&bytes)
+                .map_err(|e| format!("解析 PDF 页面失败：{e}"))?;
+            page_texts = Vec::with_capacity(rendered.len());
+            for (idx, (jpg, _, _)) in rendered.iter().take(MAX_DOC_EXPORT_PAGES).enumerate() {
+                if let Ok(dec) =
+                    decode_image_bytes_pure_rust(jpg, Some("jpg"), MAX_PHOTO_DECODE_DIMENSION)
+                {
+                    let fid = format!("pdf_rich_v18_{}", idx + 1);
+                    let (raw, boxes) =
+                        ocr_frame_to_line_boxes(&app_data_dir, &dec.frame, &fid, &ocr_opts);
+                    let (ordered, _) = order_boxes_multi_column(&boxes);
+                    let joined = if ordered.is_empty() {
+                        raw
+                    } else {
+                        reconstruct_paragraphs(&ordered)
+                    };
+                    page_texts.push(clean_and_format_ocr_text(&joined));
+                }
+            }
+        }
+        if page_texts.is_empty() {
+            page_texts.push(String::new());
+        }
+        let doc_bytes = export_pdf_text_pages_to_rich_doc_v18(&stem, &page_texts, &fmt_owned)?;
+        write_export_bytes(&safe_target, &doc_bytes)
+    })
+    .await
+    .map_err(|e| format!("PDF 导出富文本文档线程异常: {e}"))?
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookDewarpV18Request {
+    pub file_path: String,
+    pub dewarp: bool,
+    pub remove_fingers: bool,
+    pub target_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookDewarpV18Response {
+    pub frame_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub dewarp_applied: bool,
+    pub fingers_removed: usize,
+    pub saved_path: String,
+}
+
+#[tauri::command]
+pub async fn doc_book_dewarp_v18(
+    state: State<'_, AppState>,
+    request: BookDewarpV18Request,
+) -> Result<BookDewarpV18Response, String> {
+    let safe_target = match request
+        .target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tp) => Some(validate_standalone_export_path(tp, &["png", "jpg", "jpeg"])?),
+        None => None,
+    };
+
+    let (frame, dewarp_applied, fingers_removed, saved_path) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let src = decode_doc_source_frame(&request.file_path)?;
+            let mut cur_rgba = src.rgba;
+            let mut cur_w = src.width;
+            let mut cur_h = src.height;
+            let mut fingers_removed = 0usize;
+            let mut dewarp_applied = false;
+
+            if request.remove_fingers {
+                let (cleaned, f_rep) = remove_edge_fingers_v18(&cur_rgba, cur_w, cur_h);
+                cur_rgba = cleaned;
+                fingers_removed = f_rep.regions_removed;
+            }
+            if request.dewarp {
+                let (warped, nw, nh, d_rep) = dewarp_curved_book_page_v18(&cur_rgba, cur_w, cur_h);
+                cur_rgba = warped;
+                cur_w = nw;
+                cur_h = nh;
+                dewarp_applied = d_rep.applied;
+            }
+
+            let rf = RgbaFrame::new(cur_w, cur_h, cur_rgba).map_err(|e| e.to_string())?;
+            let saved = if let Some(dest) = safe_target {
+                let ext = lowercase_extension(&dest.to_string_lossy());
+                let fmt = if ext == "jpg" || ext == "jpeg" {
+                    ImageExportFormat::Jpeg
+                } else {
+                    ImageExportFormat::Png
+                };
+                let encoded = encode_rgba_image(&rf, fmt, 94)
+                    .map_err(|e| format!("编码展平结果图失败: {e}"))?;
+                write_export_bytes(&dest, &encoded)?
+            } else {
+                String::new()
+            };
+
+            Ok::<(RgbaFrame, bool, usize, String), String>((
+                rf,
+                dewarp_applied,
+                fingers_removed,
+                saved,
+            ))
+        })
+        .await
+        .map_err(|e| format!("书籍曲面展平与消除手指线程异常: {e}"))??;
+
+    let (frame_id, width, height) = insert_frame_and_prewarm(&state, frame, "dewarp18")?;
+    Ok(BookDewarpV18Response {
+        frame_id,
+        width,
+        height,
+        dewarp_applied,
+        fingers_removed,
+        saved_path,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportMergedTablesXlsxV18Request {
+    pub tables: Vec<DocRecognizedTable>,
+    pub mode: String,
+    pub sheet_names: Option<Vec<String>>,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportMergedTablesXlsxV18Response {
+    pub saved_path: String,
+    pub sheet_count: usize,
+    pub total_rows: usize,
+    pub deduped_header_rows: usize,
+}
+
+#[tauri::command]
+pub async fn doc_export_merged_tables_xlsx_v18(
+    request: ExportMergedTablesXlsxV18Request,
+) -> Result<ExportMergedTablesXlsxV18Response, String> {
+    if request.tables.is_empty() {
+        return Err("请至少提供 1 张识别表格后再合并导出".to_string());
+    }
+    let safe_target = validate_standalone_export_path(&request.target_path, &["xlsx"])?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mode = MergedXlsxModeV18::from_str_lossy(&request.mode);
+        let names = request.sheet_names.unwrap_or_default();
+        let (bytes, stats) = export_merged_tables_to_xlsx_v18(&request.tables, mode, &names)?;
+        let saved_path = write_export_bytes(&safe_target, &bytes)?;
+        Ok(ExportMergedTablesXlsxV18Response {
+            saved_path,
+            sheet_count: stats.sheet_count,
+            total_rows: stats.total_rows,
+            deduped_header_rows: stats.deduped_header_rows,
+        })
+    })
+    .await
+    .map_err(|e| format!("多表合并导出 Excel 线程异常: {e}"))?
 }

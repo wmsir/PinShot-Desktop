@@ -39,7 +39,11 @@ enum class MediaSourceKind(val wireName: String, val label: String) {
     CLOUD_ALIST("cloud_alist", "网盘聚合（OpenList/AList 阿里/百度/115/天翼）"),
     ALIYUN_DRIVE("aliyun_drive", "阿里云盘（官方直连 / WebDAV）"),
     BAIDU_NETDISK("baidu_netdisk", "百度网盘（官方直连 / WebDAV）"),
-    QUARK_DRIVE("quark_drive", "夸克网盘（WebDAV / 网盘聚合）"),
+    QUARK_DRIVE("quark_drive", "夸克网盘（官方接口 / WebDAV）"),
+    TIANYI_CLOUD("tianyi_cloud", "天翼云盘（官方接口 / WebDAV）"),
+    DRIVE_115("drive_115", "115 网盘（官方接口 / WebDAV）"),
+    GOOGLE_DRIVE("google_drive", "Google Drive（官方直连）"),
+    DROPBOX("dropbox", "Dropbox（官方直连）"),
     ONE_DRIVE("one_drive", "OneDrive / 网盘直连");
 
     companion object {
@@ -52,6 +56,10 @@ enum class MediaSourceKind(val wireName: String, val label: String) {
                 "aliyun", "alipan", "aliyundrive" -> ALIYUN_DRIVE
                 "baidu", "baidupan", "baidu_pan" -> BAIDU_NETDISK
                 "quark", "quark_pan" -> QUARK_DRIVE
+                "tianyi", "189", "cloud189", "tianyi_drive" -> TIANYI_CLOUD
+                "115", "115_drive", "pan115" -> DRIVE_115
+                "gdrive", "google", "google_drive" -> GOOGLE_DRIVE
+                "dropbox", "dbx" -> DROPBOX
                 "webdav" -> WEB_DAV
                 "alist", "openlist" -> CLOUD_ALIST
                 else -> WEB_DAV
@@ -174,11 +182,43 @@ object MediaSourceClient {
         ),
         MediaSourcePreset(
             id = "preset_quark",
-            name = "夸克网盘（WebDAV / 聚合挂载）",
+            name = "夸克网盘（官方直连 / WebDAV）",
             kind = MediaSourceKind.QUARK_DRIVE,
-            endpointPlaceholder = "http://192.168.1.10:5244/dav",
-            rootPlaceholder = "/夸克网盘",
-            hint = "填入 OpenList / AList 挂载后的 WebDAV 地址与夸克目录路径，支持手机端直接浏览与互转文档"
+            endpointPlaceholder = "https://drive-pc.quark.cn",
+            rootPlaceholder = "/",
+            hint = "支持填入夸克授权 Token 直连，或填 OpenList/AList 挂载的 WebDAV 地址浏览与互转文档"
+        ),
+        MediaSourcePreset(
+            id = "preset_tianyi",
+            name = "天翼云盘（官方直连 / WebDAV）",
+            kind = MediaSourceKind.TIANYI_CLOUD,
+            endpointPlaceholder = "https://cloud.189.cn",
+            rootPlaceholder = "/",
+            hint = "支持天翼云盘 OAuth 访问令牌直连或标准 WebDAV 网关读写文档"
+        ),
+        MediaSourcePreset(
+            id = "preset_115",
+            name = "115 网盘（官方直连 / WebDAV）",
+            kind = MediaSourceKind.DRIVE_115,
+            endpointPlaceholder = "https://proapi.115.com",
+            rootPlaceholder = "/",
+            hint = "支持 115 开放平台 Access Token 直连或 WebDAV 挂载读取文件与文档"
+        ),
+        MediaSourcePreset(
+            id = "preset_gdrive",
+            name = "Google Drive（官方直连）",
+            kind = MediaSourceKind.GOOGLE_DRIVE,
+            endpointPlaceholder = "https://www.googleapis.com/drive/v3",
+            rootPlaceholder = "/",
+            hint = "使用 OAuth 2.0 授权登录或 Bearer Token 直连 Google Drive 浏览、下载与回传文档"
+        ),
+        MediaSourcePreset(
+            id = "preset_dropbox",
+            name = "Dropbox（官方直连）",
+            kind = MediaSourceKind.DROPBOX,
+            endpointPlaceholder = "https://api.dropboxapi.com/2",
+            rootPlaceholder = "/",
+            hint = "使用 OAuth 2.0 授权或 Access Token 直连 Dropbox 双向同步文档"
         )
     )
 
@@ -435,6 +475,10 @@ object MediaSourceClient {
                 MediaSourceKind.ALIYUN_DRIVE,
                 MediaSourceKind.BAIDU_NETDISK,
                 MediaSourceKind.QUARK_DRIVE,
+                MediaSourceKind.TIANYI_CLOUD,
+                MediaSourceKind.DRIVE_115,
+                MediaSourceKind.GOOGLE_DRIVE,
+                MediaSourceKind.DROPBOX,
                 MediaSourceKind.ONE_DRIVE ->
                     scrapeWebDav(source)
                 MediaSourceKind.LOCAL_DEVICE -> emptyList()

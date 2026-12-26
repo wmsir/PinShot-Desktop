@@ -79,6 +79,28 @@ fn native_ocr_display_name() -> &'static str {
     }
 }
 
+fn resolve_ocr_platform_pack_key() -> &'static str {
+    let key = current_ocr_platform_pack_key();
+    if key != "unsupported" {
+        return key;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-arm64"
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        "unsupported"
+    }
+}
+
 fn build_ocr_engine_status_sync(state: &AppState) -> OcrEngineStatus {
     let install = inspect_ppocr_install(&state.app_data_dir);
     let native_languages = list_native_ocr_languages();
@@ -97,7 +119,7 @@ fn build_ocr_engine_status_sync(state: &AppState) -> OcrEngineStatus {
         ppocr_disk_bytes: install.disk_bytes,
         ppocr_pack_size_label: default_ppocr_pack_size_label().to_string(),
         ppocr_manifest_url: DEFAULT_PPOCR_MANIFEST_URL.to_string(),
-        platform_pack_key: current_ocr_platform_pack_key().to_string(),
+        platform_pack_key: resolve_ocr_platform_pack_key().to_string(),
     }
 }
 
@@ -483,7 +505,7 @@ pub async fn download_ppocr_engine(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OcrEngineStatus, String> {
-    let pack_key = current_ocr_platform_pack_key();
+    let pack_key = resolve_ocr_platform_pack_key();
     if pack_key == "unsupported" {
         return Err(
             "当前系统架构暂未提供预编译的高精度 OCR 引擎包，请继续使用系统原生增强引擎".to_string(),

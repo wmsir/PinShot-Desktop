@@ -22,9 +22,12 @@ pub use ffmpeg_plugin::{
 };
 pub use karaoke_pgs_tags::{
     composite_bitmap_cue_for_ocr, decode_base64_std, encode_base64_std,
-    encode_bitmap_cues_to_payload, find_companion_lyrics, isolate_vocals_pcm16_wav,
-    isolate_vocals_pcm16_wav_file, parse_pgs_sup_subtitles, parse_vobsub_subtitles,
-    read_audio_metadata_and_lyrics, write_audio_metadata_and_lyrics, AudioMetadataAndLyrics,
+    encode_bitmap_cues_to_payload, find_companion_lyrics, isolate_vocals_and_accompaniment,
+    isolate_vocals_and_accompaniment_files, isolate_vocals_pcm16_wav,
+    isolate_vocals_pcm16_wav_file, ogg_crc32, parse_pgs_sup_subtitles, parse_vobsub_subtitles,
+    read_apev2_metadata_bytes, read_audio_metadata_and_lyrics, read_ogg_metadata_bytes,
+    read_wav_metadata_bytes, write_apev2_metadata_bytes, write_audio_metadata_and_lyrics,
+    write_ogg_metadata_bytes, write_wav_metadata_bytes, AudioMetadataAndLyrics,
     AudioMetadataUpdate, BitmapSubtitleCuePayload, CompanionLyricsMatch, DecodedBitmapSubtitleCue,
     VocalIsolationReport,
 };

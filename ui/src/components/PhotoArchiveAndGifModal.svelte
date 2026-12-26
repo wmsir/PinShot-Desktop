@@ -12,8 +12,6 @@
     photoComposeAnimatedGif,
     photoComposeMagazineCollage,
     photoDecodeProFormatPreview,
-    photoSliceSocialGrid,
-    pickArchiveFilePath,
     pickGifSavePath,
     pickMultiplePhotoPaths,
     renderMagazineCollageToCanvas,
@@ -23,14 +21,24 @@
     type MagazineTemplateId,
   } from '../lib/apiPhotoUltimate';
   import {
+    ICO_SIZE_PRESETS,
+    LONG_PAGE_ASPECT_PRESETS,
+    clampCustomGridDimsV18,
+    exportPhotoMultiSizeIco,
     isArchivePasswordInvalidError,
     isArchivePasswordRequiredError,
+    normalizeIcoSizesV18,
     photoComposeAnimatedApngWebp,
     photoDecodeArchiveEntryWithPassword,
     photoInspectArchiveWithPassword,
+    photoSliceCustomGridV18,
+    photoSliceLongImageSmartPages,
     pickAnimatedSavePathV17,
+    pickExtendedArchivePathV18,
+    pickIcoSavePathV18,
     stripArchivePasswordErrorPrefix,
     type AnimatedExportFormatV17,
+    type LongPageAspectPreset,
   } from '../lib/apiPhotoV17';
   import { modalFocus } from '../lib/uiUtils';
   import { formatFileSize, type PhotoSiblingEntry } from '../lib/types';
@@ -107,9 +115,11 @@
     filteredArchiveEntries.findIndex((e) => e.index === selectedEntryIndex)
   );
 
-  // ---------- Tab 2: Multi-Photo Animated GIF / 24-bit APNG / Animated WebP Maker ----------
+  // ---------- Tab 2: Multi-Photo Animated GIF / APNG / WebP & Multi-Size ICO Maker ----------
   let animExportFormat = $state<AnimatedExportFormatV17>('gif');
   let animTransparentBg = $state(true);
+  let icoSizes = $state<number[]>([16, 32, 48, 64, 128, 256]);
+  let icoBusy = $state(false);
   let gifPaths = $state<string[]>([]);
   let gifFps = $state(8);
   let gifMaxEdge = $state(640);
@@ -121,15 +131,33 @@
   let gifSavedPath = $state('');
   let gifStatsLabel = $state('');
 
-  // ---------- Tab 3: 4/6/9-Grid Social Slicer & 6 Magazine Collages ----------
-  let subMode = $state<'grid' | 'magazine'>('grid');
-  let gridPreset = $state<'2x2' | '2x3' | '3x3'>('3x3');
+  // ---------- Tab 3: Custom N×M Grid Slicer, Smart Long-Image Auto-Paging & Magazine Collages ----------
+  let subMode = $state<'grid' | 'longpage' | 'magazine'>('grid');
+  let gridRows = $state(3);
+  let gridCols = $state(3);
   let gridSquareCells = $state(true);
+  let gridCornerRadiusPx = $state(0);
+  let gridOuterPaddingPx = $state(0);
+  let gridGapPx = $state(0);
+  let gridBgHex = $state('#FFFFFF');
+  let gridTransparentBg = $state(false);
   let gridFormat = $state<'png' | 'jpg'>('png');
   let gridBusy = $state(false);
   let gridPreviewTiles = $state<string[]>([]);
   let gridSavedDir = $state('');
   let gridCellInfo = $state('');
+
+  let longPageAspect = $state<LongPageAspectPreset>('3:4');
+  let longPageBandPct = $state(12);
+  let longPageCornerRadiusPx = $state(0);
+  let longPageOuterPaddingPx = $state(0);
+  let longPageBgHex = $state('#FFFFFF');
+  let longPageFormat = $state<'png' | 'jpg'>('png');
+  let longPageBusy = $state(false);
+  let longPagePreviewTiles = $state<string[]>([]);
+  let longPageCutYs = $state<number[]>([]);
+  let longPageSavedDir = $state('');
+  let longPageInfo = $state('');
 
   let magTemplate = $state<MagazineTemplateId>('editorial_cover');
   let magTitle = $state('VISUAL JOURNAL');
@@ -195,7 +223,7 @@
   }
 
   async function handlePickArchive(): Promise<void> {
-    const picked = await pickArchiveFilePath();
+    const picked = await pickExtendedArchivePathV18();
     if (!picked) return;
     passwordInput = '';
     archivePassword = null;
@@ -387,7 +415,50 @@
     }
   }
 
-  // ---------- 4/6/9 Social Grid Slicer & 6 Magazine Collage Actions ----------
+  function toggleIcoSize(sz: number): void {
+    if (icoSizes.includes(sz)) {
+      if (icoSizes.length <= 1) return;
+      icoSizes = icoSizes.filter((v) => v !== sz);
+    } else {
+      icoSizes = normalizeIcoSizesV18([...icoSizes, sz]);
+    }
+  }
+
+  async function handleExportMultiSizeIco(): Promise<void> {
+    if ((!activeSourcePath && !activeFrameId) || icoBusy) {
+      onNotify('请先在看图器中打开一张源图片再打包多尺寸 ICO 图标');
+      return;
+    }
+    const baseDir = defaultTargetDir ? `${defaultTargetDir.replace(/[\\/]+$/, '')}/` : '';
+    const targetPath = await pickIcoSavePathV18(`${baseDir}PinShot_AppIcon.ico`);
+    if (!targetPath) return;
+
+    icoBusy = true;
+    try {
+      const res = await exportPhotoMultiSizeIco({
+        sourcePath: activeSourcePath,
+        frameId: activeFrameId,
+        sizes: icoSizes,
+        targetPath,
+      });
+      onNotify(
+        `已打包 ${res.layerCount} 层多尺寸 ICO (${res.sizes.join('/')} px，${formatFileSize(res.fileSizeBytes)})：${res.savedPath}`
+      );
+    } catch (err) {
+      onNotify(`生成多尺寸 ICO 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      icoBusy = false;
+    }
+  }
+
+  // ---------- Custom N×M Grid Slicer, Smart Long-Image Auto-Paging & 6 Magazine Collage Actions ----------
+
+  function applyGridPreset(rows: number, cols: number, square = true): void {
+    const clamped = clampCustomGridDimsV18(rows, cols);
+    gridRows = clamped.rows;
+    gridCols = clamped.cols;
+    gridSquareCells = square;
+  }
 
   async function handleRunSocialGridSlice(): Promise<void> {
     if (!activeSourcePath && !activeFrameId) {
@@ -397,28 +468,67 @@
     const dir = await pickDirectoryPath('选择宫格切图导出目标文件夹', defaultTargetDir || undefined);
     if (!dir) return;
 
-    const [rows, cols] =
-      gridPreset === '2x2' ? [2, 2] : gridPreset === '2x3' ? [2, 3] : [3, 3];
+    const { rows, cols } = clampCustomGridDimsV18(gridRows, gridCols);
+    gridRows = rows;
+    gridCols = cols;
     gridBusy = true;
     try {
-      const res = await photoSliceSocialGrid({
+      const res = await photoSliceCustomGridV18({
         sourcePath: activeSourcePath,
         frameId: activeFrameId,
         rows,
         cols,
         squareCells: gridSquareCells,
+        cornerRadiusPx: gridCornerRadiusPx,
+        outerPaddingPx: gridOuterPaddingPx,
+        gapPx: gridGapPx,
+        backgroundHex: gridTransparentBg ? 'transparent' : gridBgHex,
         outputFormat: gridFormat,
         quality: 95,
         targetDir: dir,
       });
       gridPreviewTiles = res.previewTiles;
       gridSavedDir = res.targetDir;
-      gridCellInfo = `共导出 ${res.savedPaths.length} 张切片 · 单格 ${res.cellWidth}×${res.cellHeight} px`;
-      onNotify(`已无损切分并保存 ${res.savedPaths.length} 张宫格图片至 ${res.targetDir}`);
+      gridCellInfo = `${rows}×${cols} 共导出 ${res.savedPaths.length} 张 · 单格 ${res.cellWidth}×${res.cellHeight} px`;
+      onNotify(`已切分并保存 ${res.savedPaths.length} 张 ${rows}×${cols} 宫格图片至 ${res.targetDir}`);
     } catch (err) {
       onNotify(`宫格切图失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       gridBusy = false;
+    }
+  }
+
+  async function handleRunLongImageSmartPaging(): Promise<void> {
+    if (!activeSourcePath && !activeFrameId) {
+      onNotify('请先在看图器中打开一张长图后再执行智能防切字分页');
+      return;
+    }
+    const dir = await pickDirectoryPath('选择长图智能分页导出目录', defaultTargetDir || undefined);
+    if (!dir) return;
+
+    longPageBusy = true;
+    try {
+      const res = await photoSliceLongImageSmartPages({
+        sourcePath: activeSourcePath,
+        frameId: activeFrameId,
+        aspectPreset: longPageAspect,
+        searchBandPct: longPageBandPct / 100,
+        cornerRadiusPx: longPageCornerRadiusPx,
+        outerPaddingPx: longPageOuterPaddingPx,
+        backgroundHex: longPageBgHex,
+        outputFormat: longPageFormat,
+        quality: 95,
+        targetDir: dir,
+      });
+      longPagePreviewTiles = res.previewTiles;
+      longPageCutYs = res.cutYs;
+      longPageSavedDir = res.targetDir;
+      longPageInfo = `已按 ${res.aspectPreset} 自动防切字切分 ${res.pageCount} 页`;
+      onNotify(`长图智能分页完成：共导出 ${res.pageCount} 页至 ${res.targetDir}`);
+    } catch (err) {
+      onNotify(`长图智能分页失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      longPageBusy = false;
     }
   }
 
@@ -640,11 +750,11 @@
               type="button"
               class="btn btn-sm btn-primary full"
               disabled={archiveBusy}
-              aria-label="选择本地 ZIP、CBZ、7Z、RAR 或 CBR 压缩包直接看图"
+              aria-label="选择本地 ZIP、CBZ、7Z、RAR、CBR、EPUB 或 TAR 压缩归档直接看图"
               onclick={() => void handlePickArchive()}
             >
               <Icon name="folder" size={13} />
-              {archiveBusy ? '正在读取目录…' : '打开压缩图包 (.zip/.cbz/.7z/.rar/.cbr)'}
+              {archiveBusy ? '正在读取目录…' : '打开图包 / 电子书 (.zip/.7z/.rar/.epub/.tar.gz)'}
             </button>
 
             {#if archiveInfo}
@@ -681,7 +791,7 @@
               <div class="ag-empty-hint">{archiveError}</div>
             {:else if !archiveInfo}
               <div class="ag-empty-hint">
-                无需解压到磁盘、零临时文件残留！支持直接流式翻阅 `.zip`、`.cbz`、`.7z`、`.rar`、`.cbr` 漫画包与摄影素材包，并自动预读下一页。
+                无需解压到磁盘、零临时文件残留！支持直接流式翻阅 `.zip`、`.cbz`、`.7z`、`.rar`、`.cbr`、`.epub` 电子书插图与 `.tar` / `.tar.gz` / `.tar.zst` 归档图包，并自动预读下一页。
               </div>
             {:else}
               {#each filteredArchiveEntries as item (item.index)}
@@ -962,6 +1072,35 @@
                     ? `合成透明动态 WebP (${gifPaths.length} 帧)`
                     : `合成导出 GIF 动图 (${gifPaths.length} 帧)`}
             </button>
+
+            <div class="ag-ico-box">
+              <div class="ag-field">
+                <span>多尺寸 ICO 图标打包（勾选所需尺寸层）</span>
+                <div class="ag-ico-chips">
+                  {#each ICO_SIZE_PRESETS as sz (sz)}
+                    <label class="ag-ico-chk">
+                      <input
+                        type="checkbox"
+                        checked={icoSizes.includes(sz)}
+                        aria-label={`勾选包含 ${sz}×${sz} 图标尺寸层`}
+                        onchange={() => toggleIcoSize(sz)}
+                      />
+                      <span class="mono">{sz}px</span>
+                    </label>
+                  {/each}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary full"
+                disabled={icoBusy || (!activeSourcePath && !activeFrameId)}
+                aria-label="将当前图片一键打包为包含多尺寸层的 ICO 图标文件"
+                onclick={() => void handleExportMultiSizeIco()}
+              >
+                <Icon name="download" size={13} />
+                {icoBusy ? '正在打包多尺寸 ICO…' : `导出多尺寸 ICO (${icoSizes.length} 层)…`}
+              </button>
+            </div>
           </div>
 
           <div class="ag-entry-list" aria-label="待合成 GIF 的帧序列">
@@ -1035,15 +1174,24 @@
       <div class="ag-body ag-archive-layout">
         <aside class="ag-side">
           <div class="ag-side-top">
-            <div class="ag-seg-bar" role="tablist" aria-label="切图与杂志画报模式切换">
+            <div class="ag-seg-bar ag-seg-3" role="tablist" aria-label="切图、长图分页与杂志画报模式切换">
               <button
                 type="button"
                 class="ag-seg-btn"
                 class:active={subMode === 'grid'}
-                aria-label="切换到四宫格六宫格九宫格社交切图"
+                aria-label="切换到自定义行列宫格切图"
                 onclick={() => (subMode = 'grid')}
               >
-                4 / 6 / 9 宫格切图
+                自定义宫格
+              </button>
+              <button
+                type="button"
+                class="ag-seg-btn"
+                class:active={subMode === 'longpage'}
+                aria-label="切换到长图智能防切字自动分页"
+                onclick={() => (subMode = 'longpage')}
+              >
+                长图智能分页
               </button>
               <button
                 type="button"
@@ -1055,30 +1203,58 @@
                   void tick().then(redrawMagazineCanvas);
                 }}
               >
-                6 套杂志画报拼图
+                杂志画报
               </button>
             </div>
 
             {#if subMode === 'grid'}
               <div class="ag-field">
-                <span>选择社交宫格版式</span>
+                <span>常用宫格与横滑卡片预设</span>
                 <div class="ag-chip-row">
                   {#each [
-                    { id: '2x2', label: '四宫格 (2×2)' },
-                    { id: '2x3', label: '六宫格 (2×3)' },
-                    { id: '3x3', label: '九宫格 (3×3)' },
-                  ] as gp (gp.id)}
+                    { label: '四宫格 2×2', r: 2, c: 2, sq: true },
+                    { label: '六宫格 2×3', r: 2, c: 3, sq: true },
+                    { label: '九宫格 3×3', r: 3, c: 3, sq: true },
+                    { label: '横滑 1×3', r: 1, c: 3, sq: false },
+                    { label: '横滑 1×5', r: 1, c: 5, sq: false },
+                    { label: '十六宫 4×4', r: 4, c: 4, sq: true },
+                  ] as gp (gp.label)}
                     <button
                       type="button"
                       class="ag-chip"
-                      class:active={gridPreset === gp.id}
+                      class:active={gridRows === gp.r && gridCols === gp.c}
                       aria-label={`选择 ${gp.label} 切图规格`}
-                      onclick={() => (gridPreset = gp.id as '2x2' | '2x3' | '3x3')}
+                      onclick={() => applyGridPreset(gp.r, gp.c, gp.sq)}
                     >
                       {gp.label}
                     </button>
                   {/each}
                 </div>
+              </div>
+
+              <div class="ag-row-2col">
+                <label class="ag-field">
+                  <span>自定义行数 (1–12)</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="12"
+                    class="ag-input mono"
+                    bind:value={gridRows}
+                    aria-label="设置自定义宫格行数（1到12）"
+                  />
+                </label>
+                <label class="ag-field">
+                  <span>自定义列数 (1–12)</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="12"
+                    class="ag-input mono"
+                    bind:value={gridCols}
+                    aria-label="设置自定义宫格列数（1到12）"
+                  />
+                </label>
               </div>
 
               <label class="ag-check">
@@ -1087,17 +1263,75 @@
                   bind:checked={gridSquareCells}
                   aria-label="自动居中裁切为 1:1 正方形宫格单图"
                 />
-                <span>1:1 正方形单格（适配朋友圈 / 社交动态无缝对齐）</span>
+                <span>1:1 正方形单格（适配社交动态无缝对齐）</span>
+              </label>
+
+              <div class="ag-row-2col">
+                <label class="ag-field">
+                  <span>单格圆角：<strong class="mono">{gridCornerRadiusPx}px</strong></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="80"
+                    step="2"
+                    bind:value={gridCornerRadiusPx}
+                    aria-label="设置宫格单张切片圆角半径"
+                  />
+                </label>
+                <label class="ag-field">
+                  <span>海报留白：<strong class="mono">{gridOuterPaddingPx}px</strong></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="80"
+                    step="2"
+                    bind:value={gridOuterPaddingPx}
+                    aria-label="设置宫格单张切片海报外边距留白"
+                  />
+                </label>
+              </div>
+
+              <div class="ag-row-2col">
+                <label class="ag-field">
+                  <span>格间缝隙：<strong class="mono">{gridGapPx}px</strong></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="48"
+                    step="2"
+                    bind:value={gridGapPx}
+                    aria-label="设置宫格切缝扣除间距"
+                  />
+                </label>
+                <label class="ag-field">
+                  <span>画框底色</span>
+                  <input
+                    type="color"
+                    class="ag-color"
+                    disabled={gridTransparentBg}
+                    bind:value={gridBgHex}
+                    aria-label="选择圆角海报画框背景颜色"
+                  />
+                </label>
+              </div>
+
+              <label class="ag-check">
+                <input
+                  type="checkbox"
+                  bind:checked={gridTransparentBg}
+                  aria-label="使用透明圆角底色导出 PNG 切片"
+                />
+                <span>透明圆角背景（需搭配 PNG 格式）</span>
               </label>
 
               <label class="ag-field">
-                <span>无损导出格式</span>
+                <span>导出格式</span>
                 <select
                   class="ag-select"
                   bind:value={gridFormat}
                   aria-label="选择宫格切图导出图片格式"
                 >
-                  <option value="png">PNG（100% 无损画质）</option>
+                  <option value="png">PNG（100% 无损与透明圆角）</option>
                   <option value="jpg">JPG（高画质小体积）</option>
                 </select>
               </label>
@@ -1106,11 +1340,105 @@
                 type="button"
                 class="btn btn-primary full"
                 disabled={gridBusy || (!activeSourcePath && !activeFrameId)}
-                aria-label="选择目标文件夹并立即执行无损宫格切图"
+                aria-label="选择目标文件夹并立即执行自定义宫格切图"
                 onclick={() => void handleRunSocialGridSlice()}
               >
                 <Icon name="scissors" size={14} />
-                {gridBusy ? '正在切分并保存序号图片…' : '一键切图并按序号导出…'}
+                {gridBusy
+                  ? '正在切分并保存序号图片…'
+                  : `一键切分 ${gridRows}×${gridCols} 宫格并导出…`}
+              </button>
+            {:else if subMode === 'longpage'}
+              <div class="ag-field">
+                <span>目标分页画幅比例</span>
+                <div class="ag-tpl-list" role="listbox" aria-label="选择长图智能分页画幅比例">
+                  {#each LONG_PAGE_ASPECT_PRESETS as preset (preset.id)}
+                    <button
+                      type="button"
+                      class="ag-tpl-card"
+                      class:active={longPageAspect === preset.id}
+                      aria-label={`选择长图智能分页比例 ${preset.label}`}
+                      onclick={() => (longPageAspect = preset.id)}
+                    >
+                      <div class="ag-tpl-head">
+                        <strong>{preset.label}</strong>
+                        <span class="ag-badge mono">{preset.id}</span>
+                      </div>
+                      <span>{preset.desc}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <label class="ag-field">
+                <span>智能避字寻缝范围：<strong class="mono">±{longPageBandPct}%</strong></span>
+                <input
+                  type="range"
+                  min="4"
+                  max="20"
+                  step="1"
+                  bind:value={longPageBandPct}
+                  aria-label="调节长图自动分页寻找空白缝隙的上下浮动范围"
+                />
+              </label>
+
+              <div class="ag-row-2col">
+                <label class="ag-field">
+                  <span>圆角弧度：<strong class="mono">{longPageCornerRadiusPx}px</strong></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="60"
+                    step="2"
+                    bind:value={longPageCornerRadiusPx}
+                    aria-label="设置分页图片圆角半径"
+                  />
+                </label>
+                <label class="ag-field">
+                  <span>海报留白：<strong class="mono">{longPageOuterPaddingPx}px</strong></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="60"
+                    step="2"
+                    bind:value={longPageOuterPaddingPx}
+                    aria-label="设置分页图片外框海报留白"
+                  />
+                </label>
+              </div>
+
+              <div class="ag-row-2col">
+                <label class="ag-field">
+                  <span>外框底色</span>
+                  <input
+                    type="color"
+                    class="ag-color"
+                    bind:value={longPageBgHex}
+                    aria-label="选择长图分页外框背景色"
+                  />
+                </label>
+                <label class="ag-field">
+                  <span>导出格式</span>
+                  <select
+                    class="ag-select"
+                    bind:value={longPageFormat}
+                    aria-label="选择长图智能分页导出图片格式"
+                  >
+                    <option value="png">PNG 无损</option>
+                    <option value="jpg">JPG 轻巧</option>
+                  </select>
+                </label>
+              </div>
+
+              <button
+                type="button"
+                class="btn btn-primary full"
+                disabled={longPageBusy || (!activeSourcePath && !activeFrameId)}
+                aria-label="选择目标目录并执行长图智能防切字分页导出"
+                onclick={() => void handleRunLongImageSmartPaging()}
+              >
+                <Icon name="scissors" size={14} />
+                {longPageBusy ? '正在检测空白缝隙并分页…' : '智能防切字分页导出…'}
               </button>
             {:else}
               <button
@@ -1198,12 +1526,12 @@
               <div class="ag-stage">
                 <div
                   class="ag-sliced-grid"
-                  style:grid-template-columns={`repeat(${gridPreset === '2x2' ? 2 : 3}, minmax(0, 1fr))`}
+                  style:grid-template-columns={`repeat(${Math.min(6, Math.max(1, gridCols))}, minmax(0, 1fr))`}
                 >
                   {#each gridPreviewTiles as tileUrl, i (i)}
                     <div class="ag-tile-card">
-                      <img src={tileUrl} alt={`宫格切片 0${i + 1}`} />
-                      <span class="ag-tile-num mono">0{i + 1}</span>
+                      <img src={tileUrl} alt={`宫格切片 ${String(i + 1).padStart(2, '0')}`} />
+                      <span class="ag-tile-num mono">{String(i + 1).padStart(2, '0')}</span>
                     </div>
                   {/each}
                 </div>
@@ -1211,8 +1539,46 @@
             {:else}
               <div class="ag-stage-empty">
                 <Icon name="grid" size={30} />
-                <strong>四宫格 / 六宫格 / 九宫格无损自动编号切图</strong>
-                <span>自动将当前照片居中切分为 `01..09` 高清序列图，发社交动态顺序一目了然</span>
+                <strong>自定义 1×1 至 12×12 宫格与 1×N 横滑卡片切图</strong>
+                <span>支持圆角海报留白框与缝隙补偿，自动按序号导出高清序列图</span>
+              </div>
+            {/if}
+          {:else if subMode === 'longpage'}
+            {#if longPagePreviewTiles.length > 0}
+              <div class="ag-preview-toolbar">
+                <div class="ag-preview-meta">
+                  <strong>长图智能分页完成</strong>
+                  <span class="ag-badge mono">{longPageInfo}</span>
+                </div>
+                {#if longPageSavedDir}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    aria-label="在系统文件夹中查看导出的长图分页"
+                    onclick={() => void photoRevealInFolder(longPageSavedDir)}
+                  >
+                    <Icon name="folder" size={13} />
+                    打开导出目录
+                  </button>
+                {/if}
+              </div>
+              <div class="ag-stage">
+                <div class="ag-sliced-grid" style:grid-template-columns="repeat(3, minmax(0, 1fr))">
+                  {#each longPagePreviewTiles as tileUrl, i (i)}
+                    <div class="ag-tile-card">
+                      <img src={tileUrl} alt={`智能分页第 ${i + 1} 页`} />
+                      <span class="ag-tile-num mono">
+                        P{String(i + 1).padStart(2, '0')} · Y={longPageCutYs[i] ?? 0}
+                      </span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {:else}
+              <div class="ag-stage-empty">
+                <Icon name="scissors" size={30} />
+                <strong>长截图智能寻缝防切字自动分页</strong>
+                <span>在目标比例 ±12% 范围内自动搜寻纯色或最低梯度空白行下刀，绝不把正文切半</span>
               </div>
             {/if}
           {:else}
@@ -1521,6 +1887,35 @@
     border-radius: 8px;
     background: var(--bg-surface-subtle);
     border: 1px solid var(--border-subtle);
+  }
+
+  .ag-seg-bar.ag-seg-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .ag-ico-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+  }
+
+  .ag-ico-chips {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .ag-ico-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-primary);
+    cursor: pointer;
   }
 
   .ag-seg-btn {
