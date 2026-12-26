@@ -1233,6 +1233,131 @@ impl WhisperPluginManager {
         Ok(size > 1600)
     }
 
+    /// Extracts a stereo 16kHz PCM16 WAV window and runs the Mid/Side center-vocal isolation
+    /// pre-filter (`isolate_vocals_pcm16_wav_file`) into `wav_output` so heavy-BGM songs yield
+    /// crisp lyrics when passed into offline speech recognition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_pcm16k_wav_chunk_vocal_isolated(
+        ffmpeg_bin: &Path,
+        source_input: &str,
+        start_sec: f64,
+        duration_sec: f64,
+        wav_output: &Path,
+        extra_headers: Option<&str>,
+        enable_vocal_isolation: bool,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> MediaResult<bool> {
+        if !enable_vocal_isolation {
+            return Self::extract_pcm16k_wav_chunk_ex(
+                ffmpeg_bin,
+                source_input,
+                start_sec,
+                duration_sec,
+                wav_output,
+                extra_headers,
+                true,
+                cancel_flag,
+            );
+        }
+
+        let lower_in = source_input.trim().to_ascii_lowercase();
+        let proto_wl = if lower_in.starts_with("http://") || lower_in.starts_with("https://") {
+            "http,https,tcp,tls"
+        } else {
+            "file,pipe"
+        };
+        let raw_stereo_wav = wav_output.with_extension("stereo_raw.wav");
+        let _cleanup = TempFileCleanup(vec![raw_stereo_wav.clone()]);
+
+        let mut cmd = Command::new(ffmpeg_bin);
+        configure_hidden_command(&mut cmd);
+        cmd.args(["-y", "-loglevel", "error", "-protocol_whitelist", proto_wl]);
+        if let Some(hdrs) = extra_headers.map(str::trim).filter(|h| {
+            !h.is_empty()
+                && !h.contains('\0')
+                && !h.trim_end_matches(['\r', '\n']).contains(['\r', '\n'])
+        }) {
+            cmd.arg("-headers").arg(hdrs);
+        }
+        cmd.args([
+            "-ss",
+            &format!("{:.3}", start_sec.max(0.0)),
+            "-t",
+            &format!("{:.3}", duration_sec.clamp(2.0, 360.0)),
+            "-i",
+            source_input,
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+        ]);
+        cmd.arg(&raw_stereo_wav);
+
+        let (ok, stderr) = run_cancelable_command(
+            &mut cmd,
+            cancel_flag,
+            Duration::from_secs(90),
+            "抽取立体声人声提纯音频分片失败",
+        )?;
+        if !ok {
+            return Err(MediaError::Plugin(format!(
+                "立体声音频分片抽取失败: {}",
+                stderr.lines().next_back().unwrap_or("unknown")
+            )));
+        }
+        let size = fs::metadata(&raw_stereo_wav).map(|m| m.len()).unwrap_or(0);
+        if size <= 1600 {
+            return Ok(false);
+        }
+        crate::karaoke_pgs_tags::isolate_vocals_pcm16_wav_file(&raw_stereo_wav, wav_output)
+            .map_err(MediaError::Plugin)?;
+        let out_size = fs::metadata(wav_output).map(|m| m.len()).unwrap_or(0);
+        Ok(out_size > 1600)
+    }
+
+    /// Runs streaming transcription with optional PCM16 vocal isolation pre-filter applied directly
+    /// to an input WAV file before passing it to the speech recognizer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribe_wav_streaming_with_vocal_isolation<F>(
+        &self,
+        wav_path: &Path,
+        language: &str,
+        model_id_override: Option<&str>,
+        opts: &WhisperTranscribeOptions,
+        enable_vocal_isolation: bool,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        on_segment: F,
+    ) -> MediaResult<usize>
+    where
+        F: FnMut(BilingualSubtitleCue),
+    {
+        if !enable_vocal_isolation {
+            return self.transcribe_wav_streaming_cancelable(
+                wav_path,
+                language,
+                model_id_override,
+                opts,
+                cancel_flag,
+                on_segment,
+            );
+        }
+        let iso_wav = wav_path.with_extension("vocal_iso.wav");
+        let _cleanup = TempFileCleanup(vec![iso_wav.clone()]);
+        crate::karaoke_pgs_tags::isolate_vocals_pcm16_wav_file(wav_path, &iso_wav)
+            .map_err(MediaError::Plugin)?;
+        self.transcribe_wav_streaming_cancelable(
+            &iso_wav,
+            language,
+            model_id_override,
+            opts,
+            cancel_flag,
+            on_segment,
+        )
+    }
+
     /// Runs local Whisper transcription on a 16kHz WAV file and parses timestamped cues.
     pub fn transcribe_wav_chunk(
         &self,

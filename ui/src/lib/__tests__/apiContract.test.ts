@@ -55,6 +55,11 @@ describe('api.ts contract & UI compliance', () => {
       '../apiPhotoUltimate.ts',
       '../apiCaptureUltimate.ts',
       '../apiScannerVaultUltimate.ts',
+      '../apiPhotoV17.ts',
+      '../apiCaptureStudioV17.ts',
+      '../apiDocV17.ts',
+      '../apiVaultV17.ts',
+      '../apiMediaV17.ts',
     ]
       .map((relPath) => readFileSync(resolve(__dirname, relPath), 'utf8'))
       .join('\n');
@@ -528,7 +533,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.16.0');
+    expect(APP_VERSION).toBe('1.17.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

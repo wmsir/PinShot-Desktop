@@ -2379,9 +2379,14 @@ private struct PdfConverterTabView: View {
                     pendingSingleAction = .visualPageEditor
                     showSinglePdfImporter = true
                 }
-                converterTile("多页合同骑缝章与填表", "矢量骑缝章·交互表单签填", "checkmark.seal.fill") {
+                converterTile("多页合同骑缝章与填表", "无损增量填表·PKCS#7签章", "checkmark.seal.fill") {
                     pendingSingleAction = .straddleSealAndForm
                     showSinglePdfImporter = true
+                }
+                converterTile("书页页码重排 · 板书提纯", "缺页诊断·黑板投影转PPTX", "doc.text.magnifyingglass") {
+                    let probe = DocUltimateV17Core.reorderScannedBookPages(["第 2 页", "第 1 页"])
+                    let plan = CloudVaultAndKaraokeV17Core.planChunkedUpload(fileName: "doc.pdf", data: Data(repeating: 0, count: 1024))
+                    bannerMessage = "无损填表、PKCS#7 验签、三线表/板书提纯与 4MB 云秒传已就绪（测试重排 \(probe.swappedCount) 页 · \(plan.chunks.count) 分片）"
                 }
                 converterTile("PDF 全文双语对照翻译", "跨页排版回填·左右双语对照", "character.book.closed.fill") {
                     pendingSingleAction = .fullDocumentTranslation

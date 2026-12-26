@@ -18,7 +18,11 @@ import {
   LICENSE_PREFIX,
   LIFETIME_PRICE_YUAN,
   MAX_BATCH_ISSUE_QUANTITY,
+  MAX_VAULT_CHUNKED_FILE_BYTES,
+  MAX_VAULT_EVENTS_PER_ACCOUNT,
+  MAX_VAULT_OCR_TEXT_BYTES,
   MAX_VAULT_UPLOAD_BYTES,
+  MAX_VAULT_VERSIONS_PER_ITEM,
   MS_PER_DAY,
   ORDER_EXPIRY_MS,
   PRODUCT_ID_ALL_LIFETIME,
@@ -27,10 +31,13 @@ import {
   PRODUCT_ID_YEARLY,
   SERVER_VERSION,
   UNBIND_LIMIT_30D,
+  VAULT_CHUNK_SIZE_BYTES,
   YEARLY_PRICE_YUAN,
   YEAR_DURATION_DAYS,
   LicenseLedgerStore,
   PersonalVaultStore,
+  buildZipArchive,
+  computeCrc32,
   computeEffectiveStatus,
   createLicenseServer,
   ed25519KeysFromSeed,
@@ -100,6 +107,8 @@ async function startTestServer(options = {}) {
     maxShareTotalBytes: options.maxShareTotalBytes,
     vaultDir: options.vaultDir,
     maxVaultUploadBytes: options.maxVaultUploadBytes,
+    maxVaultChunkedFileBytes: options.maxVaultChunkedFileBytes,
+    vaultChunkSizeBytes: options.vaultChunkSizeBytes,
     vaultFreeQuotaBytes: options.vaultFreeQuotaBytes,
     vaultProQuotaBytes: options.vaultProQuotaBytes,
     publicShareBaseUrl: options.publicShareBaseUrl,
@@ -254,7 +263,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.16.0');
+    assert.equal(health.json.version, '1.17.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -1298,7 +1307,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.16.0');
+    assert.equal(okOneId.json.serverVersion, '1.17.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -3624,6 +3633,464 @@ test('Official Zero-Config OneID Personal Cloud Vault (/api/v1/vault/* & /pinsho
     assert.equal(purgeRes.status, 200);
     assert.equal(purgeRes.json.purged, true);
     assert.equal(fs.existsSync(expectedDiskBlob), false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('v1.17.0 Personal Cloud Vault Pro: Chunked resumable upload, SHA-256 instant dedup (秒传), rename, move, batch-ZIP (UTF-8+CRC32), 5-version rollback, vault-to-share, OCR full-text search & delta events', async () => {
+  const baseTime = 1_767_000_000_000;
+  let clockMs = baseTime;
+  const rsaKey = createTestRsaKey('fwpt-vault-v17');
+
+  assert.equal(MAX_VAULT_CHUNKED_FILE_BYTES, 500 * 1024 * 1024);
+  assert.equal(VAULT_CHUNK_SIZE_BYTES, 4 * 1024 * 1024);
+  assert.equal(MAX_VAULT_VERSIONS_PER_ITEM, 5);
+  assert.equal(MAX_VAULT_EVENTS_PER_ACCOUNT, 100);
+  assert.equal(MAX_VAULT_OCR_TEXT_BYTES, 64 * 1024);
+  assert.ok(typeof buildZipArchive === 'function');
+  assert.ok(typeof computeCrc32 === 'function');
+
+  // Use 4096 B chunk size in test to thoroughly exercise multi-chunk upload & resume
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+    vaultChunkSizeBytes: 4096,
+    vaultFreeQuotaBytes: 2 * 1024 * 1024,
+    vaultProQuotaBytes: 10 * 1024 * 1024,
+    publicShareBaseUrl: 'https://fwpt.cn/pinshot-api',
+  });
+
+  const aliceJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_v17_alice', name: 'Alice V17', email: 'alice17@fwpt.cn', _nowMs: clockMs });
+  const bobJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_v17_bob', name: 'Bob V17', email: 'bob17@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // CORS preflight allows PUT and chunk SHA-256 headers
+    const preflight = await srv.requestJson('OPTIONS', '/api/v1/vault/upload/chunk/upl_x/0', undefined, {
+      Origin: 'https://fwpt.cn',
+    });
+    assert.equal(preflight.status, 204);
+    assert.match(preflight.headers.get('access-control-allow-methods') || '', /PUT/);
+    assert.match(preflight.headers.get('access-control-allow-headers') || '', /X-Chunk-Sha256/);
+
+    // 1. Multi-chunk resumable upload (3 chunks: 4096 + 4096 + 1808 = 10000 bytes)
+    const bigPdf = Buffer.concat([
+      Buffer.from('%PDF-1.7\n% 瞬贴云文档大文件分片上传测试\n', 'utf8'),
+      crypto.randomBytes(10_000 - Buffer.byteLength('%PDF-1.7\n% 瞬贴云文档大文件分片上传测试\n', 'utf8')),
+    ]);
+    assert.equal(bigPdf.length, 10_000);
+    const bigSha = crypto.createHash('sha256').update(bigPdf).digest('hex');
+
+    const init1 = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload/init',
+      {
+        folder: '/财务档案/2026',
+        fileName: '年度审计报告.pdf',
+        mimeType: 'application/pdf',
+        totalBytes: bigPdf.length,
+        sha256: bigSha,
+        ocrText: '甲方与乙方签署年度财务审计报告，核定金额 880,000 元，编号 FIN-2026-8899。',
+        tags: ['财务', '审计', '2026'],
+        sourceDevice: 'MacBook-Pro-M4',
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(init1.status, 200);
+    assert.equal(init1.json.instantDedup, false);
+    assert.equal(init1.json.chunkSize, 4096);
+    assert.equal(init1.json.totalChunks, 3);
+    assert.deepEqual(init1.json.receivedChunks, []);
+    const { uploadId } = init1.json;
+
+    // Upload chunk 0 via PUT raw binary with valid X-Chunk-Sha256
+    const chunk0 = bigPdf.subarray(0, 4096);
+    const chunk0Sha = crypto.createHash('sha256').update(chunk0).digest('hex');
+    const badChunk0 = await fetch(`${srv.baseUrl}/api/v1/vault/upload/chunk/${uploadId}/0`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${aliceJwt()}`,
+        'Content-Type': 'application/octet-stream',
+        'X-Chunk-Sha256': '0'.repeat(64),
+      },
+      body: chunk0,
+    });
+    assert.equal(badChunk0.status, 400);
+    assert.equal((await badChunk0.json()).errorCode, 'CHUNK_HASH_MISMATCH');
+
+    const putChunk0 = await fetch(`${srv.baseUrl}/api/v1/vault/upload/chunk/${uploadId}/0`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${aliceJwt()}`,
+        'Content-Type': 'application/octet-stream',
+        'X-Chunk-Sha256': chunk0Sha,
+      },
+      body: chunk0,
+    });
+    assert.equal(putChunk0.status, 200);
+    const putChunk0Json = await putChunk0.json();
+    assert.deepEqual(putChunk0Json.receivedChunks, [0]);
+    assert.equal(putChunk0Json.totalChunks, 3);
+
+    // Simulate network interruption -> re-init SAME file resumes session with receivedChunks: [0]!
+    const initResume = await srv.requestJson(
+      'POST',
+      '/pinshot-api/api/v1/vault/upload/init',
+      {
+        folder: '/财务档案/2026',
+        fileName: '年度审计报告.pdf',
+        totalBytes: bigPdf.length,
+        sha256: bigSha,
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(initResume.status, 200);
+    assert.equal(initResume.json.instantDedup, false);
+    assert.equal(initResume.json.resumed, true);
+    assert.equal(initResume.json.uploadId, uploadId);
+    assert.deepEqual(initResume.json.receivedChunks, [0]);
+
+    // Attempting complete before all chunks uploaded fails cleanly with missingChunks: [1, 2]
+    const earlyComplete = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/upload/complete/${uploadId}`,
+      {},
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(earlyComplete.status, 400);
+    assert.equal(earlyComplete.json.errorCode, 'INCOMPLETE_UPLOAD');
+    assert.deepEqual(earlyComplete.json.missingChunks, [1, 2]);
+
+    // Upload chunk 1 via JSON base64 POST & chunk 2 via /pinshot-api binary PUT
+    const chunk1 = bigPdf.subarray(4096, 8192);
+    const chunk1Sha = crypto.createHash('sha256').update(chunk1).digest('hex');
+    const postChunk1 = await srv.requestJson(
+      'POST',
+      `/pinshot-api/api/v1/vault/upload/chunk/${uploadId}/1`,
+      { dataBase64: chunk1.toString('base64'), chunkSha256: chunk1Sha },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(postChunk1.status, 200);
+    assert.deepEqual(postChunk1.json.receivedChunks, [0, 1]);
+
+    const chunk2 = bigPdf.subarray(8192);
+    const putChunk2 = await fetch(`${srv.baseUrl}/pinshot-api/api/v1/vault/upload/chunk/${uploadId}/2`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${aliceJwt()}`,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: chunk2,
+    });
+    assert.equal(putChunk2.status, 200);
+    assert.deepEqual((await putChunk2.json()).receivedChunks, [0, 1, 2]);
+
+    // Complete upload -> assembled bytes verified & upload session cleaned up
+    const completed = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/upload/complete/${uploadId}`,
+      {},
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(completed.status, 201);
+    assert.equal(completed.json.item.name, '年度审计报告.pdf');
+    assert.equal(completed.json.item.folderPath, '/财务档案/2026');
+    assert.equal(completed.json.item.sha256, bigSha);
+    assert.equal(completed.json.item.sizeBytes, bigPdf.length);
+    assert.equal(completed.json.item.sourceDevice, 'MacBook-Pro-M4');
+    assert.deepEqual(completed.json.item.tags, ['财务', '审计', '2026']);
+    assert.equal(completed.json.quota.usedBytes, bigPdf.length);
+    const mainItemId = completed.json.item.id;
+
+    // Verify temporary uploads/<uploadId> folder was removed
+    const aliceHash = crypto.createHash('sha256').update('usr_v17_alice', 'utf8').digest('hex');
+    assert.equal(fs.existsSync(path.join(srv.tmpDir, 'vault', aliceHash, 'uploads', uploadId)), false);
+
+    // Download assembled file and verify exact byte match
+    const dlBig = await fetch(`${srv.baseUrl}/api/v1/vault/download/${mainItemId}`, {
+      headers: { Authorization: `Bearer ${aliceJwt()}` },
+    });
+    assert.equal(dlBig.status, 200);
+    assert.deepEqual(Buffer.from(await dlBig.arrayBuffer()), bigPdf);
+
+    // 2. SHA-256 Instant Deduplication (秒传) into another folder -> 0-byte upload!
+    clockMs += 1000;
+    const dedupInit = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload/init',
+      {
+        folder: '/备份归档',
+        fileName: '审计报告_秒传副本.pdf',
+        totalBytes: bigPdf.length,
+        sha256: bigSha,
+        sourceDevice: 'Windows-Studio',
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(dedupInit.status, 201);
+    assert.equal(dedupInit.json.instantDedup, true);
+    assert.equal(dedupInit.json.item.folderPath, '/备份归档');
+    assert.equal(dedupInit.json.item.sha256, bigSha);
+    assert.notEqual(dedupInit.json.item.id, mainItemId);
+    const copyItemId = dedupInit.json.item.id;
+
+    // 3. Rename & Move Folder + Conflict Checks
+    clockMs += 1000;
+    const renamed = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/rename/${copyItemId}`,
+      { newName: '审计报告_归档终版.pdf' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.json.item.name, '审计报告_归档终版.pdf');
+
+    const badRename = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/rename/${copyItemId}`,
+      { newName: 'evil.exe' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(badRename.status, 415);
+
+    const moved = await srv.requestJson(
+      'POST',
+      '/pinshot-api/api/v1/vault/move',
+      { itemIds: [copyItemId], targetFolder: '/已归档/财务' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(moved.status, 200);
+    assert.equal(moved.json.targetFolder, '/已归档/财务');
+    assert.equal(moved.json.movedCount, 1);
+    assert.equal(moved.json.items[0].folderPath, '/已归档/财务');
+
+    // 4. Upload Markdown note + Batch Multi-File ZIP Download (UTF-8 flag 0x0800 + CRC32)
+    clockMs += 1000;
+    const mdContent = Buffer.from('# 会议纪要\n\n关键词：瞬贴文档云同步与合同复核。\n'.repeat(20), 'utf8');
+    const upMd = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      {
+        name: '项目复盘笔记.md',
+        folderPath: '/工作笔记',
+        dataBase64: mdContent.toString('base64'),
+        ocrText: '会议纪要：瞬贴文档云同步方案确定，下周交付测试。',
+        tags: ['笔记', '复盘'],
+        sourceDevice: 'HarmonyOS-Pad',
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(upMd.status, 201);
+    const mdItemId = upMd.json.item.id;
+
+    const zipRes = await fetch(`${srv.baseUrl}/pinshot-api/api/v1/vault/batch-zip`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${aliceJwt()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ itemIds: [mainItemId, mdItemId] }),
+    });
+    assert.equal(zipRes.status, 200);
+    assert.equal(zipRes.headers.get('content-type'), 'application/zip');
+    assert.equal(zipRes.headers.get('content-disposition'), 'attachment; filename="pinshot-vault-batch.zip"');
+    const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+    // Verify ZIP magic header (PK\x03\x04), UTF-8 general purpose bit flag (0x0800), and EOCD (PK\x05\x06)
+    assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+    assert.equal(zipBuf.readUInt16LE(6) & 0x0800, 0x0800);
+    assert.ok(zipBuf.includes(Buffer.from('财务档案/2026/年度审计报告.pdf', 'utf8')));
+    assert.ok(zipBuf.includes(Buffer.from('工作笔记/项目复盘笔记.md', 'utf8')));
+    assert.equal(zipBuf.readUInt32LE(zipBuf.length - 22), 0x06054b50);
+    assert.equal(zipBuf.readUInt16LE(zipBuf.length - 12), 2); // 2 entries in EOCD
+
+    // 5. File Version History (Last 5 Revisions) & 1-Click Rollback
+    const versionBodies = [];
+    for (let v = 1; v <= 7; v++) {
+      clockMs += 1000;
+      const body = Buffer.from(`合同正文修订版 V${v} — 金额 ${v * 10000} 元`, 'utf8');
+      versionBodies.push(body);
+      const upVer = await srv.requestJson(
+        'POST',
+        '/api/v1/vault/upload',
+        {
+          name: '采购合同草案.txt',
+          folderPath: '/合同中心',
+          dataBase64: body.toString('base64'),
+        },
+        { Authorization: `Bearer ${aliceJwt()}` }
+      );
+      assert.equal(upVer.status, 201);
+    }
+    const contractList = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/list?folder=${encodeURIComponent('/合同中心')}`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    const contractItem = contractList.json.items.find((i) => i.name === '采购合同草案.txt');
+    assert.ok(contractItem);
+
+    const verList = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/versions/${contractItem.id}`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(verList.status, 200);
+    assert.equal(verList.json.versions.length, 5, 'must retain strictly last 5 historical revisions');
+    // Newest historical revision is V6; oldest retained is V2 (V1 was pruned!)
+    const v6Sha = crypto.createHash('sha256').update(versionBodies[5]).digest('hex');
+    const v2Sha = crypto.createHash('sha256').update(versionBodies[1]).digest('hex');
+    assert.equal(verList.json.versions[0].sha256, v6Sha);
+    assert.equal(verList.json.versions[4].sha256, v2Sha);
+
+    // Roll back to V2!
+    const targetV2Id = verList.json.versions[4].versionId;
+    clockMs += 1000;
+    const rollbackRes = await srv.requestJson(
+      'POST',
+      `/pinshot-api/api/v1/vault/versions/${contractItem.id}/restore/${targetV2Id}`,
+      {},
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(rollbackRes.status, 200);
+    assert.equal(rollbackRes.json.restoredVersionId, targetV2Id);
+    assert.equal(rollbackRes.json.item.sha256, v2Sha);
+    const dlRolled = await fetch(`${srv.baseUrl}/api/v1/vault/download/${contractItem.id}`, {
+      headers: { Authorization: `Bearer ${aliceJwt()}` },
+    });
+    assert.equal(await dlRolled.text(), versionBodies[1].toString('utf8'));
+
+    // 6. 1-Click Cloud-Vault-to-Public-Share-Link (0 client re-upload + password + maxViews: 1)
+    clockMs += 1000;
+    const shareRes = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/share/${mainItemId}`,
+      {
+        password: 'VaultShare#88',
+        expiresInHours: 12,
+        maxViews: 1,
+        title: '审计报告外发审阅版',
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(shareRes.status, 201);
+    assert.equal(shareRes.json.hasPassword, true);
+    assert.equal(shareRes.json.maxViews, 1);
+    assert.equal(shareRes.json.shareUrl, `https://fwpt.cn/pinshot-api/s/${shareRes.json.shareId}`);
+    const shareId = shareRes.json.shareId;
+
+    // Locked initially (401); unlock with password -> 1st view 200 + /raw 200 -> 2nd view 410 (maxViews reached)!
+    assert.equal((await fetch(`${srv.baseUrl}/s/${shareId}`)).status, 401);
+    const unlockRes = await srv.requestJson('POST', `/api/v1/shares/${shareId}/unlock`, {
+      password: 'VaultShare#88',
+    });
+    assert.equal(unlockRes.status, 200);
+    const shareCookie = (unlockRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const firstView = await fetch(`${srv.baseUrl}/s/${shareId}`, { headers: { Cookie: shareCookie } });
+    assert.equal(firstView.status, 200);
+    const firstRaw = await fetch(`${srv.baseUrl}/s/${shareId}/raw`, { headers: { Cookie: shareCookie } });
+    assert.equal(firstRaw.status, 200);
+    assert.deepEqual(Buffer.from(await firstRaw.arrayBuffer()), bigPdf);
+
+    const secondView = await fetch(`${srv.baseUrl}/s/${shareId}`, { headers: { Cookie: shareCookie } });
+    assert.equal(secondView.status, 410);
+
+    // 7. Global Cross-Folder Filename + Tags + OCR Full-Text Search Index
+    clockMs += 1000;
+    const idxUpdate = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/ocr-index/${contractItem.id}`,
+      {
+        ocrText: '本协议约定供应商交货周期为 15 个工作日，违约金比例千分之五，专属流水号 CT-99102。',
+        tags: ['法务', '核心合同'],
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(idxUpdate.status, 200);
+    assert.deepEqual(idxUpdate.json.item.tags, ['法务', '核心合同']);
+
+    // Search by OCR token across all folders
+    const ocrSearch = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/search?q=${encodeURIComponent('CT-99102')}`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(ocrSearch.status, 200);
+    assert.equal(ocrSearch.json.total, 1);
+    assert.equal(ocrSearch.json.results[0].id, contractItem.id);
+    assert.equal(ocrSearch.json.results[0].matchField, 'ocrText');
+    assert.match(ocrSearch.json.results[0].matchSnippet, /CT-99102/);
+
+    // Search scoped to folder '/财务档案' returns only matching PDF
+    const scopedSearch = await srv.requestJson(
+      'GET',
+      `/pinshot-api/api/v1/vault/search?q=${encodeURIComponent('FIN-2026-8899')}&folder=${encodeURIComponent('/财务档案')}`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(scopedSearch.status, 200);
+    assert.equal(scopedSearch.json.total, 1);
+    assert.equal(scopedSearch.json.results[0].id, mainItemId);
+
+    // Cross-account isolation: Bob sees 0 search results and 404 on Alice's versions/share
+    const bobSearch = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/search?q=${encodeURIComponent('CT-99102')}`,
+      undefined,
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(bobSearch.status, 200);
+    assert.equal(bobSearch.json.total, 0);
+
+    const bobVers = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/versions/${contractItem.id}`,
+      undefined,
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(bobVers.status, 404);
+
+    // 8. Monotonic Cross-Device Delta Events Cursor
+    const allEvents = await srv.requestJson(
+      'GET',
+      '/api/v1/vault/events?since=0',
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(allEvents.status, 200);
+    assert.ok(allEvents.json.cursor >= 10);
+    const eventTypes = new Set(allEvents.json.events.map((e) => e.type));
+    for (const expectedType of ['upload', 'rename', 'move', 'restore_version', 'share']) {
+      assert.ok(eventTypes.has(expectedType), `expected event type ${expectedType}`);
+    }
+    const cursorBeforeTrash = allEvents.json.cursor;
+
+    // Trash an item -> delta poll with since=cursorBeforeTrash returns ONLY the new 'trash' event!
+    clockMs += 1000;
+    const tr = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/trash/${mdItemId}`,
+      {},
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(tr.status, 200);
+
+    const deltaEvents = await srv.requestJson(
+      'GET',
+      `/pinshot-api/api/v1/vault/events?since=${cursorBeforeTrash}`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(deltaEvents.status, 200);
+    assert.equal(deltaEvents.json.cursor, cursorBeforeTrash + 1);
+    assert.equal(deltaEvents.json.events.length, 1);
+    assert.equal(deltaEvents.json.events[0].type, 'trash');
+    assert.equal(deltaEvents.json.events[0].itemId, mdItemId);
   } finally {
     await srv.close();
   }

@@ -11,9 +11,7 @@
     MAGAZINE_COLLAGE_TEMPLATES,
     photoComposeAnimatedGif,
     photoComposeMagazineCollage,
-    photoDecodeArchiveEntry,
     photoDecodeProFormatPreview,
-    photoInspectArchive,
     photoSliceSocialGrid,
     pickArchiveFilePath,
     pickGifSavePath,
@@ -24,6 +22,16 @@
     type GifPlaybackMode,
     type MagazineTemplateId,
   } from '../lib/apiPhotoUltimate';
+  import {
+    isArchivePasswordInvalidError,
+    isArchivePasswordRequiredError,
+    photoComposeAnimatedApngWebp,
+    photoDecodeArchiveEntryWithPassword,
+    photoInspectArchiveWithPassword,
+    pickAnimatedSavePathV17,
+    stripArchivePasswordErrorPrefix,
+    type AnimatedExportFormatV17,
+  } from '../lib/apiPhotoV17';
   import { modalFocus } from '../lib/uiUtils';
   import { formatFileSize, type PhotoSiblingEntry } from '../lib/types';
 
@@ -37,6 +45,7 @@
     defaultTargetDir: string;
     activeArchive?: ArchiveInspectResult | null;
     activeArchiveEntryIndex?: number;
+    initialArchivePath?: string | null;
     onOpenArchiveInViewer?: (
       archive: ArchiveInspectResult,
       entryIndex: number,
@@ -54,6 +63,7 @@
     defaultTargetDir,
     activeArchive = null,
     activeArchiveEntryIndex = 0,
+    initialArchivePath = null,
     onOpenArchiveInViewer,
     onNotify,
     onClose,
@@ -70,6 +80,12 @@
   let selectedEntryIndex = $state(0);
   let decodedEntry = $state<ArchiveEntryDecodeResponse | null>(null);
   let entryLoading = $state(false);
+  let archivePassword = $state<string | null>(null);
+  let pendingLockedArchivePath = $state<string | null>(null);
+  let passwordPromptVisible = $state(false);
+  let passwordInput = $state('');
+  let passwordShowPlain = $state(false);
+  let passwordPromptHint = $state('');
   const prefetchCache = new Map<string, ArchiveEntryDecodeResponse>();
 
   const filteredArchiveEntries = $derived.by(() => {
@@ -91,7 +107,9 @@
     filteredArchiveEntries.findIndex((e) => e.index === selectedEntryIndex)
   );
 
-  // ---------- Tab 2: Multi-Photo Animated GIF Maker ----------
+  // ---------- Tab 2: Multi-Photo Animated GIF / 24-bit APNG / Animated WebP Maker ----------
+  let animExportFormat = $state<AnimatedExportFormatV17>('gif');
+  let animTransparentBg = $state(true);
   let gifPaths = $state<string[]>([]);
   let gifFps = $state(8);
   let gifMaxEdge = $state(640);
@@ -127,12 +145,20 @@
     return idx >= 0 ? p.slice(idx + 1) : p;
   }
 
-  async function loadArchiveFile(targetPath: string, startIndex = 0): Promise<void> {
+  async function loadArchiveFile(
+    targetPath: string,
+    startIndex = 0,
+    password: string | null = null
+  ): Promise<void> {
     archiveBusy = true;
     archiveError = '';
     try {
-      const res = await photoInspectArchive(targetPath);
+      const res = await photoInspectArchiveWithPassword(targetPath, password);
       archiveInfo = res;
+      archivePassword = password;
+      pendingLockedArchivePath = null;
+      passwordPromptVisible = false;
+      passwordPromptHint = '';
       selectedFolder = '__ALL__';
       prefetchCache.clear();
       if (res.entries.length > 0) {
@@ -143,16 +169,37 @@
         archiveError = '该压缩包内未找到受支持的图片页面';
       }
     } catch (err) {
-      archiveError = err instanceof Error ? err.message : String(err);
+      if (isArchivePasswordRequiredError(err) || isArchivePasswordInvalidError(err)) {
+        pendingLockedArchivePath = targetPath;
+        passwordPromptVisible = true;
+        passwordPromptHint = stripArchivePasswordErrorPrefix(err);
+        archiveError = passwordPromptHint;
+      } else {
+        archiveError = err instanceof Error ? err.message : String(err);
+      }
     } finally {
       archiveBusy = false;
     }
   }
 
+  async function handleSubmitArchivePassword(): Promise<void> {
+    if (!pendingLockedArchivePath || !passwordInput.trim() || archiveBusy) return;
+    await loadArchiveFile(pendingLockedArchivePath, 0, passwordInput.trim());
+  }
+
+  function handleCancelArchivePassword(): void {
+    passwordPromptVisible = false;
+    pendingLockedArchivePath = null;
+    passwordInput = '';
+    passwordPromptHint = '';
+  }
+
   async function handlePickArchive(): Promise<void> {
     const picked = await pickArchiveFilePath();
     if (!picked) return;
-    await loadArchiveFile(picked, 0);
+    passwordInput = '';
+    archivePassword = null;
+    await loadArchiveFile(picked, 0, null);
   }
 
   async function selectArchiveEntry(globalIdx: number): Promise<void> {
@@ -170,7 +217,12 @@
 
     entryLoading = true;
     try {
-      const res = await photoDecodeArchiveEntry(info.archivePath, entry.entryPath, 2200);
+      const res = await photoDecodeArchiveEntryWithPassword(
+        info.archivePath,
+        entry.entryPath,
+        2200,
+        archivePassword
+      );
       prefetchCache.set(cacheKey, res);
       if (prefetchCache.size > 16) {
         const oldest = prefetchCache.keys().next().value;
@@ -181,7 +233,13 @@
       }
       prefetchNextArchiveEntry(globalIdx + 1);
     } catch (err) {
-      onNotify(`解码压缩包页面失败：${err instanceof Error ? err.message : String(err)}`);
+      if (isArchivePasswordRequiredError(err) || isArchivePasswordInvalidError(err)) {
+        pendingLockedArchivePath = info.archivePath;
+        passwordPromptVisible = true;
+        passwordPromptHint = stripArchivePasswordErrorPrefix(err);
+      } else {
+        onNotify(`解码压缩包页面失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
       entryLoading = false;
     }
@@ -193,7 +251,12 @@
     const nextEntry = info.entries[nextGlobalIdx];
     const cacheKey = `${info.archivePath}::${nextEntry.entryPath}`;
     if (prefetchCache.has(cacheKey)) return;
-    void photoDecodeArchiveEntry(info.archivePath, nextEntry.entryPath, 2200)
+    void photoDecodeArchiveEntryWithPassword(
+      info.archivePath,
+      nextEntry.entryPath,
+      2200,
+      archivePassword
+    )
       .then((res) => {
         prefetchCache.set(cacheKey, res);
       })
@@ -260,10 +323,45 @@
 
   async function handleExportAnimatedGif(): Promise<void> {
     if (gifPaths.length < 2 || gifBusy) {
-      onNotify('请至少添加 2 张照片后再生成动态 GIF');
+      onNotify('请至少添加 2 张照片后再生成动态图');
       return;
     }
     const baseDir = defaultTargetDir ? `${defaultTargetDir.replace(/[\\/]+$/, '')}/` : '';
+
+    if (animExportFormat === 'apng' || animExportFormat === 'webp') {
+      const ext = animExportFormat === 'webp' ? 'webp' : 'png';
+      const targetPath = await pickAnimatedSavePathV17(
+        animExportFormat,
+        `${baseDir}PinShot_Animated_${gifFps}fps.${ext}`
+      );
+      if (!targetPath) return;
+
+      gifBusy = true;
+      try {
+        const res = await photoComposeAnimatedApngWebp({
+          sourcePaths: gifPaths,
+          outputFormat: animExportFormat,
+          fps: gifFps,
+          maxEdge: gifMaxEdge,
+          playbackMode: gifPlaybackMode,
+          fitMode: gifFitMode,
+          transparentBg: animTransparentBg,
+          backgroundHex: gifBgHex,
+          loopCount: 0,
+          targetPath,
+        });
+        gifResultUrl = res.previewDataUrl;
+        gifSavedPath = res.savedPath;
+        gifStatsLabel = `${res.formatLabel} · ${res.width}×${res.height} · ${res.frameCount} 帧 · ${res.fps} FPS · ${formatFileSize(res.fileSizeBytes)}`;
+        onNotify(`24 位透明 ${res.formatLabel} 动图已生成并保存：${res.savedPath}`);
+      } catch (err) {
+        onNotify(`合成透明动图失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        gifBusy = false;
+      }
+      return;
+    }
+
     const targetPath = await pickGifSavePath(`${baseDir}PinShot_Animated_${gifFps}fps.gif`);
     if (!targetPath) return;
 
@@ -280,7 +378,7 @@
       });
       gifResultUrl = res.previewDataUrl;
       gifSavedPath = res.savedPath;
-      gifStatsLabel = `${res.width}×${res.height} · ${res.frameCount} 帧 · ${res.fps} FPS · ${formatFileSize(res.fileSizeBytes)}`;
+      gifStatsLabel = `GIF · ${res.width}×${res.height} · ${res.frameCount} 帧 · ${res.fps} FPS · ${formatFileSize(res.fileSizeBytes)}`;
       onNotify(`动态 GIF 已生成并保存：${res.savedPath}`);
     } catch (err) {
       onNotify(`合成动态 GIF 失败：${err instanceof Error ? err.message : String(err)}`);
@@ -451,6 +549,8 @@
     if (activeArchive) {
       archiveInfo = activeArchive;
       void selectArchiveEntry(activeArchiveEntryIndex);
+    } else if (initialArchivePath) {
+      void loadArchiveFile(initialArchivePath, 0, null);
     }
     const seedPaths =
       siblings.length >= 2
@@ -604,7 +704,62 @@
         </aside>
 
         <section class="ag-preview-pane">
-          {#if decodedEntry}
+          {#if passwordPromptVisible && pendingLockedArchivePath}
+            <div class="ag-stage-empty">
+              <div class="ag-pwd-card">
+                <div class="ag-pwd-head">
+                  <Icon name="lock" size={20} />
+                  <strong>加密压缩包内存解锁</strong>
+                </div>
+                <p class="ag-pwd-desc">
+                  {passwordPromptHint || '该压缩包已设置访问密码，请输入密码以在内存中安全解密预览（全程零临时文件落盘）。'}
+                </p>
+                <div class="ag-pwd-input-row">
+                  <input
+                    type={passwordShowPlain ? 'text' : 'password'}
+                    class="ag-input ag-pwd-input"
+                    bind:value={passwordInput}
+                    placeholder="请输入压缩包密码…"
+                    aria-label="输入加密压缩包解锁密码"
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSubmitArchivePassword();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    aria-label={passwordShowPlain ? '隐藏密码明文' : '显示密码明文'}
+                    onclick={() => (passwordShowPlain = !passwordShowPlain)}
+                  >
+                    <Icon name={passwordShowPlain ? 'eye-off' : 'eye'} size={13} />
+                  </button>
+                </div>
+                <div class="ag-pwd-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    aria-label="取消解锁加密压缩包"
+                    onclick={handleCancelArchivePassword}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    disabled={archiveBusy || !passwordInput.trim()}
+                    aria-label="提交密码并在内存中解锁打开加密压缩包"
+                    onclick={() => void handleSubmitArchivePassword()}
+                  >
+                    <Icon name="unlock" size={13} />
+                    {archiveBusy ? '正在校验解密…' : '内存解锁打开'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          {:else if decodedEntry}
             <div class="ag-preview-toolbar">
               <div class="ag-preview-meta">
                 <strong>{decodedEntry.fileName}</strong>
@@ -694,15 +849,52 @@
               </button>
             </div>
 
+            <div class="ag-field">
+              <span>动图输出格式</span>
+              <div class="ag-chip-row" role="tablist" aria-label="选择动图导出格式（GIF、APNG 或动态 WebP）">
+                {#each [
+                  { id: 'gif', label: 'GIF 动图' },
+                  { id: 'apng', label: '透明 APNG' },
+                  { id: 'webp', label: '动态 WebP' },
+                ] as fmtOpt (fmtOpt.id)}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={animExportFormat === fmtOpt.id}
+                    class="ag-chip"
+                    class:active={animExportFormat === fmtOpt.id}
+                    aria-label={`选择导出 ${fmtOpt.label} 格式`}
+                    onclick={() => {
+                      animExportFormat = fmtOpt.id as AnimatedExportFormatV17;
+                      if (animExportFormat === 'gif' && gifFps > 24) gifFps = 24;
+                    }}
+                  >
+                    {fmtOpt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            {#if animExportFormat !== 'gif'}
+              <label class="ag-check">
+                <input
+                  type="checkbox"
+                  bind:checked={animTransparentBg}
+                  aria-label="保留 24 位真彩透明 Alpha 通道背景"
+                />
+                <span>保留 24 位真彩透明通道（无 256 色抖动与白边）</span>
+              </label>
+            {/if}
+
             <label class="ag-field">
               <span>帧率速度：<strong class="mono">{gifFps} FPS</strong></span>
               <input
                 type="range"
                 min="1"
-                max="24"
+                max={animExportFormat === 'gif' ? 24 : 30}
                 step="1"
                 bind:value={gifFps}
-                aria-label="设置合成动态 GIF 的每秒帧率"
+                aria-label="设置合成动图的每秒帧率"
               />
             </label>
 
@@ -758,11 +950,17 @@
               type="button"
               class="btn btn-primary full"
               disabled={gifPaths.length < 2 || gifBusy}
-              aria-label="立即合成并导出保存动态 GIF 文件"
+              aria-label="立即合成并导出保存动态图文件"
               onclick={() => void handleExportAnimatedGif()}
             >
               <Icon name="film" size={14} />
-              {gifBusy ? '正在量化调色板并编码动图…' : `合成导出 GIF 动图 (${gifPaths.length} 帧)`}
+              {gifBusy
+                ? '正在编码多帧动图…'
+                : animExportFormat === 'apng'
+                  ? `合成 24 位透明 APNG (${gifPaths.length} 帧)`
+                  : animExportFormat === 'webp'
+                    ? `合成透明动态 WebP (${gifPaths.length} 帧)`
+                    : `合成导出 GIF 动图 (${gifPaths.length} 帧)`}
             </button>
           </div>
 
@@ -1441,5 +1639,49 @@
 
   .full {
     width: 100%;
+  }
+
+  .ag-pwd-card {
+    width: min(420px, 92%);
+    padding: 20px;
+    border-radius: 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    text-align: left;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
+  }
+
+  .ag-pwd-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    color: var(--brand-primary);
+  }
+
+  .ag-pwd-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+  }
+
+  .ag-pwd-input-row {
+    display: flex;
+    gap: 6px;
+  }
+
+  .ag-pwd-input {
+    flex: 1;
+  }
+
+  .ag-pwd-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
 </style>

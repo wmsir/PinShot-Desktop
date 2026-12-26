@@ -3798,6 +3798,38 @@ async fn resolve_oneid_vault_context(
     Ok((server_url.trim_end_matches('/').to_string(), session, is_pro))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalVaultClientSession {
+    pub logged_in: bool,
+    pub server_url: String,
+    pub access_token: String,
+    pub account_name: String,
+    pub account_email: String,
+    pub is_pro: bool,
+}
+
+#[tauri::command]
+pub async fn doc_vault_get_client_session(
+    app: tauri::AppHandle,
+) -> Result<PersonalVaultClientSession, String> {
+    match resolve_oneid_vault_context(&app).await {
+        Ok((base_url, session, is_pro)) => Ok(PersonalVaultClientSession {
+            logged_in: true,
+            server_url: base_url,
+            access_token: session.access_token,
+            account_name: session.name,
+            account_email: session.email,
+            is_pro,
+        }),
+        Err(_) => Ok(PersonalVaultClientSession {
+            logged_in: false,
+            server_url: "https://fwpt.cn/pinshot-api".to_string(),
+            ..Default::default()
+        }),
+    }
+}
+
 #[tauri::command]
 pub async fn doc_vault_get_quota(
     app: tauri::AppHandle,

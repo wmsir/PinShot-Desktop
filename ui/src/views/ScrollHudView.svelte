@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
   import Icon from '../components/Icon.svelte';
   import {
     cancelScrollCapture,
@@ -7,6 +8,7 @@
     frameUrl,
     getAppSettings,
     getScrollProgress,
+    isTauriRuntime,
     resolveSaveTargetPath,
     startWindowDragFromEvent,
     subscribeEvent,
@@ -24,6 +26,16 @@
     type ScrollCaptureDirection,
     type ScrollSpeedPresetId,
   } from '../lib/apiCaptureUltimate';
+  import {
+    captureScrollSeamSnapshot,
+    clampSeamAdjustment,
+    commitScrollSeamStitch,
+    getScrollSeamFrames,
+    previewScrollSeamAdjustment,
+    type ScrollSeamAdjustmentInput,
+    type ScrollSeamPreviewResult,
+    type ScrollSeamSessionSnapshot,
+  } from '../lib/apiCaptureStudioV17';
 
   let progress = $state<ScrollStitchProgress>({
     sessionId: '',
@@ -48,6 +60,19 @@
   let direction = $state<ScrollCaptureDirection>('vertical');
   let speedPreset = $state<ScrollSpeedPresetId>('normal');
   let switchingDirection = $state(false);
+
+  // Item 10: Interactive Seam Alignment & Overlap Fine-Tuner ("微调拼接缝")
+  let seamDrawerOpen = $state(false);
+  let loadingSeams = $state(false);
+  let previewingSeam = $state(false);
+  let seamSnapshot = $state<ScrollSeamSessionSnapshot | null>(null);
+  let seamAdjustments = $state<ScrollSeamAdjustmentInput[]>([]);
+  let selectedSeamIdx = $state(0);
+  let seamPreview = $state<ScrollSeamPreviewResult | null>(null);
+  let seamPreviewSeq = $state(0);
+
+  const activeSeamAdj = $derived(seamAdjustments[selectedSeamIdx] ?? null);
+  const activeSeamMeta = $derived(seamSnapshot?.seams[selectedSeamIdx] ?? null);
 
   const SPEED_OPTIONS: Array<{ id: ScrollSpeedPresetId; label: string }> = [
     { id: 'slow', label: '慢' },
@@ -84,6 +109,7 @@
         if (disposed) return;
         if (next.mergedFrames !== progress.mergedFrames) {
           previewSeq += 1;
+          void captureScrollSeamSnapshot().catch(() => null);
         }
         progress = next;
         if (next.sessionId && next.status === 'capturing') {
@@ -166,6 +192,117 @@
       errorTip = String(err);
     } finally {
       switchingDirection = false;
+    }
+  }
+
+  async function syncHudWindowSize(openDrawer: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().setSize(
+        new LogicalSize(openDrawer ? 430 : 360, openDrawer ? 640 : 340)
+      );
+    } catch {
+      // Ignore resize errors outside desktop runtime
+    }
+  }
+
+  async function requestSeamPreview(adj: ScrollSeamAdjustmentInput): Promise<void> {
+    previewingSeam = true;
+    errorTip = '';
+    try {
+      const res = await previewScrollSeamAdjustment(adj);
+      seamPreview = res;
+      seamPreviewSeq += 1;
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      previewingSeam = false;
+    }
+  }
+
+  async function toggleSeamDrawer(): Promise<void> {
+    const nextOpen = !seamDrawerOpen;
+    seamDrawerOpen = nextOpen;
+    await syncHudWindowSize(nextOpen);
+    if (!nextOpen) return;
+
+    loadingSeams = true;
+    errorTip = '';
+    try {
+      if (progress.autoScrollActive) {
+        await stopAutoScrollDriver().catch(() => null);
+        progress = await toggleScrollAuto(false).catch(() => progress);
+      }
+      await captureScrollSeamSnapshot().catch(() => null);
+      const snap = await getScrollSeamFrames();
+      seamSnapshot = snap;
+      seamAdjustments = snap.seams.map((s) => ({
+        seamIndex: s.seamIndex,
+        dx: s.dx,
+        dy: s.dy,
+        overlapPx: s.overlapPx,
+        trimTopPx: s.trimTopPx,
+        trimBottomPx: s.trimBottomPx,
+      }));
+      selectedSeamIdx = 0;
+      if (seamAdjustments.length > 0) {
+        await requestSeamPreview(seamAdjustments[0]);
+      } else {
+        seamPreview = null;
+      }
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      loadingSeams = false;
+    }
+  }
+
+  async function handleSelectSeam(idx: number): Promise<void> {
+    if (idx < 0 || idx >= seamAdjustments.length) return;
+    selectedSeamIdx = idx;
+    await requestSeamPreview(seamAdjustments[idx]);
+  }
+
+  async function patchActiveSeam(partial: Partial<ScrollSeamAdjustmentInput>): Promise<void> {
+    const curr = seamAdjustments[selectedSeamIdx];
+    const meta = seamSnapshot?.seams[selectedSeamIdx];
+    if (!curr || !meta) return;
+    const axisSpan =
+      seamSnapshot?.direction === 'horizontal' ? meta.frameWidth : meta.frameHeight;
+    const clamped = clampSeamAdjustment({ ...curr, ...partial }, Math.max(32, axisSpan));
+    seamAdjustments = seamAdjustments.map((item, i) => (i === selectedSeamIdx ? clamped : item));
+    await requestSeamPreview(clamped);
+  }
+
+  async function handleCommitSeamStitch(
+    action: 'copy' | 'save' | 'pin' | 'annotate'
+  ): Promise<void> {
+    if (busy || seamAdjustments.length === 0) return;
+    busy = true;
+    errorTip = '';
+    try {
+      let targetPath: string | undefined = undefined;
+      if (action === 'save') {
+        const st = await getAppSettings();
+        const ext = st.exportFormat === 'jpeg' ? 'jpg' : st.exportFormat;
+        const baseName = previewFilenameTemplate(st.filenameTemplate, 'scroll_seam');
+        const picked = await resolveSaveTargetPath(
+          st.autoSaveToDownloadDir,
+          baseName,
+          ext,
+          `${ext.toUpperCase()} 精调长截图`
+        );
+        if (picked === null) {
+          busy = false;
+          return;
+        }
+        targetPath = picked;
+      }
+      await commitScrollSeamStitch(seamAdjustments, action, targetPath);
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
     }
   }
 
@@ -327,7 +464,235 @@
           </button>
         {/each}
       </div>
+
+      <button
+        type="button"
+        class="hud-btn seam-toggle-btn"
+        class:active={seamDrawerOpen}
+        disabled={busy || progress.mergedFrames < 2}
+        aria-expanded={seamDrawerOpen}
+        aria-label="打开或收起拼接缝手动微调器"
+        title="逐缝检查并像素级微调重叠像素与固定栏裁剪"
+        onclick={() => void toggleSeamDrawer()}
+      >
+        微调拼接缝
+      </button>
     </div>
+
+    {#if seamDrawerOpen}
+      <section class="seam-drawer" aria-label="拼接缝手动微调器">
+        <div class="seam-head">
+          <strong>拼接缝微调器（{seamSnapshot?.seams.length ?? 0} 处接缝）</strong>
+          {#if seamPreview}
+            <span class="mono seam-score">
+              对齐度 {Math.round(seamPreview.alignmentScore * 100)}%
+            </span>
+          {/if}
+        </div>
+
+        {#if loadingSeams}
+          <div class="seam-empty">正在载入各帧拼接缝数据…</div>
+        {:else if !seamSnapshot || seamAdjustments.length === 0}
+          <div class="seam-empty">请先滚动采集至少 2 帧画面后再进行拼接缝微调。</div>
+        {:else}
+          <div class="seam-tabs" role="tablist" aria-label="选择需要检查和微调的拼接缝">
+            {#each seamSnapshot.seams as seam, idx (seam.seamIndex)}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedSeamIdx === idx}
+                class="seam-tab"
+                class:active={selectedSeamIdx === idx}
+                aria-label={`检查第 ${idx + 1} 处拼接缝，帧 ${idx + 1} 到帧 ${idx + 2}`}
+                onclick={() => void handleSelectSeam(idx)}
+              >
+                缝 {idx + 1}→{idx + 2}
+                <span class="mono seam-conf">{Math.round(seam.confidence * 100)}%</span>
+              </button>
+            {/each}
+          </div>
+
+          <div class="seam-preview-box">
+            {#if seamPreview?.previewFrameId}
+              <img
+                src={`${frameUrl(seamPreview.previewFrameId)}?sv=${seamPreviewSeq}`}
+                alt={`第 ${selectedSeamIdx + 1} 处拼接缝实时对齐预览`}
+                class="seam-preview-img"
+              />
+            {:else}
+              <div class="seam-empty">{previewingSeam ? '正在渲染对齐预览…' : '暂无预览'}</div>
+            {/if}
+          </div>
+
+          {#if activeSeamAdj && activeSeamMeta}
+            <div class="seam-ctrl-row">
+              <span class="seam-lbl mono">重叠 {activeSeamAdj.overlapPx}px</span>
+              <div class="seam-nudges" role="group" aria-label="微调重叠像素">
+                <button
+                  type="button"
+                  class="nudge-btn mono"
+                  aria-label="重叠像素减少 10 像素"
+                  onclick={() =>
+                    void patchActiveSeam({ overlapPx: activeSeamAdj.overlapPx - 10 })}
+                >
+                  -10
+                </button>
+                <button
+                  type="button"
+                  class="nudge-btn mono"
+                  aria-label="重叠像素减少 1 像素"
+                  onclick={() =>
+                    void patchActiveSeam({ overlapPx: activeSeamAdj.overlapPx - 1 })}
+                >
+                  -1
+                </button>
+                <button
+                  type="button"
+                  class="nudge-btn mono"
+                  aria-label="重叠像素增加 1 像素"
+                  onclick={() =>
+                    void patchActiveSeam({ overlapPx: activeSeamAdj.overlapPx + 1 })}
+                >
+                  +1
+                </button>
+                <button
+                  type="button"
+                  class="nudge-btn mono"
+                  aria-label="重叠像素增加 10 像素"
+                  onclick={() =>
+                    void patchActiveSeam({ overlapPx: activeSeamAdj.overlapPx + 10 })}
+                >
+                  +10
+                </button>
+              </div>
+            </div>
+
+            <div class="seam-ctrl-row">
+              <span class="seam-lbl mono">
+                {seamSnapshot.direction === 'horizontal'
+                  ? `纵向微偏 ${activeSeamAdj.dy}px`
+                  : `横向微偏 ${activeSeamAdj.dx}px`}
+              </span>
+              <div class="seam-nudges" role="group" aria-label="微调副轴对齐偏移">
+                <button
+                  type="button"
+                  class="nudge-btn mono"
+                  aria-label="副轴偏移减 1 像素"
+                  onclick={() =>
+                    void patchActiveSeam(
+                      seamSnapshot?.direction === 'horizontal'
+                        ? { dy: activeSeamAdj.dy - 1 }
+                        : { dx: activeSeamAdj.dx - 1 }
+                    )}
+                >
+                  -1px
+                </button>
+                <button
+                  type="button"
+                  class="nudge-btn"
+                  aria-label="副轴偏移归零"
+                  onclick={() =>
+                    void patchActiveSeam(
+                      seamSnapshot?.direction === 'horizontal' ? { dy: 0 } : { dx: 0 }
+                    )}
+                >
+                  归零
+                </button>
+                <button
+                  type="button"
+                  class="nudge-btn mono"
+                  aria-label="副轴偏移加 1 像素"
+                  onclick={() =>
+                    void patchActiveSeam(
+                      seamSnapshot?.direction === 'horizontal'
+                        ? { dy: activeSeamAdj.dy + 1 }
+                        : { dx: activeSeamAdj.dx + 1 }
+                    )}
+                >
+                  +1px
+                </button>
+              </div>
+            </div>
+
+            <div class="seam-trim-grid">
+              <label class="seam-trim-field">
+                <span>
+                  {seamSnapshot.direction === 'horizontal'
+                    ? `左侧固定栏裁剪 (${activeSeamAdj.trimTopPx}px)`
+                    : `顶部固定栏裁剪 (${activeSeamAdj.trimTopPx}px)`}
+                </span>
+                <input
+                  type="range"
+                  min="0"
+                  max="200"
+                  step="2"
+                  value={activeSeamAdj.trimTopPx}
+                  aria-label="调节顶部或左侧固定栏裁剪像素"
+                  onchange={(e) =>
+                    void patchActiveSeam({ trimTopPx: Number(e.currentTarget.value) })}
+                />
+              </label>
+              <label class="seam-trim-field">
+                <span>
+                  {seamSnapshot.direction === 'horizontal'
+                    ? `右侧固定栏裁剪 (${activeSeamAdj.trimBottomPx}px)`
+                    : `底部固定栏裁剪 (${activeSeamAdj.trimBottomPx}px)`}
+                </span>
+                <input
+                  type="range"
+                  min="0"
+                  max="200"
+                  step="2"
+                  value={activeSeamAdj.trimBottomPx}
+                  aria-label="调节底部或右侧固定栏裁剪像素"
+                  onchange={(e) =>
+                    void patchActiveSeam({ trimBottomPx: Number(e.currentTarget.value) })}
+                />
+              </label>
+            </div>
+
+            <div class="seam-commit-row">
+              <button
+                type="button"
+                class="hud-btn"
+                disabled={busy}
+                aria-label="应用无损重拼并进入标注画布"
+                onclick={() => void handleCommitSeamStitch('annotate')}
+              >
+                重拼标注
+              </button>
+              <button
+                type="button"
+                class="hud-btn"
+                disabled={busy}
+                aria-label="应用无损重拼并置顶贴图"
+                onclick={() => void handleCommitSeamStitch('pin')}
+              >
+                重拼贴图
+              </button>
+              <button
+                type="button"
+                class="hud-btn"
+                disabled={busy}
+                aria-label="应用无损重拼并复制到剪贴板"
+                onclick={() => void handleCommitSeamStitch('copy')}
+              >
+                重拼复制
+              </button>
+              <button
+                type="button"
+                class="hud-btn primary"
+                disabled={busy}
+                aria-label="应用无损重拼并保存文件"
+                onclick={() => void handleCommitSeamStitch('save')}
+              >
+                无损保存
+              </button>
+            </div>
+          {/if}
+        {/if}
+      </section>
+    {/if}
 
     <div class="finish-row">
       <button
@@ -596,5 +961,149 @@
 
   .hud-btn.primary:hover:not(:disabled) {
     background: #1d5ce0;
+  }
+
+  .seam-toggle-btn {
+    padding: 0 9px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .seam-drawer {
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .seam-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: #e0f2fe;
+  }
+
+  .seam-score {
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 99px;
+    background: rgba(16, 185, 129, 0.24);
+    color: #6ee7b7;
+  }
+
+  .seam-tabs {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .seam-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .seam-tab {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: rgba(255, 255, 255, 0.08);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .seam-tab.active {
+    background: #0284c7;
+    color: #ffffff;
+  }
+
+  .seam-conf {
+    font-size: 9.5px;
+    opacity: 0.85;
+  }
+
+  .seam-preview-box {
+    height: 118px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .seam-preview-img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  .seam-empty {
+    font-size: 11px;
+    color: #94a3b8;
+    text-align: center;
+    padding: 12px 6px;
+  }
+
+  .seam-ctrl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .seam-lbl {
+    font-size: 11px;
+    color: #cbd5e1;
+  }
+
+  .seam-nudges {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .nudge-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.12);
+    color: #f8fafc;
+  }
+
+  .nudge-btn:hover {
+    background: rgba(56, 189, 248, 0.35);
+  }
+
+  .seam-trim-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .seam-trim-field {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 10px;
+    color: #94a3b8;
+  }
+
+  .seam-commit-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
   }
 </style>

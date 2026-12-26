@@ -3,6 +3,17 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
   import PdfVisualEditorModal from './PdfVisualEditorModal.svelte';
+  import DocProjectorAndBookModal from './DocProjectorAndBookModal.svelte';
+  import CloudVaultProDrawer from './CloudVaultProDrawer.svelte';
+  import {
+    DEFAULT_VAULT_SERVER_URL,
+    docVaultGetClientSession,
+  } from '../lib/apiVaultV17';
+  import {
+    docExportPdfCleanOfficeV17,
+    docExtractTablesProV17,
+    docRecognizeHandwrittenV17,
+  } from '../lib/apiDocV17';
   import type { MediaSourceConfig, MediaSourcePreset } from '../lib/types';
   import {
     docAutoCountObjects,
@@ -471,6 +482,24 @@
   let personalVaultShowMkdir = $state(false);
   let personalVaultLocalSyncDir = $state('');
   let personalVaultSyncReport = $state<PersonalVaultSyncReport | null>(null);
+  let showVaultProDrawer = $state(false);
+  let vaultProToken = $state('');
+  let vaultProServerUrl = $state(DEFAULT_VAULT_SERVER_URL);
+
+  async function openVaultProDrawer(): Promise<void> {
+    try {
+      const sess = await docVaultGetClientSession();
+      if (!sess.loggedIn || !sess.accessToken) {
+        notify('请先在窗口右上角登录官方通行证后再使用高级云空间管理');
+        return;
+      }
+      vaultProToken = sess.accessToken;
+      vaultProServerUrl = sess.serverUrl || DEFAULT_VAULT_SERVER_URL;
+      showVaultProDrawer = true;
+    } catch (err) {
+      notify(`加载云空间会话失败：${String(err)}`);
+    }
+  }
 
   // =========================================================================
   // Sub-tab 2: OCR, Math/Chem Formula & 2D Table Extraction
@@ -499,6 +528,8 @@
   let pdfConvertFormat = $state<PdfConvertFormat>('docx');
   let pdfConvertLayout = $state<PptxLayoutMode>('editableOverlay');
   let showPdfVisualEditor = $state(false);
+  let showProjectorBookModal = $state(false);
+  let projectorBookInitialTab = $state<'projector' | 'book'>('projector');
   let officeToPdfSourcePath = $state('');
 
   // =========================================================================
@@ -1919,6 +1950,115 @@
     }
   }
 
+  async function runProTableV17Extract(): Promise<void> {
+    if (ocrPaths.length === 0) {
+      notify('请先添加至少 1 张含三线表、无框表、曲面表或跨页续表的图片', true);
+      return;
+    }
+    busyMessage = `正在对 ${ocrPaths.length} 页执行曲面拉直、三线表/无框表切列与跨页续表合并…`;
+    try {
+      const res = await docExtractTablesProV17({
+        imagePaths: ocrPaths,
+        sheetName: xlsxSheetName.trim() || '智能提取表格',
+        exportXlsxPath: null,
+      });
+      if (res.table && res.table.rows.length > 0) {
+        editableTableRows = res.table.rows.map((r) => [...r]);
+        const styleName =
+          res.tableStyle === 'three_line'
+            ? '三线表'
+            : res.tableStyle === 'grid'
+              ? '框线表'
+              : '无框表';
+        const extras: string[] = [];
+        if (res.dewarped) extras.push('已自动拉直曲面行');
+        if (res.mergedSplitPages > 0) extras.push(`已合并 ${res.mergedSplitPages} 页跨页续表`);
+        const suffix = extras.length > 0 ? `（${extras.join(' · ')}）` : '';
+        notify(
+          `智能表格提取完成：识别为${styleName}，共 ${res.table.rows.length} 行 × ${res.table.columnCount} 列${suffix}`
+        );
+      } else {
+        notify('未在所选图片中检测到结构化多列表格', true);
+      }
+    } catch (e) {
+      notify(`高级表格提取失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runHandwrittenV17Recognize(): Promise<void> {
+    if (ocrPaths.length === 0) {
+      notify('请先添加手写公式或手绘表格照片', true);
+      return;
+    }
+    busyMessage = '正在提取手写笔迹骨架并识别数学公式与手绘表格…';
+    try {
+      const res = await docRecognizeHandwrittenV17({
+        imagePath: ocrPaths[0],
+        strokes: null,
+        ocrHint: manualFormulaInput.trim() || null,
+      });
+      if (res.formulas.length > 0) {
+        recognizedFormulas = [
+          ...res.formulas.map((f) => ({ ...f, bounds: null })),
+          ...recognizedFormulas.filter((old) => !res.formulas.some((nf) => nf.latex === old.latex)),
+        ];
+      }
+      if (res.freehandTable && res.freehandTable.rows.length > 0) {
+        editableTableRows = res.freehandTable.rows.map((r) => [...r]);
+      }
+      if (res.formulas.length === 0 && !res.freehandTable) {
+        notify('未从当前手写图片中检出明显公式或手绘网格，可在公式栏直接输入表达式辅助转换', true);
+      } else {
+        notify(
+          `手写识别完成：提取 ${res.formulas.length} 条公式${res.freehandTable ? ` + ${res.freehandTable.rows.length} 行手绘表格` : ''}`
+        );
+      }
+    } catch (e) {
+      notify(`手写识别失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runPdfCleanOfficeV17(): Promise<void> {
+    if (!pdfSourcePath) {
+      notify('请先选择一份待转换的 PDF 文档', true);
+      return;
+    }
+    const fmt: 'docx' | 'pptx' = pdfConvertFormat === 'pptx' ? 'pptx' : 'docx';
+    const stem = fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '') || '精排版文档';
+    const target = await pickSaveFilePath(
+      `${stem}_精排去页眉页脚.${fmt}`,
+      fmt === 'pptx' ? 'PPT 演示文稿 (.pptx)' : 'Word 文档 (.docx)',
+      [fmt]
+    );
+    if (!target) return;
+    busyMessage = `正在剥离重复页眉页脚、拼接跨页断句并保留矢量图表导出为 .${fmt}…`;
+    try {
+      const res = await docExportPdfCleanOfficeV17({
+        pdfPath: pdfSourcePath,
+        password: pdfUnlockPwd.trim() || null,
+        format: fmt,
+        layoutMode: pdfConvertLayout,
+        targetPath: target,
+      });
+      const details: string[] = [];
+      if (res.strippedHeader) details.push(`已分离页眉「${res.strippedHeader.slice(0, 14)}」`);
+      if (res.joinedCrossPageParagraphs > 0) {
+        details.push(`跨页连句 ${res.joinedCrossPageParagraphs} 处`);
+      }
+      if (res.preservedChartCount > 0) details.push(`保留矢量图表 ${res.preservedChartCount} 幅`);
+      const detailStr = details.length > 0 ? `（${details.join(' · ')}）` : '';
+      notify(`精排版导出完成${detailStr}：${res.savedPath}`);
+    } catch (e) {
+      notify(`精排版导出失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
   async function runCloudOauthBrowserLogin(targetSourceId?: string, providerHint?: string): Promise<void> {
     if (!oauthClientId.trim()) {
       notify('请先填写网盘开放平台应用 Client ID', true);
@@ -2988,6 +3128,32 @@
             <span>免手触翻页连拍{autoCapturedPages.length > 0 ? ` (${autoCapturedPages.length})` : ''}</span>
           </button>
 
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-label="打开投影幕布与白板黑板净化转 PPT 工作台"
+            onclick={() => {
+              projectorBookInitialTab = 'projector';
+              showProjectorBookModal = true;
+            }}
+          >
+            <Icon name="monitor" size={13} />
+            <span>黑板 / 投影转 PPT</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-label="打开拍书印刷页码自动排序与缺页检测工具"
+            onclick={() => {
+              projectorBookInitialTab = 'book';
+              showProjectorBookModal = true;
+            }}
+          >
+            <Icon name="book-open" size={13} />
+            <span>拍书页码排序</span>
+          </button>
+
           {#if scanSourcePath}
             <span class="file-chip mono" title={scanSourcePath}>
               <Icon name="image" size={13} />
@@ -3566,6 +3732,28 @@
           >
             <Icon name="sparkles" size={14} />
             <span>开始识字与表格提取（{ocrPaths.length} 页）</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-label="执行三线表、曲面表拉直与跨页续表自动合并"
+            disabled={ocrPaths.length === 0 || Boolean(busyMessage)}
+            onclick={runProTableV17Extract}
+          >
+            <Icon name="grid" size={13} />
+            <span>三线表 / 续表合并</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-label="识别手写数学公式与手绘网格表格"
+            disabled={ocrPaths.length === 0 || Boolean(busyMessage)}
+            onclick={runHandwrittenV17Recognize}
+          >
+            <Icon name="edit" size={13} />
+            <span>手写公式 / 手绘表</span>
           </button>
 
           {#if ocrPaths.length > 0}
@@ -4205,6 +4393,19 @@
                 <Icon name="download" size={13} />
                 <span>开始转换导出</span>
               </button>
+
+              {#if pdfConvertFormat === 'docx' || pdfConvertFormat === 'pptx'}
+                <button
+                  type="button"
+                  class="btn btn-soft btn-sm"
+                  aria-label="去页眉页脚并保留矢量图表精排版导出 Word 或 PPT"
+                  disabled={!pdfSourcePath || Boolean(busyMessage)}
+                  onclick={runPdfCleanOfficeV17}
+                >
+                  <Icon name="sparkles" size={13} />
+                  <span>精排版去页眉页脚导出</span>
+                </button>
+              {/if}
             </div>
           </div>
 
@@ -5489,6 +5690,16 @@
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
+                aria-label="打开高级个人云空间管理（500MB分片秒传、历史版本回滚、OCR全文检索与一键加密分享）"
+                disabled={Boolean(busyMessage)}
+                onclick={openVaultProDrawer}
+              >
+                <Icon name="cloud" size={13} />
+                <span>高级管理（分片/版本/全文搜/分享）</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
                 aria-label="上传本地文档或扫描件至官方个人云空间"
                 disabled={Boolean(busyMessage)}
                 onclick={uploadToPersonalVault}
@@ -6454,6 +6665,29 @@
   onClose={() => (showPdfVisualEditor = false)}
   onSaved={(savedPath) => {
     void loadPdfFile(savedPath);
+  }}
+  onNotify={notify}
+/>
+
+<DocProjectorAndBookModal
+  open={showProjectorBookModal}
+  initialTab={projectorBookInitialTab}
+  onClose={() => (showProjectorBookModal = false)}
+  onApplySortedBookPages={(sortedPaths) => {
+    batchPaths = [...sortedPaths];
+    subTab = 'pdf';
+  }}
+  onNotify={notify}
+/>
+
+<CloudVaultProDrawer
+  open={showVaultProDrawer}
+  accessToken={vaultProToken}
+  serverUrl={vaultProServerUrl}
+  initialFolder={personalVaultFolder}
+  onClose={() => {
+    showVaultProDrawer = false;
+    void refreshPersonalVault(personalVaultFolder);
   }}
   onNotify={notify}
 />

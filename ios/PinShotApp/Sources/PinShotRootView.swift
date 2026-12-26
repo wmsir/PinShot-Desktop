@@ -64,6 +64,13 @@ struct PinShotRootView: View {
     @State private var standalonePhotoViewerMode: Bool = false
     @State private var showDocScannerHub: Bool = false
     @State private var docScannerInitialTab: Int = 0
+    @State private var pendingSharedURLs: [URL] = []
+    @State private var showSharedRouteSheet: Bool = false
+    @State private var showMediaKaraokeV17Sheet: Bool = false
+    @State private var vocalModeV17: VocalIsolationModeV17 = .original
+    @State private var lyricsOffsetMsV17: Int64 = 0
+    @State private var hdrModeV17: HdrTransferModeV17 = .hdr10Pq
+    @State private var toneCurveV17: ToneMapCurvePresetV17 = .acesFilmic
     @State private var pinsHistorySubTab: Int = 0
     @State private var mediaSubTab: Int = 0
     @State private var posterFilter: String = "ALL"
@@ -205,6 +212,7 @@ struct PinShotRootView: View {
             player.onPlaybackTick = { curMs, durMs in
                 handlePlaybackTick(curMs: curMs, durMs: durMs)
             }
+            checkAppGroupSharedQueue()
         }
         .onChange(of: bannerMessage) { msg in
             bannerDismissTask?.cancel()
@@ -225,6 +233,8 @@ struct PinShotRootView: View {
         .onChange(of: scenePhase) { phase in
             if phase != .active {
                 saveCurrentResumePosition()
+            } else {
+                checkAppGroupSharedQueue()
             }
         }
         .onOpenURL { url in
@@ -284,6 +294,30 @@ struct PinShotRootView: View {
                 }
             )
         }
+        .sheet(isPresented: $showSharedRouteSheet) {
+            IncomingSharedQuickRouteSheet(
+                urls: pendingSharedURLs,
+                onSelect: { intent in
+                    showSharedRouteSheet = false
+                    applySharedQuickRoute(intent, urls: pendingSharedURLs)
+                },
+                onDismiss: { showSharedRouteSheet = false }
+            )
+        }
+        .sheet(isPresented: $showMediaKaraokeV17Sheet) {
+            MediaKaraokeAndHdrV17Sheet(
+                vocalMode: $vocalModeV17,
+                lyricsOffsetMs: $lyricsOffsetMsV17,
+                hdrMode: $hdrModeV17,
+                toneCurve: $toneCurveV17,
+                onSaveMetadata: { title, lyrics in
+                    let hint = title.isEmpty ? "已应用人声分离/歌词偏移/HDR设置" : "已保存内嵌音频标签「\(title)」与歌词"
+                    let _ = lyrics
+                    flashHud(hint)
+                },
+                onDismiss: { showMediaKaraokeV17Sheet = false }
+            )
+        }
     }
 
     // MARK: - Tab 2: Unified Pins & History Hub
@@ -313,12 +347,18 @@ struct PinShotRootView: View {
     private var mediaHubTab: some View {
         VStack(spacing: 0) {
             if !screenLocked || mediaSubTab != 0 {
-                Picker("全能影音", selection: $mediaSubTab) {
-                    Text("影院播放").tag(0)
-                    Text("海报墙").tag(1)
-                    Text("云盘/NAS").tag(2)
+                HStack(spacing: 8) {
+                    Picker("全能影音", selection: $mediaSubTab) {
+                        Text("影院播放").tag(0)
+                        Text("海报墙").tag(1)
+                        Text("云盘/NAS").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    Button("K歌/HDR") { showMediaKaraokeV17Sheet = true }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                 }
-                .pickerStyle(.segmented)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(PinShotTheme.canvas)
@@ -1235,11 +1275,65 @@ struct PinShotRootView: View {
         }
     }
 
+    private func checkAppGroupSharedQueue() {
+        let imported = IosSharedImportBridge.consumePendingImports(into: studio.exportsDir)
+        guard !imported.items.isEmpty else { return }
+        pendingSharedURLs = imported.items
+        switch imported.preferredRoute {
+        case "ocr": applySharedQuickRoute(.ocr, urls: imported.items)
+        case "convert": applySharedQuickRoute(.convert, urls: imported.items)
+        case "viewer": applySharedQuickRoute(.viewer, urls: imported.items)
+        case "vault": applySharedQuickRoute(.vault, urls: imported.items)
+        case "pin": applySharedQuickRoute(.pin, urls: imported.items)
+        default: showSharedRouteSheet = true
+        }
+    }
+
+    private func applySharedQuickRoute(_ intent: IosQuickRouteIntent, urls: [URL]) {
+        guard let first = urls.first else { return }
+        switch intent {
+        case .ocr:
+            docScannerInitialTab = 1
+            showDocScannerHub = true
+            bannerMessage = "已接收 \(urls.count) 份文件，前往离线识字提取"
+        case .convert:
+            docScannerInitialTab = 2
+            showDocScannerHub = true
+            bannerMessage = "已接收 \(urls.count) 份文件，前往 Word·Excel·PDF 转换"
+        case .viewer:
+            studio.pendingIncomingViewerURL = first
+            selectedTab = 1
+            standalonePhotoViewerMode = true
+            bannerMessage = "已在极速看图 / 归档直读中打开文件"
+        case .vault:
+            docScannerInitialTab = 3
+            showDocScannerHub = true
+            bannerMessage = "已准备 4 MB 分片与秒传，前往个人云空间上传"
+        case .pin:
+            let pin = PinCardItem(
+                id: "pin_share_\(UUID().uuidString.prefix(6))",
+                title: first.lastPathComponent,
+                imagePath: first.path
+            )
+            studio.floatingPin = pin
+            selectedTab = 2
+            bannerMessage = "已置顶悬浮参考贴图「\(first.lastPathComponent)」"
+        }
+    }
+
     private func handleIncomingURL(_ url: URL) {
+        if url.scheme?.lowercased() == "pinshot" {
+            checkAppGroupSharedQueue()
+            if pendingSharedURLs.isEmpty {
+                bannerMessage = "已通过系统快捷入口唤起瞬贴 PinShot"
+            }
+            return
+        }
         let ext = url.pathExtension.lowercased()
         let viewerExts: Set<String> = [
             "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff",
-            "ico", "dng", "raw", "cr2", "nef", "arw", "psd", "svg", "avif", "pdf"
+            "ico", "dng", "raw", "cr2", "cr3", "nef", "arw", "psd", "svg", "avif", "pdf",
+            "zip", "cbz", "7z", "rar", "cbr", "dwg", "dxf"
         ]
         if viewerExts.contains(ext) {
             let accessed = url.startAccessingSecurityScopedResource()
@@ -1247,10 +1341,8 @@ struct PinShotRootView: View {
             let fname = url.lastPathComponent.isEmpty ? "file.\(ext)" : url.lastPathComponent
             let dest = studio.exportsDir.appendingPathComponent("open_\(UUID().uuidString.prefix(6))_\(fname)")
             if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                studio.pendingIncomingViewerURL = dest
-                selectedTab = 1
-                standalonePhotoViewerMode = true
-                bannerMessage = ext == "pdf" ? "已在极速看图独立模式打开 PDF 文档" : "已在极速看图独立模式打开图片"
+                pendingSharedURLs = [dest]
+                showSharedRouteSheet = true
                 return
             }
         }

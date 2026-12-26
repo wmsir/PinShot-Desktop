@@ -116,6 +116,7 @@ import cn.fwpt.pinshot.mobile.core.PhotoViewerAlgorithms
 import cn.fwpt.pinshot.mobile.core.SlideshowTransitionStyle
 import cn.fwpt.pinshot.mobile.core.StudioBitmapEngine
 import cn.fwpt.pinshot.mobile.core.StudioRepository
+import cn.fwpt.pinshot.mobile.core.PhotoUltimateV17Engine
 import cn.fwpt.pinshot.mobile.core.ViewerBackdropMode
 import cn.fwpt.pinshot.mobile.core.ViewerSortField
 import kotlinx.coroutines.Dispatchers
@@ -145,7 +146,8 @@ private enum class MobileViewerSheet {
     GIF_GRID_COLLAGE,
     MULTI_COMPARE,
     SLIDESHOW_SETTINGS,
-    CAD_PSD_RAW
+    CAD_PSD_RAW,
+    ULTIMATE_V17_TOOLKIT
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -913,6 +915,11 @@ fun PhotoViewerScreen(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.height(32.dp)
                     ) { Text("动图/九宫/画报", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { activeSheet = MobileViewerSheet.ULTIMATE_V17_TOOLKIT },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("7Z/RAR/APNG/CR3", fontSize = 11.sp) }
                 }
 
                 if (filteredAlbum.isEmpty()) {
@@ -1505,6 +1512,9 @@ fun PhotoViewerScreen(
                             pendingSpecialUri = null
                             activeSheet = MobileViewerSheet.CAD_PSD_RAW
                         }
+                        ViewerDockChip("7Z/RAR/APNG") {
+                            activeSheet = MobileViewerSheet.ULTIMATE_V17_TOOLKIT
+                        }
                         ViewerDockChip("属性/EXIF") { activeSheet = MobileViewerSheet.INFO_EXIF }
                         ViewerDockChip("取色", active = eyedropperMode) { eyedropperMode = !eyedropperMode }
                         ViewerDockChip("配乐幻灯片", active = slideshowActive) { activeSheet = MobileViewerSheet.SLIDESHOW_SETTINGS }
@@ -1959,6 +1969,59 @@ fun PhotoViewerScreen(
                     onNotify("已载入画面：$label (${bmp.width}×${bmp.height})")
                 },
                 onNotify = onNotify,
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
+            )
+        }
+
+        MobileViewerSheet.ULTIMATE_V17_TOOLKIT -> {
+            PhotoUltimateV17ToolkitDialog(
+                onOpenArchiveUnlock = { pass ->
+                    activeSheet = MobileViewerSheet.ARCHIVE_READER
+                    val hint = if (pass.isBlank()) "已打开 7Z/RAR/ZIP 归档浏览器" else "已带密码解锁就绪，请选择加密压缩包"
+                    onNotify(hint)
+                },
+                onExportApng = {
+                    activeSheet = MobileViewerSheet.NONE
+                    val bmp = activeBitmap
+                    if (bmp == null) {
+                        onNotify("请先打开至少一张图片以合成透明通道 APNG")
+                    } else {
+                        scope.launch {
+                            val res = withContext(Dispatchers.Default) {
+                                val w = min(bmp.width, 512)
+                                val h = min(bmp.height, 512)
+                                val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+                                val px = IntArray(w * h)
+                                scaled.getPixels(px, 0, w, 0, 0, w, h)
+                                if (scaled !== bmp) scaled.recycle()
+                                val rgba = ByteArray(w * h * 4)
+                                for (i in px.indices) {
+                                    val c = px[i]
+                                    rgba[i * 4] = ((c ushr 16) and 0xFF).toByte()
+                                    rgba[i * 4 + 1] = ((c ushr 8) and 0xFF).toByte()
+                                    rgba[i * 4 + 2] = (c and 0xFF).toByte()
+                                    rgba[i * 4 + 3] = ((c ushr 24) and 0xFF).toByte()
+                                }
+                                PhotoUltimateV17Engine.encodeApngRgba(
+                                    listOf(cn.fwpt.pinshot.mobile.core.ApngFrameSpec(w, h, rgba))
+                                )
+                            }
+                            res.onSuccess { bytes ->
+                                onNotify("已生成 24 位透明通道 APNG（${bytes.size / 1024} KB）")
+                            }.onFailure { err ->
+                                onNotify("APNG 合成失败：${err.message}")
+                            }
+                        }
+                    }
+                },
+                onInspectCr3OrPsd = {
+                    activeSheet = MobileViewerSheet.CAD_PSD_RAW
+                    onNotify("请选择 PSD / CR3 文件以解析图层树、CMYK 与原片预览")
+                },
+                onInspectDwgCad = {
+                    activeSheet = MobileViewerSheet.CAD_PSD_RAW
+                    onNotify("请选择 DWG (AC1018+) 或 DXF 图纸以解析块参照与剖面填充")
+                },
                 onDismiss = { activeSheet = MobileViewerSheet.NONE }
             )
         }

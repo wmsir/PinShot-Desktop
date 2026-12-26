@@ -1181,6 +1181,8 @@ fn infer_media_mime(path: &Path) -> &'static str {
         "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
         "gif" => "image/gif",
+        "webp" => "image/webp",
+        "apng" | "png" => "image/png",
         _ => "video/mp4",
     }
 }
@@ -2636,6 +2638,57 @@ pub fn run() {
             commands::doc_studio::doc_pdf_inspect_forms,
             commands::doc_studio::doc_pdf_fill_forms,
             commands::doc_studio::doc_evaluate_page_turn_shutter,
+            // v1.17.0 Full 24-Item Deep Parity Suite (45 commands)
+            // 1. Photo Viewer Deep Formats & Animation (Items 1-5)
+            commands::photo_pro::photo_parse_cad_scene_v17,
+            commands::photo_pro::photo_probe_archive_encryption,
+            commands::photo_pro::photo_inspect_archive_with_password,
+            commands::photo_pro::photo_decode_archive_entry_with_password,
+            commands::photo_pro::photo_render_psd_layers_v17,
+            commands::photo_pro::photo_inspect_camera_raw_v17,
+            commands::photo_pro::photo_decode_animation_timeline,
+            commands::photo_pro::photo_extract_animation_frames_v17,
+            commands::photo_pro::photo_compose_animated_apng_webp,
+            // 2. Capture, Pin & Studio Deep Interactions (Items 6-10)
+            commands::studio_export::record_live_keystroke_event,
+            commands::studio_export::set_recording_keystroke_hud_config,
+            commands::studio_export::get_recording_keystroke_events,
+            commands::studio_export::save_studio_keystroke_track,
+            commands::studio_export::load_studio_keystroke_track,
+            commands::studio_export::export_studio_dual_stream_video,
+            commands::pin::pin_animated_media_file,
+            commands::pin::get_pin_dynamic_media,
+            commands::pin::decode_pin_animated_frame,
+            commands::pin::get_pin_edge_dock_state,
+            commands::pin::check_and_dock_pin_to_edge,
+            commands::pin::set_pin_edge_peek_expanded,
+            commands::pin::undock_pin_from_edge,
+            commands::capture::capture_virtual_desktop_all_monitors,
+            commands::capture::inject_scroll_wheel_2axis,
+            commands::capture::capture_scroll_seam_snapshot,
+            commands::capture::get_scroll_seam_frames,
+            commands::capture::preview_scroll_seam_adjustment,
+            commands::capture::commit_scroll_seam_stitch,
+            // 3. Document Scanning, Lossless AcroForm, PKCS#7 & Projector PPTX (Items 11-15)
+            commands::doc_v17::doc_pdf_fill_forms_lossless,
+            commands::doc_v17::doc_pdf_generate_signing_cert,
+            commands::doc_v17::doc_pdf_sign_digital,
+            commands::doc_v17::doc_pdf_verify_signatures,
+            commands::doc_v17::doc_extract_tables_pro_v17,
+            commands::doc_v17::doc_recognize_handwritten_v17,
+            commands::doc_v17::doc_export_pdf_clean_office_v17,
+            commands::doc_v17::doc_purify_board_to_pptx,
+            commands::doc_v17::doc_auto_reorder_book_pages,
+            // 4. Official OneID Cloud Vault v1.17 Client Session Helper (Items 16-18)
+            commands::doc_studio::doc_vault_get_client_session,
+            // 5. Media Vocal Isolation, Karaoke, Tags, PGS & HDR (Items 20-22)
+            commands::media::isolate_audio_vocals_wav,
+            commands::media::start_whisper_vocal_isolated_transcribe,
+            commands::media::read_audio_metadata_and_lyrics,
+            commands::media::write_audio_metadata_and_lyrics,
+            commands::media::auto_match_companion_lyrics,
+            commands::media::parse_bitmap_subtitles_file,
+            commands::media::ocr_bitmap_subtitles_to_srt,
         ])
         .build(tauri::generate_context!())
         .expect("error while building 瞬贴 PinShot Desktop")

@@ -213,6 +213,298 @@ pub struct RecordingMarker {
     pub label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecordedKeystrokeEvent {
+    pub timestamp_ms: u64,
+    pub label: String,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+    #[serde(default)]
+    pub is_shortcut: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeystrokeHudPosition {
+    #[default]
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+    TopCenter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeystrokeHudTheme {
+    #[default]
+    GlassDark,
+    FrostLight,
+    NeonAccent,
+    MinimalMono,
+}
+
+fn default_keystroke_hold_ms() -> u64 {
+    1400
+}
+
+fn default_keystroke_max_pills() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeystrokeHudConfig {
+    pub enabled: bool,
+    /// Privacy default is `false`: only modifier combos (e.g. `Ctrl + Shift + P`, `⌘ + S`)
+    /// and navigation/function keys (`Enter`, `Esc`, `F1`..`F12`) are shown so typed passwords never leak.
+    pub show_all_keys: bool,
+    pub position: KeystrokeHudPosition,
+    pub theme: KeystrokeHudTheme,
+    #[serde(default = "default_keystroke_hold_ms")]
+    pub hold_duration_ms: u64,
+    #[serde(default = "default_one_f32")]
+    pub scale: f32,
+    #[serde(default = "default_keystroke_max_pills")]
+    pub max_visible_pills: u32,
+}
+
+impl Default for KeystrokeHudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            show_all_keys: false,
+            position: KeystrokeHudPosition::BottomCenter,
+            theme: KeystrokeHudTheme::GlassDark,
+            hold_duration_ms: 1400,
+            scale: 1.0,
+            max_visible_pills: 3,
+        }
+    }
+}
+
+/// Returns `true` when `key` is a navigation, control, or function key that is always safe to show.
+pub fn is_safe_action_key(key: &str) -> bool {
+    let norm = key.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "enter"
+            | "return"
+            | "esc"
+            | "escape"
+            | "tab"
+            | "space"
+            | "backspace"
+            | "delete"
+            | "del"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "pgup"
+            | "pgdn"
+            | "insert"
+            | "capslock"
+            | "printscreen"
+            | "arrowup"
+            | "arrowdown"
+            | "arrowleft"
+            | "arrowright"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "↑"
+            | "↓"
+            | "←"
+            | "→"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    )
+}
+
+fn canonicalize_key_token(raw_key: &str) -> Option<(String, bool)> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Ignore bare modifier-only presses
+    if matches!(
+        lower.as_str(),
+        "control" | "ctrl" | "shift" | "alt" | "option" | "meta" | "cmd" | "command" | "win" | "super"
+    ) {
+        return None;
+    }
+    let display = match lower.as_str() {
+        "enter" | "return" => "Enter".to_string(),
+        "esc" | "escape" => "Esc".to_string(),
+        "tab" => "Tab".to_string(),
+        " " | "space" | "spacebar" => "Space".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" | "del" => "Delete".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "pageup" | "pgup" => "PgUp".to_string(),
+        "pagedown" | "pgdn" => "PgDn".to_string(),
+        "arrowup" | "up" | "↑" => "↑".to_string(),
+        "arrowdown" | "down" | "↓" => "↓".to_string(),
+        "arrowleft" | "left" | "←" => "←".to_string(),
+        "arrowright" | "right" | "→" => "→".to_string(),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            lower.to_ascii_uppercase()
+        }
+        _ => {
+            if trimmed.chars().count() == 1 {
+                trimmed.to_ascii_uppercase()
+            } else {
+                trimmed.chars().take(16).collect()
+            }
+        }
+    };
+    let is_action = is_safe_action_key(&display);
+    Some((display, is_action))
+}
+
+fn canonicalize_modifiers(modifiers: &[String], is_macos: bool) -> Vec<String> {
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_meta = false;
+    for raw in modifiers {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "⌃" => has_ctrl = true,
+            "alt" | "option" | "opt" | "⌥" => has_alt = true,
+            "shift" | "⇧" => has_shift = true,
+            "meta" | "cmd" | "command" | "win" | "super" | "⌘" => has_meta = true,
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(4);
+    if is_macos {
+        if has_ctrl {
+            out.push("⌃".to_string());
+        }
+        if has_alt {
+            out.push("⌥".to_string());
+        }
+        if has_shift {
+            out.push("⇧".to_string());
+        }
+        if has_meta {
+            out.push("⌘".to_string());
+        }
+    } else {
+        if has_ctrl {
+            out.push("Ctrl".to_string());
+        }
+        if has_alt {
+            out.push("Alt".to_string());
+        }
+        if has_shift {
+            out.push("Shift".to_string());
+        }
+        if has_meta {
+            out.push("Win".to_string());
+        }
+    }
+    out
+}
+
+/// Formats and privacy-filters a recorded keystroke event.
+///
+/// Privacy default (`show_all_keys == false`):
+/// - Modifier combinations (`Ctrl + Shift + P`, `⌘ + S`, `Alt + Tab`) are allowed (`is_shortcut = true`).
+/// - Navigation / function keys (`Enter`, `Esc`, `F5`, arrows) are allowed (`is_shortcut = true`).
+/// - Plain single-character typing (including `Shift` + single letter/digit typing passwords) is
+///   suppressed unless `show_all_keys == true` or paired with Ctrl/Alt/Meta!
+pub fn format_recorded_keystroke(
+    timestamp_ms: u64,
+    modifiers: &[String],
+    raw_key: &str,
+    show_all_keys: bool,
+    is_macos: bool,
+) -> Option<RecordedKeystrokeEvent> {
+    let (key_display, is_action) = canonicalize_key_token(raw_key)?;
+    let norm_mods = canonicalize_modifiers(modifiers, is_macos);
+    let has_command_mod = norm_mods
+        .iter()
+        .any(|m| !matches!(m.as_str(), "Shift" | "⇧"));
+    let is_shortcut = has_command_mod || is_action || (norm_mods.len() >= 2);
+
+    if !is_shortcut && !show_all_keys {
+        return None;
+    }
+
+    let mut parts = norm_mods.clone();
+    parts.push(key_display);
+    Some(RecordedKeystrokeEvent {
+        timestamp_ms,
+        label: parts.join(" + "),
+        modifiers: norm_mods,
+        is_shortcut,
+    })
+}
+
+/// Evaluates visible keystroke HUD pills at `src_ms` with smooth fade-in / fade-out alpha `[0..1]`.
+pub fn active_keystrokes_at_ms<'a>(
+    events: &'a [RecordedKeystrokeEvent],
+    config: &KeystrokeHudConfig,
+    src_ms: u64,
+) -> Vec<(&'a RecordedKeystrokeEvent, f32)> {
+    if !config.enabled || events.is_empty() {
+        return Vec::new();
+    }
+    let hold_ms = config.hold_duration_ms.clamp(400, 5000);
+    let max_pills = config.max_visible_pills.clamp(1, 5) as usize;
+    let fade_in_ms = 110_u64;
+    let fade_out_ms = 260_u64.min(hold_ms / 2);
+
+    let mut active: Vec<(&'a RecordedKeystrokeEvent, f32)> = Vec::new();
+    for ev in events {
+        if ev.label.trim().is_empty() {
+            continue;
+        }
+        if !config.show_all_keys && !ev.is_shortcut && !is_safe_action_key(&ev.label) {
+            continue;
+        }
+        if src_ms < ev.timestamp_ms {
+            continue;
+        }
+        let age = src_ms - ev.timestamp_ms;
+        if age > hold_ms {
+            continue;
+        }
+        let alpha = if age < fade_in_ms {
+            (age as f32 / fade_in_ms as f32).clamp(0.15, 1.0)
+        } else if age + fade_out_ms > hold_ms {
+            let rem = hold_ms.saturating_sub(age);
+            (rem as f32 / fade_out_ms.max(1) as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if alpha > 0.02 {
+            active.push((ev, alpha));
+        }
+    }
+    active.sort_by_key(|(ev, _)| ev.timestamp_ms);
+    if active.len() > max_pills {
+        let drop_cnt = active.len() - max_pills;
+        active.drain(0..drop_cnt);
+    }
+    active
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RecordingTelemetrySidecar {
@@ -555,6 +847,10 @@ pub struct VideoStudioProject {
     pub captions: StudioCaptionConfig,
     pub audio: StudioAudioConfig,
     pub markers: Vec<RecordingMarker>,
+    #[serde(default)]
+    pub keystroke_hud: KeystrokeHudConfig,
+    #[serde(default)]
+    pub keystrokes: Vec<RecordedKeystrokeEvent>,
     pub telemetry: RecordingTelemetrySidecar,
 }
 
@@ -574,6 +870,8 @@ impl Default for VideoStudioProject {
             captions: StudioCaptionConfig::default(),
             audio: StudioAudioConfig::default(),
             markers: Vec::new(),
+            keystroke_hud: KeystrokeHudConfig::default(),
+            keystrokes: Vec::new(),
             telemetry: RecordingTelemetrySidecar::default(),
         }
     }
@@ -747,6 +1045,8 @@ pub fn build_default_studio_project(
         captions: StudioCaptionConfig::default(),
         audio: StudioAudioConfig::default(),
         markers,
+        keystroke_hud: KeystrokeHudConfig::default(),
+        keystrokes: Vec::new(),
         telemetry,
     }
 }
@@ -2324,6 +2624,284 @@ impl StudioFrameCompositor {
                 st.y,
             );
         }
+
+        // Render active Keystroke & Shortcut HUD bitmap pills directly into exported video frames
+        if self.project.keystroke_hud.enabled {
+            let ks_events = if !self.project.keystrokes.is_empty() {
+                self.project.keystrokes.as_slice()
+            } else {
+                self.project.telemetry.keystrokes.as_slice()
+            };
+            render_keystroke_hud_pills_rgba(
+                out_rgba,
+                cw,
+                ch,
+                ks_events,
+                &self.project.keystroke_hud,
+                src_ms,
+            );
+        }
+    }
+}
+
+/// Draws a rounded translucent pill rectangle with anti-aliased corner coverage and subtle border.
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_pill_box(
+    buf: &mut [u8],
+    cw: usize,
+    ch: usize,
+    x0: i32,
+    y0: i32,
+    w: usize,
+    h: usize,
+    radius: f32,
+    fill_rgb: [u8; 3],
+    fill_alpha: u8,
+    border_rgb: [u8; 3],
+    border_alpha: u8,
+) {
+    let rad = radius.min((w as f32) * 0.5).min((h as f32) * 0.5);
+    let half_w = (w as f32) * 0.5;
+    let half_h = (h as f32) * 0.5;
+    let cx = (x0 as f32) + half_w;
+    let cy = (y0 as f32) + half_h;
+    let inner_hx = (half_w - rad).max(0.0);
+    let inner_hy = (half_h - rad).max(0.0);
+
+    let min_x = x0.max(0) as usize;
+    let min_y = y0.max(0) as usize;
+    let max_x = (x0 + w as i32).min(cw as i32).max(0) as usize;
+    let max_y = (y0 + h as i32).min(ch as i32).max(0) as usize;
+
+    for py in min_y..max_y {
+        let dy = ((py as f32) + 0.5 - cy).abs() - inner_hy;
+        for px in min_x..max_x {
+            let dx = ((px as f32) + 0.5 - cx).abs() - inner_hx;
+            let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - rad;
+            if dist > 0.75 {
+                continue;
+            }
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.01 {
+                continue;
+            }
+            let is_border = dist > -1.6;
+            if is_border && border_alpha > 0 {
+                let ba = (f32::from(border_alpha) * cov).round() as u8;
+                blend_pixel(buf, cw, px, py, border_rgb, ba);
+            } else {
+                let fa = (f32::from(fill_alpha) * cov).round() as u8;
+                blend_pixel(buf, cw, px, py, fill_rgb, fa);
+            }
+        }
+    }
+}
+
+fn keystroke_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '⌘' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '⇧' => [0x04, 0x0E, 0x1F, 0x04, 0x04, 0x04, 0x0E],
+        '⌥' => [0x18, 0x04, 0x02, 0x01, 0x1F, 0x00, 0x00],
+        '⌃' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        '↑' => [0x04, 0x0E, 0x15, 0x04, 0x04, 0x04, 0x04],
+        '↓' => [0x04, 0x04, 0x04, 0x04, 0x15, 0x0E, 0x04],
+        '←' => [0x00, 0x04, 0x08, 0x1F, 0x08, 0x04, 0x00],
+        '→' => [0x00, 0x04, 0x02, 0x1F, 0x02, 0x04, 0x00],
+        _ => match ch.to_ascii_uppercase() {
+            ' ' => [0, 0, 0, 0, 0, 0, 0],
+            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+            '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+            '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+            '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+            '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+            '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+            '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+            'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+            'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+            'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+            'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+            'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+            'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+            'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+            'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+            'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+            'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+            'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+            'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+            '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+            ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+            '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+            ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+            _ => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_keystroke_bitmap_text(
+    buf: &mut [u8],
+    cw: usize,
+    ch: usize,
+    start_x: i32,
+    start_y: i32,
+    pixel_scale: usize,
+    text: &str,
+    rgb: [u8; 3],
+    alpha: u8,
+) {
+    let mut cx = start_x;
+    let step = (6 * pixel_scale) as i32;
+    for ch_val in text.chars() {
+        let glyph = keystroke_glyph_5x7(ch_val);
+        for (row_idx, &bits) in glyph.iter().enumerate() {
+            for col in 0..5usize {
+                if ((bits >> (4 - col)) & 1) == 0 {
+                    continue;
+                }
+                let bx = cx + (col * pixel_scale) as i32;
+                let by = start_y + (row_idx * pixel_scale) as i32;
+                for sy in 0..pixel_scale {
+                    let py = by + sy as i32;
+                    if py < 0 || py >= ch as i32 {
+                        continue;
+                    }
+                    for sx in 0..pixel_scale {
+                        let px = bx + sx as i32;
+                        if px < 0 || px >= cw as i32 {
+                            continue;
+                        }
+                        blend_pixel(buf, cw, px as usize, py as usize, rgb, alpha);
+                    }
+                }
+            }
+        }
+        cx += step;
+    }
+}
+
+/// Renders active Keystroke & Shortcut HUD pills onto an RGBA8888 output video frame.
+pub fn render_keystroke_hud_pills_rgba(
+    buf: &mut [u8],
+    cw: usize,
+    ch: usize,
+    events: &[RecordedKeystrokeEvent],
+    config: &KeystrokeHudConfig,
+    src_ms: u64,
+) {
+    let active = active_keystrokes_at_ms(events, config, src_ms);
+    if active.is_empty() || cw < 64 || ch < 64 {
+        return;
+    }
+    let scale_f = config.scale.clamp(0.7, 1.8) * ((ch as f32) / 720.0).clamp(0.6, 2.4);
+    let px_scale = (scale_f * 2.2).round().clamp(1.0, 6.0) as usize;
+    let pad_x = (14.0 * scale_f).round().max(8.0) as usize;
+    let pad_y = (9.0 * scale_f).round().max(5.0) as usize;
+    let gap_x = (10.0 * scale_f).round().max(6.0) as usize;
+    let pill_h = 7 * px_scale + pad_y * 2;
+    let radius = (pill_h as f32) * 0.42;
+
+    let (fill_rgb, fill_a, border_rgb, border_a, text_rgb) = match config.theme {
+        KeystrokeHudTheme::GlassDark => ([15, 23, 42], 216u8, [148, 163, 184], 125u8, [248, 250, 252]),
+        KeystrokeHudTheme::FrostLight => ([248, 250, 252], 228u8, [148, 163, 184], 150u8, [15, 23, 42]),
+        KeystrokeHudTheme::NeonAccent => ([12, 20, 44], 225u8, [56, 189, 248], 215u8, [125, 211, 252]),
+        KeystrokeHudTheme::MinimalMono => ([17, 24, 39], 192u8, [100, 116, 139], 100u8, [226, 232, 240]),
+    };
+
+    let mut pill_widths: Vec<usize> = Vec::with_capacity(active.len());
+    let mut total_w = 0usize;
+    for (idx, (ev, _)) in active.iter().enumerate() {
+        let char_cnt = ev.label.chars().count().clamp(1, 32);
+        let text_w = char_cnt * (6 * px_scale) - px_scale;
+        let pw = text_w + pad_x * 2;
+        pill_widths.push(pw);
+        total_w += pw;
+        if idx > 0 {
+            total_w += gap_x;
+        }
+    }
+
+    let margin = ((ch as f32) * 0.055).round().clamp(14.0, 72.0) as i32;
+    let start_y = match config.position {
+        KeystrokeHudPosition::TopCenter => margin,
+        KeystrokeHudPosition::BottomCenter
+        | KeystrokeHudPosition::BottomLeft
+        | KeystrokeHudPosition::BottomRight => (ch as i32 - pill_h as i32 - margin).max(8),
+    };
+    let mut cur_x = match config.position {
+        KeystrokeHudPosition::BottomLeft => margin,
+        KeystrokeHudPosition::BottomRight => (cw as i32 - total_w as i32 - margin).max(8),
+        KeystrokeHudPosition::BottomCenter | KeystrokeHudPosition::TopCenter => {
+            ((cw as i32 - total_w as i32) / 2).max(8)
+        }
+    };
+
+    for ((ev, alpha), pw) in active.iter().zip(pill_widths.iter().copied()) {
+        let eff_fill_a = (f32::from(fill_a) * *alpha).round().clamp(0.0, 255.0) as u8;
+        let eff_border_a = (f32::from(border_a) * *alpha).round().clamp(0.0, 255.0) as u8;
+        let eff_text_a = (255.0 * *alpha).round().clamp(0.0, 255.0) as u8;
+        let shadow_a = (75.0 * *alpha).round().clamp(0.0, 255.0) as u8;
+
+        // Soft drop shadow offset
+        draw_rounded_pill_box(
+            buf,
+            cw,
+            ch,
+            cur_x,
+            start_y + 3,
+            pw,
+            pill_h,
+            radius,
+            [2, 6, 23],
+            shadow_a,
+            [2, 6, 23],
+            0,
+        );
+        draw_rounded_pill_box(
+            buf,
+            cw,
+            ch,
+            cur_x,
+            start_y,
+            pw,
+            pill_h,
+            radius,
+            fill_rgb,
+            eff_fill_a,
+            border_rgb,
+            eff_border_a,
+        );
+        draw_keystroke_bitmap_text(
+            buf,
+            cw,
+            ch,
+            cur_x + pad_x as i32,
+            start_y + pad_y as i32,
+            px_scale,
+            &ev.label,
+            text_rgb,
+            eff_text_a,
+        );
+        cur_x += (pw + gap_x) as i32;
     }
 }
 
@@ -3190,5 +3768,64 @@ mod tests {
         assert_eq!(deleted_segs.len(), 3); // leading + middle + trailing silences marked deleted
         let mapper = TimelineMapper::new(&segs, 10_000);
         assert_eq!(mapper.total_output_ms(), (2_650 - 850) + (8_350 - 5_850));
+    }
+
+    #[test]
+    fn keystroke_hud_privacy_filter_and_frame_bitmap_rendering() {
+        // Privacy default suppresses plain single-character typing (passwords never leak)
+        assert_eq!(format_recorded_keystroke(100, &[], "p", false, false), None);
+        assert_eq!(
+            format_recorded_keystroke(100, &["Shift".to_string()], "A", false, false),
+            None
+        );
+        // Modifier combos and nav/fn keys pass privacy default
+        let combo = format_recorded_keystroke(
+            500,
+            &["Ctrl".to_string(), "Shift".to_string()],
+            "p",
+            false,
+            false,
+        )
+        .expect("shortcut combo");
+        assert_eq!(combo.label, "Ctrl + Shift + P");
+        assert!(combo.is_shortcut);
+
+        let mac_combo = format_recorded_keystroke(800, &["Meta".to_string()], "s", false, true)
+            .expect("mac shortcut");
+        assert_eq!(mac_combo.label, "⌘ + S");
+        assert!(mac_combo.is_shortcut);
+
+        let enter_ev =
+            format_recorded_keystroke(950, &[], "Enter", false, false).expect("action key");
+        assert_eq!(enter_ev.label, "Enter");
+        assert!(enter_ev.is_shortcut);
+
+        // Plain typing allowed only when user explicitly enables show_all_keys
+        let plain_allowed =
+            format_recorded_keystroke(1100, &[], "k", true, false).expect("all keys");
+        assert_eq!(plain_allowed.label, "K");
+        assert!(!plain_allowed.is_shortcut);
+
+        // Bitmap pill rendering modifies canvas pixels in bottom-center HUD region
+        let cfg = KeystrokeHudConfig {
+            enabled: true,
+            show_all_keys: false,
+            position: KeystrokeHudPosition::BottomCenter,
+            theme: KeystrokeHudTheme::NeonAccent,
+            hold_duration_ms: 1500,
+            scale: 1.0,
+            max_visible_pills: 3,
+        };
+        let (w, h) = (640usize, 360usize);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.chunks_mut(4) {
+            px.copy_from_slice(&[20, 20, 20, 255]);
+        }
+        render_keystroke_hud_pills_rgba(&mut frame, w, h, &[combo, mac_combo], &cfg, 1000);
+        let changed = frame
+            .chunks(4)
+            .filter(|px| px[0] != 20 || px[1] != 20 || px[2] != 20)
+            .count();
+        assert!(changed > 300, "expected rendered keystroke pill pixels, got {changed}");
     }
 }

@@ -38,11 +38,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.16.0';
+export const SERVER_VERSION = '1.17.0';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
@@ -59,6 +60,13 @@ export const MAX_BODY_BYTES = 128 * 1024;
 export const MAX_SHARE_UPLOAD_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_MAX_SHARE_TOTAL_BYTES = 5 * 1024 * 1024 * 1024;
 export const MAX_VAULT_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const MAX_VAULT_CHUNKED_FILE_BYTES = 500 * 1024 * 1024;
+export const VAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+export const MAX_VAULT_VERSIONS_PER_ITEM = 5;
+export const MAX_VAULT_EVENTS_PER_ACCOUNT = 100;
+export const MAX_VAULT_OCR_TEXT_BYTES = 64 * 1024;
+export const MAX_VAULT_BATCH_ZIP_BYTES = 200 * 1024 * 1024;
+export const MAX_VAULT_BATCH_ZIP_ITEMS = 100;
 export const DEFAULT_VAULT_FREE_QUOTA_BYTES = 500 * 1024 * 1024;
 export const DEFAULT_VAULT_PRO_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;
 export const VAULT_ALLOWED_EXT_MIMES = Object.freeze({
@@ -70,10 +78,19 @@ export const VAULT_ALLOWED_EXT_MIMES = Object.freeze({
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   webp: 'image/webp',
+  gif: 'image/gif',
   txt: 'text/plain; charset=utf-8',
+  md: 'text/markdown; charset=utf-8',
+  csv: 'text/csv; charset=utf-8',
   vcf: 'text/vcard; charset=utf-8',
+  mp4: 'video/mp4',
+  ofd: 'application/ofd',
+  zip: 'application/zip',
 });
 const VAULT_ITEM_ID_RE = /^vlt_[a-zA-Z0-9_-]{10,24}$/;
+const VAULT_UPLOAD_ID_RE = /^upl_[a-zA-Z0-9_-]{8,32}$/;
+const VAULT_VERSION_ID_RE = /^ver_[a-zA-Z0-9_-]{8,32}$/;
+const VAULT_SHA256_RE = /^[a-f0-9]{64}$/i;
 export const DEFAULT_SHARE_EXPIRES_HOURS = 168;
 export const MIN_SHARE_EXPIRES_HOURS = 1;
 export const MAX_SHARE_EXPIRES_HOURS = 720;
@@ -87,6 +104,7 @@ export const ALLOWED_SHARE_MIMES = Object.freeze([
   'application/pdf',
 ]);
 const ALLOWED_SHARE_MIME_SET = new Set(ALLOWED_SHARE_MIMES);
+const ALLOWED_VAULT_SHARE_MIME_SET = new Set(Object.values(VAULT_ALLOWED_EXT_MIMES));
 const SHARE_SHORT_ID_RE = /^[a-zA-Z0-9_-]{8,16}$/;
 const SHARE_FOLDER_SLUG_RE = /^[a-zA-Z0-9_-]{2,48}$/;
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -1782,7 +1800,8 @@ export function isValidShareFolderSlug(raw) {
 }
 
 function extForShareMime(mime) {
-  switch (mime) {
+  const norm = String(mime || '').toLowerCase();
+  switch (norm) {
     case 'image/png':
       return 'png';
     case 'image/jpeg':
@@ -1795,9 +1814,146 @@ function extForShareMime(mime) {
       return 'mp4';
     case 'application/pdf':
       return 'pdf';
+    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+      return 'docx';
+    case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
+      return 'xlsx';
+    case 'application/vnd.openxmlformats-officedocument.presentationml.presentation':
+      return 'pptx';
+    case 'text/plain; charset=utf-8':
+    case 'text/plain':
+      return 'txt';
+    case 'text/markdown; charset=utf-8':
+    case 'text/markdown':
+      return 'md';
+    case 'text/csv; charset=utf-8':
+    case 'text/csv':
+      return 'csv';
+    case 'text/vcard; charset=utf-8':
+    case 'text/vcard':
+      return 'vcf';
+    case 'application/zip':
+      return 'zip';
+    case 'application/ofd':
+      return 'ofd';
     default:
       return 'bin';
   }
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) >>> 0 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+export function computeCrc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function toDosTimeDate(ms = Date.now()) {
+  const d = new Date(Number.isFinite(ms) && ms > 0 ? ms : Date.now());
+  const year = Math.max(1980, Math.min(2107, d.getUTCFullYear()));
+  const dosDate = (((year - 1980) & 0x7f) << 9) | (((d.getUTCMonth() + 1) & 0x0f) << 5) | (d.getUTCDate() & 0x1f);
+  const dosTime =
+    ((d.getUTCHours() & 0x1f) << 11) |
+    ((d.getUTCMinutes() & 0x3f) << 5) |
+    ((Math.floor(d.getUTCSeconds() / 2)) & 0x1f);
+  return { dosTime, dosDate };
+}
+
+/**
+ * Pure-Node zero-dependency ZIP builder with UTF-8 filename flag (0x0800), IEEE CRC32,
+ * and automatic Deflate/Store selection per entry.
+ */
+export function buildZipArchive(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const rawName = String(entry.name || 'file.bin').replace(/^\/+/, '').replace(/\\/g, '/');
+    const nameBuf = Buffer.from(rawName, 'utf8');
+    const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data || []);
+    const crc = computeCrc32(dataBuf);
+    const { dosTime, dosDate } = toDosTimeDate(entry.mtimeMs);
+
+    let method = 0; // Store
+    let payloadBuf = dataBuf;
+    if (dataBuf.length >= 64) {
+      try {
+        const deflated = zlib.deflateRawSync(dataBuf, { level: 6 });
+        if (deflated.length < dataBuf.length) {
+          method = 8; // Deflate
+          payloadBuf = deflated;
+        }
+      } catch {
+        method = 0;
+        payloadBuf = dataBuf;
+      }
+    }
+
+    const gpFlag = 0x0800; // UTF-8 filename encoding
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4); // version needed 2.0
+    localHeader.writeUInt16LE(gpFlag, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(payloadBuf.length, 18);
+    localHeader.writeUInt32LE(dataBuf.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28); // extra len
+
+    localParts.push(localHeader, nameBuf, payloadBuf);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(0x0314, 4); // version made by: Unix / 2.0
+    centralHeader.writeUInt16LE(20, 6); // version needed 2.0
+    centralHeader.writeUInt16LE(gpFlag, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(payloadBuf.length, 20);
+    centralHeader.writeUInt32LE(dataBuf.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30); // extra len
+    centralHeader.writeUInt16LE(0, 32); // comment len
+    centralHeader.writeUInt16LE(0, 34); // disk start
+    centralHeader.writeUInt16LE(0, 36); // internal attrs
+    centralHeader.writeUInt32LE(0, 38); // external attrs
+    centralHeader.writeUInt32LE(offset, 42); // local header offset
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + payloadBuf.length;
+  }
+
+  const centralDirBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4); // disk number
+  eocd.writeUInt16LE(0, 6); // start disk
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDirBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20); // comment len
+
+  return Buffer.concat([...localParts, centralDirBuf, eocd]);
 }
 
 function generateShareShortId() {
@@ -1923,12 +2079,16 @@ export class CloudShareStore {
         const normalized = {
           shortId: pair.shortId,
           title: stripControlChars(meta.title || '瞬贴云端分享', 120) || '瞬贴云端分享',
-          mimeType: ALLOWED_SHARE_MIME_SET.has(meta.mimeType) ? meta.mimeType : 'image/png',
+          mimeType:
+            ALLOWED_SHARE_MIME_SET.has(meta.mimeType) || ALLOWED_VAULT_SHARE_MIME_SET.has(meta.mimeType)
+              ? meta.mimeType
+              : 'image/png',
           sizeBytes: stat.size,
           width: Math.max(0, Math.trunc(Number(meta.width || 0))),
           height: Math.max(0, Math.trunc(Number(meta.height || 0))),
           createdAt: Math.trunc(Number(meta.createdAt || nowMs)),
           expiresAt,
+          maxViews: Math.max(0, Math.trunc(Number(meta.maxViews || 0))),
           allowDownload: meta.allowDownload !== false,
           folderSlug: isValidShareFolderSlug(meta.folderSlug) ? String(meta.folderSlug).trim() : '',
           passwordSaltHex: String(meta.passwordSaltHex || ''),
@@ -2026,17 +2186,22 @@ export class CloudShareStore {
     mediaBuffer,
     password = '',
     expiresHours = DEFAULT_SHARE_EXPIRES_HOURS,
+    maxViews = 0,
     allowDownload = true,
     folderSlug = '',
     width = 0,
     height = 0,
     ownerAccountId = '',
+    allowVaultDocTypes = false,
     nowMs = this.nowFn(),
   }) {
     this.sweepExpired(nowMs);
 
     const normMime = String(mimeType || '').trim().toLowerCase();
-    if (!ALLOWED_SHARE_MIME_SET.has(normMime)) {
+    const mimeOk =
+      ALLOWED_SHARE_MIME_SET.has(normMime) ||
+      (allowVaultDocTypes && ALLOWED_VAULT_SHARE_MIME_SET.has(normMime));
+    if (!mimeOk) {
       const err = new Error('不支持的分享文件类型，仅支持 PNG/JPG/WebP/GIF 图片、MP4 视频与 PDF 文档');
       err.statusCode = 415;
       err.errorCode = 'UNSUPPORTED_MEDIA_TYPE';
@@ -2049,8 +2214,11 @@ export class CloudShareStore {
       err.errorCode = 'EMPTY_SHARE_PAYLOAD';
       throw err;
     }
-    if (mediaBuffer.length > this.maxUploadBytes) {
-      const err = new Error(`单个分享文件不能超过 ${Math.round(this.maxUploadBytes / (1024 * 1024))} MB`);
+    const perFileLimit = allowVaultDocTypes
+      ? Math.max(this.maxUploadBytes, MAX_VAULT_CHUNKED_FILE_BYTES)
+      : this.maxUploadBytes;
+    if (mediaBuffer.length > perFileLimit) {
+      const err = new Error(`单个分享文件不能超过 ${Math.round(perFileLimit / (1024 * 1024))} MB`);
       err.statusCode = 413;
       err.errorCode = 'SHARE_FILE_TOO_LARGE';
       throw err;
@@ -2078,6 +2246,8 @@ export class CloudShareStore {
       throw err;
     }
     const expiresAt = nowMs + Math.round(hrsNum * 60 * 60 * 1000);
+    const maxViewsNum = Math.trunc(Number(maxViews || 0));
+    const safeMaxViews = Number.isFinite(maxViewsNum) && maxViewsNum > 0 ? Math.min(1_000_000, maxViewsNum) : 0;
 
     let shortId = generateShareShortId();
     while (this.items.has(shortId)) {
@@ -2112,6 +2282,7 @@ export class CloudShareStore {
       height: Math.max(0, Math.trunc(Number(height || 0))),
       createdAt: nowMs,
       expiresAt,
+      maxViews: safeMaxViews,
       allowDownload: Boolean(allowDownload),
       folderSlug: cleanFolder,
       passwordSaltHex,
@@ -2309,13 +2480,53 @@ export function sanitizeVaultFileName(rawName) {
   const canonicalMime = VAULT_ALLOWED_EXT_MIMES[ext];
   if (!canonicalMime) {
     const err = new Error(
-      '不支持的云空间文件格式，仅支持 .pdf/.docx/.xlsx/.pptx/.png/.jpg/.webp/.txt/.vcf'
+      '不支持的云空间文件格式，仅支持 .pdf/.docx/.xlsx/.pptx/.png/.jpg/.webp/.gif/.txt/.md/.csv/.vcf/.mp4/.ofd/.zip'
     );
     err.statusCode = 415;
     err.errorCode = 'UNSUPPORTED_VAULT_FILE_TYPE';
     throw err;
   }
   return { fileName: trimmed, ext, mimeType: canonicalMime };
+}
+
+export function sanitizeVaultOcrText(rawText) {
+  const cleaned = String(rawText ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  if (!cleaned) return '';
+  if (Buffer.byteLength(cleaned, 'utf8') <= MAX_VAULT_OCR_TEXT_BYTES) {
+    return cleaned;
+  }
+  let out = '';
+  let used = 0;
+  for (const ch of cleaned) {
+    const sz = Buffer.byteLength(ch, 'utf8');
+    if (used + sz > MAX_VAULT_OCR_TEXT_BYTES) break;
+    out += ch;
+    used += sz;
+  }
+  return out;
+}
+
+export function sanitizeVaultTags(rawTags) {
+  let list = [];
+  if (Array.isArray(rawTags)) {
+    list = rawTags;
+  } else if (typeof rawTags === 'string' && rawTags.trim()) {
+    list = rawTags.split(/[,，;\n]+/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const entry of list) {
+    const clean = stripControlChars(entry, 32);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function sanitizeVaultSourceDevice(rawDevice) {
+  return stripControlChars(rawDevice, 64);
 }
 
 function generateVaultItemId() {
@@ -2326,8 +2537,49 @@ function generateVaultItemId() {
   return id;
 }
 
+function generateVaultUploadId() {
+  let id = '';
+  while (!VAULT_UPLOAD_ID_RE.test(id)) {
+    id = `upl_${crypto.randomBytes(10).toString('base64url').slice(0, 14)}`;
+  }
+  return id;
+}
+
+function generateVaultVersionId() {
+  let id = '';
+  while (!VAULT_VERSION_ID_RE.test(id)) {
+    id = `ver_${crypto.randomBytes(9).toString('base64url').slice(0, 12)}`;
+  }
+  return id;
+}
+
+function buildSearchSnippet(text, terms, maxLen = 160) {
+  const source = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!source) return '';
+  const lower = source.toLowerCase();
+  let bestIdx = -1;
+  for (const term of terms) {
+    if (!term) continue;
+    const idx = lower.indexOf(term);
+    if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+      bestIdx = idx;
+    }
+  }
+  if (bestIdx < 0) {
+    return source.length > maxLen ? `${source.slice(0, maxLen)}…` : source;
+  }
+  const contextBefore = 42;
+  const start = Math.max(0, bestIdx - contextBefore);
+  const end = Math.min(source.length, start + maxLen);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < source.length ? '…' : '';
+  return `${prefix}${source.slice(start, end)}${suffix}`;
+}
+
 /**
  * Persistent per-account Official OneID Personal Cloud Document Vault under `${vaultDir}/${sha256(accountId)}/`.
+ * Supports legacy single-shot uploads, 4 MB chunked resumable uploads up to 500 MB, SHA-256 instant dedup,
+ * last-5 version history & rollback, rename/move/batch-ZIP, OCR full-text search, and delta sync events.
  */
 export class PersonalVaultStore {
   constructor(vaultDir, nowFn = () => Date.now(), options = {}) {
@@ -2337,6 +2589,22 @@ export class PersonalVaultStore {
       1024,
       Math.trunc(Number(options.maxUploadBytes || MAX_VAULT_UPLOAD_BYTES))
     );
+    this.maxChunkedFileBytes = Math.max(
+      this.maxUploadBytes,
+      Math.trunc(Number(options.maxChunkedFileBytes || MAX_VAULT_CHUNKED_FILE_BYTES))
+    );
+    this.chunkSizeBytes = Math.max(
+      1024,
+      Math.trunc(Number(options.chunkSizeBytes || VAULT_CHUNK_SIZE_BYTES))
+    );
+    this.maxVersionsPerItem = Math.max(
+      1,
+      Math.trunc(Number(options.maxVersionsPerItem || MAX_VAULT_VERSIONS_PER_ITEM))
+    );
+    this.maxEventsPerAccount = Math.max(
+      10,
+      Math.trunc(Number(options.maxEventsPerAccount || MAX_VAULT_EVENTS_PER_ACCOUNT))
+    );
     this.freeQuotaBytes = Math.max(
       1024,
       Math.trunc(Number(options.freeQuotaBytes || DEFAULT_VAULT_FREE_QUOTA_BYTES))
@@ -2345,7 +2613,7 @@ export class PersonalVaultStore {
       this.freeQuotaBytes,
       Math.trunc(Number(options.proQuotaBytes || DEFAULT_VAULT_PRO_QUOTA_BYTES))
     );
-    this.userCache = new Map(); // accountHash -> { folders: Set<string>, items: Map<id, item> }
+    this.userCache = new Map(); // accountHash -> { folders: Set<string>, items: Map<id, item>, eventSeq: number, events: [] }
     fs.mkdirSync(this.vaultDir, { recursive: true });
   }
 
@@ -2379,6 +2647,72 @@ export class PersonalVaultStore {
     return binPath;
   }
 
+  _versionsDir(accountDir) {
+    const vDir = path.resolve(accountDir, 'versions');
+    const prefix = accountDir.endsWith(path.sep) ? accountDir : `${accountDir}${path.sep}`;
+    if (!vDir.startsWith(prefix)) {
+      throw new Error('Invalid vault versions directory');
+    }
+    return vDir;
+  }
+
+  _versionBlobPath(accountDir, blobName) {
+    const clean = String(blobName || '').trim();
+    if (!/^ver_[a-zA-Z0-9_-]{8,32}\.bin$/.test(clean)) {
+      return null;
+    }
+    const vDir = this._versionsDir(accountDir);
+    const full = path.resolve(vDir, clean);
+    const prefix = vDir.endsWith(path.sep) ? vDir : `${vDir}${path.sep}`;
+    if (!full.startsWith(prefix)) {
+      return null;
+    }
+    return full;
+  }
+
+  _uploadsRoot(accountDir) {
+    const uRoot = path.resolve(accountDir, 'uploads');
+    const prefix = accountDir.endsWith(path.sep) ? accountDir : `${accountDir}${path.sep}`;
+    if (!uRoot.startsWith(prefix)) {
+      throw new Error('Invalid vault uploads directory');
+    }
+    return uRoot;
+  }
+
+  _uploadSessionDir(accountDir, uploadId) {
+    const clean = String(uploadId || '').trim();
+    if (!VAULT_UPLOAD_ID_RE.test(clean)) {
+      return null;
+    }
+    const uRoot = this._uploadsRoot(accountDir);
+    const sDir = path.resolve(uRoot, clean);
+    const prefix = uRoot.endsWith(path.sep) ? uRoot : `${uRoot}${path.sep}`;
+    if (!sDir.startsWith(prefix)) {
+      return null;
+    }
+    return sDir;
+  }
+
+  _publicItem(it) {
+    const versions = Array.isArray(it.versions) ? it.versions.map((v) => ({ ...v })) : [];
+    return {
+      id: it.id,
+      name: it.name,
+      folderPath: it.folderPath,
+      mimeType: it.mimeType,
+      sizeBytes: it.sizeBytes,
+      sha256: it.sha256,
+      createdAt: it.createdAt,
+      updatedAt: it.updatedAt,
+      trashedAt: it.trashedAt,
+      ocrText: it.ocrText || '',
+      tags: Array.isArray(it.tags) ? [...it.tags] : [],
+      sourceDevice: it.sourceDevice || '',
+      versionCount: versions.length,
+      versions,
+    };
+  }
+
   _loadAccountState(accountId) {
     const { accountHash, dir, indexPath } = this._accountDir(accountId);
     let state = this.userCache.get(accountHash);
@@ -2388,6 +2722,8 @@ export class PersonalVaultStore {
 
     const folders = new Set(['/']);
     const items = new Map();
+    let eventSeq = 0;
+    const events = [];
     if (fs.existsSync(indexPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
@@ -2413,6 +2749,28 @@ export class PersonalVaultStore {
               const folderPath = normalizeVaultFolderPath(raw.folderPath || '/');
               this._addFolderWithAncestors(folders, folderPath);
               const trashedNum = Math.trunc(Number(raw.trashedAt || 0));
+              const updatedAt = Math.trunc(Number(raw.updatedAt || this.nowFn()));
+              const createdAt = Math.trunc(Number(raw.createdAt || updatedAt));
+              const versions = [];
+              if (Array.isArray(raw.versions)) {
+                for (const v of raw.versions) {
+                  if (!v || typeof v !== 'object') continue;
+                  const versionId = String(v.versionId || '').trim();
+                  const blobName = String(v.blobName || '').trim();
+                  const vPath = this._versionBlobPath(dir, blobName);
+                  if (!VAULT_VERSION_ID_RE.test(versionId) || !vPath || !fs.existsSync(vPath)) {
+                    continue;
+                  }
+                  const vStat = fs.statSync(vPath);
+                  versions.push({
+                    versionId,
+                    sizeBytes: vStat.size,
+                    sha256: String(v.sha256 || ''),
+                    createdAt: Math.trunc(Number(v.createdAt || updatedAt)),
+                    blobName,
+                  });
+                }
+              }
               items.set(id, {
                 id,
                 name: fileName,
@@ -2420,19 +2778,34 @@ export class PersonalVaultStore {
                 mimeType: String(raw.mimeType || mimeType),
                 sizeBytes: stat.size,
                 sha256: String(raw.sha256 || ''),
-                updatedAt: Math.trunc(Number(raw.updatedAt || this.nowFn())),
+                createdAt,
+                updatedAt,
                 trashedAt: trashedNum > 0 ? trashedNum : null,
+                ocrText: sanitizeVaultOcrText(raw.ocrText || ''),
+                tags: sanitizeVaultTags(raw.tags || []),
+                sourceDevice: sanitizeVaultSourceDevice(raw.sourceDevice || ''),
+                versions: versions.slice(0, this.maxVersionsPerItem),
               });
             } catch {
               // ignore malformed item entry
             }
           }
         }
+        eventSeq = Math.max(0, Math.trunc(Number(parsed?.eventSeq || 0)));
+        if (Array.isArray(parsed?.events)) {
+          for (const ev of parsed.events.slice(-this.maxEventsPerAccount)) {
+            if (!ev || typeof ev !== 'object') continue;
+            const seq = Math.trunc(Number(ev.seq || 0));
+            if (seq <= 0) continue;
+            eventSeq = Math.max(eventSeq, seq);
+            events.push({ ...ev, seq });
+          }
+        }
       } catch {
         // start fresh if index is corrupted
       }
     }
-    state = { folders, items };
+    state = { folders, items, eventSeq, events };
     this.userCache.set(accountHash, state);
     return { state, dir, indexPath };
   }
@@ -2448,11 +2821,86 @@ export class PersonalVaultStore {
     }
   }
 
+  _pushEvent(state, { type, itemId = '', itemName = '', folderPath = '/', sourceDevice = '', extra = null, nowMs = this.nowFn() }) {
+    state.eventSeq = Math.trunc(Number(state.eventSeq || 0)) + 1;
+    const event = {
+      seq: state.eventSeq,
+      type: String(type || 'update'),
+      itemId: String(itemId || ''),
+      itemName: String(itemName || ''),
+      folderPath: String(folderPath || '/'),
+      sourceDevice: sanitizeVaultSourceDevice(sourceDevice || ''),
+      createdAt: Math.trunc(Number(nowMs || this.nowFn())),
+      ...(extra && typeof extra === 'object' ? extra : {}),
+    };
+    state.events.push(event);
+    if (state.events.length > this.maxEventsPerAccount) {
+      state.events = state.events.slice(-this.maxEventsPerAccount);
+    }
+    return event;
+  }
+
+  _snapshotPreviousVersion(dir, item, nowMs) {
+    const binPath = this._blobPath(dir, item.id);
+    if (!binPath || !fs.existsSync(binPath)) return null;
+    const vDir = this._versionsDir(dir);
+    fs.mkdirSync(vDir, { recursive: true });
+    let versionId = generateVaultVersionId();
+    const existingIds = new Set((item.versions || []).map((v) => v.versionId));
+    while (existingIds.has(versionId)) {
+      versionId = generateVaultVersionId();
+    }
+    const blobName = `${versionId}.bin`;
+    const dstPath = this._versionBlobPath(dir, blobName);
+    if (!dstPath) return null;
+    const tmpPath = `${dstPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.copyFileSync(binPath, tmpPath);
+    try {
+      fs.renameSync(tmpPath, dstPath);
+    } catch {
+      fs.copyFileSync(tmpPath, dstPath);
+      fs.rmSync(tmpPath, { force: true });
+    }
+    const entry = {
+      versionId,
+      sizeBytes: Number(item.sizeBytes || fs.statSync(dstPath).size),
+      sha256: String(item.sha256 || ''),
+      createdAt: Math.trunc(Number(item.updatedAt || nowMs)),
+      blobName,
+    };
+    if (!Array.isArray(item.versions)) item.versions = [];
+    item.versions.unshift(entry);
+    while (item.versions.length > this.maxVersionsPerItem) {
+      const oldest = item.versions.pop();
+      if (oldest?.blobName) {
+        const oldPath = this._versionBlobPath(dir, oldest.blobName);
+        if (oldPath && fs.existsSync(oldPath)) {
+          try {
+            fs.rmSync(oldPath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    return entry;
+  }
+
   _saveAccountStateAtomic(dir, indexPath, state) {
     fs.mkdirSync(dir, { recursive: true });
     const allFolders = Array.from(state.folders).sort();
     const allItems = Array.from(state.items.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-    const payload = `${JSON.stringify({ version: 1, folders: allFolders, items: allItems }, null, 2)}\n`;
+    const payload = `${JSON.stringify(
+      {
+        version: 2,
+        folders: allFolders,
+        items: allItems,
+        eventSeq: state.eventSeq || 0,
+        events: (state.events || []).slice(-this.maxEventsPerAccount),
+      },
+      null,
+      2
+    )}\n`;
     const tmp = `${indexPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
     try {
@@ -2511,16 +2959,16 @@ export class PersonalVaultStore {
     const items = [];
     for (const it of state.items.values()) {
       if (trashOnly) {
-        if (it.trashedAt) items.push({ ...it });
+        if (it.trashedAt) items.push(this._publicItem(it));
         continue;
       }
       if (!it.trashedAt) {
         if (it.folderPath === normFolder) {
-          items.push({ ...it });
+          items.push(this._publicItem(it));
         }
       } else if (includeTrash) {
         if (normFolder === '/' || it.folderPath === normFolder) {
-          items.push({ ...it });
+          items.push(this._publicItem(it));
         }
       }
     }
@@ -2557,7 +3005,17 @@ export class PersonalVaultStore {
 
   uploadFile(
     accountId,
-    { name, folderPath = '/', dataBuffer, overwrite = true, isPro = false, nowMs = this.nowFn() }
+    {
+      name,
+      folderPath = '/',
+      dataBuffer,
+      overwrite = true,
+      ocrText = undefined,
+      tags = undefined,
+      sourceDevice = '',
+      isPro = false,
+      nowMs = this.nowFn(),
+    }
   ) {
     const { fileName, mimeType } = sanitizeVaultFileName(name);
     const normFolder = normalizeVaultFolderPath(folderPath);
@@ -2610,6 +3068,10 @@ export class PersonalVaultStore {
     }
 
     fs.mkdirSync(dir, { recursive: true });
+    if (existingItem) {
+      this._snapshotPreviousVersion(dir, existingItem, nowMs);
+    }
+
     const tmpBin = `${binPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmpBin, dataBuffer, { mode: 0o600 });
     try {
@@ -2620,6 +3082,7 @@ export class PersonalVaultStore {
     }
 
     const digest = crypto.createHash('sha256').update(dataBuffer).digest('hex');
+    const cleanDevice = sanitizeVaultSourceDevice(sourceDevice || existingItem?.sourceDevice || '');
     const item = {
       id: itemId,
       name: fileName,
@@ -2627,20 +3090,1061 @@ export class PersonalVaultStore {
       mimeType,
       sizeBytes: dataBuffer.length,
       sha256: digest,
+      createdAt: existingItem?.createdAt || nowMs,
       updatedAt: nowMs,
       trashedAt: null,
+      ocrText:
+        ocrText !== undefined
+          ? sanitizeVaultOcrText(ocrText)
+          : existingItem?.ocrText || '',
+      tags:
+        tags !== undefined
+          ? sanitizeVaultTags(tags)
+          : Array.isArray(existingItem?.tags)
+            ? [...existingItem.tags]
+            : [],
+      sourceDevice: cleanDevice,
+      versions: Array.isArray(existingItem?.versions) ? existingItem.versions : [],
     };
     this._addFolderWithAncestors(state.folders, normFolder);
     state.items.set(itemId, item);
+    this._pushEvent(state, {
+      type: 'upload',
+      itemId,
+      itemName: fileName,
+      folderPath: normFolder,
+      sourceDevice: cleanDevice,
+      extra: { sizeBytes: dataBuffer.length, overwritten: Boolean(existingItem) },
+      nowMs,
+    });
     this._saveAccountStateAtomic(dir, indexPath, state);
 
     const nextUsage = this._computeUsage(state);
     return {
-      item: { ...item },
+      item: this._publicItem(item),
       usedBytes: nextUsage.usedBytes,
       quotaBytes,
       itemCount: nextUsage.itemCount,
       trashCount: nextUsage.trashCount,
+    };
+  }
+
+  _scanReceivedChunks(sessionDir, meta) {
+    const received = [];
+    for (let idx = 0; idx < meta.totalChunks; idx++) {
+      const partPath = path.join(sessionDir, `${idx}.part`);
+      if (!fs.existsSync(partPath)) continue;
+      const expectedSize =
+        idx === meta.totalChunks - 1
+          ? meta.totalBytes - idx * meta.chunkSize
+          : meta.chunkSize;
+      try {
+        const st = fs.statSync(partPath);
+        if (st.size === expectedSize) {
+          received.push(idx);
+        }
+      } catch {
+        // ignore unreadable part
+      }
+    }
+    return received;
+  }
+
+  _findReusableUploadSession(dir, { folder, fileName, totalBytes, sha256 }) {
+    const uRoot = this._uploadsRoot(dir);
+    if (!fs.existsSync(uRoot)) return null;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(uRoot);
+    } catch {
+      return null;
+    }
+    for (const uploadId of entries) {
+      if (!VAULT_UPLOAD_ID_RE.test(uploadId)) continue;
+      const sDir = this._uploadSessionDir(dir, uploadId);
+      if (!sDir) continue;
+      const metaPath = path.join(sDir, 'meta.json');
+      if (!fs.existsSync(metaPath)) continue;
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        if (
+          meta &&
+          meta.uploadId === uploadId &&
+          meta.folder === folder &&
+          meta.fileName === fileName &&
+          Number(meta.totalBytes) === totalBytes &&
+          String(meta.sha256 || '').toLowerCase() === sha256
+        ) {
+          return { uploadId, sessionDir: sDir, metaPath, meta };
+        }
+      } catch {
+        // skip corrupted session
+      }
+    }
+    return null;
+  }
+
+  initChunkedUpload(
+    accountId,
+    {
+      folder = '/',
+      fileName = '',
+      totalBytes = 0,
+      sha256 = '',
+      ocrText = undefined,
+      tags = undefined,
+      sourceDevice = '',
+      overwrite = true,
+      isPro = false,
+      nowMs = this.nowFn(),
+    }
+  ) {
+    const { fileName: safeName, mimeType } = sanitizeVaultFileName(fileName);
+    const normFolder = normalizeVaultFolderPath(folder);
+    const byteLen = Math.trunc(Number(totalBytes));
+    if (!Number.isFinite(byteLen) || byteLen <= 0) {
+      const err = new Error('上传文档体积必须为正整数');
+      err.statusCode = 400;
+      err.errorCode = 'EMPTY_VAULT_FILE';
+      throw err;
+    }
+    if (byteLen > this.maxChunkedFileBytes) {
+      const err = new Error(
+        `分片上传单个文件不能超过 ${Math.round(this.maxChunkedFileBytes / (1024 * 1024))} MB`
+      );
+      err.statusCode = 413;
+      err.errorCode = 'VAULT_FILE_TOO_LARGE';
+      throw err;
+    }
+    const normSha = String(sha256 || '').trim().toLowerCase();
+    if (!VAULT_SHA256_RE.test(normSha)) {
+      const err = new Error('缺少有效的 64 位 SHA-256 校验摘要');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_SHA256';
+      throw err;
+    }
+
+    const { state, dir, indexPath } = this._loadAccountState(accountId);
+    const usage = this._computeUsage(state);
+    const quotaBytes = isPro ? this.proQuotaBytes : this.freeQuotaBytes;
+
+    let existingTarget = null;
+    if (overwrite !== false) {
+      for (const it of state.items.values()) {
+        if (!it.trashedAt && it.folderPath === normFolder && it.name === safeName) {
+          existingTarget = it;
+          break;
+        }
+      }
+    }
+
+    const replacedBytes = existingTarget ? Number(existingTarget.sizeBytes || 0) : 0;
+    const cleanOcr = ocrText !== undefined ? sanitizeVaultOcrText(ocrText) : undefined;
+    const cleanTags = tags !== undefined ? sanitizeVaultTags(tags) : undefined;
+    const cleanDevice = sanitizeVaultSourceDevice(sourceDevice || '');
+
+    // Check active verified blob for 0-byte SHA-256 instant deduplication (秒传)
+    let matchedBlobItem = null;
+    let matchedBlobPath = null;
+    for (const it of state.items.values()) {
+      if (it.trashedAt) continue;
+      if (String(it.sha256 || '').toLowerCase() !== normSha || Number(it.sizeBytes) !== byteLen) {
+        continue;
+      }
+      const p = this._blobPath(dir, it.id);
+      if (!p || !fs.existsSync(p)) continue;
+      try {
+        if (fs.statSync(p).size === byteLen) {
+          matchedBlobItem = it;
+          matchedBlobPath = p;
+          break;
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    if (matchedBlobItem && matchedBlobPath) {
+      // Exact same item & location -> update metadata in place (0 extra quota)
+      if (existingTarget && existingTarget.id === matchedBlobItem.id) {
+        if (cleanOcr !== undefined) existingTarget.ocrText = cleanOcr;
+        if (cleanTags !== undefined) existingTarget.tags = cleanTags;
+        if (cleanDevice) existingTarget.sourceDevice = cleanDevice;
+        existingTarget.updatedAt = nowMs;
+        this._pushEvent(state, {
+          type: 'upload',
+          itemId: existingTarget.id,
+          itemName: existingTarget.name,
+          folderPath: existingTarget.folderPath,
+          sourceDevice: existingTarget.sourceDevice,
+          extra: { sizeBytes: existingTarget.sizeBytes, instantDedup: true },
+          nowMs,
+        });
+        this._saveAccountStateAtomic(dir, indexPath, state);
+        return {
+          instantDedup: true,
+          item: this._publicItem(existingTarget),
+          quota: this.getQuotaSummary(accountId, isPro),
+        };
+      }
+
+      if (usage.usedBytes - replacedBytes + byteLen > quotaBytes) {
+        const err = new Error('个人云空间容量不足，请清理回收站或升级专业版扩容至 5 GB');
+        err.statusCode = 507;
+        err.errorCode = 'VAULT_QUOTA_EXCEEDED';
+        throw err;
+      }
+
+      let itemId = existingTarget ? existingTarget.id : generateVaultItemId();
+      if (!existingTarget) {
+        while (state.items.has(itemId)) {
+          itemId = generateVaultItemId();
+        }
+      }
+      const targetBinPath = this._blobPath(dir, itemId);
+      if (!targetBinPath) {
+        throw new Error('Failed to allocate safe vault item path');
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      if (existingTarget) {
+        this._snapshotPreviousVersion(dir, existingTarget, nowMs);
+      }
+      const tmpBin = `${targetBinPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.copyFileSync(matchedBlobPath, tmpBin);
+      try {
+        fs.renameSync(tmpBin, targetBinPath);
+      } catch {
+        fs.copyFileSync(tmpBin, targetBinPath);
+        fs.rmSync(tmpBin, { force: true });
+      }
+      const item = {
+        id: itemId,
+        name: safeName,
+        folderPath: normFolder,
+        mimeType,
+        sizeBytes: byteLen,
+        sha256: normSha,
+        createdAt: existingTarget?.createdAt || nowMs,
+        updatedAt: nowMs,
+        trashedAt: null,
+        ocrText: cleanOcr !== undefined ? cleanOcr : matchedBlobItem.ocrText || '',
+        tags: cleanTags !== undefined ? cleanTags : [...(matchedBlobItem.tags || [])],
+        sourceDevice: cleanDevice || existingTarget?.sourceDevice || '',
+        versions: Array.isArray(existingTarget?.versions) ? existingTarget.versions : [],
+      };
+      this._addFolderWithAncestors(state.folders, normFolder);
+      state.items.set(itemId, item);
+      this._pushEvent(state, {
+        type: 'upload',
+        itemId,
+        itemName: safeName,
+        folderPath: normFolder,
+        sourceDevice: item.sourceDevice,
+        extra: { sizeBytes: byteLen, instantDedup: true },
+        nowMs,
+      });
+      this._saveAccountStateAtomic(dir, indexPath, state);
+      return {
+        instantDedup: true,
+        item: this._publicItem(item),
+        quota: this.getQuotaSummary(accountId, isPro),
+      };
+    }
+
+    if (usage.usedBytes - replacedBytes + byteLen > quotaBytes) {
+      const err = new Error('个人云空间容量不足，请清理回收站或升级专业版扩容至 5 GB');
+      err.statusCode = 507;
+      err.errorCode = 'VAULT_QUOTA_EXCEEDED';
+      throw err;
+    }
+
+    // Resume matching incomplete session if present
+    const reusable = this._findReusableUploadSession(dir, {
+      folder: normFolder,
+      fileName: safeName,
+      totalBytes: byteLen,
+      sha256: normSha,
+    });
+    if (reusable) {
+      if (cleanOcr !== undefined) reusable.meta.ocrText = cleanOcr;
+      if (cleanTags !== undefined) reusable.meta.tags = cleanTags;
+      if (cleanDevice) reusable.meta.sourceDevice = cleanDevice;
+      reusable.meta.updatedAt = nowMs;
+      fs.writeFileSync(reusable.metaPath, `${JSON.stringify(reusable.meta, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      const receivedChunks = this._scanReceivedChunks(reusable.sessionDir, reusable.meta);
+      return {
+        instantDedup: false,
+        resumed: true,
+        uploadId: reusable.uploadId,
+        chunkSize: reusable.meta.chunkSize,
+        totalChunks: reusable.meta.totalChunks,
+        receivedChunks,
+      };
+    }
+
+    const chunkSize = this.chunkSizeBytes;
+    const totalChunks = Math.ceil(byteLen / chunkSize);
+    const uRoot = this._uploadsRoot(dir);
+    fs.mkdirSync(uRoot, { recursive: true });
+    let uploadId = generateVaultUploadId();
+    while (fs.existsSync(path.join(uRoot, uploadId))) {
+      uploadId = generateVaultUploadId();
+    }
+    const sessionDir = this._uploadSessionDir(dir, uploadId);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const meta = {
+      uploadId,
+      folder: normFolder,
+      fileName: safeName,
+      mimeType,
+      totalBytes: byteLen,
+      sha256: normSha,
+      chunkSize,
+      totalChunks,
+      overwrite: overwrite !== false,
+      ocrText: cleanOcr,
+      tags: cleanTags,
+      sourceDevice: cleanDevice,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+    const metaPath = path.join(sessionDir, 'meta.json');
+    fs.writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    return {
+      instantDedup: false,
+      resumed: false,
+      uploadId,
+      chunkSize,
+      totalChunks,
+      receivedChunks: [],
+    };
+  }
+
+  saveUploadChunk(accountId, { uploadId, chunkIndex, chunkBuffer, chunkSha256 = '', nowMs = this.nowFn() }) {
+    const { dir } = this._loadAccountState(accountId);
+    const sessionDir = this._uploadSessionDir(dir, uploadId);
+    if (!sessionDir) {
+      const err = new Error('上传会话标识无效');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_UPLOAD_ID';
+      throw err;
+    }
+    const metaPath = path.join(sessionDir, 'meta.json');
+    if (!fs.existsSync(metaPath)) {
+      const err = new Error('未找到对应的分片上传会话，请重新初始化上传');
+      err.statusCode = 404;
+      err.errorCode = 'UPLOAD_SESSION_NOT_FOUND';
+      throw err;
+    }
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const idx = Number(chunkIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= meta.totalChunks) {
+      const err = new Error('分片序号超出范围');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_CHUNK_INDEX';
+      throw err;
+    }
+    if (!Buffer.isBuffer(chunkBuffer) || chunkBuffer.length === 0) {
+      const err = new Error('分片内容不能为空');
+      err.statusCode = 400;
+      err.errorCode = 'EMPTY_CHUNK';
+      throw err;
+    }
+    const expectedBytes =
+      idx === meta.totalChunks - 1
+        ? meta.totalBytes - idx * meta.chunkSize
+        : meta.chunkSize;
+    if (chunkBuffer.length !== expectedBytes) {
+      const err = new Error(`分片 #${idx} 大小不匹配（预期 ${expectedBytes} 字节，实际 ${chunkBuffer.length} 字节）`);
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_CHUNK_SIZE';
+      throw err;
+    }
+    const normChunkSha = String(chunkSha256 || '').trim().toLowerCase();
+    if (normChunkSha) {
+      if (!VAULT_SHA256_RE.test(normChunkSha)) {
+        const err = new Error('分片校验摘要格式无效');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_CHUNK_SHA256';
+        throw err;
+      }
+      const actualSha = crypto.createHash('sha256').update(chunkBuffer).digest('hex');
+      if (actualSha !== normChunkSha) {
+        const err = new Error(`分片 #${idx} 完整性校验未通过，请重试该分片`);
+        err.statusCode = 400;
+        err.errorCode = 'CHUNK_HASH_MISMATCH';
+        throw err;
+      }
+    }
+
+    const partPath = path.join(sessionDir, `${idx}.part`);
+    const tmpPart = `${partPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPart, chunkBuffer, { mode: 0o600 });
+    try {
+      fs.renameSync(tmpPart, partPath);
+    } catch {
+      fs.copyFileSync(tmpPart, partPath);
+      fs.rmSync(tmpPart, { force: true });
+    }
+    meta.updatedAt = nowMs;
+    try {
+      fs.writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // non-fatal timestamp touch
+    }
+
+    const receivedChunks = this._scanReceivedChunks(sessionDir, meta);
+    return {
+      uploadId: meta.uploadId,
+      chunkIndex: idx,
+      receivedChunks,
+      totalChunks: meta.totalChunks,
+    };
+  }
+
+  completeChunkedUpload(accountId, { uploadId, isPro = false, nowMs = this.nowFn() }) {
+    const { state, dir, indexPath } = this._loadAccountState(accountId);
+    const sessionDir = this._uploadSessionDir(dir, uploadId);
+    if (!sessionDir) {
+      const err = new Error('上传会话标识无效');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_UPLOAD_ID';
+      throw err;
+    }
+    const metaPath = path.join(sessionDir, 'meta.json');
+    if (!fs.existsSync(metaPath)) {
+      const err = new Error('未找到对应的分片上传会话');
+      err.statusCode = 404;
+      err.errorCode = 'UPLOAD_SESSION_NOT_FOUND';
+      throw err;
+    }
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const received = new Set(this._scanReceivedChunks(sessionDir, meta));
+    const missingChunks = [];
+    for (let idx = 0; idx < meta.totalChunks; idx++) {
+      if (!received.has(idx)) missingChunks.push(idx);
+    }
+    if (missingChunks.length > 0) {
+      const err = new Error(`尚有 ${missingChunks.length} 个分片未上传完成`);
+      err.statusCode = 400;
+      err.errorCode = 'INCOMPLETE_UPLOAD';
+      err.missingChunks = missingChunks;
+      throw err;
+    }
+
+    const usage = this._computeUsage(state);
+    const quotaBytes = isPro ? this.proQuotaBytes : this.freeQuotaBytes;
+    let existingTarget = null;
+    if (meta.overwrite !== false) {
+      for (const it of state.items.values()) {
+        if (!it.trashedAt && it.folderPath === meta.folder && it.name === meta.fileName) {
+          existingTarget = it;
+          break;
+        }
+      }
+    }
+    const replacedBytes = existingTarget ? Number(existingTarget.sizeBytes || 0) : 0;
+    if (usage.usedBytes - replacedBytes + meta.totalBytes > quotaBytes) {
+      const err = new Error('个人云空间容量不足，请清理回收站或升级专业版扩容至 5 GB');
+      err.statusCode = 507;
+      err.errorCode = 'VAULT_QUOTA_EXCEEDED';
+      throw err;
+    }
+
+    // Stream chunks sequentially into temp file while computing SHA-256 (O(chunkSize) RAM)
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpAssembled = path.join(
+      dir,
+      `.assemble_${meta.uploadId}_${process.pid}_${crypto.randomBytes(4).toString('hex')}.tmp`
+    );
+    const hasher = crypto.createHash('sha256');
+    let assembledBytes = 0;
+    let fd = null;
+    try {
+      fd = fs.openSync(tmpAssembled, 'w', 0o600);
+      for (let idx = 0; idx < meta.totalChunks; idx++) {
+        const partBuf = fs.readFileSync(path.join(sessionDir, `${idx}.part`));
+        hasher.update(partBuf);
+        fs.writeSync(fd, partBuf, 0, partBuf.length);
+        assembledBytes += partBuf.length;
+      }
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        fs.rmSync(tmpAssembled, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+    fs.closeSync(fd);
+
+    const finalDigest = hasher.digest('hex');
+    if (assembledBytes !== meta.totalBytes || finalDigest !== String(meta.sha256).toLowerCase()) {
+      try {
+        fs.rmSync(tmpAssembled, { force: true });
+      } catch {
+        // ignore
+      }
+      const err = new Error('合并后的文件完整性校验失败，请重新上传');
+      err.statusCode = 400;
+      err.errorCode = 'VAULT_HASH_MISMATCH';
+      throw err;
+    }
+
+    let itemId = existingTarget ? existingTarget.id : generateVaultItemId();
+    if (!existingTarget) {
+      while (state.items.has(itemId)) {
+        itemId = generateVaultItemId();
+      }
+    }
+    const binPath = this._blobPath(dir, itemId);
+    if (!binPath) {
+      fs.rmSync(tmpAssembled, { force: true });
+      throw new Error('Failed to allocate safe vault item path');
+    }
+
+    if (existingTarget) {
+      this._snapshotPreviousVersion(dir, existingTarget, nowMs);
+    }
+
+    try {
+      fs.renameSync(tmpAssembled, binPath);
+    } catch {
+      fs.copyFileSync(tmpAssembled, binPath);
+      fs.rmSync(tmpAssembled, { force: true });
+    }
+
+    const item = {
+      id: itemId,
+      name: meta.fileName,
+      folderPath: meta.folder,
+      mimeType: meta.mimeType,
+      sizeBytes: assembledBytes,
+      sha256: finalDigest,
+      createdAt: existingTarget?.createdAt || nowMs,
+      updatedAt: nowMs,
+      trashedAt: null,
+      ocrText:
+        meta.ocrText !== undefined
+          ? sanitizeVaultOcrText(meta.ocrText)
+          : existingTarget?.ocrText || '',
+      tags:
+        meta.tags !== undefined
+          ? sanitizeVaultTags(meta.tags)
+          : Array.isArray(existingTarget?.tags)
+            ? [...existingTarget.tags]
+            : [],
+      sourceDevice: sanitizeVaultSourceDevice(meta.sourceDevice || existingTarget?.sourceDevice || ''),
+      versions: Array.isArray(existingTarget?.versions) ? existingTarget.versions : [],
+    };
+    this._addFolderWithAncestors(state.folders, meta.folder);
+    state.items.set(itemId, item);
+    this._pushEvent(state, {
+      type: 'upload',
+      itemId,
+      itemName: item.name,
+      folderPath: item.folderPath,
+      sourceDevice: item.sourceDevice,
+      extra: { sizeBytes: assembledBytes, chunked: true, overwritten: Boolean(existingTarget) },
+      nowMs,
+    });
+    this._saveAccountStateAtomic(dir, indexPath, state);
+
+    try {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+
+    return {
+      item: this._publicItem(item),
+      quota: this.getQuotaSummary(accountId, isPro),
+    };
+  }
+
+  renameItem(accountId, itemId, newName, { nowMs = this.nowFn() } = {}) {
+    const cleanId = String(itemId || '').trim();
+    if (!VAULT_ITEM_ID_RE.test(cleanId)) {
+      const err = new Error('文档标识无效');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_VAULT_ITEM_ID';
+      throw err;
+    }
+    const { fileName: safeNewName, mimeType } = sanitizeVaultFileName(newName);
+    const { state, dir, indexPath } = this._loadAccountState(accountId);
+    const item = state.items.get(cleanId);
+    if (!item || item.trashedAt) {
+      const err = new Error('未找到对应的云空间文档');
+      err.statusCode = 404;
+      err.errorCode = 'VAULT_ITEM_NOT_FOUND';
+      throw err;
+    }
+    for (const other of state.items.values()) {
+      if (
+        other.id !== item.id &&
+        !other.trashedAt &&
+        other.folderPath === item.folderPath &&
+        other.name === safeNewName
+      ) {
+        const err = new Error(`当前目录下已存在同名文档「${safeNewName}」`);
+        err.statusCode = 409;
+        err.errorCode = 'VAULT_NAME_CONFLICT';
+        throw err;
+      }
+    }
+    const oldName = item.name;
+    item.name = safeNewName;
+    item.mimeType = mimeType;
+    item.updatedAt = nowMs;
+    this._pushEvent(state, {
+      type: 'rename',
+      itemId: item.id,
+      itemName: safeNewName,
+      folderPath: item.folderPath,
+      sourceDevice: item.sourceDevice,
+      extra: { oldName, newName: safeNewName },
+      nowMs,
+    });
+    this._saveAccountStateAtomic(dir, indexPath, state);
+    return { item: this._publicItem(item) };
+  }
+
+  moveItems(accountId, itemIds, targetFolder, { nowMs = this.nowFn() } = {}) {
+    const normTarget = normalizeVaultFolderPath(targetFolder);
+    const rawList = Array.isArray(itemIds) ? itemIds : [];
+    const uniqueIds = [...new Set(rawList.map((id) => String(id || '').trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      const err = new Error('请选择至少一个要移动的文档');
+      err.statusCode = 400;
+      err.errorCode = 'EMPTY_ITEM_LIST';
+      throw err;
+    }
+    for (const id of uniqueIds) {
+      if (!VAULT_ITEM_ID_RE.test(id)) {
+        const err = new Error(`无效的文档标识：${id}`);
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_VAULT_ITEM_ID';
+        throw err;
+      }
+    }
+    const { state, dir, indexPath } = this._loadAccountState(accountId);
+    const targetItems = [];
+    for (const id of uniqueIds) {
+      const it = state.items.get(id);
+      if (!it || it.trashedAt) {
+        const err = new Error('所选文档不存在或已在回收站中');
+        err.statusCode = 404;
+        err.errorCode = 'VAULT_ITEM_NOT_FOUND';
+        throw err;
+      }
+      targetItems.push(it);
+    }
+
+    const movingIdSet = new Set(uniqueIds);
+    const occupiedNames = new Set();
+    for (const existing of state.items.values()) {
+      if (!existing.trashedAt && existing.folderPath === normTarget && !movingIdSet.has(existing.id)) {
+        occupiedNames.add(existing.name);
+      }
+    }
+    for (const it of targetItems) {
+      if (occupiedNames.has(it.name)) {
+        const err = new Error(`目标目录「${normTarget}」下已存在同名文档「${it.name}」`);
+        err.statusCode = 409;
+        err.errorCode = 'VAULT_NAME_CONFLICT';
+        throw err;
+      }
+      occupiedNames.add(it.name);
+    }
+
+    this._addFolderWithAncestors(state.folders, normTarget);
+    const moved = [];
+    for (const it of targetItems) {
+      const fromFolder = it.folderPath;
+      it.folderPath = normTarget;
+      it.updatedAt = nowMs;
+      moved.push(this._publicItem(it));
+      this._pushEvent(state, {
+        type: 'move',
+        itemId: it.id,
+        itemName: it.name,
+        folderPath: normTarget,
+        sourceDevice: it.sourceDevice,
+        extra: { fromFolder, targetFolder: normTarget },
+        nowMs,
+      });
+    }
+    this._saveAccountStateAtomic(dir, indexPath, state);
+    return {
+      targetFolder: normTarget,
+      movedCount: moved.length,
+      items: moved,
+      allFolders: Array.from(state.folders).sort(),
+    };
+  }
+
+  buildBatchZip(accountId, itemIds) {
+    const rawList = Array.isArray(itemIds) ? itemIds : [];
+    const uniqueIds = [...new Set(rawList.map((id) => String(id || '').trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      const err = new Error('请选择至少一个要打包下载的文档');
+      err.statusCode = 400;
+      err.errorCode = 'EMPTY_ITEM_LIST';
+      throw err;
+    }
+    if (uniqueIds.length > MAX_VAULT_BATCH_ZIP_ITEMS) {
+      const err = new Error(`单次批量打包最多支持 ${MAX_VAULT_BATCH_ZIP_ITEMS} 个文档`);
+      err.statusCode = 400;
+      err.errorCode = 'BATCH_ZIP_TOO_MANY_ITEMS';
+      throw err;
+    }
+    const { state, dir } = this._loadAccountState(accountId);
+    const entries = [];
+    const usedArchiveNames = new Set();
+    let totalBytes = 0;
+
+    for (const id of uniqueIds) {
+      if (!VAULT_ITEM_ID_RE.test(id)) {
+        const err = new Error('文档标识无效');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_VAULT_ITEM_ID';
+        throw err;
+      }
+      const it = state.items.get(id);
+      if (!it) continue;
+      const binPath = this._blobPath(dir, id);
+      if (!binPath || !fs.existsSync(binPath)) continue;
+      const buf = fs.readFileSync(binPath);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_VAULT_BATCH_ZIP_BYTES) {
+        const err = new Error(
+          `批量打包总大小不能超过 ${Math.round(MAX_VAULT_BATCH_ZIP_BYTES / (1024 * 1024))} MB`
+        );
+        err.statusCode = 413;
+        err.errorCode = 'BATCH_ZIP_TOO_LARGE';
+        throw err;
+      }
+
+      const relPrefix = it.folderPath && it.folderPath !== '/' ? `${it.folderPath.replace(/^\/+/, '')}/` : '';
+      let archiveName = `${relPrefix}${it.name}`;
+      if (usedArchiveNames.has(archiveName)) {
+        const dotIdx = it.name.lastIndexOf('.');
+        const stem = dotIdx > 0 ? it.name.slice(0, dotIdx) : it.name;
+        const ext = dotIdx > 0 ? it.name.slice(dotIdx) : '';
+        let n = 2;
+        while (usedArchiveNames.has(`${relPrefix}${stem} (${n})${ext}`)) n += 1;
+        archiveName = `${relPrefix}${stem} (${n})${ext}`;
+      }
+      usedArchiveNames.add(archiveName);
+      entries.push({ name: archiveName, data: buf, mtimeMs: it.updatedAt });
+    }
+
+    if (entries.length === 0) {
+      const err = new Error('未找到可打包的云空间文档');
+      err.statusCode = 404;
+      err.errorCode = 'VAULT_ITEM_NOT_FOUND';
+      throw err;
+    }
+
+    const zipBuffer = buildZipArchive(entries);
+    return { zipBuffer, fileCount: entries.length, totalBytes };
+  }
+
+  listVersions(accountId, itemId) {
+    const cleanId = String(itemId || '').trim();
+    if (!VAULT_ITEM_ID_RE.test(cleanId)) {
+      const err = new Error('文档标识无效');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_VAULT_ITEM_ID';
+      throw err;
+    }
+    const { state } = this._loadAccountState(accountId);
+    const item = state.items.get(cleanId);
+    if (!item) {
+      const err = new Error('未找到对应的云空间文档');
+      err.statusCode = 404;
+      err.errorCode = 'VAULT_ITEM_NOT_FOUND';
+      throw err;
+    }
+    return {
+      itemId: item.id,
+      current: {
+        name: item.name,
+        folderPath: item.folderPath,
+        sizeBytes: item.sizeBytes,
+        sha256: item.sha256,
+        updatedAt: item.updatedAt,
+      },
+      versions: (item.versions || []).map((v) => ({ ...v })),
+    };
+  }
+
+  restoreVersion(accountId, itemId, versionId, { isPro = false, nowMs = this.nowFn() } = {}) {
+    const cleanId = String(itemId || '').trim();
+    const cleanVerId = String(versionId || '').trim();
+    if (!VAULT_ITEM_ID_RE.test(cleanId)) {
+      const err = new Error('文档标识无效');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_VAULT_ITEM_ID';
+      throw err;
+    }
+    if (!VAULT_VERSION_ID_RE.test(cleanVerId)) {
+      const err = new Error('历史版本标识无效');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_VERSION_ID';
+      throw err;
+    }
+    const { state, dir, indexPath } = this._loadAccountState(accountId);
+    const item = state.items.get(cleanId);
+    if (!item) {
+      const err = new Error('未找到对应的云空间文档');
+      err.statusCode = 404;
+      err.errorCode = 'VAULT_ITEM_NOT_FOUND';
+      throw err;
+    }
+    const targetVer = (item.versions || []).find((v) => v.versionId === cleanVerId);
+    if (!targetVer) {
+      const err = new Error('未找到指定的历史版本记录');
+      err.statusCode = 404;
+      err.errorCode = 'VAULT_VERSION_NOT_FOUND';
+      throw err;
+    }
+    const verPath = this._versionBlobPath(dir, targetVer.blobName);
+    const binPath = this._blobPath(dir, cleanId);
+    if (!verPath || !fs.existsSync(verPath) || !binPath) {
+      const err = new Error('历史版本文件已失效或不存在');
+      err.statusCode = 404;
+      err.errorCode = 'VAULT_VERSION_NOT_FOUND';
+      throw err;
+    }
+
+    // Copy target revision bytes before snapshotting (in case pruning evicts the oldest revision)
+    const tmpRestore = `${binPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.restore.tmp`;
+    fs.copyFileSync(verPath, tmpRestore);
+    const restoredSize = fs.statSync(tmpRestore).size;
+    const usage = this._computeUsage(state);
+    const quotaBytes = isPro ? this.proQuotaBytes : this.freeQuotaBytes;
+    if (usage.usedBytes - Number(item.sizeBytes || 0) + restoredSize > quotaBytes) {
+      fs.rmSync(tmpRestore, { force: true });
+      const err = new Error('个人云空间容量不足，无法回滚到该历史版本');
+      err.statusCode = 507;
+      err.errorCode = 'VAULT_QUOTA_EXCEEDED';
+      throw err;
+    }
+
+    this._snapshotPreviousVersion(dir, item, nowMs);
+    try {
+      fs.renameSync(tmpRestore, binPath);
+    } catch {
+      fs.copyFileSync(tmpRestore, binPath);
+      fs.rmSync(tmpRestore, { force: true });
+    }
+    const restoredBuf = fs.readFileSync(binPath);
+    item.sizeBytes = restoredBuf.length;
+    item.sha256 = crypto.createHash('sha256').update(restoredBuf).digest('hex');
+    item.updatedAt = nowMs;
+    item.trashedAt = null;
+    this._pushEvent(state, {
+      type: 'restore_version',
+      itemId: item.id,
+      itemName: item.name,
+      folderPath: item.folderPath,
+      sourceDevice: item.sourceDevice,
+      extra: { restoredVersionId: cleanVerId },
+      nowMs,
+    });
+    this._saveAccountStateAtomic(dir, indexPath, state);
+    return {
+      restoredVersionId: cleanVerId,
+      item: this._publicItem(item),
+      quota: this.getQuotaSummary(accountId, isPro),
+    };
+  }
+
+  recordShareEvent(accountId, itemId, { shareId, shareUrl, expiresAt, hasPassword, nowMs = this.nowFn() }) {
+    const { state, dir, indexPath } = this._loadAccountState(accountId);
+    const item = state.items.get(String(itemId || '').trim());
+    if (!item) return;
+    this._pushEvent(state, {
+      type: 'share',
+      itemId: item.id,
+      itemName: item.name,
+      folderPath: item.folderPath,
+      sourceDevice: item.sourceDevice,
+      extra: { shareId, shareUrl, expiresAt, hasPassword: Boolean(hasPassword) },
+      nowMs,
+    });
+    this._saveAccountStateAtomic(dir, indexPath, state);
+  }
+
+  updateOcrIndex(accountId, itemId, { ocrText = undefined, tags = undefined, sourceDevice = undefined, nowMs = this.nowFn() }) {
+    const cleanId = String(itemId || '').trim();
+    if (!VAULT_ITEM_ID_RE.test(cleanId)) {
+      const err = new Error('文档标识无效');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_VAULT_ITEM_ID';
+      throw err;
+    }
+    const { state, dir, indexPath } = this._loadAccountState(accountId);
+    const item = state.items.get(cleanId);
+    if (!item) {
+      const err = new Error('未找到对应的云空间文档');
+      err.statusCode = 404;
+      err.errorCode = 'VAULT_ITEM_NOT_FOUND';
+      throw err;
+    }
+    if (ocrText !== undefined) {
+      item.ocrText = sanitizeVaultOcrText(ocrText);
+    }
+    if (tags !== undefined) {
+      item.tags = sanitizeVaultTags(tags);
+    }
+    if (sourceDevice !== undefined) {
+      item.sourceDevice = sanitizeVaultSourceDevice(sourceDevice);
+    }
+    item.updatedAt = nowMs;
+    this._saveAccountStateAtomic(dir, indexPath, state);
+    return { item: this._publicItem(item) };
+  }
+
+  searchItems(accountId, { query = '', folder = '/', includeTrash = false } = {}) {
+    const cleanQuery = stripControlChars(query, 200);
+    const normFolder = normalizeVaultFolderPath(folder || '/');
+    const { state } = this._loadAccountState(accountId);
+    const terms = cleanQuery
+      .toLowerCase()
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (terms.length === 0) {
+      return { query: cleanQuery, folder: normFolder, total: 0, results: [] };
+    }
+
+    const folderPrefix = normFolder === '/' ? '/' : `${normFolder}/`;
+    const scored = [];
+
+    for (const it of state.items.values()) {
+      if (it.trashedAt && !includeTrash) continue;
+      if (normFolder !== '/' && it.folderPath !== normFolder && !it.folderPath.startsWith(folderPrefix)) {
+        continue;
+      }
+
+      const nameLower = it.name.toLowerCase();
+      const tagsList = Array.isArray(it.tags) ? it.tags : [];
+      const tagsLower = tagsList.map((t) => t.toLowerCase());
+      const ocrLower = String(it.ocrText || '').toLowerCase();
+
+      let score = 0;
+      let matchedAllTerms = true;
+      const matchFields = new Set();
+
+      for (const term of terms) {
+        let termMatched = false;
+        if (nameLower === term) {
+          score += 120;
+          matchFields.add('fileName');
+          termMatched = true;
+        } else if (nameLower.startsWith(term)) {
+          score += 85;
+          matchFields.add('fileName');
+          termMatched = true;
+        } else if (nameLower.includes(term)) {
+          score += 55;
+          matchFields.add('fileName');
+          termMatched = true;
+        }
+
+        for (const t of tagsLower) {
+          if (t === term) {
+            score += 50;
+            matchFields.add('tags');
+            termMatched = true;
+          } else if (t.includes(term)) {
+            score += 35;
+            matchFields.add('tags');
+            termMatched = true;
+          }
+        }
+
+        if (ocrLower && ocrLower.includes(term)) {
+          score += 25;
+          // Small frequency boost capped at +15
+          let count = 0;
+          let pos = 0;
+          while (count < 5) {
+            const found = ocrLower.indexOf(term, pos);
+            if (found < 0) break;
+            count += 1;
+            pos = found + term.length;
+          }
+          score += Math.min(15, (count - 1) * 4);
+          matchFields.add('ocrText');
+          termMatched = true;
+        }
+
+        if (!termMatched) {
+          matchedAllTerms = false;
+          break;
+        }
+      }
+
+      if (!matchedAllTerms || score <= 0) continue;
+
+      let matchSnippet = '';
+      if (matchFields.has('ocrText')) {
+        matchSnippet = buildSearchSnippet(it.ocrText, terms, 160);
+      } else if (matchFields.has('tags')) {
+        matchSnippet = `标签：${tagsList.join(' / ')}`;
+      } else {
+        matchSnippet = it.ocrText ? buildSearchSnippet(it.ocrText, terms, 120) : it.name;
+      }
+
+      scored.push({
+        ...this._publicItem(it),
+        score,
+        matchField: matchFields.has('fileName')
+          ? 'fileName'
+          : matchFields.has('tags')
+            ? 'tags'
+            : 'ocrText',
+        matchFields: [...matchFields],
+        matchSnippet,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.name.localeCompare(b.name));
+    return {
+      query: cleanQuery,
+      folder: normFolder,
+      total: scored.length,
+      results: scored.slice(0, 100),
+    };
+  }
+
+  getEvents(accountId, { since = 0 } = {}) {
+    const cursorFloor = Math.max(0, Math.trunc(Number(since || 0)));
+    const { state } = this._loadAccountState(accountId);
+    const events = (state.events || [])
+      .filter((ev) => Number(ev.seq || 0) > cursorFloor)
+      .map((ev) => ({ ...ev }));
+    return {
+      cursor: Math.trunc(Number(state.eventSeq || 0)),
+      events,
     };
   }
 
@@ -2658,7 +4162,7 @@ export class PersonalVaultStore {
     if (!binPath || !fs.existsSync(binPath)) {
       return { status: 'not_found', item: null, binPath: null };
     }
-    return { status: 'ok', item: { ...item }, binPath };
+    return { status: 'ok', item: this._publicItem(item), binPath };
   }
 
   trashItem(accountId, itemId, { isPro = false, nowMs = this.nowFn() } = {}) {
@@ -2674,12 +4178,20 @@ export class PersonalVaultStore {
     if (!item.trashedAt) {
       item.trashedAt = nowMs;
       item.updatedAt = nowMs;
+      this._pushEvent(state, {
+        type: 'trash',
+        itemId: item.id,
+        itemName: item.name,
+        folderPath: item.folderPath,
+        sourceDevice: item.sourceDevice,
+        nowMs,
+      });
       this._saveAccountStateAtomic(dir, indexPath, state);
     }
     const usage = this._computeUsage(state);
     return {
       status: 'ok',
-      item: { ...item },
+      item: this._publicItem(item),
       usedBytes: usage.usedBytes,
       quotaBytes: isPro ? this.proQuotaBytes : this.freeQuotaBytes,
       itemCount: usage.itemCount,
@@ -2701,12 +4213,20 @@ export class PersonalVaultStore {
       item.trashedAt = null;
       item.updatedAt = nowMs;
       this._addFolderWithAncestors(state.folders, item.folderPath);
+      this._pushEvent(state, {
+        type: 'restore',
+        itemId: item.id,
+        itemName: item.name,
+        folderPath: item.folderPath,
+        sourceDevice: item.sourceDevice,
+        nowMs,
+      });
       this._saveAccountStateAtomic(dir, indexPath, state);
     }
     const usage = this._computeUsage(state);
     return {
       status: 'ok',
-      item: { ...item },
+      item: this._publicItem(item),
       usedBytes: usage.usedBytes,
       quotaBytes: isPro ? this.proQuotaBytes : this.freeQuotaBytes,
       itemCount: usage.itemCount,
@@ -2731,6 +4251,18 @@ export class PersonalVaultStore {
         fs.rmSync(binPath, { force: true });
       } catch {
         // ignore
+      }
+    }
+    if (Array.isArray(item.versions)) {
+      for (const v of item.versions) {
+        const vPath = this._versionBlobPath(dir, v?.blobName);
+        if (vPath && fs.existsSync(vPath)) {
+          try {
+            fs.rmSync(vPath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
       }
     }
     this._saveAccountStateAtomic(dir, indexPath, state);
@@ -2896,6 +4428,12 @@ export function createLicenseServer(options = {}) {
     maxUploadBytes:
       options.maxVaultUploadBytes ??
       Number(process.env.PINSHOT_VAULT_MAX_UPLOAD_BYTES || MAX_VAULT_UPLOAD_BYTES),
+    maxChunkedFileBytes:
+      options.maxVaultChunkedFileBytes ??
+      Number(process.env.PINSHOT_VAULT_MAX_CHUNKED_FILE_BYTES || MAX_VAULT_CHUNKED_FILE_BYTES),
+    chunkSizeBytes:
+      options.vaultChunkSizeBytes ??
+      Number(process.env.PINSHOT_VAULT_CHUNK_SIZE_BYTES || VAULT_CHUNK_SIZE_BYTES),
     freeQuotaBytes:
       options.vaultFreeQuotaBytes ??
       Number(process.env.PINSHOT_VAULT_FREE_QUOTA_BYTES || DEFAULT_VAULT_FREE_QUOTA_BYTES),
@@ -3162,6 +4700,14 @@ export function createLicenseServer(options = {}) {
       mediaMarkup = `<video id="share-media" controls playsinline preload="metadata" src="${escRawUrl}"></video>`;
     } else if (isPdf) {
       mediaMarkup = `<iframe id="share-media" class="pdf-frame" sandbox="" src="${escRawUrl}" title="${escTitle}"></iframe>`;
+    } else if (!record.mimeType.startsWith('image/')) {
+      const sizeKb = Math.max(1, Math.round(Number(record.sizeBytes || 0) / 1024));
+      mediaMarkup = `<div id="share-media" style="padding:36px 28px;text-align:center;max-width:460px;">
+        <div style="font-size:44px;margin-bottom:12px;">📄</div>
+        <div style="font-size:16px;font-weight:700;margin-bottom:6px;word-break:break-all;">${escTitle}</div>
+        <div style="font-size:13px;color:var(--muted);margin-bottom:18px;">云文档分享 · ${sizeKb} KB</div>
+        ${record.allowDownload ? `<a href="${escDownloadUrl}" style="display:inline-flex;align-items:center;gap:6px;padding:10px 20px;border-radius:10px;background:var(--brand);color:#fff;text-decoration:none;font-weight:700;">下载原文档</a>` : ''}
+      </div>`;
     }
 
     return `<!DOCTYPE html>
@@ -3611,9 +5157,10 @@ export function createLicenseServer(options = {}) {
     if (origin && isAllowedCorsOrigin(origin, extraCorsOrigins)) {
       headers['Access-Control-Allow-Origin'] = origin;
       headers['Vary'] = 'Origin';
-      headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
+      headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
       headers['Access-Control-Allow-Headers'] =
-        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id, X-Manage-Token, X-Share-Unlock, X-Share-Password, X-Share-Title, X-Share-Mime, X-Share-Expires-Hours, X-Share-Allow-Download, X-Share-Folder, X-Vault-Filename, X-Vault-Folder, X-Vault-Mime';
+        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id, X-Manage-Token, X-Share-Unlock, X-Share-Password, X-Share-Title, X-Share-Mime, X-Share-Expires-Hours, X-Share-Allow-Download, X-Share-Folder, X-Vault-Filename, X-Vault-Folder, X-Vault-Mime, X-Vault-Source-Device, X-Chunk-Sha256, X-Vault-Chunk-Sha256';
+      headers['Access-Control-Expose-Headers'] = 'Content-Disposition, X-Vault-Sha256';
       headers['Access-Control-Max-Age'] = '600';
     }
   }
@@ -4282,6 +5829,197 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
+      // 4a. POST /api/v1/vault/upload/init (Chunked Resumable Upload + SHA-256 Instant Dedup 秒传)
+      if (shareNormalizedPath === '/api/v1/vault/upload/init') {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let payload;
+        try {
+          const rawBuf = await readRawBody(req, 128 * 1024);
+          payload = parseJsonObjectBuffer(rawBuf);
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'INVALID_JSON',
+            error: err.message || '初始化上传请求格式无效',
+          });
+          return;
+        }
+        const initRes = await serializeMutation(() => {
+          try {
+            const out = vaultStore.initChunkedUpload(accountId, {
+              folder: payload.folder ?? payload.folderPath ?? '/',
+              fileName: payload.fileName ?? payload.name ?? '',
+              totalBytes: payload.totalBytes,
+              sha256: payload.sha256,
+              ocrText: payload.ocrText,
+              tags: payload.tags,
+              sourceDevice: payload.sourceDevice ?? req.headers['x-vault-source-device'] ?? '',
+              overwrite: payload.overwrite !== false,
+              isPro,
+              nowMs: nowFn(),
+            });
+            return { statusCode: out.instantDedup ? 201 : 200, body: { ok: true, ...out } };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'VAULT_UPLOAD_INIT_FAILED',
+                error: err.message || '初始化分片上传失败',
+              },
+            };
+          }
+        });
+        sendJson(req, res, initRes.statusCode, initRes.body);
+        return;
+      }
+
+      // 4b. PUT / POST /api/v1/vault/upload/chunk/:uploadId/:chunkIndex
+      if (shareNormalizedPath.startsWith('/api/v1/vault/upload/chunk/')) {
+        if (method !== 'PUT' && method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 PUT 或 POST' });
+          return;
+        }
+        const rest = shareNormalizedPath.slice('/api/v1/vault/upload/chunk/'.length);
+        const segs = rest.split('/');
+        if (segs.length !== 2) {
+          sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_CHUNK_ROUTE', error: '分片上传路径格式无效' });
+          return;
+        }
+        let uploadId = '';
+        try {
+          uploadId = decodeURIComponent(segs[0]).trim();
+        } catch {
+          uploadId = '';
+        }
+        const chunkIndex = Number(segs[1]);
+        if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+          sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_CHUNK_INDEX', error: '分片序号无效' });
+          return;
+        }
+
+        const ct = String(req.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const isJsonChunk = ct === 'application/json';
+        const maxChunkWire = isJsonChunk
+          ? Math.ceil(vaultStore.chunkSizeBytes * 1.38) + 32_768
+          : vaultStore.chunkSizeBytes + 1024;
+        let rawChunkBuf;
+        try {
+          rawChunkBuf = await readRawBody(req, maxChunkWire);
+        } catch (err) {
+          sendJson(
+            req,
+            res,
+            err.statusCode || 413,
+            {
+              ok: false,
+              errorCode: err.errorCode || 'CHUNK_TOO_LARGE',
+              error: err.message || '分片大小超过单片上限',
+            },
+            { Connection: 'close' }
+          );
+          return;
+        }
+
+        let chunkBuffer = null;
+        let chunkSha256 = '';
+        if (isJsonChunk) {
+          let payload;
+          try {
+            payload = parseJsonObjectBuffer(rawChunkBuf);
+          } catch (err) {
+            sendJson(req, res, 400, {
+              ok: false,
+              errorCode: err.errorCode || 'INVALID_JSON',
+              error: '分片 JSON 请求格式无效',
+            });
+            return;
+          }
+          const rawB64 = String(payload.dataBase64 || '').trim();
+          const compact = rawB64.replace(/\s+/g, '');
+          if (!compact || !/^[A-Za-z0-9+/_=-]+$/.test(compact)) {
+            sendJson(req, res, 400, {
+              ok: false,
+              errorCode: 'INVALID_BASE64',
+              error: '缺少有效的分片二进制内容',
+            });
+            return;
+          }
+          chunkBuffer = Buffer.from(compact.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+          chunkSha256 = String(payload.chunkSha256 || '').trim();
+        } else {
+          chunkBuffer = rawChunkBuf;
+          chunkSha256 = String(
+            req.headers['x-chunk-sha256'] ||
+              req.headers['x-vault-chunk-sha256'] ||
+              parsedUrl.searchParams.get('chunkSha256') ||
+              ''
+          ).trim();
+        }
+
+        try {
+          const saved = vaultStore.saveUploadChunk(accountId, {
+            uploadId,
+            chunkIndex,
+            chunkBuffer,
+            chunkSha256,
+            nowMs: nowFn(),
+          });
+          sendJson(req, res, 200, { ok: true, ...saved });
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'CHUNK_UPLOAD_FAILED',
+            error: err.message || '保存分片失败',
+          });
+        }
+        return;
+      }
+
+      // 4c. POST /api/v1/vault/upload/complete/:uploadId
+      if (shareNormalizedPath.startsWith('/api/v1/vault/upload/complete/')) {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let uploadId = '';
+        try {
+          uploadId = decodeURIComponent(
+            shareNormalizedPath.slice('/api/v1/vault/upload/complete/'.length)
+          ).trim();
+        } catch {
+          uploadId = '';
+        }
+        const completeRes = await serializeMutation(() => {
+          try {
+            const out = vaultStore.completeChunkedUpload(accountId, {
+              uploadId,
+              isPro,
+              nowMs: nowFn(),
+            });
+            return { statusCode: 201, body: { ok: true, ...out } };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'VAULT_COMPLETE_FAILED',
+                error: err.message || '合并分片文档失败',
+                ...(Array.isArray(err.missingChunks) ? { missingChunks: err.missingChunks } : {}),
+              },
+            };
+          }
+        });
+        sendJson(req, res, completeRes.statusCode, completeRes.body);
+        return;
+      }
+
       // 4. POST /api/v1/vault/upload (JSON dataBase64 OR raw binary body up to 25 MB)
       if (shareNormalizedPath === '/api/v1/vault/upload') {
         if (method !== 'POST') {
@@ -4319,6 +6057,9 @@ export function createLicenseServer(options = {}) {
         let folderPath = '/';
         let dataBuffer = null;
         let overwrite = true;
+        let ocrText = undefined;
+        let tags = undefined;
+        let sourceDevice = '';
 
         if (isJsonUpload) {
           let payload;
@@ -4335,6 +6076,9 @@ export function createLicenseServer(options = {}) {
           fileName = String(payload.name ?? payload.fileName ?? '').trim();
           folderPath = String(payload.folderPath ?? payload.folder ?? '/').trim() || '/';
           overwrite = payload.overwrite !== false;
+          ocrText = payload.ocrText;
+          tags = payload.tags;
+          sourceDevice = String(payload.sourceDevice ?? req.headers['x-vault-source-device'] ?? '');
           const rawB64 = String(payload.dataBase64 || '').trim();
           const b64Part = rawB64.includes(',') ? rawB64.slice(rawB64.indexOf(',') + 1).trim() : rawB64;
           const compactB64 = b64Part.replace(/\s+/g, '');
@@ -4369,6 +6113,7 @@ export function createLicenseServer(options = {}) {
             parsedUrl.searchParams.get('folder') ||
             decodeHdr(req.headers['x-vault-folder']) ||
             '/';
+          sourceDevice = decodeHdr(req.headers['x-vault-source-device']) || '';
           const owParam = parsedUrl.searchParams.get('overwrite');
           if (owParam !== null) {
             overwrite = !['0', 'false', 'no'].includes(owParam.trim().toLowerCase());
@@ -4383,6 +6128,9 @@ export function createLicenseServer(options = {}) {
               folderPath,
               dataBuffer,
               overwrite,
+              ocrText,
+              tags,
+              sourceDevice,
               isPro,
               nowMs: nowFn(),
             });
@@ -4554,6 +6302,371 @@ export function createLicenseServer(options = {}) {
           itemCount: out.itemCount,
           trashCount: out.trashCount,
         });
+        return;
+      }
+
+      // 9. POST /api/v1/vault/rename/:itemId
+      if (shareNormalizedPath.startsWith('/api/v1/vault/rename/')) {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let itemId = '';
+        try {
+          itemId = decodeURIComponent(shareNormalizedPath.slice('/api/v1/vault/rename/'.length)).trim();
+        } catch {
+          itemId = '';
+        }
+        let payload;
+        try {
+          payload = parseJsonObjectBuffer(await readRawBody(req, 16 * 1024));
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'INVALID_JSON',
+            error: err.message || '请求格式无效',
+          });
+          return;
+        }
+        const renameRes = await serializeMutation(() => {
+          try {
+            const out = vaultStore.renameItem(accountId, itemId, payload.newName, { nowMs: nowFn() });
+            return { statusCode: 200, body: { ok: true, ...out } };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'VAULT_RENAME_FAILED',
+                error: err.message || '重命名文档失败',
+              },
+            };
+          }
+        });
+        sendJson(req, res, renameRes.statusCode, renameRes.body);
+        return;
+      }
+
+      // 10. POST /api/v1/vault/move
+      if (shareNormalizedPath === '/api/v1/vault/move') {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let payload;
+        try {
+          payload = parseJsonObjectBuffer(await readRawBody(req, 32 * 1024));
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'INVALID_JSON',
+            error: err.message || '请求格式无效',
+          });
+          return;
+        }
+        const moveRes = await serializeMutation(() => {
+          try {
+            const out = vaultStore.moveItems(
+              accountId,
+              payload.itemIds,
+              payload.targetFolder ?? payload.folder ?? '/',
+              { nowMs: nowFn() }
+            );
+            return { statusCode: 200, body: { ok: true, ...out } };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'VAULT_MOVE_FAILED',
+                error: err.message || '移动文档失败',
+              },
+            };
+          }
+        });
+        sendJson(req, res, moveRes.statusCode, moveRes.body);
+        return;
+      }
+
+      // 11. POST /api/v1/vault/batch-zip
+      if (shareNormalizedPath === '/api/v1/vault/batch-zip') {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let payload;
+        try {
+          payload = parseJsonObjectBuffer(await readRawBody(req, 32 * 1024));
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'INVALID_JSON',
+            error: err.message || '请求格式无效',
+          });
+          return;
+        }
+        try {
+          const { zipBuffer } = vaultStore.buildBatchZip(accountId, payload.itemIds);
+          const zipHeaders = {
+            'Content-Type': 'application/zip',
+            'Content-Length': zipBuffer.length,
+            'Content-Disposition': 'attachment; filename="pinshot-vault-batch.zip"',
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+          };
+          applyCorsHeaders(req, zipHeaders);
+          res.writeHead(200, zipHeaders);
+          res.end(zipBuffer);
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'BATCH_ZIP_FAILED',
+            error: err.message || '批量打包下载失败',
+          });
+        }
+        return;
+      }
+
+      // 12. GET /api/v1/vault/versions/:itemId & POST /api/v1/vault/versions/:itemId/restore/:versionId
+      if (shareNormalizedPath.startsWith('/api/v1/vault/versions/')) {
+        const rest = shareNormalizedPath.slice('/api/v1/vault/versions/'.length);
+        const segs = rest.split('/');
+        if (segs.length === 1) {
+          if (method !== 'GET') {
+            sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+            return;
+          }
+          let itemId = '';
+          try {
+            itemId = decodeURIComponent(segs[0]).trim();
+          } catch {
+            itemId = '';
+          }
+          try {
+            const out = vaultStore.listVersions(accountId, itemId);
+            sendJson(req, res, 200, { ok: true, ...out });
+          } catch (err) {
+            sendJson(req, res, err.statusCode || 400, {
+              ok: false,
+              errorCode: err.errorCode || 'VAULT_VERSIONS_FAILED',
+              error: err.message || '读取历史版本失败',
+            });
+          }
+          return;
+        }
+        if (segs.length === 3 && segs[1] === 'restore') {
+          if (method !== 'POST') {
+            sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+            return;
+          }
+          let itemId = '';
+          let versionId = '';
+          try {
+            itemId = decodeURIComponent(segs[0]).trim();
+            versionId = decodeURIComponent(segs[2]).trim();
+          } catch {
+            itemId = '';
+            versionId = '';
+          }
+          const restoreRes = await serializeMutation(() => {
+            try {
+              const out = vaultStore.restoreVersion(accountId, itemId, versionId, {
+                isPro,
+                nowMs: nowFn(),
+              });
+              return { statusCode: 200, body: { ok: true, ...out } };
+            } catch (err) {
+              return {
+                statusCode: err.statusCode || 400,
+                body: {
+                  ok: false,
+                  errorCode: err.errorCode || 'VAULT_VERSION_RESTORE_FAILED',
+                  error: err.message || '回滚历史版本失败',
+                },
+              };
+            }
+          });
+          sendJson(req, res, restoreRes.statusCode, restoreRes.body);
+          return;
+        }
+        sendJson(req, res, 404, { ok: false, errorCode: 'NOT_FOUND', error: '历史版本接口路径无效' });
+        return;
+      }
+
+      // 13. POST /api/v1/vault/share/:itemId (0-reupload Vault -> ShareStore link)
+      if (shareNormalizedPath.startsWith('/api/v1/vault/share/')) {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let itemId = '';
+        try {
+          itemId = decodeURIComponent(shareNormalizedPath.slice('/api/v1/vault/share/'.length)).trim();
+        } catch {
+          itemId = '';
+        }
+        let payload = {};
+        try {
+          payload = parseJsonObjectBuffer(await readRawBody(req, 16 * 1024));
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'INVALID_JSON',
+            error: err.message || '分享参数格式无效',
+          });
+          return;
+        }
+        const shareRes = await serializeMutation(() => {
+          const dl = vaultStore.resolveDownload(accountId, itemId);
+          if (dl.status === 'invalid') {
+            return {
+              statusCode: 400,
+              body: { ok: false, errorCode: 'INVALID_VAULT_ITEM_ID', error: '文档标识无效' },
+            };
+          }
+          if (dl.status !== 'ok' || !dl.item || !dl.binPath || dl.item.trashedAt) {
+            return {
+              statusCode: 404,
+              body: { ok: false, errorCode: 'VAULT_ITEM_NOT_FOUND', error: '未找到可分享的云空间文档' },
+            };
+          }
+          try {
+            const mediaBuffer = fs.readFileSync(dl.binPath);
+            const expiresHours =
+              payload.expiresInHours ?? payload.expiresHours ?? DEFAULT_SHARE_EXPIRES_HOURS;
+            const created = shareStore.createShare({
+              title: payload.title || dl.item.name,
+              mimeType: dl.item.mimeType,
+              mediaBuffer,
+              password: String(payload.password || ''),
+              expiresHours: Number(expiresHours),
+              maxViews: Number(payload.maxViews || 0),
+              allowDownload: payload.allowDownload !== false,
+              ownerAccountId: accountId,
+              allowVaultDocTypes: true,
+              nowMs: nowFn(),
+            });
+            const publicBase = resolvePublicShareBaseUrl(req);
+            const rec = created.record;
+            const shareUrl = `${publicBase}/s/${rec.shortId}`;
+            const hasPassword = Boolean(rec.passwordHashHex);
+            vaultStore.recordShareEvent(accountId, dl.item.id, {
+              shareId: rec.shortId,
+              shareUrl,
+              expiresAt: rec.expiresAt,
+              hasPassword,
+              nowMs: nowFn(),
+            });
+            return {
+              statusCode: 201,
+              body: {
+                ok: true,
+                shareId: rec.shortId,
+                shortId: rec.shortId,
+                shareUrl,
+                rawUrl: `${publicBase}/s/${rec.shortId}/raw`,
+                expiresAt: rec.expiresAt,
+                hasPassword,
+                maxViews: rec.maxViews,
+                manageToken: created.manageToken,
+              },
+            };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'VAULT_SHARE_FAILED',
+                error: err.message || '生成云端公开分享链接失败',
+              },
+            };
+          }
+        });
+        sendJson(req, res, shareRes.statusCode, shareRes.body);
+        return;
+      }
+
+      // 14. POST /api/v1/vault/ocr-index/:itemId
+      if (shareNormalizedPath.startsWith('/api/v1/vault/ocr-index/')) {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+        let itemId = '';
+        try {
+          itemId = decodeURIComponent(
+            shareNormalizedPath.slice('/api/v1/vault/ocr-index/'.length)
+          ).trim();
+        } catch {
+          itemId = '';
+        }
+        let payload;
+        try {
+          payload = parseJsonObjectBuffer(await readRawBody(req, 128 * 1024));
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'INVALID_JSON',
+            error: err.message || '请求格式无效',
+          });
+          return;
+        }
+        const idxRes = await serializeMutation(() => {
+          try {
+            const out = vaultStore.updateOcrIndex(accountId, itemId, {
+              ocrText: payload.ocrText,
+              tags: payload.tags,
+              sourceDevice: payload.sourceDevice,
+              nowMs: nowFn(),
+            });
+            return { statusCode: 200, body: { ok: true, ...out } };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'VAULT_OCR_INDEX_FAILED',
+                error: err.message || '更新文档全文检索索引失败',
+              },
+            };
+          }
+        });
+        sendJson(req, res, idxRes.statusCode, idxRes.body);
+        return;
+      }
+
+      // 15. GET /api/v1/vault/search?q=...&folder=...
+      if (shareNormalizedPath === '/api/v1/vault/search') {
+        if (method !== 'GET') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        const q = parsedUrl.searchParams.get('q') || '';
+        const folder = parsedUrl.searchParams.get('folder') || '/';
+        const incRaw = String(parsedUrl.searchParams.get('includeTrash') || '0').trim().toLowerCase();
+        const includeTrash = incRaw === '1' || incRaw === 'true';
+        try {
+          const out = vaultStore.searchItems(accountId, { query: q, folder, includeTrash });
+          sendJson(req, res, 200, { ok: true, ...out });
+        } catch (err) {
+          sendJson(req, res, err.statusCode || 400, {
+            ok: false,
+            errorCode: err.errorCode || 'VAULT_SEARCH_FAILED',
+            error: err.message || '搜索个人云空间失败',
+          });
+        }
+        return;
+      }
+
+      // 16. GET /api/v1/vault/events?since=<cursor>
+      if (shareNormalizedPath === '/api/v1/vault/events') {
+        if (method !== 'GET') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        const since = parsedUrl.searchParams.get('since') || '0';
+        const out = vaultStore.getEvents(accountId, { since });
+        sendJson(req, res, 200, { ok: true, ...out });
         return;
       }
 
@@ -4954,6 +7067,14 @@ export function createLicenseServer(options = {}) {
             });
             return;
           }
+          if (record.maxViews > 0 && record.viewCount > record.maxViews) {
+            sendJson(req, res, 410, {
+              ok: false,
+              errorCode: 'SHARE_MAX_VIEWS_REACHED',
+              error: '此分享链接已达到最大访问次数上限',
+            });
+            return;
+          }
           const wantDownload = parsedUrl.searchParams.get('download') === '1';
           if (wantDownload && !record.allowDownload) {
             sendJson(req, res, 403, {
@@ -5041,6 +7162,16 @@ export function createLicenseServer(options = {}) {
 
         const isPreview = parsedUrl.searchParams.get('preview') === '1';
         if (!isPreview) {
+          if (record.maxViews > 0 && record.viewCount >= record.maxViews) {
+            sendHtmlPage(
+              req,
+              res,
+              410,
+              renderShareErrorHtml('此分享链接已达到访问上限', '该分享内容已超过设定的最大访问次数限制。'),
+              ''
+            );
+            return;
+          }
           await serializeMutation(() => {
             shareStore.incrementView(record.shortId, nowMs);
           });

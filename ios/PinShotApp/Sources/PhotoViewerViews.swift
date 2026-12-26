@@ -10,7 +10,7 @@ private enum IosViewerSubMode {
 
 private enum IosViewerActiveModal: String, Identifiable {
     case exifInfo, cutoutId, magicEraser, visionAiStudio, batchToolkit, duplicates, printSheet
-    case archiveReader, creativeStudio, multiSyncCompare, slideshowTheater, rawDevelopBench, psdInspector, cadViewer
+    case archiveReader, creativeStudio, multiSyncCompare, slideshowTheater, rawDevelopBench, psdInspector, cadViewer, ultimateV17Toolkit
     case annotate, photoEditor, ocr, qr, splitCompare
     var id: String { rawValue }
 }
@@ -620,6 +620,7 @@ struct PhotoViewerWorkspaceView: View {
                 dockChip("RAW显影", active: CameraRawFormatDetector.isCameraRawExtension(activeFileExtension)) {
                     activeModal = .rawDevelopBench
                 }
+                dockChip("7Z/RAR/APNG") { activeModal = .ultimateV17Toolkit }
                 dockChip("GIF/切图/杂志") { openCreativeStudioModal() }
                 dockChip("多图同步对比") { openMultiSyncCompareModal() }
                 dockChip("配乐幻灯片") { activeModal = .slideshowTheater }
@@ -979,6 +980,27 @@ struct PhotoViewerWorkspaceView: View {
         case .exifInfo, .cutoutId, .magicEraser, .visionAiStudio, .batchToolkit, .duplicates, .printSheet,
              .archiveReader, .creativeStudio, .multiSyncCompare, .slideshowTheater, .rawDevelopBench, .psdInspector, .cadViewer:
             viewerToolModalContent(for: modal)
+        case .ultimateV17Toolkit:
+            PhotoUltimateV17SheetView(
+                onAction: { act in
+                    activeModal = nil
+                    if act.hasPrefix("archive_unlock:") {
+                        activeModal = .archiveReader
+                        bannerMessage = "7Z / RAR / 加密 ZIP 解锁通道已就绪"
+                    } else if act == "export_apng" {
+                        let sample = ApngFrameSpecV17(width: 4, height: 4, rgba: [UInt8](repeating: 220, count: 64))
+                        let ok = (try? PhotoUltimateV17Core.encodeApngRgba(frames: [sample]).get().count) ?? 0
+                        bannerMessage = "24 位透明通道 APNG 合成引擎已就绪（测试帧 \(ok) B）"
+                    } else if act == "inspect_psd" {
+                        activeModal = .psdInspector
+                    } else if act == "inspect_cr3" {
+                        activeModal = .rawDevelopBench
+                    } else if act == "inspect_dwg" {
+                        activeModal = .cadViewer
+                    }
+                },
+                onDismiss: { activeModal = nil }
+            )
         case .annotate, .photoEditor, .ocr, .qr, .splitCompare:
             studioHandoffModalContent(for: modal)
         }

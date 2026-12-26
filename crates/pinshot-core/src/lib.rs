@@ -1,6 +1,7 @@
 pub mod beautifier;
 pub mod clipboard_store;
 pub mod doc_scanner;
+pub mod doc_v17_deep;
 pub mod filename;
 pub mod gif_encoder;
 pub mod guide_export;

@@ -1,76 +1,21 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { invoke } from '@tauri-apps/api/core';
   import Icon from './Icon.svelte';
   import { copyTextToClipboard, isTauriRuntime } from '../lib/api';
+  import {
+    photoParseCadSceneV17,
+    type CadEntityV17,
+    type CadHatchRegionV17,
+    type CadLayerInfoV17,
+    type CadTextItemV17,
+    type CadVectorSceneV17,
+  } from '../lib/apiPhotoV17';
 
-  export interface CadLayerInfo {
-    name: string;
-    colorHex: string;
-    visible: boolean;
-    entityCount: number;
-  }
-
-  export type CadEntity =
-    | {
-        kind: 'line';
-        layer: string;
-        colorHex: string;
-        x1: number;
-        y1: number;
-        x2: number;
-        y2: number;
-      }
-    | {
-        kind: 'polyline';
-        layer: string;
-        colorHex: string;
-        points: [number, number][];
-        closed: boolean;
-      }
-    | {
-        kind: 'circle';
-        layer: string;
-        colorHex: string;
-        cx: number;
-        cy: number;
-        r: number;
-      }
-    | {
-        kind: 'arc';
-        layer: string;
-        colorHex: string;
-        cx: number;
-        cy: number;
-        r: number;
-        startDeg: number;
-        endDeg: number;
-      };
-
-  export interface CadTextItem {
-    layer: string;
-    colorHex: string;
-    text: string;
-    x: number;
-    y: number;
-    height: number;
-    rotationDeg: number;
-  }
-
-  export interface CadVectorScene {
-    formatVersion: string;
-    layers: CadLayerInfo[];
-    entities: CadEntity[];
-    texts: CadTextItem[];
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-    hasVectorEntities: boolean;
-    backdropPngDataUrl: string | null;
-    backdropWidth: number;
-    backdropHeight: number;
-  }
+  export type CadLayerInfo = CadLayerInfoV17;
+  export type CadEntity = CadEntityV17;
+  export type CadTextItem = CadTextItemV17;
+  export type CadHatchRegion = CadHatchRegionV17;
+  export type CadVectorScene = CadVectorSceneV17;
 
   interface Props {
     filePath: string;
@@ -311,6 +256,29 @@
       ctx.drawImage(backdropImg, tl.x, tl.y, dw, dh);
     }
 
+    // Translucent HATCH boundary fill regions
+    if (sc.hatches && sc.hatches.length > 0) {
+      ctx.save();
+      for (const hatch of sc.hatches) {
+        if (layerVisibility[hatch.layer] === false) continue;
+        ctx.fillStyle = adaptStrokeForPaper(hatch.colorHex);
+        ctx.globalAlpha = hatch.solidFill ? 0.22 : 0.12;
+        for (const loop of hatch.loops) {
+          if (loop.length < 3) continue;
+          ctx.beginPath();
+          const p0 = worldToScreen(loop[0][0], loop[0][1]);
+          ctx.moveTo(p0.x, p0.y);
+          for (let i = 1; i < loop.length; i++) {
+            const pi = worldToScreen(loop[i][0], loop[i][1]);
+            ctx.lineTo(pi.x, pi.y);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
     // Vector CAD entities
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -470,9 +438,7 @@
     measurePtB = null;
     activeTextIdx = null;
     try {
-      const parsed = await invoke<CadVectorScene>('photo_parse_cad_scene', {
-        filePath: targetPath,
-      });
+      const parsed = await photoParseCadSceneV17(targetPath);
       const vis: Record<string, boolean> = {};
       for (const layer of parsed.layers) {
         vis[layer.name] = layer.visible;
@@ -608,6 +574,12 @@
       {#if scene}
         <span class="cad-stat mono">
           {scene.layers.length} 图层 · {scene.entities.length} 图元 · {scene.texts.length} 文字
+          {#if scene.insertsExpanded > 0}
+            · 块展开 {scene.insertsExpanded}
+          {/if}
+          {#if scene.hatches.length > 0}
+            · 填充 {scene.hatches.length}
+          {/if}
         </span>
       {/if}
     </div>

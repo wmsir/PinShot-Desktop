@@ -27,6 +27,14 @@
   } from '../lib/api';
   import { computeVuMeterBars, resolveRecorderVuSignal } from '../lib/studioHelpers';
   import {
+    createDefaultKeystrokeHudConfig,
+    getRecordingKeystrokeEvents,
+    recordLiveKeystrokeEvent,
+    setRecordingKeystrokeHudConfig,
+    type KeystrokeHudConfig,
+    type RecordedKeystrokeEvent,
+  } from '../lib/apiCaptureStudioV17';
+  import {
     formatDurationMmSs,
     type AudioLevelPayload,
     type CameraBubbleConfig,
@@ -85,6 +93,18 @@
     systemLevel: 0,
     muted: false,
   });
+
+  // Item 6: Real-time Keystroke & Shortcut HUD Overlay (privacy default: shortcuts/nav/fn only)
+  interface LiveKeyPillItem {
+    id: number;
+    label: string;
+    isShortcut: boolean;
+    expiresAt: number;
+  }
+  let keystrokeHud = $state<KeystrokeHudConfig>(createDefaultKeystrokeHudConfig());
+  let liveKeyPills = $state<LiveKeyPillItem[]>([]);
+  let nextKeyPillSeq = 1;
+  let keyPillTimer: ReturnType<typeof setInterval> | null = null;
 
   const isPaused = $derived(stateData.status === 'paused');
   const isInstantMode = $derived(stateData.config.workflowMode === 'instant');
@@ -165,6 +185,14 @@
           if (!disposed) cameraVisible = Boolean(cfg.enabled);
         })
         .catch(() => {});
+      void getRecordingKeystrokeEvents()
+        .then((track) => {
+          if (!disposed && track?.config) {
+            keystrokeHud = track.config;
+            void syncRecorderBarWindowHeight();
+          }
+        })
+        .catch(() => {});
       if (isTauriRuntime()) {
         void invoke<{
           maskedWindowIds?: number[];
@@ -235,6 +263,17 @@
             };
           }
         }),
+        subscribeEvent<RecordedKeystrokeEvent>('live-keystroke-event', (ev) => {
+          if (!disposed && ev && ev.label && keystrokeHud.enabled) {
+            pushLiveKeyPill(ev);
+          }
+        }),
+        subscribeEvent<KeystrokeHudConfig>('keystroke-hud-config-updated', (cfg) => {
+          if (!disposed && cfg) {
+            keystrokeHud = cfg;
+            void syncRecorderBarWindowHeight();
+          }
+        }),
       ]);
       for (const fn of subs) {
         if (disposed) fn();
@@ -253,6 +292,10 @@
         clearTimeout(markerFlashTimer);
         markerFlashTimer = null;
       }
+      if (keyPillTimer) {
+        clearInterval(keyPillTimer);
+        keyPillTimer = null;
+      }
       for (const fn of unlisteners) fn();
     };
   });
@@ -268,8 +311,75 @@
     }, 3800);
   }
 
+  function pushLiveKeyPill(ev: RecordedKeystrokeEvent): void {
+    const now = Date.now();
+    const hold = Math.max(600, Math.min(3500, keystrokeHud.holdDurationMs || 1450));
+    const item: LiveKeyPillItem = {
+      id: nextKeyPillSeq++,
+      label: ev.label,
+      isShortcut: ev.isShortcut,
+      expiresAt: now + hold,
+    };
+    const next = [...liveKeyPills.filter((p) => p.expiresAt > now), item].slice(-4);
+    liveKeyPills = next;
+    if (!keyPillTimer) {
+      keyPillTimer = setInterval(() => {
+        const ts = Date.now();
+        const kept = liveKeyPills.filter((p) => p.expiresAt > ts);
+        liveKeyPills = kept;
+        if (kept.length === 0 && keyPillTimer) {
+          clearInterval(keyPillTimer);
+          keyPillTimer = null;
+        }
+      }, 220);
+    }
+  }
+
+  async function toggleKeystrokeHudEnabled(): Promise<void> {
+    const nextCfg: KeystrokeHudConfig = {
+      ...keystrokeHud,
+      enabled: !keystrokeHud.enabled,
+    };
+    keystrokeHud = nextCfg;
+    if (!nextCfg.enabled) {
+      liveKeyPills = [];
+    }
+    await syncRecorderBarWindowHeight();
+    try {
+      await setRecordingKeystrokeHudConfig(nextCfg, false);
+    } catch (err) {
+      showErrorTip(String(err));
+    }
+  }
+
+  async function toggleKeystrokePrivacyAllKeys(): Promise<void> {
+    const nextCfg: KeystrokeHudConfig = {
+      ...keystrokeHud,
+      showAllKeys: !keystrokeHud.showAllKeys,
+    };
+    keystrokeHud = nextCfg;
+    try {
+      await setRecordingKeystrokeHudConfig(nextCfg, false);
+    } catch (err) {
+      showErrorTip(String(err));
+    }
+  }
+
   function handleWindowKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229 || busy) return;
+    if (keystrokeHud.enabled && stateData.status === 'recording') {
+      const mods: string[] = [];
+      if (e.ctrlKey) mods.push('Ctrl');
+      if (e.shiftKey) mods.push('Shift');
+      if (e.altKey) mods.push('Alt');
+      if (e.metaKey) mods.push('Cmd');
+      const tsMs = Math.round(stateData.elapsedSec * 1000);
+      void recordLiveKeystrokeEvent(tsMs, e.key, mods, keystrokeHud.showAllKeys)
+        .then((recorded) => {
+          if (recorded) pushLiveKeyPill(recorded);
+        })
+        .catch(() => {});
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       void handleCancel();
@@ -313,10 +423,13 @@
     }
   }
 
-  async function syncRecorderBarWindowHeight(expanded: boolean): Promise<void> {
+  async function syncRecorderBarWindowHeight(expandedOverride?: boolean): Promise<void> {
     if (!isTauriRuntime()) return;
+    const drawerOpen = expandedOverride ?? maskDrawerOpen;
+    const baseHeight = drawerOpen ? 246 : 56;
+    const extraKeyHud = keystrokeHud.enabled ? 46 : 0;
     try {
-      await getCurrentWindow().setSize(new LogicalSize(780, expanded ? 246 : 56));
+      await getCurrentWindow().setSize(new LogicalSize(820, baseHeight + extraKeyHud));
     } catch {
       // Ignore window resize errors in preview environments
     }
@@ -597,6 +710,19 @@
     <button
       type="button"
       class="hud-btn"
+      class:active-pill={keystrokeHud.enabled}
+      title="开启录屏实时按键提示（默认仅显示快捷键与功能键，自动屏蔽普通字符防止密码泄露）"
+      aria-label={keystrokeHud.enabled ? '关闭录屏实时按键提示' : '开启录屏实时按键提示'}
+      aria-pressed={keystrokeHud.enabled}
+      onclick={() => void toggleKeystrokeHudEnabled()}
+    >
+      <Icon name="keyboard" size={12} />
+      按键
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
       class:active-pill={cameraVisible}
       title="开启/关闭悬浮摄像头画中画气泡"
       aria-label={cameraVisible ? '关闭摄像头画中画悬浮窗' : '打开摄像头画中画悬浮窗'}
@@ -673,6 +799,40 @@
       <Icon name="x" size={13} />
     </button>
   </div>
+
+  {#if keystrokeHud.enabled}
+    <div class="keystroke-hud-strip" role="status" aria-label="录屏实时按键提示悬浮条">
+      <div class="keystroke-pills-area">
+        {#if liveKeyPills.length === 0}
+          <span class="keystroke-idle-hint">
+            {keystrokeHud.showAllKeys
+              ? '按键提示已就绪 · 正在记录全部按键'
+              : '按键提示已就绪 · 仅显示快捷键与功能键（自动屏蔽普通输入防密码泄露）'}
+          </span>
+        {:else}
+          {#each liveKeyPills as pill (pill.id)}
+            <span class="key-hud-pill mono" class:shortcut={pill.isShortcut}>{pill.label}</span>
+          {/each}
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="key-privacy-chip"
+        class:all-keys={keystrokeHud.showAllKeys}
+        aria-pressed={keystrokeHud.showAllKeys}
+        aria-label={keystrokeHud.showAllKeys
+          ? '切换为仅快捷键安全模式（屏蔽普通字符防密码泄露）'
+          : '切换为显示全部按键模式'}
+        title={keystrokeHud.showAllKeys
+          ? '当前显示全部按键，点击切回隐私安全模式'
+          : '隐私保护默认模式：仅显示组合快捷键与功能键，点击可开启全部按键'}
+        onclick={() => void toggleKeystrokePrivacyAllKeys()}
+      >
+        {keystrokeHud.showAllKeys ? '🔓 全部按键' : '🛡 仅快捷键'}
+      </button>
+    </div>
+  {/if}
 
   {#if maskDrawerOpen}
     <section class="mask-drawer" aria-label="动态窗口跟随隐私遮挡选择器">
@@ -1166,5 +1326,78 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .keystroke-hud-strip {
+    height: 46px;
+    min-height: 46px;
+    flex-shrink: 0;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: rgba(15, 23, 42, 0.88);
+    border-left: 1px solid var(--hud-border);
+    border-right: 1px solid var(--hud-border);
+    border-bottom: 1px solid var(--hud-border);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  .keystroke-pills-area {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    overflow: hidden;
+  }
+
+  .keystroke-idle-hint {
+    font-size: 11px;
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .key-hud-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 99px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #f8fafc;
+    background: rgba(30, 41, 59, 0.92);
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    box-shadow: 0 4px 12px rgba(2, 6, 23, 0.45);
+    white-space: nowrap;
+  }
+
+  .key-hud-pill.shortcut {
+    background: rgba(37, 99, 235, 0.88);
+    border-color: rgba(125, 211, 252, 0.85);
+    color: #ffffff;
+  }
+
+  .key-privacy-chip {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 99px;
+    font-size: 10.5px;
+    font-weight: 700;
+    background: rgba(16, 185, 129, 0.2);
+    border: 1px solid rgba(52, 211, 153, 0.5);
+    color: #a7f3d0;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .key-privacy-chip.all-keys {
+    background: rgba(245, 158, 11, 0.24);
+    border-color: rgba(251, 191, 36, 0.6);
+    color: #fde68a;
   }
 </style>

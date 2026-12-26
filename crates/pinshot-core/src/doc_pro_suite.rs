@@ -2283,17 +2283,16 @@ pub fn order_boxes_multi_column(boxes: &[DocOcrLineBox]) -> (Vec<DocOcrLineBox>,
 
 /// Detects and crops non-text illustration / figure regions from a document page RGBA buffer
 /// by masking out recognized OCR boxes and finding salient non-paper connected regions.
-/// Returns `Vec<(jpeg_bytes, crop_w, crop_h)>`.
-pub fn extract_inline_figure_jpegs(
+/// Returns `Vec<(jpeg_bytes, crop_w, crop_h, [norm_x, norm_y, norm_w, norm_h])>`.
+pub fn extract_inline_figures_with_bounds_rgba(
     rgba: &[u8],
     width: u32,
     height: u32,
     ocr_boxes: &[DocOcrLineBox],
-) -> Vec<(Vec<u8>, u32, u32)> {
+) -> Vec<(Vec<u8>, u32, u32, [f32; 4])> {
     let w = width as usize;
     let h = height as usize;
-    if w < 64 || h < 64 || rgba.len() < w.saturating_mul(h).saturating_mul(4) || ocr_boxes.is_empty()
-    {
+    if w < 64 || h < 64 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
         return Vec::new();
     }
 
@@ -2334,9 +2333,8 @@ pub fn extract_inline_figure_jpegs(
         }
     }
 
-    // Connected components on grid
     let mut visited = vec![false; gw * gh];
-    let mut crops: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    let mut crops: Vec<(Vec<u8>, u32, u32, [f32; 4])> = Vec::new();
     let mut q = Vec::new();
 
     for sy in 3..(gh - 3) {
@@ -2399,7 +2397,13 @@ pub fn extract_inline_figure_jpegs(
                             .copy_from_slice(&rgba[src_o..src_o + cw * 4]);
                     }
                     if let Ok(jpg) = encode_rgba_to_jpeg(&sub, cw as u32, ch as u32, 86) {
-                        crops.push((jpg, cw as u32, ch as u32));
+                        let bounds = [
+                            clamp01_f32(px0 as f32 / w as f32),
+                            clamp01_f32(py0 as f32 / h as f32),
+                            clamp01_f32(cw as f32 / w as f32),
+                            clamp01_f32(ch as f32 / h as f32),
+                        ];
+                        crops.push((jpg, cw as u32, ch as u32, bounds));
                     }
                 }
             }
@@ -2407,6 +2411,24 @@ pub fn extract_inline_figure_jpegs(
     }
 
     crops
+}
+
+/// Detects and crops non-text illustration / figure regions from a document page RGBA buffer
+/// by masking out recognized OCR boxes and finding salient non-paper connected regions.
+/// Returns `Vec<(jpeg_bytes, crop_w, crop_h)>`.
+pub fn extract_inline_figure_jpegs(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    ocr_boxes: &[DocOcrLineBox],
+) -> Vec<(Vec<u8>, u32, u32)> {
+    if ocr_boxes.is_empty() {
+        return Vec::new();
+    }
+    extract_inline_figures_with_bounds_rgba(rgba, width, height, ocr_boxes)
+        .into_iter()
+        .map(|(jpg, cw, ch, _)| (jpg, cw, ch))
+        .collect()
 }
 
 // -----------------------------------------------------------------------------

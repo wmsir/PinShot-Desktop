@@ -1,3 +1,4 @@
+import ImageIO
 import PinShotCore
 import SwiftUI
 import UIKit
@@ -504,7 +505,7 @@ struct StudioSettingsSectionsView: View {
     }
 }
 
-// MARK: - In-App Draggable Floating Pin Overlay HUD (iPhone & iPad)
+// MARK: - In-App Draggable Floating Pin Overlay HUD with Edge-Peek, Animated GIF & PiP Toggle (iPhone & iPad)
 
 struct FloatingPinOverlayHUD: View {
     let pin: PinCardItem
@@ -512,37 +513,157 @@ struct FloatingPinOverlayHUD: View {
     @State private var offset = CGSize(width: 0, height: -120)
     @State private var dragDelta = CGSize.zero
     @State private var opacity: Double = 0.96
+    @State private var isEdgeDocked: Bool = false
+    @State private var dockedRight: Bool = true
+    @State private var isPipCompact: Bool = false
+    @State private var gifPlaying: Bool = true
+    @State private var gifFrameIndex: Int = 0
+    @State private var gifFrames: [UIImage] = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(pin.title).font(.caption2.bold()).foregroundStyle(.white).lineLimit(1)
-                Spacer()
-                Button("透") { opacity = opacity > 0.7 ? 0.5 : 0.96 }.font(.caption2).foregroundStyle(StudioTheme.brandText)
-                Button("✕") { onClose() }.font(.caption2.bold()).foregroundStyle(StudioTheme.danger)
-            }
-            if pin.isTextCard || pin.imagePath.isEmpty {
-                Text(pin.cardText).font(.caption).foregroundStyle(.white).lineLimit(6)
-            } else if let ui = UIImage(contentsOfFile: pin.imagePath) {
-                Image(uiImage: ui).resizable().scaledToFit().frame(maxWidth: 210, maxHeight: 200).clipShape(RoundedRectangle(cornerRadius: 8))
+        Group {
+            if isEdgeDocked {
+                edgePeekPill
+            } else {
+                expandedPinCard
             }
         }
+        .offset(x: targetOffsetX, y: offset.height + dragDelta.height)
+        .gesture(dragGesture)
+        .task(id: pin.imagePath) {
+            await loadAnimatedFramesIfGif()
+        }
+        .task(id: gifPlaying) {
+            await runGifPlaybackLoop()
+        }
+    }
+
+    private var targetOffsetX: CGFloat {
+        if isEdgeDocked {
+            let halfW = UIScreen.main.bounds.width * 0.5
+            return dockedRight ? (halfW - 18) : -(halfW - 18)
+        }
+        return offset.width + dragDelta.width
+    }
+
+    @ViewBuilder
+    private var edgePeekPill: some View {
+        Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                isEdgeDocked = false
+            }
+        } label: {
+            Text(dockedRight ? "◀\n贴" : "▶\n贴")
+                .font(.caption2.bold())
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .frame(width: 28, height: 64)
+                .background(StudioTheme.brandPrimary.opacity(0.92))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(StudioTheme.brandText, lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder
+    private var expandedPinCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            pinHeaderRow
+            pinBodyContent
+        }
         .padding(8)
-        .frame(width: 226)
+        .frame(width: isPipCompact ? 156 : 232)
         .background(StudioTheme.card.opacity(0.95))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(StudioTheme.brandText, lineWidth: 1.5))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .opacity(opacity)
         .shadow(radius: 10)
-        .offset(x: offset.width + dragDelta.width, y: offset.height + dragDelta.height)
-        .gesture(
-            DragGesture()
-                .onChanged { dragDelta = $0.translation }
-                .onEnded { v in
-                    offset.width += v.translation.width
-                    offset.height += v.translation.height
-                    dragDelta = .zero
+    }
+
+    @ViewBuilder
+    private var pinHeaderRow: some View {
+        HStack(spacing: 6) {
+            Text(pin.title).font(.caption2.bold()).foregroundStyle(.white).lineLimit(1)
+            Spacer()
+            if gifFrames.count > 1 {
+                Button(gifPlaying ? "⏸" : "▶") { gifPlaying.toggle() }
+                    .font(.caption2).foregroundStyle(StudioTheme.brandText)
+            }
+            Button(isPipCompact ? "扩" : "画中画") { isPipCompact.toggle() }
+                .font(.caption2).foregroundStyle(StudioTheme.brandText)
+            Button("藏") {
+                dockedRight = offset.width >= 0
+                isEdgeDocked = true
+            }
+            .font(.caption2).foregroundStyle(StudioTheme.brandText)
+            Button("透") { opacity = opacity > 0.7 ? 0.5 : 0.96 }
+                .font(.caption2).foregroundStyle(StudioTheme.brandText)
+            Button("✕") { onClose() }
+                .font(.caption2.bold()).foregroundStyle(StudioTheme.danger)
+        }
+    }
+
+    @ViewBuilder
+    private var pinBodyContent: some View {
+        if pin.isTextCard || pin.imagePath.isEmpty {
+            Text(pin.cardText).font(.caption).foregroundStyle(.white).lineLimit(isPipCompact ? 3 : 6)
+        } else if !gifFrames.isEmpty {
+            let img = gifFrames[gifFrameIndex % gifFrames.count]
+            Image(uiImage: img)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: isPipCompact ? 140 : 216, maxHeight: isPipCompact ? 120 : 200)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else if let ui = UIImage(contentsOfFile: pin.imagePath) {
+            Image(uiImage: ui)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: isPipCompact ? 140 : 216, maxHeight: isPipCompact ? 120 : 200)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture()
+            .onChanged { dragDelta = $0.translation }
+            .onEnded { v in
+                offset.width += v.translation.width
+                offset.height += v.translation.height
+                dragDelta = .zero
+                let snapEdge = UIScreen.main.bounds.width * 0.42
+                if abs(offset.width) >= snapEdge {
+                    dockedRight = offset.width >= 0
+                    isEdgeDocked = true
                 }
-        )
+            }
+    }
+
+    private func loadAnimatedFramesIfGif() async {
+        guard !pin.imagePath.isEmpty,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: pin.imagePath)),
+              let src = CGImageSourceCreateWithData(data as CFData, nil) else {
+            gifFrames = []
+            return
+        }
+        let count = CGImageSourceGetCount(src)
+        guard count > 1 else {
+            gifFrames = []
+            return
+        }
+        var imgs: [UIImage] = []
+        for idx in 0..<min(count, 60) {
+            if let cg = CGImageSourceCreateImageAtIndex(src, idx, nil) {
+                imgs.append(UIImage(cgImage: cg))
+            }
+        }
+        gifFrames = imgs
+    }
+
+    private func runGifPlaybackLoop() async {
+        while gifPlaying && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if gifFrames.count > 1 {
+                gifFrameIndex = (gifFrameIndex + 1) % gifFrames.count
+            }
+        }
     }
 }

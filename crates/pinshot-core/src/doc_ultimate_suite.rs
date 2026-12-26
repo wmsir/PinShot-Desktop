@@ -5,7 +5,8 @@
 
 use super::{
     apply_doc_scan_filter_rgba, bilinear_sample_rgba, build_stored_zip, build_xlsx_from_table,
-    clamp01_f32, clamp_u8, decode_pdf_title_string, escape_xml,
+    clamp01_f32, clamp_u8, decode_pdf_title_string, draw_antialiased_segment_rgba,
+    encode_rgba_to_jpeg, escape_xml,
     extract_pages_for_doc, find_dict_array_refs, find_dict_direct_int, find_dict_key_value_pos,
     find_dict_name, find_dict_ref, find_dict_string_bytes, is_pdf_delim, is_pdf_ws, md5_digest,
     order_boxes_multi_column, parse_pdf_doc, parse_pdf_hex_string, parse_pdf_literal_string,
@@ -2771,6 +2772,16 @@ pub fn build_filled_acroform_pdf(
     updates: &[PdfFormFillItem],
     add_tamper_seal: bool,
 ) -> Result<(Vec<u8>, usize, String), String> {
+    if !fields.is_empty() {
+        if let Ok(inc) = crate::doc_v17_deep::fill_acroform_pdf_lossless_incremental(
+            source_pdf_bytes,
+            fields,
+            updates,
+            add_tamper_seal,
+        ) {
+            return Ok((inc.pdf_bytes, inc.filled_count, inc.sha256_digest));
+        }
+    }
     if page_jpegs.is_empty() {
         return Err("没有可导出的 PDF 页面".to_string());
     }
@@ -3223,6 +3234,21 @@ pub struct NativePdfStyledParagraph {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NativePdfVectorChart {
+    pub page_index: usize,
+    pub x_pt: f32,
+    pub y_top_pt: f32,
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub segment_count: usize,
+    pub px_w: u32,
+    pub px_h: u32,
+    #[serde(skip)]
+    pub jpeg_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NativePdfRichPage {
     pub page_index: usize,
     pub width_pt: f32,
@@ -3232,6 +3258,8 @@ pub struct NativePdfRichPage {
     pub paragraphs: Vec<NativePdfStyledParagraph>,
     pub vector_tables: Vec<DocRecognizedTable>,
     pub hyperlinks: Vec<NativePdfHyperlink>,
+    #[serde(default)]
+    pub vector_charts: Vec<NativePdfVectorChart>,
 }
 
 #[derive(Default, Clone)]
@@ -4175,6 +4203,13 @@ pub fn extract_native_pdf_rich_pages(pdf_bytes: &[u8]) -> Result<Vec<NativePdfRi
         let mut consumed = vec![false; runs.len()];
         let vector_tables =
             reconstruct_vector_grid_tables(&committed_segs, &runs, &mut consumed);
+        let vector_charts = cluster_and_rasterize_vector_charts(
+            page_index,
+            &committed_segs,
+            &vector_tables,
+            page_w,
+            page_h,
+        );
 
         // Group non-table runs into styled lines & paragraphs preserving indentation & run styles
         let mut free_runs: Vec<NativePdfStyledRun> = runs
@@ -4249,10 +4284,150 @@ pub fn extract_native_pdf_rich_pages(pdf_bytes: &[u8]) -> Result<Vec<NativePdfRi
             paragraphs,
             vector_tables,
             hyperlinks,
+            vector_charts,
         });
     }
 
     Ok(rich_pages)
+}
+
+/// Clusters dense non-table `VectorSegment` islands (charts, axes, diagrams, flowcharts)
+/// and rasterizes each cluster onto a crisp white RGBA canvas encoded as JPEG for Word/PPT export.
+fn cluster_and_rasterize_vector_charts(
+    page_index: usize,
+    segments: &[VectorSegment],
+    tables: &[DocRecognizedTable],
+    page_w: f32,
+    page_h: f32,
+) -> Vec<NativePdfVectorChart> {
+    if segments.len() < 5 {
+        return Vec::new();
+    }
+    // Filter out tiny hairlines or full-page frames, and if a table dominates pure orthogonal lines skip purely table-grid lines
+    let has_table = !tables.is_empty();
+    let cand_segs: Vec<&VectorSegment> = segments
+        .iter()
+        .filter(|s| {
+            let dx = (s.x1 - s.x0).abs();
+            let dy = (s.y1 - s.y0).abs();
+            let len = dx.hypot(dy);
+            if len < 3.0 || len > page_w.max(page_h) * 0.94 {
+                return false;
+            }
+            // If tables exist on the page, keep diagonal/sloped/short chart strokes & bar rectangles
+            if has_table && ((dy <= 1.5 && dx > 120.0) || (dx <= 1.5 && dy > 100.0)) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if cand_segs.len() < 5 {
+        return Vec::new();
+    }
+
+    let n = cand_segs.len().min(600);
+    let mut visited = vec![false; n];
+    let mut charts = Vec::new();
+    let prox = 20.0f32;
+
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut queue = vec![start];
+        let mut head = 0usize;
+        let mut min_x = cand_segs[start].x0.min(cand_segs[start].x1);
+        let mut max_x = cand_segs[start].x0.max(cand_segs[start].x1);
+        let mut min_y = cand_segs[start].y0.min(cand_segs[start].y1);
+        let mut max_y = cand_segs[start].y0.max(cand_segs[start].y1);
+
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let cs = cand_segs[cur];
+            let cx0 = cs.x0.min(cs.x1) - prox;
+            let cx1 = cs.x0.max(cs.x1) + prox;
+            let cy0 = cs.y0.min(cs.y1) - prox;
+            let cy1 = cs.y0.max(cs.y1) + prox;
+
+            for (j, other) in cand_segs.iter().take(n).enumerate() {
+                if visited[j] {
+                    continue;
+                }
+                let ox0 = other.x0.min(other.x1);
+                let ox1 = other.x0.max(other.x1);
+                let oy0 = other.y0.min(other.y1);
+                let oy1 = other.y0.max(other.y1);
+                if ox1 >= cx0 && ox0 <= cx1 && oy1 >= cy0 && oy0 <= cy1 {
+                    visited[j] = true;
+                    queue.push(j);
+                    min_x = min_x.min(ox0);
+                    max_x = max_x.max(ox1);
+                    min_y = min_y.min(oy0);
+                    max_y = max_y.max(oy1);
+                }
+            }
+        }
+
+        let bw = max_x - min_x;
+        let bh = max_y - min_y;
+        let has_non_axis = queue.iter().any(|&idx| {
+            let s = cand_segs[idx];
+            (s.x1 - s.x0).abs() > 2.0 && (s.y1 - s.y0).abs() > 2.0
+        });
+        if queue.len() >= 5
+            && (has_non_axis || queue.len() >= 8)
+            && bw >= 36.0
+            && bh >= 28.0
+            && bw <= page_w * 0.92
+            && bh <= page_h * 0.86
+            && charts.len() < 4
+        {
+            let pad = 10.0f32;
+            let scale = 2.0f32;
+            let px_w = (((bw + pad * 2.0) * scale).ceil() as u32).clamp(96, 1200);
+            let px_h = (((bh + pad * 2.0) * scale).ceil() as u32).clamp(72, 1000);
+            let sx = (px_w as f32 - pad * 2.0 * scale) / bw.max(1.0);
+            let sy = (px_h as f32 - pad * 2.0 * scale) / bh.max(1.0);
+            let mut rgba = vec![255u8; (px_w as usize) * (px_h as usize) * 4];
+            let ink = [24.0f32, 68.0f32, 152.0f32];
+            for &idx in &queue {
+                let s = cand_segs[idx];
+                let x0 = (s.x0 - min_x) * sx + pad * scale;
+                let y0 = (s.y0 - min_y) * sy + pad * scale;
+                let x1 = (s.x1 - min_x) * sx + pad * scale;
+                let y1 = (s.y1 - min_y) * sy + pad * scale;
+                draw_antialiased_segment_rgba(
+                    &mut rgba,
+                    px_w as usize,
+                    px_h as usize,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    1.35,
+                    ink,
+                    0.95,
+                );
+            }
+            if let Ok(jpeg_bytes) = encode_rgba_to_jpeg(&rgba, px_w, px_h, 90) {
+                charts.push(NativePdfVectorChart {
+                    page_index,
+                    x_pt: min_x.clamp(0.0, page_w),
+                    y_top_pt: min_y.clamp(0.0, page_h),
+                    width_pt: bw,
+                    height_pt: bh,
+                    segment_count: queue.len(),
+                    px_w,
+                    px_h,
+                    jpeg_bytes,
+                });
+            }
+        }
+    }
+
+    charts
 }
 
 fn render_docx_vector_table_xml(tbl: &DocRecognizedTable) -> String {
@@ -4312,7 +4487,9 @@ fn render_docx_vector_table_xml(tbl: &DocRecognizedTable) -> String {
 
 /// Builds a high-fidelity `.docx` Word document from extracted `NativePdfRichPage`s, preserving
 /// exact font sizes (`<w:sz>`), RGB colors (`<w:color>`), left indentation (`<w:ind>`),
-/// vector-grid tables (`<w:tbl>` with `<w:gridSpan>`), and clickable external `<w:hyperlink>`s!
+/// vector-grid tables (`<w:tbl>` with `<w:gridSpan>`), clickable external `<w:hyperlink>`s,
+/// deduplicated running `word/header1.xml` & `word/footer1.xml` (with dynamic `PAGE` fields),
+/// cross-page sentence joining, and wrapped `<wp:anchor>` vector charts / inline figures!
 pub fn build_styled_docx_from_native_pdf(
     title: &str,
     rich_pages: &[NativePdfRichPage],
@@ -4325,8 +4502,13 @@ pub fn build_styled_docx_from_native_pdf(
         return Err("没有可导出的 PDF 页面内容".to_string());
     }
 
+    let hf_plan = crate::doc_v17_deep::detect_running_headers_footers_and_joins(rich_pages);
+    let has_header = hf_plan.header_text.is_some();
+    let has_footer = hf_plan.footer_text.is_some() || hf_plan.footer_has_page_num;
+
     let mut link_url_to_rid: HashMap<String, String> = HashMap::new();
     let mut link_rels_list: Vec<(String, String)> = Vec::new();
+    let mut chart_media: Vec<(String, String, &[u8])> = Vec::new();
 
     let mut register_link = |uri: &str| -> String {
         if let Some(existing) = link_url_to_rid.get(uri) {
@@ -4336,6 +4518,31 @@ pub fn build_styled_docx_from_native_pdf(
         link_url_to_rid.insert(uri.to_string(), rid.clone());
         link_rels_list.push((rid.clone(), uri.to_string()));
         rid
+    };
+
+    let mut render_run_xml = |run: &NativePdfStyledRun, force_bold: bool| -> String {
+        let half_pts = ((run.font_size_pt * 2.0).round() as i32).clamp(14, 96);
+        let color = if run.uri.is_some() && run.color_hex == "0F172A" {
+            "004CCD"
+        } else {
+            run.color_hex.as_str()
+        };
+        let bold_tag = if run.bold || force_bold { "<w:b/>" } else { "" };
+        let u_tag = if run.uri.is_some() {
+            "<w:u w:val=\"single\"/>"
+        } else {
+            ""
+        };
+        let r_xml = format!(
+            "<w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/>{bold_tag}{u_tag}<w:color w:val=\"{color}\"/><w:sz w:val=\"{half_pts}\"/><w:szCs w:val=\"{half_pts}\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
+            escape_xml(&run.text)
+        );
+        if let Some(ref uri) = run.uri {
+            let rid = register_link(uri);
+            format!("<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{r_xml}</w:hyperlink>")
+        } else {
+            r_xml
+        }
     };
 
     let mut body_xml = String::with_capacity(8192);
@@ -4348,13 +4555,56 @@ pub fn build_styled_docx_from_native_pdf(
     }
 
     let total_pages = rich_pages.len().max(page_jpegs.len()).min(MAX_DOC_EXPORT_PAGES);
+    let mut open_joined_paragraph = false;
+
     for p_idx in 0..total_pages {
-        if p_idx > 0 {
+        let joined_from_prev =
+            p_idx > 0 && hf_plan.join_after_page.get(p_idx - 1).copied().unwrap_or(false);
+        if p_idx > 0 && !joined_from_prev {
+            if open_joined_paragraph {
+                body_xml.push_str("</w:p>\n");
+                open_joined_paragraph = false;
+            }
             body_xml.push_str("    <w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n");
         }
 
         if let Some(rp) = rich_pages.get(p_idx).filter(|p| p.has_native_glyphs) {
-            for para in &rp.paragraphs {
+            let empty_set = HashSet::new();
+            let stripped_set = hf_plan.stripped_para_indices.get(p_idx).unwrap_or(&empty_set);
+            let kept_indices: Vec<usize> = (0..rp.paragraphs.len())
+                .filter(|idx| !stripped_set.contains(idx))
+                .collect();
+            let join_to_next = hf_plan.join_after_page.get(p_idx).copied().unwrap_or(false)
+                && rp.vector_tables.is_empty()
+                && rp.vector_charts.is_empty()
+                && !include_images;
+
+            for (pos, &para_idx) in kept_indices.iter().enumerate() {
+                let para = &rp.paragraphs[para_idx];
+                let is_first_kept = pos == 0;
+                let is_last_kept = pos + 1 == kept_indices.len();
+
+                if is_first_kept && joined_from_prev && open_joined_paragraph {
+                    // Continue directly inside the previous page's open paragraph
+                    let first_text = para.runs.first().map(|r| r.text.as_str()).unwrap_or("");
+                    if first_text.chars().next().is_some_and(char::is_ascii_alphanumeric) {
+                        body_xml.push_str("<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+                    }
+                    for run in &para.runs {
+                        body_xml.push_str(&render_run_xml(run, para.heading_level > 0));
+                    }
+                    if !(is_last_kept && join_to_next) {
+                        body_xml.push_str("</w:p>\n");
+                        open_joined_paragraph = false;
+                    }
+                    continue;
+                }
+
+                if open_joined_paragraph {
+                    body_xml.push_str("</w:p>\n");
+                    open_joined_paragraph = false;
+                }
+
                 body_xml.push_str("    <w:p><w:pPr>");
                 if para.indent_left_twips > 40 {
                     let _ = write!(body_xml, "<w:ind w:left=\"{}\"/>", para.indent_left_twips);
@@ -4364,45 +4614,57 @@ pub fn build_styled_docx_from_native_pdf(
                     body_xml,
                     "<w:spacing w:after=\"{after}\" w:line=\"300\" w:lineRule=\"auto\"/></w:pPr>"
                 );
-
                 for run in &para.runs {
-                    let half_pts = ((run.font_size_pt * 2.0).round() as i32).clamp(14, 96);
-                    let color = if run.uri.is_some() && run.color_hex == "0F172A" {
-                        "004CCD"
-                    } else {
-                        run.color_hex.as_str()
-                    };
-                    let bold_tag = if run.bold || para.heading_level > 0 {
-                        "<w:b/>"
-                    } else {
-                        ""
-                    };
-                    let u_tag = if run.uri.is_some() {
-                        "<w:u w:val=\"single\"/>"
-                    } else {
-                        ""
-                    };
-                    let r_xml = format!(
-                        "<w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/>{bold_tag}{u_tag}<w:color w:val=\"{color}\"/><w:sz w:val=\"{half_pts}\"/><w:szCs w:val=\"{half_pts}\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
-                        escape_xml(&run.text)
-                    );
-                    if let Some(ref uri) = run.uri {
-                        let rid = register_link(uri);
-                        let _ = write!(
-                            body_xml,
-                            "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{r_xml}</w:hyperlink>"
-                        );
-                    } else {
-                        body_xml.push_str(&r_xml);
-                    }
+                    body_xml.push_str(&render_run_xml(run, para.heading_level > 0));
                 }
+                if is_last_kept && join_to_next {
+                    open_joined_paragraph = true;
+                } else {
+                    body_xml.push_str("</w:p>\n");
+                }
+            }
+
+            if open_joined_paragraph && !join_to_next {
                 body_xml.push_str("</w:p>\n");
+                open_joined_paragraph = false;
+            }
+
+            // Embed rasterized vector chart / diagram islands with floating wrapped `<wp:anchor>` layout
+            for chart in &rp.vector_charts {
+                if chart.jpeg_bytes.is_empty() {
+                    continue;
+                }
+                let c_num = chart_media.len() + 1;
+                let rid = format!("rIdChart{c_num}");
+                let fname = format!("chart{c_num}.jpg");
+                chart_media.push((rid.clone(), fname.clone(), chart.jpeg_bytes.as_slice()));
+                let max_emu_w = 3_400_000.0f64;
+                let max_emu_h = 2_600_000.0f64;
+                let cw = f64::from(chart.px_w.max(1));
+                let ch = f64::from(chart.px_h.max(1));
+                let sc = (max_emu_w / cw).min(max_emu_h / ch);
+                let cx = ((cw * sc).round() as i64).clamp(600_000, 4_500_000);
+                let cy = ((ch * sc).round() as i64).clamp(450_000, 3_600_000);
+                let align_right = chart.x_pt > rp.width_pt * 0.42;
+                let anchor_xml = crate::doc_v17_deep::render_docx_wrapped_anchor_image_xml(
+                    &rid,
+                    3000 + c_num,
+                    &fname,
+                    cx,
+                    cy,
+                    align_right,
+                );
+                let _ = writeln!(body_xml, "    <w:p><w:r>{anchor_xml}</w:r></w:p>");
             }
 
             for tbl in &rp.vector_tables {
                 body_xml.push_str(&render_docx_vector_table_xml(tbl));
             }
         } else {
+            if open_joined_paragraph {
+                body_xml.push_str("</w:p>\n");
+                open_joined_paragraph = false;
+            }
             if let Some(ocr_paras) = fallback_ocr_paragraphs.get(&p_idx) {
                 for para in ocr_paras {
                     let _ = writeln!(
@@ -4441,16 +4703,31 @@ pub fn build_styled_docx_from_native_pdf(
             }
         }
     }
+    if open_joined_paragraph {
+        body_xml.push_str("</w:p>\n");
+    }
 
-    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+    let mut content_types = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n\
   <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
   <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n\
   <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>\n\
   <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>\n\
   <Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\n\
-  <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>\n\
-</Types>";
+  <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>\n",
+    );
+    if has_header {
+        content_types.push_str(
+            "  <Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>\n",
+        );
+    }
+    if has_footer {
+        content_types.push_str(
+            "  <Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>\n",
+        );
+    }
+    content_types.push_str("</Types>");
 
     let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
@@ -4462,6 +4739,22 @@ pub fn build_styled_docx_from_native_pdf(
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
   <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n",
     );
+    if has_header {
+        doc_rels.push_str(
+            "  <Relationship Id=\"rIdHdr1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>\n",
+        );
+    }
+    if has_footer {
+        doc_rels.push_str(
+            "  <Relationship Id=\"rIdFtr1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>\n",
+        );
+    }
+    for (rid, fname, _) in &chart_media {
+        let _ = writeln!(
+            doc_rels,
+            "  <Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/{fname}\"/>"
+        );
+    }
     if include_images {
         for idx in 1..=page_jpegs.len().min(total_pages) {
             let _ = writeln!(
@@ -4485,6 +4778,16 @@ pub fn build_styled_docx_from_native_pdf(
   <w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:pPr><w:spacing w:after=\"100\" w:line=\"300\" w:lineRule=\"auto\"/></w:pPr></w:style>\n\
 </w:styles>";
 
+    let hdr_ref = if has_header {
+        "<w:headerReference w:type=\"default\" r:id=\"rIdHdr1\"/>"
+    } else {
+        ""
+    };
+    let ftr_ref = if has_footer {
+        "<w:footerReference w:type=\"default\" r:id=\"rIdFtr1\"/>"
+    } else {
+        ""
+    };
     let doc_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
@@ -4493,12 +4796,26 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
 xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
 xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
   <w:body>\n{body_xml}\
-    <w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1134\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr>\n\
+    <w:sectPr>{hdr_ref}{ftr_ref}<w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1134\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr>\n\
   </w:body>\n\
 </w:document>"
     );
 
-    let mut entries: Vec<StoredZipEntry<'_>> = Vec::with_capacity(5 + page_jpegs.len());
+    let header_xml = hf_plan
+        .header_text
+        .as_deref()
+        .map(crate::doc_v17_deep::render_word_header_xml);
+    let footer_xml = if has_footer {
+        Some(crate::doc_v17_deep::render_word_footer_xml(
+            hf_plan.footer_text.as_deref(),
+            hf_plan.footer_has_page_num,
+        ))
+    } else {
+        None
+    };
+
+    let mut entries: Vec<StoredZipEntry<'_>> =
+        Vec::with_capacity(7 + page_jpegs.len() + chart_media.len());
     entries.push(StoredZipEntry {
         path: "[Content_Types].xml".to_string(),
         data: content_types.as_bytes(),
@@ -4519,6 +4836,24 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
         path: "word/document.xml".to_string(),
         data: doc_xml.as_bytes(),
     });
+    if let Some(ref hxml) = header_xml {
+        entries.push(StoredZipEntry {
+            path: "word/header1.xml".to_string(),
+            data: hxml.as_bytes(),
+        });
+    }
+    if let Some(ref fxml) = footer_xml {
+        entries.push(StoredZipEntry {
+            path: "word/footer1.xml".to_string(),
+            data: fxml.as_bytes(),
+        });
+    }
+    for (_, fname, bytes) in &chart_media {
+        entries.push(StoredZipEntry {
+            path: format!("word/media/{fname}"),
+            data: bytes,
+        });
+    }
     if include_images {
         for (idx, &(jpg, _, _)) in page_jpegs.iter().take(total_pages).enumerate() {
             entries.push(StoredZipEntry {
@@ -4618,7 +4953,9 @@ pub fn build_styled_pptx_from_native_pdf(
   <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
   <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n",
     );
-    if embed_images {
+    let hf_plan = crate::doc_v17_deep::detect_running_headers_footers_and_joins(rich_pages);
+    let any_vector_charts = rich_pages.iter().any(|rp| !rp.vector_charts.is_empty());
+    if embed_images || any_vector_charts {
         content_types.push_str(
             "  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>\n\
   <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>\n",
@@ -4694,6 +5031,7 @@ pub fn build_styled_pptx_from_native_pdf(
 
     let mut slide_xmls = Vec::with_capacity(slide_count);
     let mut slide_rels_xmls = Vec::with_capacity(slide_count);
+    let mut chart_zip_media: Vec<(String, &[u8])> = Vec::new();
 
     for idx in 0..slide_count {
         let num = idx + 1;
@@ -4714,6 +5052,8 @@ pub fn build_styled_pptx_from_native_pdf(
 
         let mut sp_tree = String::with_capacity(2048);
         let mut hlinks: Vec<(String, String)> = Vec::new();
+        let mut slide_chart_rels: Vec<(String, String)> = Vec::new();
+        let mut shape_id = 3usize;
 
         if embed_images && idx < page_jpegs.len() {
             let _ = writeln!(
@@ -4724,16 +5064,50 @@ pub fn build_styled_pptx_from_native_pdf(
             );
         }
 
+        // Preserve rasterized vector chart / diagram clusters as positioned shapes on slide
+        if let Some(rp) = rich_pages.get(idx) {
+            for chart in &rp.vector_charts {
+                if chart.jpeg_bytes.is_empty() {
+                    continue;
+                }
+                let c_idx = chart_zip_media.len() + 1;
+                let fname = format!("chart_{c_idx}.jpg");
+                let rid = format!("rIdChart{c_idx}");
+                chart_zip_media.push((format!("ppt/media/{fname}"), chart.jpeg_bytes.as_slice()));
+                slide_chart_rels.push((rid.clone(), format!("../media/{fname}")));
+
+                let nl = (f64::from(chart.x_pt) / pw).clamp(0.0, 0.92);
+                let nt = (f64::from(chart.y_top_pt) / ph).clamp(0.0, 0.92);
+                let nw = (f64::from(chart.width_pt) / pw).clamp(0.08, 1.0 - nl);
+                let nh = (f64::from(chart.height_pt) / ph).clamp(0.08, 1.0 - nt);
+                let sx = (off_x + (nl * cx as f64).round() as i64).clamp(0, PPTX_SLIDE_CX_EMU - 240_000);
+                let sy = (off_y + (nt * cy as f64).round() as i64).clamp(0, PPTX_SLIDE_CY_EMU - 180_000);
+                let sw = ((nw * cx as f64).round() as i64).clamp(360_000, PPTX_SLIDE_CX_EMU - sx);
+                let sh = ((nh * cy as f64).round() as i64).clamp(280_000, PPTX_SLIDE_CY_EMU - sy);
+                let _ = writeln!(
+                    sp_tree,
+                    "      <p:pic><p:nvPicPr><p:cNvPr id=\"{shape_id}\" name=\"VectorChart{c_idx}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>\
+<p:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>\
+<p:spPr><a:xfrm><a:off x=\"{sx}\" y=\"{sy}\"/><a:ext cx=\"{sw}\" cy=\"{sh}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+                );
+                shape_id += 1;
+            }
+        }
+
         if mode != PptxLayoutMode::ImageOnly {
             let fill_xml = if mode == PptxLayoutMode::EditableOverlay {
                 "<a:solidFill><a:srgbClr val=\"FFFFFF\"><a:alpha val=\"88000\"/></a:srgbClr></a:solidFill>"
             } else {
                 "<a:noFill/>"
             };
-            let mut shape_id = 3usize;
+            let empty_runs = HashSet::new();
+            let stripped_runs = hf_plan.stripped_run_indices.get(idx).unwrap_or(&empty_runs);
 
             if let Some(rp) = rich_pages.get(idx).filter(|p| p.has_native_glyphs) {
-                for r in &rp.runs {
+                for (r_idx, r) in rp.runs.iter().enumerate() {
+                    if stripped_runs.contains(&r_idx) {
+                        continue;
+                    }
                     let txt = r.text.trim();
                     if txt.is_empty() {
                         continue;
@@ -4822,6 +5196,12 @@ pub fn build_styled_pptx_from_native_pdf(
                 "  <Relationship Id=\"rIdImg1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image{num}.jpg\"/>"
             );
         }
+        for (rid, target) in &slide_chart_rels {
+            let _ = writeln!(
+                rels,
+                "  <Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{target}\"/>"
+            );
+        }
         for (rid, uri) in &hlinks {
             let _ = writeln!(
                 rels,
@@ -4833,7 +5213,8 @@ pub fn build_styled_pptx_from_native_pdf(
         slide_rels_xmls.push(rels);
     }
 
-    let mut entries: Vec<StoredZipEntry<'_>> = Vec::with_capacity(11 + slide_count * 3);
+    let mut entries: Vec<StoredZipEntry<'_>> =
+        Vec::with_capacity(11 + slide_count * 3 + chart_zip_media.len());
     entries.push(StoredZipEntry { path: "[Content_Types].xml".to_string(), data: content_types.as_bytes() });
     entries.push(StoredZipEntry { path: "_rels/.rels".to_string(), data: root_rels.as_bytes() });
     entries.push(StoredZipEntry { path: "docProps/core.xml".to_string(), data: core_xml.as_bytes() });
@@ -4865,6 +5246,12 @@ pub fn build_styled_pptx_from_native_pdf(
             }
         }
     }
+    for (zip_path, data) in &chart_zip_media {
+        entries.push(StoredZipEntry {
+            path: zip_path.clone(),
+            data,
+        });
+    }
 
     build_stored_zip(&entries)
 }
@@ -4872,6 +5259,41 @@ pub fn build_styled_pptx_from_native_pdf(
 /// Computes SHA-256 hex digest of raw document bytes for cloud vault & tamper-evident verification.
 pub fn compute_document_sha256_hex(bytes: &[u8]) -> String {
     sha256_hex_bytes(bytes)
+}
+
+pub(crate) fn escape_xml_v17(s: &str) -> String {
+    escape_xml(s)
+}
+
+pub(crate) fn build_stored_zip_v17(items: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
+    let entries: Vec<StoredZipEntry<'_>> = items
+        .iter()
+        .map(|(p, d)| StoredZipEntry {
+            path: p.clone(),
+            data: d,
+        })
+        .collect();
+    build_stored_zip(&entries)
+}
+
+pub(crate) fn pptx_shared_assets_v17() -> (
+    i64,
+    i64,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    (
+        PPTX_SLIDE_CX_EMU,
+        PPTX_SLIDE_CY_EMU,
+        PPTX_SLIDE_MASTER_XML,
+        PPTX_SLIDE_MASTER_RELS,
+        PPTX_SLIDE_LAYOUT_XML,
+        PPTX_SLIDE_LAYOUT_RELS,
+        PPTX_THEME_XML,
+    )
 }
 
 // =============================================================================

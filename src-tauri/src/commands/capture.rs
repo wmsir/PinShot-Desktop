@@ -17,13 +17,16 @@ use pinshot_core::{
 use pinshot_platform::desktop_env::TempCleanWallpaperGuard;
 use pinshot_platform::file_drag::start_native_file_drag;
 use pinshot_platform::{
-    are_desktop_icons_hidden, capture_display, capture_display_region, capture_window_by_id,
-    compute_global_region_bounds, compute_global_region_center, copy_rgba_to_clipboard,
-    copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
-    encode_rgba_image, encode_rgba_png_fast, get_cursor_position_physical, inspect_ppocr_install,
-    is_cursor_inside_global_rect, list_displays as platform_list_displays,
-    list_visible_window_rects, move_cursor_physical, move_file_to_trash, now_epoch_ms,
-    sample_rgba_color, save_rgba_to_dir, scroll_wheel_down, select_display_for_cursor,
+    are_desktop_icons_hidden, capture_display, capture_display_region,
+    capture_virtual_desktop_all_monitors as platform_capture_virtual_desktop_all_monitors,
+    capture_window_by_id, compute_global_region_bounds, compute_global_region_center,
+    copy_rgba_to_clipboard, copy_text_to_clipboard, create_color_swatch, crop_rgba,
+    decode_image_bytes, decode_image_file, encode_rgba_image, encode_rgba_png_fast,
+    get_cursor_position_physical, inspect_ppocr_install, is_cursor_inside_global_rect,
+    list_displays as platform_list_displays, list_visible_window_rects, move_cursor_physical,
+    move_file_to_trash, now_epoch_ms, sample_rgba_color, save_rgba_to_dir,
+    scroll_wheel_2axis as platform_scroll_wheel_2axis, scroll_wheel_down,
+    scroll_wheel_horizontal as platform_scroll_wheel_horizontal, select_display_for_cursor,
     set_desktop_icons_hidden, warmup_ppocr_sessions, RgbaFrame,
 };
 use serde::{Deserialize, Serialize};
@@ -3669,6 +3672,11 @@ impl PanoramicHorizontalScrollSession {
             sticky_footer_px: 0,
             auto_scroll_active: enable_auto_scroll,
         };
+        reset_rolling_scroll_seam_session(
+            &init_progress.session_id,
+            "horizontal",
+            first_raw.clone(),
+        );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let auto_scroll_flag = Arc::new(AtomicBool::new(enable_auto_scroll));
@@ -3719,7 +3727,10 @@ impl PanoramicHorizontalScrollSession {
                                 "鼠标已移出选区，自动匀速滚动已暂停（点击可恢复或完成保存）"
                                     .to_string();
                         }
-                    } else if scroll_wheel_down(notches).is_err() {
+                    } else if platform_scroll_wheel_horizontal(notches)
+                        .or_else(|_| scroll_wheel_down(notches))
+                        .is_err()
+                    {
                         auto_c.store(false, Ordering::SeqCst);
                         if let Ok(mut p) = prog_c.lock() {
                             p.auto_scroll_active = false;
@@ -3801,6 +3812,14 @@ impl PanoramicHorizontalScrollSession {
                         max_sticky_b = max_sticky_b.max(matched_res.sticky_footer_px);
                         accumulated_w = accumulated_w.saturating_add(dx).min(cap_span);
                         buffered_bytes = buffered_bytes.saturating_add(curr_ccw.rgba.len());
+                        append_rolling_scroll_seam_frame(
+                            "horizontal",
+                            curr_raw.clone(),
+                            dx as i32,
+                            matched_res.confidence,
+                            max_sticky_a,
+                            max_sticky_b,
+                        );
 
                         let preview_opt = if let Ok(mut list) = frames_c.lock() {
                             list.push((curr_ccw.clone(), dx));
@@ -4141,6 +4160,15 @@ pub fn start_auto_scroll_driver(
             if snap.merged_frames > last_merged {
                 last_merged = snap.merged_frames;
                 plateau_ticks = 0;
+                if region.width >= 32 && region.height >= 32 {
+                    let disp_for_seam = scroll_coordinator_slot()
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.last_display_id);
+                    if let Ok(live_frame) = capture_display_region(disp_for_seam, region) {
+                        record_vertical_seam_sample(&snap.session_id, live_frame);
+                    }
+                }
             } else {
                 plateau_ticks = plateau_ticks.saturating_add(1);
                 if last_merged >= 2 && plateau_ticks >= 5 {
@@ -4797,6 +4825,1221 @@ pub async fn drag_out_capture_file(
     .map_err(|e| format!("拖出截图文件线程异常: {e}"))?
 }
 
+// ============================================================================
+// Items 9 & 10 (v1.17): Cross-Monitor Spanning Capture, 2-Axis Scroll Injection,
+// and Scrolling Capture Interactive Seam Alignment & Overlap Fine-Tuner
+// ============================================================================
+
+/// Computes the global union bounding box `(min_x, min_y, total_width, total_height)` spanning
+/// all connected displays so cross-monitor captures work seamlessly across display seams.
+pub fn compute_virtual_desktop_union_bounds(
+    displays: &[DisplayTargetInfo],
+) -> Option<(i32, i32, u32, u32)> {
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut found = false;
+
+    for d in displays {
+        if d.width_px == 0 || d.height_px == 0 {
+            continue;
+        }
+        let x0 = i64::from(d.x);
+        let y0 = i64::from(d.y);
+        let x1 = x0.saturating_add(i64::from(d.width_px));
+        let y1 = y0.saturating_add(i64::from(d.height_px));
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+        found = true;
+    }
+
+    if !found || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let total_w = u32::try_from((max_x - min_x).min(16_384)).ok()?;
+    let total_h = u32::try_from((max_y - min_y).min(16_384)).ok()?;
+    Some((min_x as i32, min_y as i32, total_w, total_h))
+}
+
+/// Captures a unified virtual desktop image spanning all connected monitors so region capture
+/// can cross seamlessly over monitor boundaries.
+#[tauri::command]
+pub async fn capture_virtual_desktop_all_monitors(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: Option<CaptureMode>,
+) -> Result<CaptureSessionData, String> {
+    let target_mode = mode.unwrap_or(CaptureMode::Standard);
+    let required_feature = match target_mode {
+        CaptureMode::Ocr => Some((
+            ProFeatureKey::OfflineOcr,
+            "离线 OCR 识字为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        CaptureMode::Scroll => Some((
+            ProFeatureKey::LongScreenshot,
+            "滚动长截图为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        CaptureMode::GifRegion => Some((
+            ProFeatureKey::ScreenRecord,
+            "区域 GIF 录制为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        CaptureMode::RecordFullscreen => Some((
+            ProFeatureKey::ScreenRecord,
+            "全屏录屏为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        CaptureMode::RecordRegion => Some((
+            ProFeatureKey::ScreenRecord,
+            "区域录屏为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        _ => None,
+    };
+
+    if let Some((feature, err_msg)) = required_feature {
+        let app_check = app.clone();
+        let unlocked = tauri::async_runtime::spawn_blocking(move || {
+            app_check
+                .state::<AppState>()
+                .is_pro_feature_unlocked(feature)
+        })
+        .await
+        .map_err(|e| format!("校验授权状态失败: {e}"))?;
+        if !unlocked {
+            let app_pw = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                app_pw.state::<AppState>().track_paywall_view(Some(feature));
+            })
+            .await;
+            if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+                *trig = Some(feature);
+            }
+            let _ = windows::open_paywall_window(&app);
+            return Err(err_msg.to_string());
+        }
+    }
+
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let Some(_capture_guard) = CaptureInFlightGuard::try_acquire(&state.capture_in_flight) else {
+        if let Ok(active) = state.active_capture.lock() {
+            if let Some(existing) = active.clone() {
+                return Ok(existing);
+            }
+        }
+        return Err("正在准备跨屏联合截屏画面，请稍候".to_string());
+    };
+
+    let any_hidden = windows::hide_windows_for_screen_capture(&app);
+    windows::wait_for_compositor_after_hide(any_hidden).await;
+    let _desktop_icons_guard =
+        AutoHideDesktopIconsGuard::engage_if_enabled(settings.auto_hide_desktop_icons_on_capture)
+            .await;
+
+    let enable_smart_snap = settings.enable_smart_snap
+        && !matches!(
+            target_mode,
+            CaptureMode::Eyedropper | CaptureMode::RecordFullscreen
+        );
+    let hdr_tone_map = settings.hdr_tone_mapping_enabled;
+
+    let (virtual_display, frame, window_rects, smart_snap_rects, available_displays) =
+        tokio::time::timeout(
+            Duration::from_secs(14),
+            tauri::async_runtime::spawn_blocking(move || {
+                let (virtual_display, mut frame) =
+                    platform_capture_virtual_desktop_all_monitors()
+                        .map_err(|e| format!("跨屏联合截屏失败: {e}"))?;
+                if hdr_tone_map {
+                    apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
+                }
+                let available_displays = platform_list_displays().unwrap_or_default();
+                let window_rects = list_visible_window_rects(
+                    virtual_display.x,
+                    virtual_display.y,
+                    virtual_display.width_px,
+                    virtual_display.height_px,
+                    virtual_display.scale_factor,
+                );
+                let pixel_count = u64::from(frame.width).saturating_mul(u64::from(frame.height));
+                let smart_snap_rects = if enable_smart_snap && pixel_count <= 16_777_216 {
+                    detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, String>((
+                    virtual_display,
+                    frame,
+                    window_rects,
+                    smart_snap_rects,
+                    available_displays,
+                ))
+            }),
+        )
+        .await
+        .map_err(|_| "跨屏联合截屏超时，请稍后重试".to_string())?
+        .map_err(|e| format!("跨屏联合截屏线程异常: {e}"))??;
+
+    let (frame_id, entry) = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .insert_and_get_entry(frame, "vdesk");
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+
+    let session = CaptureSessionData {
+        session_id: format!("vdesk_{}", uuid::Uuid::new_v4().simple()),
+        frame_id,
+        display_id: virtual_display.display_id,
+        display_origin_x: virtual_display.x,
+        display_origin_y: virtual_display.y,
+        screen_width_px: virtual_display.width_px,
+        screen_height_px: virtual_display.height_px,
+        scale_factor: virtual_display.scale_factor,
+        mode: target_mode,
+        window_rects,
+        smart_snap_rects,
+        created_at: now_epoch_ms(),
+        source_pin_id: None,
+        available_displays,
+    };
+
+    let prev_cap_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(session.clone()).map(|prev| prev.frame_id));
+    if let Some(old_fid) = prev_cap_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
+    }
+    if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+        *preserved = false;
+    }
+
+    windows::show_overlay_for_display(&app, &virtual_display, &session)?;
+    Ok(session)
+}
+
+/// Injects native 2-axis mouse scroll wheel deltas (vertical + horizontal) on macOS & Windows.
+#[tauri::command]
+pub async fn inject_scroll_wheel_2axis(
+    vertical_notches: i32,
+    horizontal_notches: i32,
+) -> Result<(), String> {
+    let v = vertical_notches.clamp(-32, 32);
+    let h = horizontal_notches.clamp(-32, 32);
+    tauri::async_runtime::spawn_blocking(move || {
+        platform_scroll_wheel_2axis(v, h).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("双轴滚轮注入线程异常: {e}"))?
+}
+
+// ============================================================================
+// Item 10: Scrolling Capture Interactive Seam Alignment & Overlap Fine-Tuner
+// ============================================================================
+
+const MAX_ROLLING_SEAM_FRAMES: usize = 60;
+const MAX_ROLLING_SEAM_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollSeamOffset {
+    pub seam_index: usize,
+    pub from_frame_index: usize,
+    pub to_frame_index: usize,
+    pub dx: i32,
+    pub dy: i32,
+    pub overlap_px: i32,
+    pub confidence: f32,
+    pub trim_top_px: u32,
+    pub trim_bottom_px: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollSeamSessionSnapshot {
+    pub session_id: String,
+    pub direction: String,
+    pub frame_count: usize,
+    pub seams: Vec<ScrollSeamOffset>,
+    pub estimated_output_width: u32,
+    pub estimated_output_height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollSeamAdjustmentInput {
+    pub seam_index: usize,
+    #[serde(default)]
+    pub dx: i32,
+    #[serde(default)]
+    pub dy: i32,
+    pub overlap_px: i32,
+    #[serde(default)]
+    pub trim_top_px: u32,
+    #[serde(default)]
+    pub trim_bottom_px: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollSeamPreviewResult {
+    pub seam_index: usize,
+    pub preview_frame_id: String,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub seam_line_pos_px: u32,
+    pub alignment_score: f32,
+    pub direction: String,
+    pub overlap_px: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub trim_top_px: u32,
+    pub trim_bottom_px: u32,
+}
+
+#[derive(Default)]
+struct RollingScrollSeamState {
+    session_id: String,
+    direction: String,
+    frames: Vec<RgbaFrame>,
+    seams: Vec<ScrollSeamOffset>,
+    total_bytes: usize,
+    last_preview_frame_id: Option<String>,
+}
+
+static ROLLING_SCROLL_SEAM_SESSION: OnceLock<Mutex<RollingScrollSeamState>> = OnceLock::new();
+
+fn rolling_seam_slot() -> &'static Mutex<RollingScrollSeamState> {
+    ROLLING_SCROLL_SEAM_SESSION.get_or_init(|| {
+        Mutex::new(RollingScrollSeamState {
+            direction: "vertical".to_string(),
+            ..Default::default()
+        })
+    })
+}
+
+fn reset_rolling_scroll_seam_session(session_id: &str, direction: &str, first_frame: RgbaFrame) {
+    if let Ok(mut guard) = rolling_seam_slot().lock() {
+        let bytes = first_frame.rgba.len();
+        guard.session_id = session_id.to_string();
+        guard.direction = if direction.eq_ignore_ascii_case("horizontal") {
+            "horizontal".to_string()
+        } else {
+            "vertical".to_string()
+        };
+        guard.frames.clear();
+        guard.seams.clear();
+        guard.frames.push(first_frame);
+        guard.total_bytes = bytes;
+    }
+}
+
+fn append_rolling_scroll_seam_frame(
+    direction: &str,
+    next_frame: RgbaFrame,
+    step_px: i32,
+    confidence: f32,
+    trim_top_px: u32,
+    trim_bottom_px: u32,
+) {
+    let Ok(mut guard) = rolling_seam_slot().lock() else {
+        return;
+    };
+    if guard.frames.is_empty() {
+        let bytes = next_frame.rgba.len();
+        guard.direction = direction.to_string();
+        guard.frames.push(next_frame);
+        guard.total_bytes = bytes;
+        return;
+    }
+    if guard.frames.len() >= MAX_ROLLING_SEAM_FRAMES
+        || guard.total_bytes.saturating_add(next_frame.rgba.len()) > MAX_ROLLING_SEAM_BYTES
+    {
+        return;
+    }
+    let prev = &guard.frames[guard.frames.len() - 1];
+    if prev.width != next_frame.width || prev.height != next_frame.height {
+        return;
+    }
+    let seam_index = guard.seams.len();
+    let is_horiz = direction.eq_ignore_ascii_case("horizontal");
+    let axis_span = if is_horiz {
+        prev.width as i32
+    } else {
+        prev.height as i32
+    };
+    let safe_step = step_px.clamp(1, axis_span.max(1));
+    let overlap_px = (axis_span - safe_step).clamp(0, axis_span.saturating_sub(1));
+    guard.seams.push(ScrollSeamOffset {
+        seam_index,
+        from_frame_index: seam_index,
+        to_frame_index: seam_index + 1,
+        dx: if is_horiz { safe_step } else { 0 },
+        dy: if is_horiz { 0 } else { safe_step },
+        overlap_px,
+        confidence: confidence.clamp(0.0, 1.0),
+        trim_top_px,
+        trim_bottom_px,
+        frame_width: next_frame.width,
+        frame_height: next_frame.height,
+    });
+    guard.total_bytes = guard.total_bytes.saturating_add(next_frame.rgba.len());
+    guard.frames.push(next_frame);
+}
+
+fn record_vertical_seam_sample(session_id: &str, live_frame: RgbaFrame) {
+    let Ok(mut guard) = rolling_seam_slot().lock() else {
+        return;
+    };
+    if guard.session_id != session_id || guard.direction != "vertical" || guard.frames.is_empty() {
+        let bytes = live_frame.rgba.len();
+        guard.session_id = session_id.to_string();
+        guard.direction = "vertical".to_string();
+        guard.frames.clear();
+        guard.seams.clear();
+        guard.frames.push(live_frame);
+        guard.total_bytes = bytes;
+        return;
+    }
+    if guard.frames.len() >= MAX_ROLLING_SEAM_FRAMES
+        || guard.total_bytes.saturating_add(live_frame.rgba.len()) > MAX_ROLLING_SEAM_BYTES
+    {
+        return;
+    }
+    let prev = &guard.frames[guard.frames.len() - 1];
+    if prev.width != live_frame.width || prev.height != live_frame.height {
+        return;
+    }
+    let matched = analyze_scroll_frame(
+        &prev.rgba,
+        &live_frame.rgba,
+        live_frame.width,
+        live_frame.height,
+        8,
+    );
+    if matched.status_code != SCROLL_STATUS_MATCHED || matched.delta_y <= 0 {
+        return;
+    }
+    let seam_index = guard.seams.len();
+    let frame_h = live_frame.height as i32;
+    let dy = matched.delta_y.clamp(1, frame_h.max(1));
+    let overlap_px = (frame_h - dy).clamp(0, frame_h.saturating_sub(1));
+    guard.seams.push(ScrollSeamOffset {
+        seam_index,
+        from_frame_index: seam_index,
+        to_frame_index: seam_index + 1,
+        dx: 0,
+        dy,
+        overlap_px,
+        confidence: matched.confidence.clamp(0.0, 1.0),
+        trim_top_px: matched.sticky_header_px,
+        trim_bottom_px: matched.sticky_footer_px,
+        frame_width: live_frame.width,
+        frame_height: live_frame.height,
+    });
+    guard.total_bytes = guard.total_bytes.saturating_add(live_frame.rgba.len());
+    guard.frames.push(live_frame);
+}
+
+fn estimate_seam_output_dims(state: &RollingScrollSeamState) -> (u32, u32) {
+    let Some(first) = state.frames.first() else {
+        return (0, 0);
+    };
+    let is_horiz = state.direction == "horizontal";
+    if is_horiz {
+        let mut total_w = first.width;
+        for seam in &state.seams {
+            let eff_overlap = seam
+                .overlap_px
+                .clamp(0, first.width.saturating_sub(1) as i32) as u32;
+            let trim_a = seam.trim_bottom_px.min(first.width / 3);
+            let trim_b = seam.trim_top_px.min(first.width / 3);
+            let step = first
+                .width
+                .saturating_sub(eff_overlap)
+                .saturating_sub(trim_a.min(first.width / 4))
+                .saturating_sub(trim_b.min(first.width / 4))
+                .max(1);
+            total_w = total_w.saturating_add(step);
+        }
+        (total_w, first.height)
+    } else {
+        let mut total_h = first.height;
+        for seam in &state.seams {
+            let eff_overlap = seam
+                .overlap_px
+                .clamp(0, first.height.saturating_sub(1) as i32) as u32;
+            let trim_a = seam.trim_bottom_px.min(first.height / 3);
+            let trim_b = seam.trim_top_px.min(first.height / 3);
+            let step = first
+                .height
+                .saturating_sub(eff_overlap)
+                .saturating_sub(trim_a.min(first.height / 4))
+                .saturating_sub(trim_b.min(first.height / 4))
+                .max(1);
+            total_h = total_h.saturating_add(step);
+        }
+        (first.width, total_h)
+    }
+}
+
+fn snapshot_rolling_seam_state(state: &RollingScrollSeamState) -> ScrollSeamSessionSnapshot {
+    let (est_w, est_h) = estimate_seam_output_dims(state);
+    ScrollSeamSessionSnapshot {
+        session_id: state.session_id.clone(),
+        direction: if state.direction.is_empty() {
+            "vertical".to_string()
+        } else {
+            state.direction.clone()
+        },
+        frame_count: state.frames.len(),
+        seams: state.seams.clone(),
+        estimated_output_width: est_w,
+        estimated_output_height: est_h,
+    }
+}
+
+/// Evaluates pixel alignment score (`0.0..=1.0`) along the seam junction between `frame_a` and `frame_b`.
+#[allow(clippy::too_many_arguments)]
+fn compute_seam_alignment_score(
+    frame_a: &RgbaFrame,
+    frame_b: &RgbaFrame,
+    is_horiz: bool,
+    overlap_px: u32,
+    cross_shift: i32,
+    trim_top_px: u32,
+    trim_bottom_px: u32,
+) -> f32 {
+    let w = frame_a.width.min(frame_b.width) as usize;
+    let h = frame_a.height.min(frame_b.height) as usize;
+    if w < 4 || h < 4 {
+        return 0.0;
+    }
+
+    let mut diff_acc = 0.0_f64;
+    let mut samples = 0u64;
+
+    if is_horiz {
+        let trim_r = (trim_bottom_px as usize).min(w / 3);
+        let trim_l = (trim_top_px as usize).min(w / 3);
+        let col_a_end = w.saturating_sub(trim_r);
+        let ov = (overlap_px as usize).min(col_a_end.saturating_sub(1));
+        if ov < 2 {
+            return 0.5;
+        }
+        let compare_cols = ov.min(24);
+        let x_a_start = col_a_end.saturating_sub(compare_cols);
+        let x_b_start = (trim_l + ov.saturating_sub(compare_cols)).min(w.saturating_sub(1));
+        let y_step = (h / 48).max(1);
+        for c in 0..compare_cols {
+            let xa = x_a_start + c;
+            let xb = x_b_start + c;
+            if xa >= w || xb >= w {
+                break;
+            }
+            let mut y = 0usize;
+            while y < h {
+                let yb = y as i32 + cross_shift;
+                if yb >= 0 && (yb as usize) < h {
+                    let oa = (y * frame_a.width as usize + xa) * 4;
+                    let ob = (yb as usize * frame_b.width as usize + xb) * 4;
+                    let dr = (i32::from(frame_a.rgba[oa]) - i32::from(frame_b.rgba[ob])).abs();
+                    let dg =
+                        (i32::from(frame_a.rgba[oa + 1]) - i32::from(frame_b.rgba[ob + 1])).abs();
+                    let db =
+                        (i32::from(frame_a.rgba[oa + 2]) - i32::from(frame_b.rgba[ob + 2])).abs();
+                    diff_acc += f64::from(dr + dg + db) / 3.0;
+                    samples += 1;
+                }
+                y += y_step;
+            }
+        }
+    } else {
+        let trim_bot = (trim_bottom_px as usize).min(h / 3);
+        let trim_top = (trim_top_px as usize).min(h / 3);
+        let row_a_end = h.saturating_sub(trim_bot);
+        let ov = (overlap_px as usize).min(row_a_end.saturating_sub(1));
+        if ov < 2 {
+            return 0.5;
+        }
+        let compare_rows = ov.min(24);
+        let y_a_start = row_a_end.saturating_sub(compare_rows);
+        let y_b_start = (trim_top + ov.saturating_sub(compare_rows)).min(h.saturating_sub(1));
+        let x_step = (w / 48).max(1);
+        for r in 0..compare_rows {
+            let ya = y_a_start + r;
+            let yb = y_b_start + r;
+            if ya >= h || yb >= h {
+                break;
+            }
+            let mut x = 0usize;
+            while x < w {
+                let xb = x as i32 + cross_shift;
+                if xb >= 0 && (xb as usize) < w {
+                    let oa = (ya * frame_a.width as usize + x) * 4;
+                    let ob = (yb * frame_b.width as usize + xb as usize) * 4;
+                    let dr = (i32::from(frame_a.rgba[oa]) - i32::from(frame_b.rgba[ob])).abs();
+                    let dg =
+                        (i32::from(frame_a.rgba[oa + 1]) - i32::from(frame_b.rgba[ob + 1])).abs();
+                    let db =
+                        (i32::from(frame_a.rgba[oa + 2]) - i32::from(frame_b.rgba[ob + 2])).abs();
+                    diff_acc += f64::from(dr + dg + db) / 3.0;
+                    samples += 1;
+                }
+                x += x_step;
+            }
+        }
+    }
+
+    if samples == 0 {
+        return 0.5;
+    }
+    let mad = diff_acc / (samples as f64);
+    (1.0 - (mad / 64.0)).clamp(0.0, 1.0) as f32
+}
+
+/// Renders a live zoomed seam inspection preview combining up to 160px of `frame_a` right before
+/// the cut line and up to 160px of `frame_b` right after the cut line, plus a subtle cyan dashed hairline.
+pub fn build_seam_preview_rgba(
+    frame_a: &RgbaFrame,
+    frame_b: &RgbaFrame,
+    direction: &str,
+    adj: &ScrollSeamAdjustmentInput,
+) -> Result<(RgbaFrame, u32, f32), String> {
+    let is_horiz = direction.eq_ignore_ascii_case("horizontal");
+    let w = frame_a.width.min(frame_b.width);
+    let h = frame_a.height.min(frame_b.height);
+    if w == 0 || h == 0 {
+        return Err("拼接缝预览源帧无效".to_string());
+    }
+
+    if is_horiz {
+        let trim_a = adj.trim_bottom_px.min(w / 3);
+        let trim_b = adj.trim_top_px.min(w / 3);
+        let a_end = w.saturating_sub(trim_a).max(1);
+        let ov = adj.overlap_px.clamp(0, w.saturating_sub(1) as i32) as u32;
+        let b_start = (trim_b.saturating_add(ov)).min(w.saturating_sub(1));
+        let half_band = 160u32;
+        let a_band_w = a_end.min(half_band).max(1);
+        let a_src_x0 = a_end.saturating_sub(a_band_w);
+        let b_band_w = w.saturating_sub(b_start).min(half_band).max(1);
+        let out_w = a_band_w.saturating_add(b_band_w);
+        let out_h = h;
+        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+
+        for y in 0..out_h as usize {
+            for lx in 0..a_band_w as usize {
+                let src_x = a_src_x0 as usize + lx;
+                let so = (y * frame_a.width as usize + src_x) * 4;
+                let doff = (y * out_w as usize + lx) * 4;
+                out[doff..doff + 4].copy_from_slice(&frame_a.rgba[so..so + 4]);
+            }
+            let src_y_b = (y as i32 + adj.dy).clamp(0, frame_b.height.saturating_sub(1) as i32) as usize;
+            for lx in 0..b_band_w as usize {
+                let src_x = (b_start as usize + lx).min(frame_b.width.saturating_sub(1) as usize);
+                let so = (src_y_b * frame_b.width as usize + src_x) * 4;
+                let doff = (y * out_w as usize + (a_band_w as usize + lx)) * 4;
+                out[doff..doff + 4].copy_from_slice(&frame_b.rgba[so..so + 4]);
+            }
+            // Subtle dashed cyan seam hairline
+            if (y / 4) % 2 == 0 {
+                let line_x = a_band_w.min(out_w.saturating_sub(1)) as usize;
+                let doff = (y * out_w as usize + line_x) * 4;
+                out[doff] = 56;
+                out[doff + 1] = 189;
+                out[doff + 2] = 248;
+                out[doff + 3] = 255;
+            }
+        }
+        let score = compute_seam_alignment_score(
+            frame_a,
+            frame_b,
+            true,
+            ov,
+            adj.dy,
+            trim_b,
+            trim_a,
+        );
+        let img = RgbaFrame::new(out_w, out_h, out).map_err(|e| e.to_string())?;
+        Ok((img, a_band_w, score))
+    } else {
+        let trim_a = adj.trim_bottom_px.min(h / 3);
+        let trim_b = adj.trim_top_px.min(h / 3);
+        let a_end = h.saturating_sub(trim_a).max(1);
+        let ov = adj.overlap_px.clamp(0, h.saturating_sub(1) as i32) as u32;
+        let b_start = (trim_b.saturating_add(ov)).min(h.saturating_sub(1));
+        let half_band = 160u32;
+        let a_band_h = a_end.min(half_band).max(1);
+        let a_src_y0 = a_end.saturating_sub(a_band_h);
+        let b_band_h = h.saturating_sub(b_start).min(half_band).max(1);
+        let out_w = w;
+        let out_h = a_band_h.saturating_add(b_band_h);
+        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+
+        for ly in 0..a_band_h as usize {
+            let src_y = a_src_y0 as usize + ly;
+            let src_off = src_y * (frame_a.width as usize) * 4;
+            let dst_off = ly * (out_w as usize) * 4;
+            out[dst_off..dst_off + (out_w as usize) * 4]
+                .copy_from_slice(&frame_a.rgba[src_off..src_off + (out_w as usize) * 4]);
+        }
+        for ly in 0..b_band_h as usize {
+            let src_y = (b_start as usize + ly).min(frame_b.height.saturating_sub(1) as usize);
+            let dst_y = a_band_h as usize + ly;
+            for x in 0..out_w as usize {
+                let sx = (x as i32 + adj.dx).clamp(0, frame_b.width.saturating_sub(1) as i32) as usize;
+                let so = (src_y * frame_b.width as usize + sx) * 4;
+                let doff = (dst_y * out_w as usize + x) * 4;
+                out[doff..doff + 4].copy_from_slice(&frame_b.rgba[so..so + 4]);
+            }
+        }
+        // Subtle dashed cyan seam hairline
+        let seam_y = a_band_h.min(out_h.saturating_sub(1)) as usize;
+        for x in 0..out_w as usize {
+            if (x / 4) % 2 == 0 {
+                let doff = (seam_y * out_w as usize + x) * 4;
+                out[doff] = 56;
+                out[doff + 1] = 189;
+                out[doff + 2] = 248;
+                out[doff + 3] = 255;
+            }
+        }
+        let score = compute_seam_alignment_score(
+            frame_a,
+            frame_b,
+            false,
+            ov,
+            adj.dx,
+            trim_b,
+            trim_a,
+        );
+        let img = RgbaFrame::new(out_w, out_h, out).map_err(|e| e.to_string())?;
+        Ok((img, a_band_h, score))
+    }
+}
+
+/// Losslessly re-stitches retained raw scroll frames using user fine-tuned per-seam overlap,
+/// cross-axis nudge `(dx, dy)`, and per-frame sticky header/footer trims.
+pub fn compose_scroll_frames_with_seam_adjustments(
+    frames: &[RgbaFrame],
+    direction: &str,
+    adjustments: &[ScrollSeamAdjustmentInput],
+    max_span_px: u32,
+) -> Result<RgbaFrame, String> {
+    if frames.is_empty() {
+        return Err("没有可重新拼接的原始帧".to_string());
+    }
+    if frames.len() == 1 {
+        return Ok(frames[0].clone());
+    }
+    let is_horiz = direction.eq_ignore_ascii_case("horizontal");
+    let cap_span = max_span_px.max(2_400);
+    let base_w = frames[0].width;
+    let base_h = frames[0].height;
+
+    let mut adj_by_seam: HashMap<usize, &ScrollSeamAdjustmentInput> = HashMap::new();
+    for a in adjustments {
+        adj_by_seam.insert(a.seam_index, a);
+    }
+
+    if is_horiz {
+        struct HorizSlice {
+            frame_idx: usize,
+            src_x0: u32,
+            width: u32,
+            dy: i32,
+        }
+        let mut slices: Vec<HorizSlice> = Vec::with_capacity(frames.len());
+        let first_trim_right = adj_by_seam
+            .get(&0)
+            .map(|a| a.trim_bottom_px.min(base_w / 3))
+            .unwrap_or(0);
+        let first_w = base_w.saturating_sub(first_trim_right).max(1);
+        slices.push(HorizSlice {
+            frame_idx: 0,
+            src_x0: 0,
+            width: first_w,
+            dy: 0,
+        });
+        let mut total_w = first_w;
+        for (idx, f) in frames.iter().enumerate().skip(1) {
+            let seam_idx = idx - 1;
+            let adj_opt = adj_by_seam.get(&seam_idx).copied();
+            let trim_left = adj_opt.map(|a| a.trim_top_px.min(f.width / 3)).unwrap_or(0);
+            let trim_right = if idx + 1 < frames.len() {
+                adj_by_seam
+                    .get(&idx)
+                    .map(|a| a.trim_bottom_px.min(f.width / 3))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let ov = adj_opt
+                .map(|a| a.overlap_px.clamp(0, f.width.saturating_sub(1) as i32) as u32)
+                .unwrap_or(0);
+            let src_x0 = trim_left.saturating_add(ov).min(f.width.saturating_sub(1));
+            let avail_end = f.width.saturating_sub(trim_right).max(src_x0.saturating_add(1));
+            let mut slice_w = avail_end.saturating_sub(src_x0);
+            if total_w.saturating_add(slice_w) > cap_span {
+                slice_w = cap_span.saturating_sub(total_w);
+            }
+            if slice_w == 0 {
+                break;
+            }
+            slices.push(HorizSlice {
+                frame_idx: idx,
+                src_x0,
+                width: slice_w,
+                dy: adj_opt.map(|a| a.dy).unwrap_or(0),
+            });
+            total_w = total_w.saturating_add(slice_w);
+        }
+
+        let mut out = vec![0u8; (total_w as usize) * (base_h as usize) * 4];
+        let mut dst_x = 0usize;
+        for sl in slices {
+            let f = &frames[sl.frame_idx];
+            for y in 0..base_h as usize {
+                let sy = (y as i32 + sl.dy).clamp(0, f.height.saturating_sub(1) as i32) as usize;
+                for lx in 0..sl.width as usize {
+                    let sx = (sl.src_x0 as usize + lx).min(f.width.saturating_sub(1) as usize);
+                    let so = (sy * f.width as usize + sx) * 4;
+                    let doff = (y * total_w as usize + (dst_x + lx)) * 4;
+                    out[doff..doff + 4].copy_from_slice(&f.rgba[so..so + 4]);
+                }
+            }
+            dst_x += sl.width as usize;
+        }
+        RgbaFrame::new(total_w, base_h, out).map_err(|e| e.to_string())
+    } else {
+        struct VertSlice {
+            frame_idx: usize,
+            src_y0: u32,
+            height: u32,
+            dx: i32,
+        }
+        let mut slices: Vec<VertSlice> = Vec::with_capacity(frames.len());
+        let first_trim_bot = adj_by_seam
+            .get(&0)
+            .map(|a| a.trim_bottom_px.min(base_h / 3))
+            .unwrap_or(0);
+        let first_h = base_h.saturating_sub(first_trim_bot).max(1);
+        slices.push(VertSlice {
+            frame_idx: 0,
+            src_y0: 0,
+            height: first_h,
+            dx: 0,
+        });
+        let mut total_h = first_h;
+        for (idx, f) in frames.iter().enumerate().skip(1) {
+            let seam_idx = idx - 1;
+            let adj_opt = adj_by_seam.get(&seam_idx).copied();
+            let trim_top = adj_opt.map(|a| a.trim_top_px.min(f.height / 3)).unwrap_or(0);
+            let trim_bot = if idx + 1 < frames.len() {
+                adj_by_seam
+                    .get(&idx)
+                    .map(|a| a.trim_bottom_px.min(f.height / 3))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let ov = adj_opt
+                .map(|a| a.overlap_px.clamp(0, f.height.saturating_sub(1) as i32) as u32)
+                .unwrap_or(0);
+            let src_y0 = trim_top.saturating_add(ov).min(f.height.saturating_sub(1));
+            let avail_end = f.height.saturating_sub(trim_bot).max(src_y0.saturating_add(1));
+            let mut slice_h = avail_end.saturating_sub(src_y0);
+            if total_h.saturating_add(slice_h) > cap_span {
+                slice_h = cap_span.saturating_sub(total_h);
+            }
+            if slice_h == 0 {
+                break;
+            }
+            slices.push(VertSlice {
+                frame_idx: idx,
+                src_y0,
+                height: slice_h,
+                dx: adj_opt.map(|a| a.dx).unwrap_or(0),
+            });
+            total_h = total_h.saturating_add(slice_h);
+        }
+
+        let mut out = vec![0u8; (base_w as usize) * (total_h as usize) * 4];
+        let mut dst_y = 0usize;
+        for sl in slices {
+            let f = &frames[sl.frame_idx];
+            for ly in 0..sl.height as usize {
+                let sy = (sl.src_y0 as usize + ly).min(f.height.saturating_sub(1) as usize);
+                for x in 0..base_w as usize {
+                    let sx = (x as i32 + sl.dx).clamp(0, f.width.saturating_sub(1) as i32) as usize;
+                    let so = (sy * f.width as usize + sx) * 4;
+                    let doff = ((dst_y + ly) * base_w as usize + x) * 4;
+                    out[doff..doff + 4].copy_from_slice(&f.rgba[so..so + 4]);
+                }
+            }
+            dst_y += sl.height as usize;
+        }
+        RgbaFrame::new(base_w, total_h, out).map_err(|e| e.to_string())
+    }
+}
+
+/// Captures a live vertical scroll frame snapshot into the rolling seam session so manual or
+/// auto scrolling sessions always have per-frame seam alignment data ready for fine-tuning.
+#[tauri::command]
+pub async fn capture_scroll_seam_snapshot(
+    state: State<'_, AppState>,
+) -> Result<ScrollSeamSessionSnapshot, String> {
+    let (direction, disp_id, region) = {
+        let coord = scroll_coordinator_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (coord.direction.clone(), coord.last_display_id, coord.last_region)
+    };
+    if direction == "horizontal" {
+        return get_scroll_seam_frames(state).await;
+    }
+    let session_id = state
+        .scroll_session
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.progress_snapshot().session_id))
+        .unwrap_or_default();
+    if !session_id.is_empty() && region.width >= 32 && region.height >= 32 {
+        let sid = session_id.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(live_frame) = capture_display_region(disp_id, region) {
+                record_vertical_seam_sample(&sid, live_frame);
+            }
+        })
+        .await;
+    }
+    let guard = rolling_seam_slot()
+        .lock()
+        .map_err(|_| "rolling seam lock poisoned".to_string())?;
+    Ok(snapshot_rolling_seam_state(&guard))
+}
+
+/// Returns retained raw scroll frames metadata and detected seam offsets `(dx, dy, overlap_px, confidence)`.
+#[tauri::command]
+pub async fn get_scroll_seam_frames(
+    state: State<'_, AppState>,
+) -> Result<ScrollSeamSessionSnapshot, String> {
+    let active_v_meta = state
+        .scroll_session
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.progress_snapshot()));
+    let (direction, disp_id, region) = {
+        let coord = scroll_coordinator_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (coord.direction.clone(), coord.last_display_id, coord.last_region)
+    };
+
+    if direction != "horizontal" {
+        if let Some(v_prog) = active_v_meta {
+            let need_seed = rolling_seam_slot()
+                .lock()
+                .map(|g| g.session_id != v_prog.session_id || g.frames.is_empty())
+                .unwrap_or(true);
+            if need_seed && region.width >= 32 && region.height >= 32 {
+                let sid = v_prog.session_id.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    if let Ok(live_frame) = capture_display_region(disp_id, region) {
+                        record_vertical_seam_sample(&sid, live_frame);
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+    let guard = rolling_seam_slot()
+        .lock()
+        .map_err(|_| "rolling seam lock poisoned".to_string())?;
+    Ok(snapshot_rolling_seam_state(&guard))
+}
+
+/// Renders a live seam alignment preview for seam `k -> k+1` after nudging overlap/cross-axis/sticky trims.
+#[tauri::command]
+pub async fn preview_scroll_seam_adjustment(
+    state: State<'_, AppState>,
+    adjustment: ScrollSeamAdjustmentInput,
+) -> Result<ScrollSeamPreviewResult, String> {
+    let (frame_a, frame_b, direction, prev_preview_id) = {
+        let mut guard = rolling_seam_slot()
+            .lock()
+            .map_err(|_| "rolling seam lock poisoned".to_string())?;
+        if adjustment.seam_index + 1 >= guard.frames.len() {
+            return Err("指定的拼接缝索引超出当前已采集帧范围".to_string());
+        }
+        if let Some(seam) = guard.seams.get_mut(adjustment.seam_index) {
+            seam.dx = adjustment.dx;
+            seam.dy = adjustment.dy;
+            seam.overlap_px = adjustment.overlap_px;
+            seam.trim_top_px = adjustment.trim_top_px;
+            seam.trim_bottom_px = adjustment.trim_bottom_px;
+        }
+        (
+            guard.frames[adjustment.seam_index].clone(),
+            guard.frames[adjustment.seam_index + 1].clone(),
+            guard.direction.clone(),
+            guard.last_preview_frame_id.clone(),
+        )
+    };
+
+    let adj_bg = adjustment.clone();
+    let dir_bg = direction.clone();
+    let (preview_img, seam_line_pos_px, alignment_score) = tauri::async_runtime::spawn_blocking(
+        move || build_seam_preview_rgba(&frame_a, &frame_b, &dir_bg, &adj_bg),
+    )
+    .await
+    .map_err(|e| format!("渲染拼接缝预览线程异常: {e}"))??;
+
+    let preview_width = preview_img.width;
+    let preview_height = preview_img.height;
+    let (preview_frame_id, entry) = {
+        let mut store = state
+            .frames
+            .lock()
+            .map_err(|_| "frames lock poisoned".to_string())?;
+        if let Some(old_id) = prev_preview_id.as_deref() {
+            store.remove(old_id);
+        }
+        store.insert_and_get_entry(preview_img, "seam_prev")
+    };
+    if let Ok(mut guard) = rolling_seam_slot().lock() {
+        guard.last_preview_frame_id = Some(preview_frame_id.clone());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+
+    Ok(ScrollSeamPreviewResult {
+        seam_index: adjustment.seam_index,
+        preview_frame_id,
+        preview_width,
+        preview_height,
+        seam_line_pos_px,
+        alignment_score,
+        direction,
+        overlap_px: adjustment.overlap_px,
+        dx: adjustment.dx,
+        dy: adjustment.dy,
+        trim_top_px: adjustment.trim_top_px,
+        trim_bottom_px: adjustment.trim_bottom_px,
+    })
+}
+
+/// Commits the user's fine-tuned seam adjustments, runs lossless full re-stitching, closes the
+/// active scrolling session cleanly, and executes `"copy" | "save" | "pin" | "annotate"`.
+#[tauri::command]
+pub async fn commit_scroll_seam_stitch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    adjustments: Vec<ScrollSeamAdjustmentInput>,
+    action: String,
+    target_path: Option<String>,
+) -> Result<CaptureActionResponse, String> {
+    stop_external_scroll_driver_internal();
+
+    let (frames, direction, max_span, old_preview_id) = {
+        let mut guard = rolling_seam_slot()
+            .lock()
+            .map_err(|_| "rolling seam lock poisoned".to_string())?;
+        if guard.frames.is_empty() {
+            return Err("当前没有可用于精调拼接的滚动帧，请先滚动采集内容".to_string());
+        }
+        let max_s = scroll_coordinator_slot()
+            .lock()
+            .map(|c| c.last_max_span.max(DEFAULT_MAX_SCROLL_HEIGHT_PX))
+            .unwrap_or(DEFAULT_MAX_SCROLL_HEIGHT_PX);
+        (
+            guard.frames.clone(),
+            guard.direction.clone(),
+            max_s,
+            guard.last_preview_frame_id.take(),
+        )
+    };
+
+    if let Some(old_pid) = old_preview_id {
+        if let Ok(mut store) = state.frames.lock() {
+            store.remove(&old_pid);
+        }
+    }
+
+    // Cancel any active background capture threads before presenting the stitched result.
+    let taken_h = scroll_coordinator_slot()
+        .lock()
+        .ok()
+        .and_then(|mut c| c.horizontal_session.take());
+    if let Some(h_sess) = taken_h {
+        let _ = tauri::async_runtime::spawn_blocking(move || h_sess.cancel()).await;
+    }
+    let taken_v = state
+        .scroll_session
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(v_sess) = taken_v {
+        let _ = tauri::async_runtime::spawn_blocking(move || v_sess.cancel()).await;
+    }
+
+    windows::hide_scroll_hud(&app);
+    windows::hide_recording_border(&app);
+    let _ = app.emit("scroll-hud-updated", true);
+
+    let dir_bg = direction.clone();
+    let stitched = tauri::async_runtime::spawn_blocking(move || {
+        compose_scroll_frames_with_seam_adjustments(&frames, &dir_bg, &adjustments, max_span)
+    })
+    .await
+    .map_err(|e| format!("无损重拼长截图线程异常: {e}"))??;
+
+    windows::restore_pins_after_scroll(&app);
+
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let frame_arc = Arc::new(stitched);
+    let app_hist = app.clone();
+    let frame_hist = Arc::clone(&frame_arc);
+    let hist_label = if direction == "horizontal" {
+        "精调横向宽表长图"
+    } else {
+        "精调滚动长截图"
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_hist.state::<AppState>();
+        st.save_capture_to_history_if_enabled(
+            &frame_hist,
+            &format!("{hist_label} ({}×{})", frame_hist.width, frame_hist.height),
+            CaptureHistoryKind::LongScreenshot,
+            "",
+        );
+        st.increment_completed_capture_count();
+        let _ = app_hist.emit("history-updated", true);
+    });
+
+    let act = action.trim().to_ascii_lowercase();
+    match act.as_str() {
+        "annotate" => {
+            let cap_session = open_frame_in_reannotate_overlay_async(
+                &app,
+                &state,
+                (*frame_arc).clone(),
+                "scroll_seam",
+                None,
+            )
+            .await?;
+            Ok(CaptureActionResponse {
+                action: "annotate".to_string(),
+                success: true,
+                saved_path: String::new(),
+                frame_id: cap_session.frame_id,
+                message: "已在标注画布中打开精调重拼长图".to_string(),
+                pin_meta: None,
+            })
+        }
+        "pin" => {
+            let (w, h) = (frame_arc.width, frame_arc.height);
+            let (frame_id, entry) = {
+                let mut store = state
+                    .frames
+                    .lock()
+                    .map_err(|_| "frames lock poisoned".to_string())?;
+                let (fid, ent) = store.insert_and_get_entry((*frame_arc).clone(), "scroll_seam_pin");
+                store.mark_pinned(&fid);
+                (fid, ent)
+            };
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = entry.encoded_png();
+            });
+            let meta = crate::commands::pin::create_and_open_pin(
+                &app,
+                &state,
+                frame_id.clone(),
+                w,
+                h,
+                None,
+                false,
+                None,
+            )?;
+            if settings.auto_copy_after_capture {
+                let frame_copy = Arc::clone(&frame_arc);
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = copy_rgba_to_clipboard(&frame_copy);
+                })
+                .await;
+            }
+            Ok(CaptureActionResponse {
+                action: "pin".to_string(),
+                success: true,
+                saved_path: String::new(),
+                frame_id,
+                message: "精调重拼长图已置顶贴图".to_string(),
+                pin_meta: Some(meta),
+            })
+        }
+        "save" => {
+            let frame_save = Arc::clone(&frame_arc);
+            let auto_copy = settings.auto_copy_after_capture;
+            let default_dir = state.effective_images_dir();
+            let saved = tauri::async_runtime::spawn_blocking(move || {
+                let path = save_frame_with_policy(
+                    &frame_save,
+                    "ScrollSeam",
+                    &settings,
+                    target_path.as_deref(),
+                    &default_dir,
+                )?;
+                if auto_copy {
+                    let _ = copy_rgba_to_clipboard(&frame_save);
+                }
+                Ok::<String, String>(path)
+            })
+            .await
+            .map_err(|e| format!("保存精调长图线程异常: {e}"))??;
+            Ok(CaptureActionResponse {
+                action: "save".to_string(),
+                success: true,
+                saved_path: saved.clone(),
+                frame_id: String::new(),
+                message: format!("精调重拼长图已保存至 {saved}"),
+                pin_meta: None,
+            })
+        }
+        _ => {
+            let frame_copy = Arc::clone(&frame_arc);
+            tauri::async_runtime::spawn_blocking(move || {
+                copy_rgba_to_clipboard(&frame_copy).map_err(|e| format!("复制精调长图失败: {e}"))
+            })
+            .await
+            .map_err(|e| format!("复制精调长图线程异常: {e}"))??;
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "精调重拼长图已完成",
+                "无损重拼结果已复制到系统剪贴板",
+                "success",
+            );
+            Ok(CaptureActionResponse {
+                action: "copy".to_string(),
+                success: true,
+                saved_path: String::new(),
+                frame_id: String::new(),
+                message: "精调重拼长图已复制到剪贴板".to_string(),
+                pin_meta: None,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5119,5 +6362,84 @@ mod tests {
         assert!(!k1.contains('.'));
         assert!(!k1.contains('/'));
         assert_eq!(sanitize_annotation_project_key("hist_abc_123"), "hist_abc_123");
+    }
+
+    #[test]
+    fn virtual_desktop_union_bounds_spans_negative_and_positive_monitors() {
+        let displays = vec![
+            DisplayTargetInfo {
+                display_id: 1,
+                name: "Left".to_string(),
+                x: -1920,
+                y: -120,
+                width_px: 1920,
+                height_px: 1080,
+                scale_factor: 1.0,
+                is_default: false,
+            },
+            DisplayTargetInfo {
+                display_id: 2,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width_px: 2560,
+                height_px: 1440,
+                scale_factor: 1.25,
+                is_default: true,
+            },
+        ];
+        assert_eq!(
+            compute_virtual_desktop_union_bounds(&displays),
+            Some((-1920, -120, 4480, 1560))
+        );
+        assert_eq!(compute_virtual_desktop_union_bounds(&[]), None);
+    }
+
+    #[test]
+    fn seam_adjustment_re_stitches_vertical_and_horizontal_frames_losslessly() {
+        let w = 40u32;
+        let h = 60u32;
+        let mut f0_buf = vec![0u8; (w * h * 4) as usize];
+        let mut f1_buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                f0_buf[off] = (y as u8).saturating_mul(3);
+                f0_buf[off + 1] = 80;
+                f0_buf[off + 2] = 160;
+                f0_buf[off + 3] = 255;
+
+                // Shift f1 down by 30 rows (overlap = 30px)
+                let world_y = y + 30;
+                f1_buf[off] = (world_y as u8).saturating_mul(3);
+                f1_buf[off + 1] = 80;
+                f1_buf[off + 2] = 160;
+                f1_buf[off + 3] = 255;
+            }
+        }
+        let f0 = RgbaFrame::new(w, h, f0_buf).expect("f0");
+        let f1 = RgbaFrame::new(w, h, f1_buf).expect("f1");
+        let adj = ScrollSeamAdjustmentInput {
+            seam_index: 0,
+            dx: 0,
+            dy: 30,
+            overlap_px: 30,
+            trim_top_px: 0,
+            trim_bottom_px: 0,
+        };
+        let (preview, seam_y, score) =
+            build_seam_preview_rgba(&f0, &f1, "vertical", &adj).expect("preview");
+        assert_eq!(preview.width, w);
+        assert_eq!(seam_y, 60);
+        assert!(score > 0.95, "expected near-perfect alignment score, got {score}");
+
+        let stitched = compose_scroll_frames_with_seam_adjustments(
+            &[f0, f1],
+            "vertical",
+            &[adj],
+            2400,
+        )
+        .expect("re-stitch");
+        assert_eq!((stitched.width, stitched.height), (w, 90));
     }
 }

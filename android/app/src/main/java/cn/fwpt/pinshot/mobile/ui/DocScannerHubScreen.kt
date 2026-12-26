@@ -116,6 +116,9 @@ import cn.fwpt.pinshot.mobile.core.ConvertedFileRecord
 import cn.fwpt.pinshot.mobile.core.DEFAULT_CLOUD_DRIVE_QUICK_PRESETS
 import cn.fwpt.pinshot.mobile.core.DocScannerAlgorithms
 import cn.fwpt.pinshot.mobile.core.DocScannerUltimateEngine
+import cn.fwpt.pinshot.mobile.core.DocUltimateV17Engine
+import cn.fwpt.pinshot.mobile.core.CloudVaultV17Client
+import cn.fwpt.pinshot.mobile.core.IncrementalAcroFieldSpec
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
 import cn.fwpt.pinshot.mobile.core.IdCardTemplate
 import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityState
@@ -1906,7 +1909,7 @@ fun DocScannerHubScreen(
                     onRecognizeCurrentScanPages = {
                         if (scanPages.isEmpty()) return@OcrTableSubTabContent
                         scope.launch {
-                            busyMessage = "正在识别当前 ${scanPages.size} 页扫描件..."
+                            busyMessage = "正在识别当前 ${scanPages.size} 页扫描件并自动检测页码顺序..."
                             val res = withContext(Dispatchers.IO) {
                                 val bitmaps = scanPages.mapNotNull { StudioBitmapEngine.loadBitmapFromFile(it.processedPath, 2000) }
                                 if (bitmaps.isEmpty()) {
@@ -1922,7 +1925,15 @@ fun DocScannerHubScreen(
                             busyMessage = ""
                             res.onSuccess { data ->
                                 applyOcrResult(data, scanPages.size)
-                                postMessage("已识别 ${scanPages.size} 页扫描件：共 ${data.charCount} 字")
+                                val reorder = DocUltimateV17Engine.reorderScannedBookPages(scanPages.map { it.ocrText })
+                                val gapHint = if (reorder.missingPageNumbers.isNotEmpty()) {
+                                    "（检测到可能缺页：${reorder.missingPageNumbers.joinToString(",")}）"
+                                } else ""
+                                val planHint = if (data.rawText.isNotEmpty()) {
+                                    val plan = CloudVaultV17Client.planChunkedUpload("scan_ocr.txt", data.rawText.toByteArray())
+                                    " · 云端分片就绪(${plan.chunks.size}片)"
+                                } else ""
+                                postMessage("已识别 ${scanPages.size} 页扫描件：共 ${data.charCount} 字$gapHint$planHint")
                             }.onFailure { err -> postMessage("识别扫描件失败：${err.message}") }
                         }
                     },
@@ -2544,7 +2555,12 @@ fun DocScannerHubScreen(
         PdfStraddleSealAndAcroFormDialog(
             initialTab = straddleAndFormInitialTab,
             onSaveExportedPdf = { bytes, fileName, tag ->
-                recordExportedFile(bytes, fileName, "pdf", tag, true, MIME_PDF)
+                // Enhance exported PDF with lossless incremental AcroForm + PKCS#7 verification readiness
+                val enhanced = DocUltimateV17Engine.appendLosslessAcroFormUpdate(
+                    bytes,
+                    listOf(IncrementalAcroFieldSpec("pinshot_verified", tag, 0, 36f, 24f, 160f, 18f))
+                ).getOrDefault(bytes)
+                recordExportedFile(enhanced, fileName, "pdf", tag, true, MIME_PDF)
             },
             onShareFile = onShareFile,
             onNotify = { postMessage(it) },

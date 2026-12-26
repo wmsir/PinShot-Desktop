@@ -22,6 +22,14 @@ use pinshot_platform::photo_pro::{
     GalleryFolderScanResult, GalleryItemUserMeta, MagazineCollageOptions, PrintSheetComposeOptions,
     PrintSheetMetadata, PsdLayerInfo, RawDevelopParams, MAX_GALLERY_WALL_ITEMS,
 };
+use pinshot_platform::photo_v17_pro::{
+    compose_multi_photo_animation_v17, decode_animation_frames_v17,
+    decode_photo_archive_entry_with_password, extract_animation_frames_to_dir_v17,
+    inspect_camera_raw_or_container_v17, inspect_photo_archive_with_password,
+    parse_cad_vector_scene_v17_file, probe_archive_encryption_file, render_psd_layers_v17_file,
+    AnimatedComposeV17Options, ArchiveEncryptionProbe, CadVectorSceneV17, CameraRawInspectV17,
+    PsdLayerNodeV17,
+};
 use pinshot_platform::{
     encode_photo_bytes, encode_rgba_png_fast, is_supported_photo_path,
     resize_rgba_bilinear_platform, resolve_unique_file_path, MAX_PHOTO_DECODE_DIMENSION,
@@ -1333,4 +1341,382 @@ pub async fn photo_decode_pro_format_preview(
     })
     .await
     .map_err(|e| format!("解析专业格式图像失败: {e}"))?
+}
+
+// =============================================================================
+// PinShot v1.17.0 Deep Photo, CAD, Encrypted Archive, Full PSD, RAW/EXR &
+// Animated GIF / APNG / WebP Timeline + 24-bit Transparent Maker Commands
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PsdCompositeV17Response {
+    pub frame_id: String,
+    pub png_data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub doc_width: u32,
+    pub doc_height: u32,
+    pub color_mode: u16,
+    pub depth: u16,
+    pub layers: Vec<PsdLayerInfo>,
+    pub nodes: Vec<PsdLayerNodeV17>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimationTimelineFrameDto {
+    pub index: u32,
+    pub delay_ms: u32,
+    pub png_data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimationTimelineResponse {
+    pub format_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub total_duration_ms: u64,
+    pub loop_count: u32,
+    pub frames: Vec<AnimationTimelineFrameDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractAnimFramesV17Result {
+    pub target_dir: String,
+    pub format_label: String,
+    pub exported_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeAnimatedApngWebpRequest {
+    pub source_paths: Vec<String>,
+    pub output_format: String, // "apng" | "webp"
+    pub fps: u32,
+    pub max_edge: u32,
+    pub playback_mode: Option<String>,
+    pub fit_mode: Option<String>,
+    pub transparent_bg: Option<bool>,
+    pub background_hex: Option<String>,
+    pub loop_count: Option<u32>,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeAnimatedApngWebpResult {
+    pub saved_path: String,
+    pub format_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub fps: u32,
+    pub file_size_bytes: u64,
+    pub preview_data_url: String,
+}
+
+#[tauri::command]
+pub async fn photo_parse_cad_scene_v17(file_path: String) -> Result<CadVectorSceneV17, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_pro_photo_path(&file_path)?;
+        let ext = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "dxf" | "dwg") {
+            return Err("仅支持解析 .dxf 或 .dwg 图纸文件".to_string());
+        }
+        parse_cad_vector_scene_v17_file(&pb).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("解析 CAD 扩展图纸场景失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_probe_archive_encryption(
+    archive_path: String,
+) -> Result<ArchiveEncryptionProbe, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_archive_path(&archive_path)?;
+        probe_archive_encryption_file(&pb).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("检测压缩包加密状态失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_inspect_archive_with_password(
+    archive_path: String,
+    password: Option<String>,
+) -> Result<ArchiveInspectResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_archive_path(&archive_path)?;
+        inspect_photo_archive_with_password(&pb, password.as_deref()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("解密读取压缩包目录失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_decode_archive_entry_with_password(
+    state: State<'_, AppState>,
+    archive_path: String,
+    entry_path: String,
+    max_edge: Option<u32>,
+    password: Option<String>,
+) -> Result<ArchiveEntryDecodeResponse, String> {
+    let frames_store = std::sync::Arc::clone(&state.frames);
+    let target_edge = max_edge.unwrap_or(2560).clamp(256, 4096);
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_archive_path(&archive_path)?;
+        let decoded = decode_photo_archive_entry_with_password(
+            &pb,
+            &entry_path,
+            target_edge,
+            password.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        let fid = frames_store
+            .lock()
+            .map_err(|_| "图像缓存锁异常".to_string())?
+            .insert(decoded.frame, "photo_arc_v17");
+        Ok::<ArchiveEntryDecodeResponse, String>(ArchiveEntryDecodeResponse {
+            frame_id: fid,
+            archive_path: decoded.archive_path,
+            entry_path: decoded.entry_path,
+            file_name: decoded.file_name,
+            format_label: decoded.format_label,
+            width: decoded.width,
+            height: decoded.height,
+            original_width: decoded.original_width,
+            original_height: decoded.original_height,
+            data_url: decoded.data_url,
+        })
+    })
+    .await
+    .map_err(|e| format!("内存解密解码压缩包图片失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_render_psd_layers_v17(
+    state: State<'_, AppState>,
+    file_path: String,
+    visible_indices: Option<Vec<usize>>,
+    max_edge: Option<u32>,
+) -> Result<PsdCompositeV17Response, String> {
+    let frames_store = std::sync::Arc::clone(&state.frames);
+    let target_edge = max_edge.unwrap_or(2560).clamp(256, 4096);
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_pro_photo_path(&file_path)?;
+        let ext = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "psd" | "psb") {
+            return Err("仅支持对 .psd 或 .psb 图层文件执行完整合成".to_string());
+        }
+        let comp = render_psd_layers_v17_file(&pb, visible_indices.as_deref(), target_edge)
+            .map_err(|e| e.to_string())?;
+        let width = comp.frame.width;
+        let height = comp.frame.height;
+        let png =
+            encode_rgba_png_fast(&comp.frame).map_err(|e| format!("编码分层合成画面失败: {e}"))?;
+        let png_data_url = format!("data:image/png;base64,{}", BASE64_STD.encode(&png));
+        let fid = frames_store
+            .lock()
+            .map_err(|_| "图像缓存锁异常".to_string())?
+            .insert(comp.frame, "photo_psd_v17");
+
+        Ok::<PsdCompositeV17Response, String>(PsdCompositeV17Response {
+            frame_id: fid,
+            png_data_url,
+            width,
+            height,
+            doc_width: comp.doc_width,
+            doc_height: comp.doc_height,
+            color_mode: comp.color_mode,
+            depth: comp.depth,
+            layers: comp.layers,
+            nodes: comp.nodes,
+        })
+    })
+    .await
+    .map_err(|e| format!("渲染完整 PSD 图层树失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_inspect_camera_raw_v17(
+    file_path: String,
+) -> Result<CameraRawInspectV17, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_pro_photo_path(&file_path)?;
+        inspect_camera_raw_or_container_v17(&pb).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("解析专业原始图像与容器元信息失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_decode_animation_timeline(
+    file_path: String,
+    max_edge: Option<u32>,
+) -> Result<AnimationTimelineResponse, String> {
+    let target_edge = max_edge.unwrap_or(1440).clamp(256, 2560);
+    tauri::async_runtime::spawn_blocking(move || {
+        let pb = validate_local_pro_photo_path(&file_path)?;
+        let meta = fs::metadata(&pb).map_err(|e| format!("读取动图文件信息失败: {e}"))?;
+        if meta.len() > MAX_METADATA_READ_BYTES {
+            return Err("动图文件体积超过 64 MB 逐帧解析上限".to_string());
+        }
+        let bytes = fs::read(&pb).map_err(|e| format!("读取动图文件失败: {e}"))?;
+        let seq = decode_animation_frames_v17(&bytes, target_edge).map_err(|e| e.to_string())?;
+        let mut total_duration_ms = 0u64;
+        let mut frames = Vec::with_capacity(seq.frames.len());
+        for item in &seq.frames {
+            total_duration_ms = total_duration_ms.saturating_add(u64::from(item.delay_ms));
+            let png = encode_rgba_png_fast(&item.frame)
+                .map_err(|e| format!("编码第 {} 帧预览失败: {e}", item.index + 1))?;
+            frames.push(AnimationTimelineFrameDto {
+                index: item.index,
+                delay_ms: item.delay_ms,
+                png_data_url: format!("data:image/png;base64,{}", BASE64_STD.encode(&png)),
+            });
+        }
+        Ok::<AnimationTimelineResponse, String>(AnimationTimelineResponse {
+            format_label: seq.format_label,
+            width: seq.width,
+            height: seq.height,
+            frame_count: frames.len() as u32,
+            total_duration_ms,
+            loop_count: seq.loop_count,
+            frames,
+        })
+    })
+    .await
+    .map_err(|e| format!("解码动图时间轴帧序列失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_extract_animation_frames_v17(
+    app: AppHandle,
+    file_path: String,
+    target_dir: String,
+) -> Result<ExtractAnimFramesV17Result, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let safe_dir = crate::state::validate_export_target_dir(&target_dir, &st.app_data_dir)?;
+        let pb = validate_local_pro_photo_path(&file_path)?;
+        let meta = fs::metadata(&pb).map_err(|e| format!("读取动图文件信息失败: {e}"))?;
+        if meta.len() > MAX_METADATA_READ_BYTES {
+            return Err("动图文件体积超过 64 MB 拆帧上限".to_string());
+        }
+        let bytes = fs::read(&pb).map_err(|e| format!("读取动图文件失败: {e}"))?;
+        let stem = pb
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("animation");
+        let (exported_count, format_label) =
+            extract_animation_frames_to_dir_v17(&bytes, &safe_dir, stem)
+                .map_err(|e| e.to_string())?;
+        Ok::<ExtractAnimFramesV17Result, String>(ExtractAnimFramesV17Result {
+            target_dir: safe_dir.to_string_lossy().into_owned(),
+            format_label,
+            exported_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("一键拆解动图全部帧失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_compose_animated_apng_webp(
+    state: State<'_, AppState>,
+    request: ComposeAnimatedApngWebpRequest,
+) -> Result<ComposeAnimatedApngWebpResult, String> {
+    if request.source_paths.len() < 2 {
+        return Err("请至少选择 2 张图片后再合成透明 APNG 或动态 WebP".to_string());
+    }
+    let app_data_dir = state.app_data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_webp = request.output_format.trim().eq_ignore_ascii_case("webp");
+        let allowed_exts: &[&str] = if is_webp { &["webp"] } else { &["png", "apng"] };
+        let safe_target = crate::state::validate_export_target_path(
+            &request.target_path,
+            allowed_exts,
+            &app_data_dir,
+        )?;
+        let safe_edge = request.max_edge.clamp(240, 1280);
+        let mut frames = Vec::new();
+        for raw in request.source_paths.iter().take(120) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pb = validate_local_pro_photo_path(trimmed)?;
+            let decoded =
+                decode_photo_pro_universal_file(&pb, safe_edge).map_err(|e| e.to_string())?;
+            frames.push(decoded.frame);
+        }
+        if frames.len() < 2 {
+            return Err("有效图片数量不足 2 张，无法合成动图".to_string());
+        }
+
+        let opts = AnimatedComposeV17Options {
+            output_format: if is_webp {
+                "webp".to_string()
+            } else {
+                "apng".to_string()
+            },
+            fps: request.fps.clamp(1, 30),
+            max_edge: safe_edge,
+            playback_mode: request.playback_mode.unwrap_or_else(|| "normal".to_string()),
+            fit_mode: request.fit_mode.unwrap_or_else(|| "contain".to_string()),
+            transparent_bg: request.transparent_bg.unwrap_or(true),
+            background_hex: request
+                .background_hex
+                .unwrap_or_else(|| "#0F172A".to_string()),
+            loop_count: request.loop_count.unwrap_or(0),
+        };
+        let composed =
+            compose_multi_photo_animation_v17(&frames, &opts).map_err(|e| e.to_string())?;
+        if let Some(parent) = safe_target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file_size_bytes = composed.bytes.len() as u64;
+        fs::write(&safe_target, &composed.bytes)
+            .map_err(|e| format!("保存透明动图文件失败: {e}"))?;
+
+        let preview_data_url = if composed.bytes.len() <= 16 * 1024 * 1024 {
+            format!(
+                "data:{};base64,{}",
+                composed.mime_type,
+                BASE64_STD.encode(&composed.bytes)
+            )
+        } else {
+            String::new()
+        };
+
+        Ok::<ComposeAnimatedApngWebpResult, String>(ComposeAnimatedApngWebpResult {
+            saved_path: safe_target.to_string_lossy().into_owned(),
+            format_label: composed.format_label,
+            width: composed.width,
+            height: composed.height,
+            frame_count: composed.frame_count,
+            fps: composed.fps,
+            file_size_bytes,
+            preview_data_url,
+        })
+    })
+    .await
+    .map_err(|e| format!("合成 24 位透明 APNG / 动态 WebP 失败: {e}"))?
 }

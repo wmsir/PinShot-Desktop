@@ -3981,6 +3981,11 @@ export async function setLiveAssistMaskedWindows(
 export * from './apiPhotoUltimate';
 export * from './apiCaptureUltimate';
 export * from './apiScannerVaultUltimate';
+export * from './apiPhotoV17';
+export * from './apiCaptureStudioV17';
+export * from './apiDocV17';
+export * from './apiVaultV17';
+export * from './apiMediaV17';
 
 export async function detectScrollSubviewport(
   firstImagePath: string,

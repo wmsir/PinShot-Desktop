@@ -2,8 +2,18 @@
   import { onDestroy, onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
+  import AudioTagAndLyricsModal from './AudioTagAndLyricsModal.svelte';
   import MediaPlayerSettingsModal from './MediaPlayerSettingsModal.svelte';
   import { preferredScrollBehavior } from '../lib/uiUtils';
+  import {
+    autoMatchCompanionLyrics,
+    ocrBitmapSubtitlesToSrt,
+    parseBitmapSubtitlesFile,
+    pickLocalBitmapSubtitleFile,
+    startWhisperVocalIsolatedTranscribe,
+    type AudioMetadataAndLyrics,
+    type BitmapSubtitleCuePayload,
+  } from '../lib/apiMediaV17';
   import {
     broadcastMediaPlayerPrefsUpdated,
     browseMediaSourceDir,
@@ -64,25 +74,37 @@
   import {
     SPEED_PRESETS,
     VIDEO_ENHANCE_PRESETS,
+    WebAudioVocalProcessor,
     WebGlVideoEnhancer,
     applyEnhancePreset,
+    applySubtitleOffsetToCues,
     buildCssEnhanceFilter,
     clampPlaybackSpeed,
     classifyMediaGesture,
+    computeKaraokeSweepState,
     createDefaultEnhanceParams,
     evaluateAbLoopTick,
+    findActiveBitmapCueAtMs,
     findActiveCueAtMs,
     formatTimecodeWithFrames,
     loadExternalFontFace,
+    loadTrackLyricsOffsetMs,
     mergeWhisperChunkCuesClient,
+    parseEnhancedLrcDocument,
+    parseEnhancedLrcLine,
+    resolveEffectiveHdrMode,
     sanitizeCssFontFamily,
+    saveTrackLyricsOffsetMs,
     stepFramePositionMs,
     stepPlaybackSpeed,
     tokenizeSubtitleSentence,
     type AbLoopState,
     type GestureIntent,
+    type HdrToSdrMode,
+    type KaraokeLineTiming,
     type SubtitleDisplayMode,
     type VideoEnhanceParams,
+    type VocalAudioMode,
   } from '../lib/mediaPlayerCore';
   import {
     AUDIO_EQ_PRESETS,
@@ -265,6 +287,8 @@
   let gainNode: GainNode | null = null;
   let analyserNode: AnalyserNode | null = null;
   let eqFilters: BiquadFilterNode[] = [];
+  let vocalProcessor: WebAudioVocalProcessor | null = null;
+  let vocalMode = $state<VocalAudioMode>('normal');
   let spectrumCtx: CanvasRenderingContext2D | null = null;
   let spectrumCanvasBound: HTMLCanvasElement | null = null;
   let spectrumGrad: CanvasGradient | null = null;
@@ -311,7 +335,19 @@
   let whisperStatusText = $state('');
   let whisperLanguage = $state('auto');
   let whisperAutoTranslate = $state(true);
+  let whisperVocalIsolation = $state(true);
   let whisperUseMirror = $state(true);
+
+  // v1.17.0 Karaoke Sweep, Audio Tag Editor & Blu-ray PGS / DVD VobSub Bitmap Subtitles
+  let karaokeSweepEnabled = $state(true);
+  let enhancedKaraokeMap = $state.raw<Map<string, KaraokeLineTiming>>(new Map());
+  let smoothPositionMs = $state(0);
+  let karaokeRafId = 0;
+  let tagModalOpen = $state(false);
+  let bitmapSubFormat = $state('');
+  let bitmapSubPath = $state('');
+  let bitmapSubCues = $state.raw<BitmapSubtitleCuePayload[]>([]);
+  let bitmapOcrRunning = $state(false);
   let coverArtFailed = $state(false);
   let audioLyricsContainerEl = $state<HTMLElement | null>(null);
   let sidebarCueListEl = $state<HTMLElement | null>(null);
@@ -490,10 +526,42 @@
   });
   const effectiveDurationMs = $derived(Math.max(durationMs, session?.durationMs ?? 0));
   const effectivePositionMs = $derived(Math.round(transcodeOffsetSec * 1000 + currentMs));
-  const activeCue = $derived(findActiveCueAtMs(cues, effectivePositionMs, subtitleOffsetMs));
+  const livePositionMs = $derived(isPlaying && smoothPositionMs > 0 ? smoothPositionMs : effectivePositionMs);
+  const activeCue = $derived(findActiveCueAtMs(cues, livePositionMs, subtitleOffsetMs));
   const activeCueTokens = $derived(
     activeCue ? tokenizeSubtitleSentence(activeCue.primaryText) : []
   );
+  const activeCueTiming = $derived.by(() => {
+    if (!activeCue) return null;
+    return (
+      enhancedKaraokeMap.get(activeCue.id) ??
+      parseEnhancedLrcLine(activeCue.primaryText, activeCue.startMs, activeCue.endMs, activeCue.id)
+    );
+  });
+  const activeKaraokeSweep = $derived(
+    activeCueTiming && karaokeSweepEnabled
+      ? computeKaraokeSweepState(activeCueTiming, livePositionMs, subtitleOffsetMs)
+      : null
+  );
+  const activeBitmapCue = $derived(
+    findActiveBitmapCueAtMs(bitmapSubCues, effectivePositionMs, subtitleOffsetMs)
+  );
+  const effectiveHdrMode = $derived(resolveEffectiveHdrMode(enhance));
+  const currentCalibratedLrcText = $derived.by(() => {
+    if (cues.length === 0) return '';
+    const shifted = applySubtitleOffsetToCues(cues, subtitleOffsetMs);
+    return shifted
+      .map((c) => {
+        const mins = Math.floor(c.startMs / 60000);
+        const secs = Math.floor((c.startMs % 60000) / 1000);
+        const centis = Math.floor((c.startMs % 1000) / 10);
+        const ts = `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}]`;
+        const primary = c.primaryText.replace(/[\r\n]+/g, ' ').trim();
+        const secondary = c.secondaryText.replace(/[\r\n]+/g, ' ').trim();
+        return secondary ? `${ts}${primary}\n${ts}${secondary}` : `${ts}${primary}`;
+      })
+      .join('\n');
+  });
   const filteredCues = $derived.by(() => {
     const q = cueSearchQuery.trim().toLowerCase();
     if (!q) return cues;
@@ -733,6 +801,17 @@
     if (!paths || paths.length === 0) return;
     let handled = 0;
     for (const rawPath of paths.slice(0, 4)) {
+      const lowerRaw = rawPath.trim().toLowerCase();
+      if (lowerRaw.endsWith('.sup') || lowerRaw.endsWith('.idx') || lowerRaw.endsWith('.sub')) {
+        try {
+          await handleLoadBitmapSubtitlePath(rawPath);
+          handled += 1;
+          continue;
+        } catch (e) {
+          notify(errMsg(e));
+          return;
+        }
+      }
       const kind = classifyDroppedMediaPath(rawPath);
       try {
         if (kind === 'media') {
@@ -1046,8 +1125,14 @@
     transcodeOffsetSec = 0;
     activeAudioTrackOrdinal = 0;
     currentMs = 0;
+    smoothPositionMs = 0;
     durationMs = next.durationMs;
     cues = [];
+    enhancedKaraokeMap = new Map();
+    bitmapSubCues = [];
+    bitmapSubFormat = '';
+    bitmapSubPath = '';
+    subtitleOffsetMs = loadTrackLyricsOffsetMs(next.filePathOrUri || next.title);
     cueSearchQuery = '';
     editingSubtitles = false;
     editBackupCues = null;
@@ -1094,6 +1179,47 @@
       }
     }
 
+    // Auto-match embedded or companion .lrc/.srt lyrics for local tracks when no sidecar loaded
+    if (
+      seq === sessionLoadSeq &&
+      cues.length === 0 &&
+      next.filePathOrUri &&
+      !next.filePathOrUri.startsWith('http://') &&
+      !next.filePathOrUri.startsWith('https://')
+    ) {
+      try {
+        const matched = await autoMatchCompanionLyrics({
+          filePath: next.filePathOrUri,
+          titleHint: next.titleTag || next.title,
+          artistHint: next.artistTag,
+          durationMs: next.durationMs,
+        });
+        if (seq !== sessionLoadSeq || session?.sessionId !== next.sessionId) return;
+        if (matched && matched.cues.length > 0) {
+          if (matched.format === 'lrc' && matched.content.trim()) {
+            const enhancedDoc = parseEnhancedLrcDocument(matched.content);
+            if (enhancedDoc.cues.length > 0) {
+              cues = enhancedDoc.cues;
+              enhancedKaraokeMap = enhancedDoc.karaokeMap;
+            } else {
+              cues = matched.cues;
+            }
+          } else {
+            cues = matched.cues;
+          }
+          const srcLabel =
+            matched.sourceKind === 'embedded'
+              ? '内嵌歌词'
+              : matched.sourceKind === 'lyrics_cache'
+                ? '歌词缓存'
+                : '同目录伴生歌词';
+          flashHud(`已自动匹配${srcLabel}（${cues.length} 句）`);
+        }
+      } catch {
+        // Non-fatal auto-matcher fallback
+      }
+    }
+
     if (seq === sessionLoadSeq && next.requiresFfmpegPlugin) {
       notify('当前音视频格式需要安装「全格式影音扩展包」，请前往「扩展插件」一键安装。');
     }
@@ -1132,6 +1258,7 @@
     if (audioCtx && audioSourceVideoEl !== videoEl) {
       try {
         audioSourceNode?.disconnect();
+        vocalProcessor?.dispose();
         gainNode?.disconnect();
         analyserNode?.disconnect();
         eqFilters.forEach((f) => f.disconnect());
@@ -1142,6 +1269,7 @@
       audioCtx = null;
       audioSourceNode = null;
       audioSourceVideoEl = null;
+      vocalProcessor = null;
       gainNode = null;
       analyserNode = null;
       eqFilters = [];
@@ -1159,6 +1287,8 @@
         f.gain.value = 0;
         return f;
       });
+      vocalProcessor = new WebAudioVocalProcessor(audioCtx);
+      vocalProcessor.setMode(vocalMode);
       gainNode = audioCtx.createGain();
       gainNode.gain.value = volumePct / 100;
       analyserNode = audioCtx.createAnalyser();
@@ -1169,13 +1299,143 @@
         tail.connect(f);
         tail = f;
       }
-      tail.connect(gainNode);
+      tail.connect(vocalProcessor.input);
+      vocalProcessor.output.connect(gainNode);
       gainNode.connect(analyserNode);
       analyserNode.connect(audioCtx.destination);
       applyEqFiltersFromPrefs(playerPrefs);
     } catch {
       // Fall back to standard element volume when WebAudio unavailable
     }
+  }
+
+  function setVocalAudioMode(next: VocalAudioMode): void {
+    ensureAudioGraph();
+    vocalMode = next;
+    vocalProcessor?.setMode(next);
+    const label =
+      next === 'karaoke_cancel'
+        ? 'K歌伴奏消音（去除中置人声）'
+        : next === 'vocal_boost'
+          ? '人声清唱增强（中置人声提纯）'
+          : '原声立体声';
+    flashHud(`人声模式：${label}`);
+  }
+
+  function formatOffsetSecLabel(ms: number): string {
+    if (ms === 0) return '0.0s';
+    const sec = (ms / 1000).toFixed(1);
+    return ms > 0 ? `+${sec}s` : `${sec}s`;
+  }
+
+  function adjustSubtitleOffset(deltaOrReset: number | 'reset'): void {
+    const next =
+      deltaOrReset === 'reset'
+        ? 0
+        : Math.max(-30_000, Math.min(30_000, subtitleOffsetMs + deltaOrReset));
+    subtitleOffsetMs = next;
+    const trackKey = session?.filePathOrUri || session?.title || '';
+    if (trackKey) {
+      saveTrackLyricsOffsetMs(trackKey, next);
+    }
+    flashHud(`歌词 / 字幕时间偏移：${formatOffsetSecLabel(next)}`);
+  }
+
+  function handleAudioMetadataSaved(saved: AudioMetadataAndLyrics): void {
+    if (session) {
+      const nextCoverUrl = saved.coverBase64
+        ? `data:${saved.coverMime || 'image/jpeg'};base64,${saved.coverBase64}`
+        : '';
+      session = {
+        ...session,
+        title: saved.title || session.title,
+        titleTag: saved.title || session.titleTag,
+        artistTag: saved.artist,
+        albumTag: saved.album,
+        coverArtUrl: nextCoverUrl,
+      };
+      coverArtFailed = false;
+      syncOsMediaSession();
+    }
+    if (saved.hasSyncedLyrics && saved.lyrics.trim()) {
+      const parsed = parseEnhancedLrcDocument(saved.lyrics);
+      if (parsed.cues.length > 0) {
+        cues = parsed.cues;
+        enhancedKaraokeMap = parsed.karaokeMap;
+      }
+    }
+    flashHud('已离线写入音频标签、专辑封面与内嵌歌词');
+  }
+
+  async function handleLoadBitmapSubtitlePath(path: string): Promise<void> {
+    const doc = await parseBitmapSubtitlesFile(path);
+    bitmapSubFormat = doc.format;
+    bitmapSubPath = doc.filePath;
+    bitmapSubCues = doc.cues;
+    const fmtLabel = doc.format === 'vobsub' ? 'DVD VobSub' : '蓝光 PGS';
+    flashHud(`已加载 ${fmtLabel} 图形字幕（共 ${doc.totalCues} 条画面字幕）`);
+  }
+
+  async function handleLoadBitmapSubtitle(): Promise<void> {
+    try {
+      const picked = await pickLocalBitmapSubtitleFile();
+      if (!picked) return;
+      await handleLoadBitmapSubtitlePath(picked);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleOcrBitmapSubtitles(): Promise<void> {
+    if (!bitmapSubPath || bitmapOcrRunning) return;
+    bitmapOcrRunning = true;
+    try {
+      flashHud('正在使用本机离线识字引擎识别图形字幕…');
+      const res = await ocrBitmapSubtitlesToSrt({
+        filePath: bitmapSubPath,
+        autoTranslate: whisperAutoTranslate,
+        targetLang: playerPrefs.translationTargetLang,
+        outputFormat: 'srt',
+      });
+      if (res.cues.length === 0) {
+        notify('未能从当前图形字幕中识别出有效文字内容');
+        return;
+      }
+      cues = res.cues;
+      enhancedKaraokeMap = new Map();
+      subtitleMode = 'bilingual';
+      flashHud(`图形字幕已转为双语文字字幕（共 ${res.cueCount} 条，可编辑导出 SRT/ASS）`);
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      bitmapOcrRunning = false;
+    }
+  }
+
+  async function handleSetHdrToSdrMode(mode: HdrToSdrMode): Promise<void> {
+    if (mode !== 'off') {
+      try {
+        await checkMediaProFeature('pro_video_enhance', 'HDR 色彩还原');
+      } catch (e) {
+        notify(errMsg(e));
+        return;
+      }
+    }
+    enhance = {
+      ...enhance,
+      enabled: mode !== 'off' ? true : enhance.enabled,
+      hdrToSdrMode: mode,
+      hdrToneMap: mode !== 'off',
+    };
+    requestSingleGlFrame();
+    syncRenderLoopState();
+    const label =
+      mode === 'hdr10_aces'
+        ? 'HDR10 影院映射 (PQ · ACES)'
+        : mode === 'hlg_filmic'
+          ? 'HLG 柔光映射 (Filmic)'
+          : '已关闭 HDR 色彩还原';
+    flashHud(label);
   }
 
   function applyEqFiltersFromPrefs(prefs: MediaPlayerPreferences): void {
@@ -1683,12 +1943,10 @@
         break;
       }
       case 'sub_delay_minus':
-        subtitleOffsetMs -= 100;
-        flashHud(`字幕提前 ${subtitleOffsetMs}ms`);
+        adjustSubtitleOffset(-100);
         break;
       case 'sub_delay_plus':
-        subtitleOffsetMs += 100;
-        flashHud(`字幕延后 ${subtitleOffsetMs >= 0 ? '+' : ''}${subtitleOffsetMs}ms`);
+        adjustSubtitleOffset(100);
         break;
       case 'sub_size_up':
         updatePlayerPrefs({
@@ -1860,19 +2118,39 @@
     try {
       whisperRunning = true;
       whisperProgress = 4;
-      whisperStatusText = isAudioMode ? '正在极速提取实时歌词与双语翻译…' : '正在启动流式语音识别…';
-      await startWhisperRealtimeTranscribe({
-        ticketId: session.ticketId,
-        sessionId: session.sessionId,
-        language: whisperLanguage,
-        startSec: Math.floor(effectivePositionMs / 1000),
-        durationTotalSec: effectiveDurationMs > 0 ? effectiveDurationMs / 1000 : 1800,
-        chunkSec: 14,
-        autoTranslate: whisperAutoTranslate,
-        targetLang: playerPrefs.translationTargetLang,
-        chineseScript: playerPrefs.chineseScriptMode,
-      });
-      flashHud(isAudioMode ? '正在实时提取歌词并同步翻译…' : '已启动本地流式实时字幕…');
+      whisperStatusText = whisperVocalIsolation
+        ? '正在启用人声提纯前处理并实时提取同步歌词…'
+        : isAudioMode
+          ? '正在极速提取实时歌词与双语翻译…'
+          : '正在启动流式语音识别…';
+      if (whisperVocalIsolation) {
+        await startWhisperVocalIsolatedTranscribe({
+          ticketId: session.ticketId,
+          sessionId: session.sessionId,
+          language: whisperLanguage,
+          startSec: Math.floor(effectivePositionMs / 1000),
+          durationTotalSec: effectiveDurationMs > 0 ? effectiveDurationMs / 1000 : 1800,
+          chunkSec: 16,
+          autoTranslate: whisperAutoTranslate,
+          targetLang: playerPrefs.translationTargetLang,
+          chineseScript: playerPrefs.chineseScriptMode,
+          enableVocalIsolation: true,
+        });
+        flashHud('已启用人声提纯识词（抑制伴奏干扰）…');
+      } else {
+        await startWhisperRealtimeTranscribe({
+          ticketId: session.ticketId,
+          sessionId: session.sessionId,
+          language: whisperLanguage,
+          startSec: Math.floor(effectivePositionMs / 1000),
+          durationTotalSec: effectiveDurationMs > 0 ? effectiveDurationMs / 1000 : 1800,
+          chunkSec: 14,
+          autoTranslate: whisperAutoTranslate,
+          targetLang: playerPrefs.translationTargetLang,
+          chineseScript: playerPrefs.chineseScriptMode,
+        });
+        flashHud(isAudioMode ? '正在实时提取歌词并同步翻译…' : '已启动本地流式实时字幕…');
+      }
     } catch (e) {
       whisperRunning = false;
       whisperStatusText = '';
@@ -1923,8 +2201,10 @@
       const dst = await pickSaveExportFilePath('导出双语字幕 / 歌词', defaultName, label, [fmt]);
       if (!dst) return;
       const font = activeFontFamily === 'inherit' ? 'Noto Sans SC' : activeFontFamily;
-      const saved = await exportBilingualSubtitleFile(cues, fmt, font, dst);
-      notify(`已导出双语${fmt === 'lrc' ? '歌词' : '字幕'}：${saved}`);
+      const bakedCues = applySubtitleOffsetToCues(cues, subtitleOffsetMs);
+      const saved = await exportBilingualSubtitleFile(bakedCues, fmt, font, dst);
+      const offsetNote = subtitleOffsetMs !== 0 ? `（已固化 ${formatOffsetSecLabel(subtitleOffsetMs)} 时间校准）` : '';
+      notify(`已导出双语${fmt === 'lrc' ? '歌词' : '字幕'}${offsetNote}：${saved}`);
     } catch (e) {
       notify(errMsg(e));
     }
@@ -2533,6 +2813,35 @@
   });
 
   $effect(() => {
+    // 60fps smooth karaoke sweep clock (only active while playing with visible lyrics/subtitles)
+    const activeKaraoke =
+      isPlayerVisible && isPlaying && karaokeSweepEnabled && cues.length > 0 && videoEl !== null;
+    if (!activeKaraoke) {
+      if (karaokeRafId) {
+        cancelAnimationFrame(karaokeRafId);
+        karaokeRafId = 0;
+      }
+      smoothPositionMs = effectivePositionMs;
+      return;
+    }
+    const step = () => {
+      if (!videoEl || !isPlaying || !isPlayerVisible) {
+        karaokeRafId = 0;
+        return;
+      }
+      smoothPositionMs = Math.round(transcodeOffsetSec * 1000 + videoEl.currentTime * 1000);
+      karaokeRafId = requestAnimationFrame(step);
+    };
+    karaokeRafId = requestAnimationFrame(step);
+    return () => {
+      if (karaokeRafId) {
+        cancelAnimationFrame(karaokeRafId);
+        karaokeRafId = 0;
+      }
+    };
+  });
+
+  $effect(() => {
     // Only run the 10s resume-progress saver while actively playing a poster-wall item (zero idle wakeups)
     const posterId = session?.posterItemId;
     if (!isPlaying || !posterId) return;
@@ -2804,9 +3113,15 @@
     }
     if (shadowPauseTimer) clearTimeout(shadowPauseTimer);
     if (sleepInterval) clearInterval(sleepInterval);
+    if (karaokeRafId) {
+      cancelAnimationFrame(karaokeRafId);
+      karaokeRafId = 0;
+    }
     glEnhancer?.dispose();
     glEnhancer = null;
     glEnhancerCanvas = null;
+    vocalProcessor?.dispose();
+    vocalProcessor = null;
     if (audioCtx) {
       void audioCtx.close().catch(() => {});
     }
@@ -3259,6 +3574,58 @@
                       10段精调
                     </button>
                   </div>
+                  <div class="vocal-mode-bar" role="group" aria-label="实时 K 歌消音与人声增强模式">
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={vocalMode === 'normal'}
+                      aria-label="切换为原声立体声模式"
+                      onclick={() => setVocalAudioMode('normal')}
+                    >
+                      原声
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={vocalMode === 'karaoke_cancel'}
+                      aria-label="开启 K 歌伴奏消音模式"
+                      onclick={() => setVocalAudioMode('karaoke_cancel')}
+                    >
+                      K歌伴奏消音
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={vocalMode === 'vocal_boost'}
+                      aria-label="开启人声清唱增强模式"
+                      onclick={() => setVocalAudioMode('vocal_boost')}
+                    >
+                      人声清唱增强
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={karaokeSweepEnabled}
+                      aria-label="切换逐字卡拉 OK 扫光高亮"
+                      onclick={() => {
+                        karaokeSweepEnabled = !karaokeSweepEnabled;
+                        flashHud(karaokeSweepEnabled ? '逐字卡拉OK高亮：开' : '逐字卡拉OK高亮：关');
+                      }}
+                    >
+                      逐字高亮
+                    </button>
+                    {#if session.filePathOrUri && !session.filePathOrUri.startsWith('http')}
+                      <button
+                        type="button"
+                        class="mini-chip"
+                        aria-label="编辑本地音频标签、封面与内嵌歌词"
+                        onclick={() => (tagModalOpen = true)}
+                      >
+                        <Icon name="edit" size={11} />
+                        <span>标签 / 封面</span>
+                      </button>
+                    {/if}
+                  </div>
                 </div>
 
                 <canvas bind:this={spectrumCanvasEl} class="spectrum-canvas" width="520" height="58"></canvas>
@@ -3270,19 +3637,39 @@
                     aria-label="音频同步滚动歌词"
                   >
                     {#each cues as lyric (lyric.id)}
+                      {@const isCurLyric = activeCue?.id === lyric.id}
                       <button
                         type="button"
                         class="lyric-line"
-                        class:active={activeCue?.id === lyric.id}
+                        class:active={isCurLyric}
                         aria-label={`跳转到歌词 ${lyric.primaryText}`}
                         onclick={() => seekToMs(lyric.startMs)}
                       >
-                        <span class="lyric-p">{lyric.primaryText}</span>
+                        {#if isCurLyric && activeKaraokeSweep && activeCueTiming && activeCueTiming.syllables.length > 0}
+                          <span class="lyric-p karaoke-line">
+                            {#each activeCueTiming.syllables as syl, sIdx}
+                              <span
+                                class="karaoke-syl"
+                                style={`--sweep-pct: ${Math.round((activeKaraokeSweep.syllableProgress[sIdx] ?? 0) * 100)}%;`}
+                              >{syl.text}</span>
+                            {/each}
+                          </span>
+                        {:else}
+                          <span class="lyric-p">{lyric.primaryText}</span>
+                        {/if}
                         {#if lyric.secondaryText}
                           <small class="lyric-s">{lyric.secondaryText}</small>
                         {/if}
                       </button>
                     {/each}
+                  </div>
+                  <div class="lyrics-offset-bar compact" role="group" aria-label="实时歌词时间偏移校准">
+                    <span class="offset-label mono">偏移 {formatOffsetSecLabel(subtitleOffsetMs)}</span>
+                    <button type="button" class="mini-chip" aria-label="歌词提前 0.5 秒" onclick={() => adjustSubtitleOffset(-500)}>-0.5s</button>
+                    <button type="button" class="mini-chip" aria-label="歌词提前 0.1 秒" onclick={() => adjustSubtitleOffset(-100)}>-0.1s</button>
+                    <button type="button" class="mini-chip" aria-label="歌词偏移归零" onclick={() => adjustSubtitleOffset('reset')}>归零</button>
+                    <button type="button" class="mini-chip" aria-label="歌词延后 0.1 秒" onclick={() => adjustSubtitleOffset(100)}>+0.1s</button>
+                    <button type="button" class="mini-chip" aria-label="歌词延后 0.5 秒" onclick={() => adjustSubtitleOffset(500)}>+0.5s</button>
                   </div>
                 {/if}
               </div>
@@ -3383,7 +3770,19 @@
               <div class="center-hud mono">{hudOverlayText}</div>
             {/if}
 
-            <!-- Interactive Bilingual Subtitle Overlay (External Font + Click-to-Lookup) -->
+            <!-- Blu-ray PGS (.sup) & DVD VobSub (.idx/.sub) Bitmap Subtitle Overlay -->
+            {#if activeBitmapCue && !isAudioMode && subtitleMode !== 'off'}
+              <div class="bitmap-sub-overlay" aria-label="蓝光或 DVD 图形字幕叠加层">
+                <img
+                  class="bitmap-sub-img"
+                  src={`data:image/png;base64,${activeBitmapCue.pngBase64}`}
+                  alt="图形字幕画面"
+                  style={`left: ${(activeBitmapCue.x / Math.max(1, activeBitmapCue.canvasWidth)) * 100}%; top: ${(activeBitmapCue.y / Math.max(1, activeBitmapCue.canvasHeight)) * 100}%; width: ${(activeBitmapCue.width / Math.max(1, activeBitmapCue.canvasWidth)) * 100}%;`}
+                />
+              </div>
+            {/if}
+
+            <!-- Interactive Bilingual Subtitle Overlay (External Font + Click-to-Lookup + Karaoke Sweep) -->
             {#if activeCue && subtitleMode !== 'off' && !(isAudioMode && playerPrefs.showSyncedLyricsInAudio && cues.length > 0)}
               <div
                 class="subtitle-overlay"
@@ -3396,20 +3795,46 @@
               >
                 {#if subtitleMode !== 'secondary'}
                   <div class="sub-primary" style={`font-size: ${subtitleFontSize}px; color: ${playerPrefs.subtitlePrimaryColor};`}>
-                    {#each activeCueTokens as tok}
-                      {#if tok.clickable}
-                        <button
-                          type="button"
-                          class="sub-word"
-                          aria-label={`查词 ${tok.text}`}
-                          onclick={() => void handleWordClick(tok.normalizedWord, activeCue)}
-                        >
-                          {tok.text}
-                        </button>
-                      {:else}
-                        <span>{tok.text}</span>
-                      {/if}
-                    {/each}
+                    {#if karaokeSweepEnabled && activeKaraokeSweep && activeCueTiming && activeCueTiming.syllables.length > 0 && activeCueTokens.every((t) => !t.clickable)}
+                      {#each activeCueTiming.syllables as syl, sIdx}
+                        <span
+                          class="karaoke-syl"
+                          style={`--sweep-pct: ${Math.round((activeKaraokeSweep.syllableProgress[sIdx] ?? 0) * 100)}%;`}
+                        >{syl.text}</span>
+                      {/each}
+                    {:else}
+                      {#each activeCueTokens as tok, tIdx}
+                        {@const tokPct =
+                          karaokeSweepEnabled && activeKaraokeSweep
+                            ? Math.round(
+                                Math.max(
+                                  0,
+                                  Math.min(
+                                    1,
+                                    activeKaraokeSweep.lineProgress * Math.max(1, activeCueTokens.length) - tIdx
+                                  )
+                                ) * 100
+                              )
+                            : 0}
+                        {#if tok.clickable}
+                          <button
+                            type="button"
+                            class="sub-word"
+                            class:karaoke-syl={karaokeSweepEnabled && Boolean(activeKaraokeSweep)}
+                            style={karaokeSweepEnabled && activeKaraokeSweep ? `--sweep-pct: ${tokPct}%;` : ''}
+                            aria-label={`查词 ${tok.text}`}
+                            onclick={() => void handleWordClick(tok.normalizedWord, activeCue)}
+                          >
+                            {tok.text}
+                          </button>
+                        {:else}
+                          <span
+                            class:karaoke-syl={karaokeSweepEnabled && Boolean(activeKaraokeSweep)}
+                            style={karaokeSweepEnabled && activeKaraokeSweep ? `--sweep-pct: ${tokPct}%;` : ''}
+                          >{tok.text}</span>
+                        {/if}
+                      {/each}
+                    {/if}
                   </div>
                 {/if}
                 {#if (subtitleMode === 'bilingual' || subtitleMode === 'secondary' || subtitleMode === 'blind_mask') && activeCue.secondaryText}
@@ -3860,8 +4285,12 @@
                     {/each}
                   </select>
                   <label class="chk-inline">
-                    <input type="checkbox" bind:checked={whisperAutoTranslate} />
+                    <input type="checkbox" bind:checked={whisperAutoTranslate} aria-label="开启实时双语翻译" />
                     <span>实时双语翻译</span>
+                  </label>
+                  <label class="chk-inline" title="先通过中置人声分离与降伴奏滤波提纯人声，大幅提升重伴奏歌曲识词准确率">
+                    <input type="checkbox" bind:checked={whisperVocalIsolation} aria-label="开启人声提纯识词" />
+                    <span>人声提纯识词</span>
                   </label>
                 </div>
                 <div class="wb-btns">
@@ -3911,11 +4340,19 @@
                 {/if}
               </div>
 
-              <!-- External / Embedded Subtitle Actions -->
+              <!-- External / Embedded / Bitmap Subtitle Actions -->
               <div class="sub-toolbar">
                 <button type="button" class="btn-ghost-xs" aria-label="加载本地字幕文件" onclick={handleLoadLocalSubtitle}>
                   + 加载字幕
                 </button>
+                <button type="button" class="btn-ghost-xs" aria-label="加载蓝光 PGS 或 DVD VobSub 图形字幕" onclick={() => void handleLoadBitmapSubtitle()}>
+                  + 图形字幕 (.sup/.idx)
+                </button>
+                {#if session && session.filePathOrUri && !session.filePathOrUri.startsWith('http')}
+                  <button type="button" class="btn-ghost-xs" aria-label="编辑本地音频标签封面与内嵌歌词" onclick={() => (tagModalOpen = true)}>
+                    标签/封面
+                  </button>
+                {/if}
                 {#if cues.length > 0}
                   <button
                     type="button"
@@ -3941,6 +4378,50 @@
                   </button>
                 {/if}
               </div>
+
+              {#if bitmapSubCues.length > 0}
+                <div class="bitmap-sub-bar" role="region" aria-label="图形字幕识别工具栏">
+                  <div class="bsb-info">
+                    <strong>{bitmapSubFormat === 'vobsub' ? 'DVD VobSub' : '蓝光 PGS'} 图形字幕</strong>
+                    <span class="mono">{bitmapSubCues.length} 条</span>
+                  </div>
+                  <div class="bsb-ops">
+                    <button
+                      type="button"
+                      class="btn-primary-xs"
+                      disabled={bitmapOcrRunning}
+                      aria-label="使用本地离线识别将图形字幕转为双语文字字幕"
+                      onclick={() => void handleOcrBitmapSubtitles()}
+                    >
+                      <Icon name={bitmapOcrRunning ? 'loader' : 'scan-text'} size={12} />
+                      <span>{bitmapOcrRunning ? '识别转换中…' : '图形字幕转双语文字字幕'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      aria-label="清除当前图形字幕叠加层"
+                      onclick={() => {
+                        bitmapSubCues = [];
+                        bitmapSubPath = '';
+                        bitmapSubFormat = '';
+                      }}
+                    >
+                      <Icon name="x" size={12} />
+                    </button>
+                  </div>
+                </div>
+              {/if}
+
+              {#if cues.length > 0 || bitmapSubCues.length > 0}
+                <div class="lyrics-offset-bar" role="group" aria-label="字幕与歌词时间轴实时微调校准">
+                  <span class="offset-label mono">轴校准 {formatOffsetSecLabel(subtitleOffsetMs)}</span>
+                  <button type="button" class="mini-chip" aria-label="提前 0.5 秒" onclick={() => adjustSubtitleOffset(-500)}>-0.5s</button>
+                  <button type="button" class="mini-chip" aria-label="提前 0.1 秒" onclick={() => adjustSubtitleOffset(-100)}>-0.1s</button>
+                  <button type="button" class="mini-chip" aria-label="时间偏移归零" onclick={() => adjustSubtitleOffset('reset')}>归零</button>
+                  <button type="button" class="mini-chip" aria-label="延后 0.1 秒" onclick={() => adjustSubtitleOffset(100)}>+0.1s</button>
+                  <button type="button" class="mini-chip" aria-label="延后 0.5 秒" onclick={() => adjustSubtitleOffset(500)}>+0.5s</button>
+                </div>
+              {/if}
 
               {#if cues.length >= 6}
                 <div class="cue-search-bar">
@@ -4228,15 +4709,61 @@
                   <span>暗部提亮 ({enhance.gamma.toFixed(2)})</span>
                   <input type="range" min="0.6" max="1.8" step="0.02" bind:value={enhance.gamma} oninput={() => void enableEnhanceManualPro()} />
                 </label>
+                <div class="hdr-mode-group">
+                  <span class="mini-label">HDR 色彩还原（HDR10 / HLG → SDR）：</span>
+                  <div class="preset-chips" role="radiogroup" aria-label="HDR 色彩还原色调映射模式">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={effectiveHdrMode === 'off'}
+                      class="mini-chip"
+                      class:active={effectiveHdrMode === 'off'}
+                      aria-label="关闭 HDR 色彩还原"
+                      onclick={() => void handleSetHdrToSdrMode('off')}
+                    >
+                      关闭
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={effectiveHdrMode === 'hdr10_aces'}
+                      class="mini-chip"
+                      class:active={effectiveHdrMode === 'hdr10_aces'}
+                      aria-label="开启 HDR10 PQ ACES 影院色彩还原"
+                      onclick={() => void handleSetHdrToSdrMode('hdr10_aces')}
+                    >
+                      HDR10 影院 (ACES)
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={effectiveHdrMode === 'hlg_filmic'}
+                      class="mini-chip"
+                      class:active={effectiveHdrMode === 'hlg_filmic'}
+                      aria-label="开启 HLG Filmic 柔光色彩还原"
+                      onclick={() => void handleSetHdrToSdrMode('hlg_filmic')}
+                    >
+                      HLG 柔光 (Filmic)
+                    </button>
+                  </div>
+                </div>
                 <div class="chk-row">
                   <label class="chk-inline">
-                    <input type="checkbox" bind:checked={enhance.hdrToneMap} onchange={() => void enableEnhanceManualPro()} />
-                    <span>高动态画质优化</span>
-                  </label>
-                  <label class="chk-inline">
-                    <input type="checkbox" bind:checked={enhance.splitCompare} onchange={() => void enableEnhanceManualPro()} />
+                    <input type="checkbox" bind:checked={enhance.splitCompare} onchange={() => void enableEnhanceManualPro()} aria-label="开启原画与增强分屏对比" />
                     <span>原画/增强分屏</span>
                   </label>
+                  <label class="chk-inline">
+                    <input type="checkbox" bind:checked={karaokeSweepEnabled} aria-label="开启逐字卡拉 OK 扫光高亮" />
+                    <span>逐字卡拉OK高亮</span>
+                  </label>
+                </div>
+                <div class="hdr-mode-group">
+                  <span class="mini-label">人声实时处理：</span>
+                  <div class="preset-chips" role="group" aria-label="视频或音频人声消音与增强切换">
+                    <button type="button" class="mini-chip" class:active={vocalMode === 'normal'} aria-label="恢复原声输出" onclick={() => setVocalAudioMode('normal')}>原声</button>
+                    <button type="button" class="mini-chip" class:active={vocalMode === 'karaoke_cancel'} aria-label="开启 K 歌伴奏消音" onclick={() => setVocalAudioMode('karaoke_cancel')}>K歌伴奏消音</button>
+                    <button type="button" class="mini-chip" class:active={vocalMode === 'vocal_boost'} aria-label="开启人声清唱增强" onclick={() => setVocalAudioMode('vocal_boost')}>人声清唱增强</button>
+                  </div>
                 </div>
                 {#if enhance.splitCompare}
                   <label class="slider-row">
@@ -4264,8 +4791,19 @@
                   <input type="range" min="16" max="46" step="1" bind:value={subtitleFontSize} />
                 </label>
                 <label class="slider-row">
-                  <span>字幕时间偏移 ({subtitleOffsetMs}ms)</span>
-                  <input type="range" min="-5000" max="5000" step="100" bind:value={subtitleOffsetMs} />
+                  <span>字幕时间偏移 ({formatOffsetSecLabel(subtitleOffsetMs)})</span>
+                  <input
+                    type="range"
+                    min="-5000"
+                    max="5000"
+                    step="100"
+                    aria-label="滑动微调字幕时间偏移"
+                    bind:value={subtitleOffsetMs}
+                    onchange={() => {
+                      const trackKey = session?.filePathOrUri || session?.title || '';
+                      if (trackKey) saveTrackLyricsOffsetMs(trackKey, subtitleOffsetMs);
+                    }}
+                  />
                 </label>
               </div>
 
@@ -5163,6 +5701,17 @@
     onClearCustomBg={() => void handleClearCustomBackground()}
     onUpdate={updatePlayerPrefs}
     onClose={() => (settingsModalOpen = false)}
+  />
+
+  <AudioTagAndLyricsModal
+    open={tagModalOpen}
+    filePath={session?.filePathOrUri ?? ''}
+    initialTitle={session?.titleTag || session?.title || ''}
+    initialArtist={session?.artistTag || ''}
+    initialAlbum={session?.albumTag || ''}
+    currentLyricsLrc={currentCalibratedLrcText}
+    onSaved={handleAudioMetadataSaved}
+    onClose={() => (tagModalOpen = false)}
   />
 </div>
 
@@ -8729,5 +9278,97 @@
     .pkg-ops {
       justify-content: flex-end;
     }
+  }
+
+  /* v1.17.0 Karaoke Progressive Sweep, Vocal Mode Bar, Offset Calibration, Bitmap Subtitles & HDR */
+  .vocal-mode-bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .karaoke-line {
+    display: inline;
+  }
+
+  .karaoke-syl {
+    display: inline;
+    background-image: linear-gradient(
+      90deg,
+      #38bdf8 0%,
+      #a855f7 var(--sweep-pct, 0%),
+      rgba(241, 245, 249, 0.88) var(--sweep-pct, 0%),
+      rgba(241, 245, 249, 0.88) 100%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent !important;
+  }
+
+  .lyrics-offset-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 9px;
+    background: rgba(148, 163, 184, 0.1);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .lyrics-offset-bar.compact {
+    justify-content: center;
+    margin-top: 6px;
+    background: rgba(15, 23, 42, 0.45);
+    border-color: rgba(148, 163, 184, 0.22);
+  }
+
+  .offset-label {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-right: 4px;
+  }
+
+  .bitmap-sub-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 11;
+  }
+
+  .bitmap-sub-img {
+    position: absolute;
+    height: auto;
+    pointer-events: none;
+    image-rendering: auto;
+  }
+
+  .bitmap-sub-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: rgba(37, 99, 235, 0.12);
+    border: 1px solid rgba(59, 130, 246, 0.3);
+    font-size: 12px;
+  }
+
+  .bsb-info,
+  .bsb-ops {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .hdr-mode-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 4px 0;
   }
 </style>

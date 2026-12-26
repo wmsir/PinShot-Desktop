@@ -25,11 +25,16 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val ACTION_STANDALONE_VIEWER = "cn.fwpt.pinshot.ACTION_STANDALONE_VIEWER"
         const val ACTION_DOC_SCANNER = "cn.fwpt.pinshot.ACTION_DOC_SCANNER"
+        const val ACTION_QUICK_CAPTURE_HUB = "cn.fwpt.pinshot.ACTION_QUICK_CAPTURE_HUB"
     }
 
     private var incomingMediaUri by mutableStateOf<Uri?>(null)
     private var incomingImageUri by mutableStateOf<Uri?>(null)
     private var incomingPdfUri by mutableStateOf<Uri?>(null)
+    private var incomingSharedUris by mutableStateOf<List<Uri>>(emptyList())
+    private var incomingSharedMime by mutableStateOf("")
+    private var incomingSharedTick by mutableStateOf(0)
+    private var quickCaptureHubTick by mutableStateOf(0)
     private var launchStandaloneViewer by mutableStateOf(false)
     private var launchDocScanner by mutableStateOf(false)
     private var docScannerLaunchTick by mutableStateOf(0)
@@ -48,6 +53,10 @@ class MainActivity : ComponentActivity() {
                 initialMediaUri = incomingMediaUri,
                 initialImageUri = incomingImageUri,
                 initialPdfUri = incomingPdfUri,
+                incomingSharedUris = incomingSharedUris,
+                incomingSharedMime = incomingSharedMime,
+                incomingSharedTick = incomingSharedTick,
+                quickCaptureHubTick = quickCaptureHubTick,
                 startStandaloneViewer = launchStandaloneViewer,
                 startDocScanner = launchDocScanner,
                 docScannerLaunchTick = docScannerLaunchTick,
@@ -83,19 +92,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dispatchIncomingIntent(intent: Intent?) {
-        if (intent?.action == ACTION_DOC_SCANNER) {
+        if (intent == null) return
+        if (intent.action == ACTION_QUICK_CAPTURE_HUB) {
+            quickCaptureHubTick++
+            return
+        }
+        if (intent.action == ACTION_DOC_SCANNER) {
             launchDocScanner = true
             docScannerLaunchTick++
             return
         }
-        if (intent?.action == ACTION_STANDALONE_VIEWER) {
+        if (intent.action == ACTION_STANDALONE_VIEWER) {
             launchStandaloneViewer = true
             return
+        }
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            val shared = extractSharedUris(intent)
+            if (shared.isNotEmpty()) {
+                incomingSharedUris = shared
+                incomingSharedMime = intent.type.orEmpty()
+                incomingSharedTick++
+                return
+            }
+        }
+        if (intent.action == Intent.ACTION_VIEW && isArchiveIntent(intent)) {
+            val u = intent.data
+            if (u != null) {
+                incomingSharedUris = listOf(u)
+                incomingSharedMime = intent.type.orEmpty().ifBlank { "application/zip" }
+                incomingSharedTick++
+                return
+            }
         }
         val pdfUri = extractIncomingPdfUri(intent)
         if (pdfUri != null) {
             incomingPdfUri = pdfUri
-            launchStandaloneViewer = true
+            incomingSharedUris = listOf(pdfUri)
+            incomingSharedMime = "application/pdf"
+            incomingSharedTick++
             return
         }
         val imgUri = extractIncomingImageUri(intent)
@@ -105,6 +139,43 @@ class MainActivity : ComponentActivity() {
             return
         }
         extractIncomingMediaUri(intent)?.let { incomingMediaUri = it }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSharedUris(intent: Intent): List<Uri> {
+        return when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(single)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list?.filterNotNull().orEmpty()
+            }
+            else -> emptyList()
+        }
+    }
+
+    private fun isArchiveIntent(intent: Intent): Boolean {
+        val mime = intent.type.orEmpty().lowercase()
+        if (mime in setOf(
+                "application/zip",
+                "application/x-7z-compressed",
+                "application/vnd.rar",
+                "application/x-rar-compressed"
+            )
+        ) return true
+        val lower = intent.data?.toString().orEmpty().lowercase()
+        return lower.endsWith(".zip") || lower.endsWith(".cbz") || lower.endsWith(".7z") ||
+            lower.endsWith(".rar") || lower.endsWith(".cbr")
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {

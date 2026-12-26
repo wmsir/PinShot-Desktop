@@ -33,7 +33,7 @@ pub const SUPPORTED_PHOTO_ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz", "7z", "r
 const ARCHIVE_INNER_IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "bmp", "dib", "gif", "tif", "tiff", "ico",
     "heic", "heif", "hif", "avif", "jxl", "tga", "pnm", "ppm", "pgm", "pbm", "pam", "qoi", "dds",
-    "hdr", "psd", "psb", "exr", "cdr", "dng", "cr2", "nef", "arw", "svg",
+    "hdr", "psd", "psb", "exr", "cdr", "dng", "cr2", "cr3", "nef", "arw", "raf", "svg",
 ];
 
 fn encode_base64_std(input: &[u8]) -> String {
@@ -392,6 +392,17 @@ pub fn inspect_photo_archive(archive_path: &Path) -> PlatformResult<ArchiveInspe
         return Err(PlatformError::Image(
             "仅支持直读 .zip / .cbz / .7z / .rar / .cbr 漫画与图包格式".to_string(),
         ));
+    }
+
+    if let Ok(probe) = crate::photo_v17_pro::probe_archive_encryption_file(archive_path)
+        && probe.is_encrypted
+    {
+        return Err(PlatformError::Image(format!(
+            "{}该 {} 压缩包已使用 {} 加密，请输入密码在内存中安全解锁",
+            crate::photo_v17_pro::ARCHIVE_PASSWORD_REQUIRED_PREFIX,
+            probe.format,
+            probe.scheme
+        )));
     }
 
     let ext_upper = archive_path
@@ -2314,9 +2325,15 @@ pub(crate) fn decode_openexr_linear_planes(bytes: &[u8]) -> PlatformResult<ExrLi
         )));
     }
     if (ver_flags & 0x200) != 0 {
-        return Err(PlatformError::Image(
-            "当前内置解码器仅支持扫描线模式 OpenEXR，分块模式将回退至系统解码器".to_string(),
-        ));
+        let tiled = crate::photo_v17_pro::decode_openexr_v17_linear_planes(bytes)?;
+        return Ok(ExrLinearPlanes {
+            r: tiled.r,
+            g: tiled.g,
+            b: tiled.b,
+            a: tiled.a,
+            width: tiled.width,
+            height: tiled.height,
+        });
     }
 
     let mut cursor = 8usize;
@@ -2387,9 +2404,15 @@ pub(crate) fn decode_openexr_linear_planes(bytes: &[u8]) -> PlatformResult<ExrLi
     }
 
     if !matches!(compression, 0 | 1) {
-        return Err(PlatformError::Image(format!(
-            "OpenEXR 压缩模式 ({compression}) 需系统编解码扩展支持"
-        )));
+        let v17 = crate::photo_v17_pro::decode_openexr_v17_linear_planes(bytes)?;
+        return Ok(ExrLinearPlanes {
+            r: v17.r,
+            g: v17.g,
+            b: v17.b,
+            a: v17.a,
+            width: v17.width,
+            height: v17.height,
+        });
     }
     let Some((x_min, y_min, x_max, y_max)) = data_window else {
         return Err(PlatformError::Image("OpenEXR 缺少 dataWindow 尺寸".to_string()));
@@ -2912,8 +2935,18 @@ pub fn decode_photo_pro_universal_bytes(
         });
     }
 
-    // 3. Adobe Photoshop `.psd` / `.psb` pure-Rust per-layer RLE/Raw compositor
+    // 3. Adobe Photoshop `.psd` / `.psb` full 28-blend-mode & CMYK->sRGB compositor
     if matches!(ext_lower.as_str(), "psd" | "psb") || bytes.starts_with(b"8BPS") {
+        if let Ok(comp_v17) = crate::photo_v17_pro::render_psd_layers_v17_bytes(bytes, None, safe_max)
+        {
+            return Ok(DecodedPhotoFrame {
+                frame: comp_v17.frame,
+                original_width: comp_v17.doc_width,
+                original_height: comp_v17.doc_height,
+                format_label: if ext_lower == "psb" { "PSB" } else { "PSD" }.to_string(),
+                exif_orientation: 1,
+            });
+        }
         if let Ok(comp) = render_psd_layers_bytes_rgba(bytes, None, safe_max) {
             return Ok(DecodedPhotoFrame {
                 frame: comp.frame,
@@ -2975,6 +3008,35 @@ pub fn decode_photo_pro_universal_bytes(
     // 5. Explicit `.tga` / `.dds` / `.hdr` / `.qoi` / `.pnm` / `.ff` (solves headerless TGA!)
     if let Some(decoded) = decode_explicit_longtail_image_crate(bytes, &ext_lower, safe_max) {
         return Ok(decoded);
+    }
+
+    // 5.5 Canon `.cr3` ISO-BMFF & Fujifilm `.raf` / 6x6 X-Trans CFA
+    if (ext_lower == "cr3" || crate::photo_v17_pro::is_canon_cr3_bytes(bytes))
+        && let Ok(cr3) = crate::photo_v17_pro::decode_canon_cr3_bytes(bytes, safe_max)
+    {
+        return Ok(DecodedPhotoFrame {
+            frame: cr3.frame,
+            original_width: cr3.inspect.sensor_width,
+            original_height: cr3.inspect.sensor_height,
+            format_label: "CR3".to_string(),
+            exif_orientation: 1,
+        });
+    }
+    if (ext_lower == "raf"
+        || bytes.starts_with(b"FUJIFILMCCD-RAW")
+        || ext_lower == "dng"
+        || bytes.starts_with(b"II\x2A\x00")
+        || bytes.starts_with(b"MM\x00\x2A"))
+        && let Some((frame, info)) =
+            crate::photo_v17_pro::decode_fujifilm_xtrans_or_raf_bytes(bytes, safe_max)
+    {
+        return Ok(DecodedPhotoFrame {
+            frame,
+            original_width: info.sensor_width,
+            original_height: info.sensor_height,
+            format_label: info.format_label,
+            exif_orientation: 1,
+        });
     }
 
     // 6. Uncompressed 8/10/12/14/16-bit Bayer CFA TIFF/DNG/CR2/NEF/ARW (`Photometric == 32803`)
@@ -3046,6 +3108,17 @@ pub fn decode_photo_pro_universal_bytes(
                     exif_orientation: 1,
                 });
             }
+        }
+        if let Some((frame, ow, oh, fb_label)) =
+            crate::photo_v17_pro::decode_heic_avif_jxl_container_fallback(bytes, safe_max)
+        {
+            return Ok(DecodedPhotoFrame {
+                frame,
+                original_width: ow,
+                original_height: oh,
+                format_label: fb_label,
+                exif_orientation: read_exif_orientation(bytes),
+            });
         }
         let hint_msg = if cfg!(target_os = "windows") {
             "（若为 Windows 系统，请在系统商店安装对应的 HEIF / AV1 / JPEG XL 图像扩展后重试）"

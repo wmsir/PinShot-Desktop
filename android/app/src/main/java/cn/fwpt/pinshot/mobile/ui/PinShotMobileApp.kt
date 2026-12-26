@@ -132,10 +132,15 @@ import cn.fwpt.pinshot.mobile.BuildConfig
 import cn.fwpt.pinshot.mobile.R
 import cn.fwpt.pinshot.mobile.billing.PlayBillingManager
 import cn.fwpt.pinshot.mobile.billing.StoreProductOffer
+import cn.fwpt.pinshot.mobile.capture.FloatingPinOverlayService
 import cn.fwpt.pinshot.mobile.capture.ScreenCaptureBridge
 import cn.fwpt.pinshot.mobile.capture.ScreenCaptureEvent
 import cn.fwpt.pinshot.mobile.capture.ScreenCaptureService
 import cn.fwpt.pinshot.mobile.core.AbLoopState
+import cn.fwpt.pinshot.mobile.core.HdrTransferMode
+import cn.fwpt.pinshot.mobile.core.KaraokeWordSweepEngine
+import cn.fwpt.pinshot.mobile.core.ToneMapCurvePreset
+import cn.fwpt.pinshot.mobile.core.VocalIsolationMode
 import cn.fwpt.pinshot.mobile.core.AnnotationItem
 import cn.fwpt.pinshot.mobile.core.BilingualSubtitleCue
 import cn.fwpt.pinshot.mobile.core.ClipboardEntryItem
@@ -233,6 +238,10 @@ fun PinShotMobileApp(
     initialMediaUri: Uri? = null,
     initialImageUri: Uri? = null,
     initialPdfUri: Uri? = null,
+    incomingSharedUris: List<Uri> = emptyList(),
+    incomingSharedMime: String = "",
+    incomingSharedTick: Int = 0,
+    quickCaptureHubTick: Int = 0,
     startStandaloneViewer: Boolean = false,
     startDocScanner: Boolean = false,
     docScannerLaunchTick: Int = 0,
@@ -259,6 +268,13 @@ fun PinShotMobileApp(
     var showDocScannerHub by remember { mutableStateOf(startDocScanner) }
     var docScannerInitialTab by remember { mutableIntStateOf(0) }
     var docScannerStandaloneMode by remember { mutableStateOf(startDocScanner) }
+    var showSharedQuickRouteDialog by remember { mutableStateOf(false) }
+    var showQuickCaptureHubDialog by remember { mutableStateOf(false) }
+    var showMediaKaraokeV17Dialog by remember { mutableStateOf(false) }
+    var vocalIsolationMode by remember { mutableStateOf(VocalIsolationMode.ORIGINAL) }
+    var lyricsOffsetMs by remember { mutableLongStateOf(0L) }
+    var hdrTransferMode by remember { mutableStateOf(HdrTransferMode.HDR10_PQ) }
+    var toneCurvePreset by remember { mutableStateOf(ToneMapCurvePreset.ACES_FILMIC) }
     var pinsHistorySubTab by remember { mutableIntStateOf(0) } // 0=Pins/Clipboard, 1=History/Shelf
     var mediaSubTab by remember { mutableIntStateOf(0) } // 0=Player, 1=Posters, 2=Sources
 
@@ -972,6 +988,18 @@ fun PinShotMobileApp(
         }
     }
 
+    LaunchedEffect(incomingSharedTick) {
+        if (incomingSharedTick > 0 && incomingSharedUris.isNotEmpty()) {
+            showSharedQuickRouteDialog = true
+        }
+    }
+
+    LaunchedEffect(quickCaptureHubTick) {
+        if (quickCaptureHubTick > 0) {
+            showQuickCaptureHubDialog = true
+        }
+    }
+
     val mediaProjectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         val data = res.data
         if (res.resultCode == Activity.RESULT_OK && data != null) {
@@ -1561,6 +1589,7 @@ fun PinShotMobileApp(
                                 StudioChipButton("影院播放", selected = mediaSubTab == 0) { mediaSubTab = 0 }
                                 StudioChipButton("海报墙 (${posters.size})", selected = mediaSubTab == 1) { mediaSubTab = 1 }
                                 StudioChipButton("云盘 / NAS (${sources.size})", selected = mediaSubTab == 2) { mediaSubTab = 2 }
+                                StudioChipButton("K歌/HDR", selected = showMediaKaraokeV17Dialog) { showMediaKaraokeV17Dialog = true }
                             }
                         }
                         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
@@ -1911,6 +1940,112 @@ fun PinShotMobileApp(
                     )
                 }
             }
+        }
+
+        if (showSharedQuickRouteDialog && incomingSharedUris.isNotEmpty()) {
+            IncomingSharedQuickRouteDialog(
+                uris = incomingSharedUris,
+                mimeType = incomingSharedMime,
+                onSelectAction = { action ->
+                    showSharedQuickRouteDialog = false
+                    val firstUri = incomingSharedUris.first()
+                    when (action) {
+                        SharedQuickRouteAction.OCR_EXTRACT -> {
+                            if (incomingSharedMime.startsWith("image/", ignoreCase = true)) {
+                                scope.launch {
+                                    val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromUri(appContext, firstUri) }
+                                    if (bmp != null) {
+                                        val saved = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(bmp, "share_ocr") }
+                                        studioBitmap = bmp
+                                        studioBaseImagePath = saved.absolutePath
+                                        activeStudioSheet = StudioToolSheet.OCR_TRANSLATE
+                                    } else {
+                                        docScannerInitialTab = 1
+                                        showDocScannerHub = true
+                                    }
+                                }
+                            } else {
+                                docScannerInitialTab = 1
+                                showDocScannerHub = true
+                            }
+                            statusBanner = "已接收 ${incomingSharedUris.size} 份内容，进入识字提取"
+                        }
+                        SharedQuickRouteAction.CONVERT_OFFICE -> {
+                            docScannerInitialTab = 2
+                            showDocScannerHub = true
+                            statusBanner = "已进入 Word·Excel·PDF 格式转换中心"
+                        }
+                        SharedQuickRouteAction.VIEW_OR_UNPACK -> {
+                            selectedTab = 1
+                            standalonePhotoViewerMode = true
+                            statusBanner = "已在极速看图 / 归档直读中打开分享文件"
+                        }
+                        SharedQuickRouteAction.SAVE_CLOUD_VAULT -> {
+                            docScannerInitialTab = 3
+                            showDocScannerHub = true
+                            statusBanner = "已进入个人云空间（支持 4 MB 分片续传与秒传）"
+                        }
+                        SharedQuickRouteAction.FLOATING_PIN -> {
+                            scope.launch {
+                                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromUri(appContext, firstUri) }
+                                if (bmp != null) {
+                                    val saved = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(bmp, "share_pin") }
+                                    val pin = PinCardItem("pin_${UUID.randomUUID().toString().take(8)}", "系统分享贴图", imagePath = saved.absolutePath)
+                                    addPinCard(pin)
+                                    val launched = FloatingPinOverlayService.showFloatingPin(appContext, pin.title, pin.imagePath, false, "")
+                                    if (launched) statusBanner = "已弹出跨应用悬浮贴图（拖至边缘可磁吸隐藏）"
+                                } else {
+                                    statusBanner = "该文件不支持直接悬浮贴图，已转至工作台"
+                                }
+                            }
+                        }
+                    }
+                },
+                onDismiss = { showSharedQuickRouteDialog = false }
+            )
+        }
+
+        if (showQuickCaptureHubDialog) {
+            QuickCaptureTileHubDialog(
+                onCaptureScreen = {
+                    showQuickCaptureHubDialog = false
+                    pendingCaptureMode = "screenshot"
+                    pendingCaptureDelayMs = 350L
+                    val mgr = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                },
+                onLaunchDocScan = {
+                    showQuickCaptureHubDialog = false
+                    docScannerInitialTab = 0
+                    showDocScannerHub = true
+                },
+                onClipboardOcr = {
+                    showQuickCaptureHubDialog = false
+                    captureSystemClipboardText(silent = false)
+                    selectedTab = 2
+                    pinsHistorySubTab = 0
+                },
+                onDismiss = { showQuickCaptureHubDialog = false }
+            )
+        }
+
+        if (showMediaKaraokeV17Dialog) {
+            MediaKaraokeAndHdrV17Dialog(
+                initialVocalMode = vocalIsolationMode,
+                initialLyricsOffsetMs = lyricsOffsetMs,
+                initialHdrMode = hdrTransferMode,
+                initialToneCurve = toneCurvePreset,
+                onApply = { vm, off, hm, tc, tagTitle, _ ->
+                    vocalIsolationMode = vm
+                    lyricsOffsetMs = off
+                    hdrTransferMode = hm
+                    toneCurvePreset = tc
+                    showMediaKaraokeV17Dialog = false
+                    val tagNote = if (tagTitle.isNotBlank()) " · 标签「$tagTitle」已就绪" else ""
+                    statusBanner = "已应用 ${vm.label} · 歌词偏移 ${KaraokeWordSweepEngine.formatOffsetBadge(off)} · ${hm.label}$tagNote"
+                },
+                onDismiss = { showMediaKaraokeV17Dialog = false }
+            )
         }
 
         // Full-Screen Studio Modals (Annotation, Photo Editor, OCR/Translate, Color Picker, QR, Stitch/PDF/SOP/Compare/GIF/Teleprompter)

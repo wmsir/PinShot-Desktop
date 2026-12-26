@@ -265,7 +265,7 @@ struct StudioLaunchpadView: View {
 
     private var toolboxCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("全能工具箱（手动马赛克/模糊、取色、扫码、PDF、对比、提词器永久免费）")
+            Text("全能工具箱（含 7Z/RAR 解锁 · 无损 PDF 签章 · 4MB 云秒传 · 人声伴奏 · HDR 影院）")
                 .font(.caption.bold()).foregroundStyle(StudioTheme.brandText)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                 toolTile("15 项标注·美化", "免费马赛克与模糊", false) { pendingSingleTool = .annotate; showSinglePhotoPicker = true }

@@ -34,6 +34,7 @@ const required = [
   'app/src/main/res/values/themes.xml',
   'app/src/main/res/xml/shortcuts.xml',
   'app/src/main/res/drawable/ic_pinshot_launcher.xml',
+  'app/src/main/res/drawable/ic_quick_capture_tile.xml',
   'app/src/main/java/cn/fwpt/pinshot/mobile/MainActivity.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/billing/PlayBillingManager.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/MediaFormatCatalog.kt',
@@ -46,13 +47,19 @@ const required = [
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/PinShotCoreEngines.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioBitmapEngine.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/PhotoViewerCore.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/PhotoViewerUltimateEngine.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/PhotoUltimateV17Engine.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/AndroidPhotoViewerBridge.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/DocScannerAndConverterCore.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/DocScannerUltimateEngine.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/DocUltimateV17Engine.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/CloudVaultAndKaraokeV17Engine.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/AndroidDocHubBridge.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/CloudUploadAndTranslateClient.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioRepository.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/capture/ScreenCaptureService.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/capture/FloatingPinOverlayService.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/capture/QuickCaptureTileService.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/player/PinShotMediaPlaybackService.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/player/UniversalPlayerController.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioTheme.kt',
@@ -62,11 +69,13 @@ const required = [
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinsAndClipboardScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/HistoryAndShelfScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioSettingsExtensions.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/UltimateV17Dialogs.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinShotMobileApp.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/MediaSuiteUnitTest.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/AndroidStudioCoreUnitTest.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/PhotoViewerUnitTest.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/DocScannerConverterUnitTest.kt',
+  'app/src/test/java/cn/fwpt/pinshot/mobile/UltimateV17ParityUnitTest.kt',
 ];
 for (const rel of required) {
   assert(fs.existsSync(path.join(ANDROID, rel)), `Missing required Android file: android/${rel}`);
@@ -93,8 +102,13 @@ for (const dep of [
 assert(appGradle.includes('create("play")') && appGradle.includes('create("direct")'), 'Missing play/direct productFlavors');
 assert(appGradle.includes('useLegacyPackaging = false'), 'Missing 16KB page-size jniLibs alignment');
 
+const manifestXml = fs.readFileSync(path.join(ANDROID, 'app/src/main/AndroidManifest.xml'), 'utf8');
+assert(manifestXml.includes('QuickCaptureTileService'), 'AndroidManifest must register QuickCaptureTileService');
+assert(manifestXml.includes('BIND_QUICK_SETTINGS_TILE'), 'AndroidManifest must require BIND_QUICK_SETTINGS_TILE');
+assert(manifestXml.includes('ACTION_SEND_MULTIPLE') || manifestXml.includes('android.intent.action.SEND_MULTIPLE'), 'AndroidManifest must declare SEND_MULTIPLE intent filter');
+
 // 4. Compliance & no banned terms across Android Kotlin/XML
-const banned = /\b(Snipaste|CleanShot|PixPin|FastStone|ShareX|Flameshot|PicPick|Shottr|Xnip)\b|AI\s*智能?脱敏/i;
+const banned = /\b(Snipaste|CleanShot|PixPin|FastStone|ShareX|Flameshot|PicPick|Shottr|Xnip|CamScanner)\b|2345看图王|扫描全能王|白描|夸克扫描王|AI\s*智能?脱敏/i;
 function walk(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name);

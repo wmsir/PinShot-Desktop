@@ -299,7 +299,7 @@ fun StudioLaunchpadTabScreen(
                             color = StudioPalette.TextPrimary
                         )
                         Text(
-                            "拍照切边增强 · 证件双面 A4 · 表格识字转 Excel · PDF/Word 互转 · 网盘文档直连",
+                            "拍照切边增强 · 证件双面 A4 · 无损填表与数字签章 · 三线表/板书转PPT · 4MB云秒传",
                             fontSize = 11.sp,
                             color = StudioPalette.TextMuted
                         )

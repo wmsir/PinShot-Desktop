@@ -26,8 +26,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cn.fwpt.pinshot.ios
         PRODUCT_NAME: PinShot
-        MARKETING_VERSION: "1.16.0"
-        CURRENT_PROJECT_VERSION: "11600"
+        MARKETING_VERSION: "1.17.0"
+        CURRENT_PROJECT_VERSION: "11700"
         INFOPLIST_FILE: PinShotApp/Info.plist
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.9"
@@ -39,6 +39,30 @@ targets:
       - package: PinShotCore
       - package: MobileVLCKit
         product: MobileVLCKit
+      - target: PinShotShareExtension
+        embed: true
+        codeSign: false
+
+  PinShotShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: PinShotShareExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cn.fwpt.pinshot.ios.ShareExtension
+        PRODUCT_NAME: PinShotShareExtension
+        MARKETING_VERSION: "1.17.0"
+        CURRENT_PROJECT_VERSION: "11700"
+        INFOPLIST_FILE: PinShotShareExtension/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.9"
+        SKIP_INSTALL: YES
+        ENABLE_BITCODE: NO
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - sdk: UniformTypeIdentifiers.framework
 schemes:
   PinShot:
     build:

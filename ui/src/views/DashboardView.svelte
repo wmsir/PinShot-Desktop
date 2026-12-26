@@ -2,6 +2,11 @@
   import { onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
+    createVaultEventPoller,
+    docVaultGetClientSession,
+    type VaultEventPoller,
+  } from '../lib/apiVaultV17';
+  import {
     acceptPrivacyConsent,
     activateLicenseKey,
     activateLicenseOnline,
@@ -127,6 +132,7 @@
     setClipboardQueueMode,
     setDesktopIconsHidden,
     setPinClickThrough,
+    showCornerToast,
     startCapture,
     startDelayedCapture,
     startFreeTrial,
@@ -933,11 +939,50 @@
       for (const fn of subs) register(fn);
 
       // Native Tauri v2 OS file drag-and-drop listener + reuse already-loaded accountProfile.
+      let vaultPoller: VaultEventPoller | null = null;
+      register(() => {
+        if (vaultPoller) {
+          vaultPoller.stop();
+          vaultPoller = null;
+        }
+      });
       if (!disposed && isTauriRuntime()) {
         if (accountProfile.loggedIn) {
           void listFwptFeedbacks()
             .then((res) => {
               if (!disposed && res) feedbackUnreadCount = res.unread_count || 0;
+            })
+            .catch(() => {});
+          void docVaultGetClientSession()
+            .then((sess) => {
+              if (disposed || !sess.loggedIn || !sess.accessToken) return;
+              vaultPoller = createVaultEventPoller(
+                { serverUrl: sess.serverUrl, accessToken: sess.accessToken },
+                {
+                  intervalMs: 25_000,
+                  onEvents: (events) => {
+                    if (disposed) return;
+                    const incoming = events.filter(
+                      (ev) =>
+                        ev.type === 'upload' &&
+                        ev.fileName &&
+                        ev.sourceDevice &&
+                        ev.sourceDevice !== 'PinShot Desktop'
+                    );
+                    if (incoming.length > 0) {
+                      const latest = incoming[incoming.length - 1];
+                      const msg = `收到新同步文档《${latest.fileName}》，前往「文档工作台 → 证件与网盘」即可查看`;
+                      notify(msg);
+                      void showCornerToast({
+                        title: '跨端新文档已同步',
+                        subtitle: msg,
+                        kind: 'info',
+                      }).catch(() => {});
+                    }
+                  },
+                }
+              );
+              vaultPoller.start();
             })
             .catch(() => {});
         }

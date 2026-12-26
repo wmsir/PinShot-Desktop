@@ -5,4 +5,6 @@
     <string name="shortcut_viewer_long">独立启动瞬贴极速看图</string>
     <string name="shortcut_doc_scanner_short">文档扫描</string>
     <string name="shortcut_doc_scanner_long">快速启动瞬贴文档扫描与格式转换</string>
+    <string name="qs_tile_quick_capture">瞬贴快捕</string>
+    <string name="qs_tile_subtitle">截屏 · 扫描 · 识字</string>
 </resources>

@@ -8,6 +8,7 @@ pub mod input_hud;
 pub mod ocr_preprocess;
 pub mod photo_exif;
 pub mod photo_pro;
+pub mod photo_v17_pro;
 pub mod ppocr_engine;
 
 #[cfg(target_os = "windows")]
@@ -43,6 +44,20 @@ pub use doc_reader::{
 pub use photo_exif::{
     decode_gif_frame_rgba, decode_photo_thumbnail_jpeg, extract_gif_frames_to_dir,
     inspect_photo_animation, natural_cmp_str, read_photo_exif_metadata, PhotoAnimationInfo,
+};
+pub use photo_v17_pro::{
+    compose_multi_photo_animation_v17, decode_animated_webp_frames_v17,
+    decode_animation_frames_v17, decode_apng_frames_v17, decode_canon_cr3_bytes,
+    decode_fujifilm_xtrans_or_raf_bytes, decode_heic_avif_jxl_container_fallback,
+    decode_openexr_v17_linear_planes, decode_openexr_v17_rgba,
+    decode_photo_archive_entry_with_password, encode_animated_webp_rgba_frames,
+    encode_apng_rgba_frames, extract_animation_frames_to_dir_v17,
+    inspect_camera_raw_or_container_v17, inspect_photo_archive_with_password,
+    parse_cad_vector_scene_v17_bytes, parse_cad_vector_scene_v17_file,
+    probe_archive_encryption_bytes, probe_archive_encryption_file, render_psd_layers_v17_bytes,
+    render_psd_layers_v17_file, AnimatedComposeV17Options, ArchiveEncryptionProbe,
+    CadHatchRegion, CadVectorSceneV17, CameraRawInspectV17, PsdDecodedCompositeV17,
+    PsdLayerNodeV17,
 };
 
 pub use common::{
@@ -417,6 +432,51 @@ pub fn clipboard_change_token() -> Option<u64> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
+    }
+}
+
+/// Injects native 2-axis scroll wheel input (`vertical_down_notches` + `horizontal_right_notches`).
+pub fn scroll_wheel_2axis(
+    vertical_down_notches: i32,
+    horizontal_right_notches: i32,
+) -> PlatformResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::scroll_wheel_2axis(vertical_down_notches, horizontal_right_notches)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::scroll_wheel_2axis(vertical_down_notches, horizontal_right_notches)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = horizontal_right_notches;
+        if vertical_down_notches != 0 {
+            common::scroll_wheel_down(vertical_down_notches)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Injects horizontal scroll wheel notches (positive scrolls right, negative scrolls left).
+pub fn scroll_wheel_horizontal(right_notches: i32) -> PlatformResult<()> {
+    scroll_wheel_2axis(0, right_notches)
+}
+
+/// Captures a single stitched virtual desktop frame spanning all connected monitors.
+pub fn capture_virtual_desktop_all_monitors() -> PlatformResult<(DisplayTargetInfo, RgbaFrame)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::capture_virtual_desktop_all_monitors()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture_virtual_desktop_all_monitors()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        common::capture_display(None)
     }
 }
 

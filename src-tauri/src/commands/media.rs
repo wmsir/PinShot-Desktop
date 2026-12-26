@@ -4418,6 +4418,792 @@ pub async fn detect_scroll_subviewport(
     .map_err(|e| format!("分析子滚动区域线程异常: {e}"))?
 }
 
+// ============================================================================
+// v1.17.0 Items 20-22: Vocal Isolation Pre-Filter, Audio Tags & Embedded/Companion
+// Lyrics, and Blu-ray PGS (.sup) / DVD VobSub (.idx/.sub) Bitmap Subtitles + OCR
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BitmapSubtitleDocument {
+    pub format: String,
+    pub file_path: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub total_cues: usize,
+    pub cues: Vec<pinshot_media::BitmapSubtitleCuePayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BitmapOcrSubtitleResult {
+    pub format: String,
+    pub cue_count: usize,
+    pub cues: Vec<pinshot_core::BilingualSubtitleCue>,
+    pub srt_text: String,
+    pub saved_path: String,
+}
+
+struct V17TempFileGuard(Option<PathBuf>);
+
+impl Drop for V17TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn load_decoded_bitmap_subtitle_cues(
+    file_path: &Path,
+    sub_path: Option<&Path>,
+) -> Result<(String, Vec<pinshot_media::DecodedBitmapSubtitleCue>), String> {
+    const MAX_BITMAP_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let stat = fs::metadata(file_path).map_err(|e| format!("无法访问图形字幕文件: {e}"))?;
+    if !stat.is_file() {
+        return Err("图形字幕路径不是有效文件".to_string());
+    }
+    if stat.len() > MAX_BITMAP_FILE_BYTES {
+        return Err("图形字幕文件体积超出 128 MB 安全上限".to_string());
+    }
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if ext == "sup" {
+        let bytes = fs::read(file_path).map_err(|e| format!("读取 PGS (.sup) 字幕失败: {e}"))?;
+        let cues = pinshot_media::parse_pgs_sup_subtitles(&bytes)?;
+        return Ok(("pgs".to_string(), cues));
+    }
+
+    if ext == "idx" || ext == "sub" {
+        let (idx_path, resolved_sub_path) = if ext == "idx" {
+            let sibling_sub = sub_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| file_path.with_extension("sub"));
+            (file_path.to_path_buf(), sibling_sub)
+        } else {
+            let sibling_idx = sub_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| file_path.with_extension("idx"));
+            (sibling_idx, file_path.to_path_buf())
+        };
+        if !idx_path.is_file() || !resolved_sub_path.is_file() {
+            return Err("VobSub 图形字幕需要同目录下成对的 .idx 与 .sub 文件".to_string());
+        }
+        let sub_stat = fs::metadata(&resolved_sub_path)
+            .map_err(|e| format!("无法访问 VobSub .sub 文件: {e}"))?;
+        if sub_stat.len() > MAX_BITMAP_FILE_BYTES {
+            return Err("VobSub .sub 文件体积超出 128 MB 安全上限".to_string());
+        }
+        let idx_text =
+            fs::read_to_string(&idx_path).map_err(|e| format!("读取 VobSub .idx 失败: {e}"))?;
+        let sub_bytes =
+            fs::read(&resolved_sub_path).map_err(|e| format!("读取 VobSub .sub 失败: {e}"))?;
+        let cues = pinshot_media::parse_vobsub_subtitles(&idx_text, &sub_bytes)?;
+        return Ok(("vobsub".to_string(), cues));
+    }
+
+    Err("仅支持 Blu-ray PGS (.sup) 或 DVD VobSub (.idx/.sub) 图形字幕格式".to_string())
+}
+
+/// Runs the PCM16 Mid/Side vocal isolation pre-filter on a local WAV or media file, outputting
+/// a 16-bit mono vocal-isolated WAV for cleaner speech-to-lyrics recognition or offline vocal export.
+#[tauri::command]
+pub async fn isolate_audio_vocals_wav(
+    app: AppHandle,
+    input_path: String,
+    output_path: Option<String>,
+) -> Result<pinshot_media::VocalIsolationReport, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let in_p = PathBuf::from(input_path.trim());
+        if !in_p.is_file() {
+            return Err("未找到待提纯的音频文件".to_string());
+        }
+        let out_p = match output_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => crate::state::validate_export_target_path(
+                explicit,
+                &["wav"],
+                &st.app_data_dir,
+            )?,
+            None => {
+                let tmp_dir = st.app_data_dir.join("transcode_tmp");
+                let _ = fs::create_dir_all(&tmp_dir);
+                tmp_dir.join(format!("vocal_iso_{}.wav", uuid::Uuid::new_v4().simple()))
+            }
+        };
+
+        let is_wav = in_p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        if is_wav {
+            return pinshot_media::isolate_vocals_pcm16_wav_file(&in_p, &out_p);
+        }
+
+        let ff = st
+            .media_manager
+            .verified_ffmpeg_binary()
+            .ok_or_else(|| "处理非 WAV 格式音频需要先启用全格式影音扩展包".to_string())?;
+        let tmp_dir = st.app_data_dir.join("transcode_tmp");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let raw_stereo = tmp_dir.join(format!(
+            "vocal_src_{}.wav",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _guard = V17TempFileGuard(Some(raw_stereo.clone()));
+
+        let mut cmd = Command::new(&ff);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+            ])
+            .arg(&in_p)
+            .args(["-vn", "-ac", "2", "-ar", "16000", "-c:a", "pcm_s16le"])
+            .arg(&raw_stereo)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("解码立体声 WAV 失败: {e}"))?;
+        if !status.success() || !raw_stereo.is_file() {
+            return Err("无法解码该音频文件进行人声提纯".to_string());
+        }
+        let mut rep = pinshot_media::isolate_vocals_pcm16_wav_file(&raw_stereo, &out_p)?;
+        rep.input_path = in_p.to_string_lossy().into_owned();
+        Ok(rep)
+    })
+    .await
+    .map_err(|e| format!("人声提纯处理线程异常: {e}"))?
+}
+
+/// Runs streaming offline speech-to-lyrics recognition with optional Mid/Side PCM16 vocal isolation
+/// pre-filtering so heavy-BGM songs yield significantly cleaner lyrics and live translations.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn start_whisper_vocal_isolated_transcribe(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ticket_id: String,
+    session_id: String,
+    language: Option<String>,
+    start_sec: Option<f64>,
+    duration_total_sec: Option<f64>,
+    chunk_sec: Option<f64>,
+    auto_translate: Option<bool>,
+    target_lang: Option<String>,
+    chinese_script: Option<String>,
+    enable_vocal_isolation: Option<bool>,
+) -> Result<(), String> {
+    ensure_pro_or_paywall_async(
+        &app,
+        &state,
+        ProFeatureKey::AiSubtitleStudy,
+        "人声提纯离线识词",
+    )
+    .await?;
+
+    let target = state
+        .media_stream_server
+        .get_ticket(&ticket_id)
+        .ok_or_else(|| "当前媒体会话不存在".to_string())?;
+
+    if let Ok(mut cancel_guard) = state.whisper_cancel.lock() {
+        if let Some(prev) = cancel_guard.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut cancel_guard) = state.whisper_cancel.lock() {
+        *cancel_guard = Some(Arc::clone(&cancel_flag));
+    }
+
+    let (source_input, extra_headers) = match target {
+        crate::media_stream_server::StreamTicketTarget::LocalFile { path, .. } => {
+            (path.to_string_lossy().into_owned(), None)
+        }
+        crate::media_stream_server::StreamTicketTarget::RemoteHttp {
+            url, auth_header, ..
+        } => {
+            if let Some(proxy_url) = state
+                .media_stream_server
+                .internal_remote_proxy_url(&ticket_id)
+            {
+                (proxy_url, None)
+            } else {
+                (url, auth_header.map(|(k, v)| format!("{k}: {v}\r\n")))
+            }
+        }
+    };
+
+    let lang = language.unwrap_or_else(|| "auto".to_string());
+    let start_s = start_sec.unwrap_or(0.0).max(0.0);
+    let first_win_s = chunk_sec.unwrap_or(16.0).clamp(8.0, 30.0);
+    let total_s = duration_total_sec
+        .filter(|v| v.is_finite() && *v > 1.0)
+        .unwrap_or(600.0);
+    let do_translate = auto_translate.unwrap_or(true);
+    let vocal_iso = enable_vocal_isolation.unwrap_or(true);
+    let tgt_lang = target_lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let script_mode = chinese_script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let app_bg = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let emit_chunk = |pct: u8,
+                          finished: bool,
+                          cues: Vec<pinshot_core::BilingualSubtitleCue>,
+                          msg: String,
+                          idx: u32| {
+            let _ = app_bg.emit(
+                "media-whisper-chunk",
+                crate::commands::media_player::WhisperChunkEventPayload {
+                    session_id: session_id.clone(),
+                    chunk_index: idx,
+                    chunk_offset_ms: 0,
+                    progress_pct: pct,
+                    finished,
+                    cues,
+                    message: msg,
+                },
+            );
+        };
+
+        let app_probe = app_bg.clone();
+        let probe_res = tauri::async_runtime::spawn_blocking(move || {
+            let st = app_probe.state::<AppState>();
+            let ff = st.media_manager.verified_ffmpeg_binary();
+            let wh_mgr = st.media_manager.whisper_manager();
+            let wh = wh_mgr
+                .auto_bind_detected_if_missing()
+                .unwrap_or_else(|| wh_mgr.get_status());
+            (ff, wh)
+        })
+        .await;
+
+        let (ff, mut wh_status) = match probe_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                emit_chunk(100, true, Vec::new(), format!("检测离线语音组件异常: {e}"), 0);
+                return;
+            }
+        };
+
+        if wh_status.active_model_path.is_empty() {
+            emit_chunk(
+                100,
+                true,
+                Vec::new(),
+                "请先在「扩展插件」任选一个离线语音包下载后再启用人声提纯识词".to_string(),
+                0,
+            );
+            return;
+        }
+        if !wh_status.binary_installed {
+            let st_ref = app_bg.state::<AppState>();
+            match crate::commands::media_player::ensure_whisper_engine_ready_internal(
+                &app_bg, &st_ref, true,
+            )
+            .await
+            {
+                Ok(ready) => wh_status = ready,
+                Err(e) => {
+                    emit_chunk(100, true, Vec::new(), e, 0);
+                    return;
+                }
+            }
+        }
+        let Some(ff_bin) = ff else {
+            emit_chunk(
+                100,
+                true,
+                Vec::new(),
+                "人声提纯识词需要先在「扩展插件」一键安装全格式影音扩展包".to_string(),
+                0,
+            );
+            return;
+        };
+        if !wh_status.binary_installed {
+            emit_chunk(
+                100,
+                true,
+                Vec::new(),
+                "离线语音组件尚未就绪，请前往「扩展插件」重试".to_string(),
+                0,
+            );
+            return;
+        }
+
+        let tmp_dir = app_bg
+            .state::<AppState>()
+            .app_data_dir
+            .join("transcode_tmp");
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let mut plan: Vec<(f64, f64)> = Vec::new();
+        let rem = (total_s - start_s).max(0.0);
+        if rem > 0.5 {
+            if rem <= first_win_s + 4.0 {
+                plan.push((start_s, rem));
+            } else {
+                plan.push((start_s, first_win_s));
+                let mut cur = start_s + first_win_s;
+                while cur < total_s - 0.5 {
+                    let d = (total_s - cur).min(120.0);
+                    plan.push((cur, d));
+                    cur += d;
+                }
+            }
+        }
+        if start_s > 3.0 {
+            let mut cur = 0.0;
+            while cur < start_s - 0.5 {
+                let d = (start_s - cur).min(120.0);
+                plan.push((cur, d));
+                cur += d;
+            }
+        }
+        if plan.is_empty() {
+            plan.push((0.0, total_s.min(120.0)));
+        }
+
+        let threads = pinshot_media::optimal_whisper_threads();
+        let total_planned_s: f64 = plan.iter().map(|(_, d)| *d).sum::<f64>().max(1.0);
+        let mut completed_s = 0.0_f64;
+        let mut total_cues = 0_usize;
+
+        for (seg_idx, (seg_start, seg_dur)) in plan.iter().copied().enumerate() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let pct_start = ((completed_s / total_planned_s) * 95.0)
+                .clamp(4.0, 95.0)
+                .round() as u8;
+            emit_chunk(
+                pct_start,
+                false,
+                Vec::new(),
+                if vocal_iso {
+                    format!("正在分离人声与伴奏并提纯识词（分片 {}/{}）…", seg_idx + 1, plan.len())
+                } else {
+                    format!("正在识别音频分片（{}/{}）…", seg_idx + 1, plan.len())
+                },
+                seg_idx as u32,
+            );
+
+            let wav_path = tmp_dir.join(format!(
+                "wh_viso_{}_{}.wav",
+                session_id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+                seg_idx
+            ));
+            let ff_c = ff_bin.clone();
+            let src_c = source_input.clone();
+            let hdr_c = extra_headers.clone();
+            let lang_c = lang.clone();
+            let script_c = script_mode.clone();
+            let wh_mgr = app_bg
+                .state::<AppState>()
+                .media_manager
+                .whisper_manager()
+                .clone();
+            let cancel_c = Arc::clone(&cancel_flag);
+            let seg_offset_ms = (seg_start * 1000.0).round() as u64;
+            let opts = pinshot_media::WhisperTranscribeOptions {
+                is_music: true,
+                audio_ctx_override: pinshot_media::compute_whisper_audio_ctx(seg_dur),
+                threads,
+                max_line_chars: 72,
+                initial_prompt: None,
+            };
+
+            let seg_res = tauri::async_runtime::spawn_blocking(move || {
+                let _guard = V17TempFileGuard(Some(wav_path.clone()));
+                let has_audio = pinshot_media::WhisperPluginManager::extract_pcm16k_wav_chunk_vocal_isolated(
+                    &ff_c,
+                    &src_c,
+                    seg_start,
+                    seg_dur,
+                    &wav_path,
+                    hdr_c.as_deref(),
+                    vocal_iso,
+                    Some(cancel_c.as_ref()),
+                )
+                .map_err(|e| e.to_string())?;
+                if !has_audio {
+                    return Ok::<Vec<pinshot_core::BilingualSubtitleCue>, String>(Vec::new());
+                }
+                let mut collected = Vec::new();
+                wh_mgr
+                    .transcribe_wav_streaming_cancelable(
+                        &wav_path,
+                        &lang_c,
+                        None,
+                        &opts,
+                        Some(cancel_c.as_ref()),
+                        |mut cue| {
+                            cue.start_ms = cue.start_ms.saturating_add(seg_offset_ms);
+                            cue.end_ms = cue.end_ms.saturating_add(seg_offset_ms);
+                            cue.id = format!("whv_{}", cue.start_ms);
+                            cue.primary_text = pinshot_core::normalize_chinese_script_for_target(
+                                &cue.primary_text,
+                                &script_c,
+                            );
+                            collected.push(cue);
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(collected)
+            })
+            .await;
+
+            match seg_res {
+                Ok(Ok(mut seg_cues)) => {
+                    if do_translate && !seg_cues.is_empty() && !cancel_flag.load(Ordering::SeqCst) {
+                        let (t_cfg, t_sec) = {
+                            let st = app_bg.state::<AppState>();
+                            let cfg = st
+                                .settings
+                                .lock()
+                                .map(|s| s.translation_config.clone())
+                                .unwrap_or_default();
+                            let sec = st.load_translation_secret().unwrap_or_default();
+                            (cfg, sec)
+                        };
+                        let inputs: Vec<(String, String)> = seg_cues
+                            .iter()
+                            .map(|c| (c.id.clone(), c.primary_text.clone()))
+                            .collect();
+                        if let Ok((trs, _)) =
+                            crate::commands::translate::translate_cues_with_zero_config_fallback(
+                                &t_cfg, &t_sec, &inputs, &tgt_lang,
+                            )
+                            .await
+                        {
+                            for tr in trs {
+                                if let Some(c) = seg_cues.iter_mut().find(|x| x.id == tr.id) {
+                                    c.secondary_text = tr.translated_text;
+                                }
+                            }
+                        }
+                    }
+                    total_cues += seg_cues.len();
+                    completed_s += seg_dur;
+                    let pct_done = ((completed_s / total_planned_s) * 98.0)
+                        .clamp(8.0, 98.0)
+                        .round() as u8;
+                    if !seg_cues.is_empty() {
+                        emit_chunk(
+                            pct_done,
+                            false,
+                            seg_cues,
+                            format!("人声提纯识词进行中（已提取 {total_cues} 句）…"),
+                            seg_idx as u32,
+                        );
+                    }
+                }
+                Ok(Err(e)) => {
+                    emit_chunk(100, true, Vec::new(), e, seg_idx as u32);
+                    return;
+                }
+                Err(e) => {
+                    emit_chunk(
+                        100,
+                        true,
+                        Vec::new(),
+                        format!("人声提纯识词线程异常: {e}"),
+                        seg_idx as u32,
+                    );
+                    return;
+                }
+            }
+        }
+
+        if !cancel_flag.load(Ordering::SeqCst) {
+            emit_chunk(
+                100,
+                true,
+                Vec::new(),
+                format!("人声提纯识词已完成（共提取 {total_cues} 句同步歌词）"),
+                plan.len() as u32,
+            );
+        }
+    });
+
+    Ok(())
+}
+
+/// Reads embedded audio metadata (`title`, `artist`, `album`), cover art, and embedded lyrics
+/// directly from local MP3 (ID3v2), FLAC, or M4A/MP4 files.
+#[tauri::command]
+pub async fn read_audio_metadata_and_lyrics(
+    file_path: String,
+) -> Result<pinshot_media::AudioMetadataAndLyrics, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pinshot_media::read_audio_metadata_and_lyrics(Path::new(file_path.trim()))
+    })
+    .await
+    .map_err(|e| format!("读取音频标签线程异常: {e}"))?
+}
+
+/// Writes updated song title, artist, album, embedded cover image, and embedded lyrics offline
+/// into local MP3 / FLAC / M4A files and refreshes the active media session metadata.
+#[tauri::command]
+pub async fn write_audio_metadata_and_lyrics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+    update: pinshot_media::AudioMetadataUpdate,
+) -> Result<pinshot_media::AudioMetadataAndLyrics, String> {
+    let trimmed_path = file_path.trim().to_string();
+    let p_clone = trimmed_path.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        pinshot_media::write_audio_metadata_and_lyrics(Path::new(&p_clone), &update)
+    })
+    .await
+    .map_err(|e| format!("写入音频标签线程异常: {e}"))??;
+
+    if let Ok(mut guard) = state.active_media_player.lock() {
+        if let Some(sess) = guard.as_mut() {
+            if sess.file_path_or_uri == trimmed_path {
+                if !saved.title.is_empty() {
+                    sess.title = saved.title.clone();
+                    sess.title_tag = saved.title.clone();
+                }
+                sess.artist_tag = saved.artist.clone();
+                sess.album_tag = saved.album.clone();
+            }
+        }
+    }
+    let _ = app.emit("media-metadata-updated", &saved);
+    Ok(saved)
+}
+
+/// Automatically matches embedded lyrics or companion `.lrc`/`.srt` files in the same directory
+/// and PinShot's local lyrics cache by filename, title/artist tags, and track duration.
+#[tauri::command]
+pub async fn auto_match_companion_lyrics(
+    app: AppHandle,
+    file_path: String,
+    title_hint: Option<String>,
+    artist_hint: Option<String>,
+    duration_ms: Option<u64>,
+) -> Result<Option<pinshot_media::CompanionLyricsMatch>, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache_dir = app_bg.state::<AppState>().app_data_dir.join("lyrics_cache");
+        let cache_opt = cache_dir.is_dir().then_some(cache_dir.as_path());
+        Ok(pinshot_media::find_companion_lyrics(
+            Path::new(file_path.trim()),
+            cache_opt,
+            title_hint.as_deref().unwrap_or(""),
+            artist_hint.as_deref().unwrap_or(""),
+            duration_ms.unwrap_or(0),
+        ))
+    })
+    .await
+    .map_err(|e| format!("匹配本地伴生歌词线程异常: {e}"))?
+}
+
+/// Parses Blu-ray PGS (`.sup`) or DVD VobSub (`.idx`/`.sub`) bitmap subtitles into timed RGBA
+/// PNG payloads ready for direct video overlay rendering.
+#[tauri::command]
+pub async fn parse_bitmap_subtitles_file(
+    file_path: String,
+    sub_path: Option<String>,
+) -> Result<BitmapSubtitleDocument, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = file_path.trim();
+        let sub_pb = sub_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let (fmt, decoded) =
+            load_decoded_bitmap_subtitle_cues(Path::new(trimmed), sub_pb.as_deref())?;
+        let (cw, ch) = decoded
+            .first()
+            .map_or((1920, 1080), |c| (c.canvas_width, c.canvas_height));
+        let cues = pinshot_media::encode_bitmap_cues_to_payload(&decoded)?;
+        let total_cues = cues.len();
+        Ok(BitmapSubtitleDocument {
+            format: fmt,
+            file_path: trimmed.to_string(),
+            canvas_width: cw,
+            canvas_height: ch,
+            total_cues,
+            cues,
+        })
+    })
+    .await
+    .map_err(|e| format!("解析图形字幕线程异常: {e}"))?
+}
+
+/// Feeds decoded Blu-ray PGS (`.sup`) or DVD VobSub (`.idx`/`.sub`) bitmap subtitle cues through
+/// PinShot's built-in offline OCR engine (with optional bilingual translation) to produce editable
+/// `.srt` or `.ass` text subtitles.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn ocr_bitmap_subtitles_to_srt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+    sub_path: Option<String>,
+    auto_translate: Option<bool>,
+    target_lang: Option<String>,
+    output_path: Option<String>,
+    output_format: Option<String>,
+) -> Result<BitmapOcrSubtitleResult, String> {
+    ensure_pro_or_paywall_async(
+        &app,
+        &state,
+        ProFeatureKey::AiSubtitleStudy,
+        "图形字幕转双语文字字幕",
+    )
+    .await?;
+
+    let app_bg = app.clone();
+    let trimmed_path = file_path.trim().to_string();
+    let sub_pb = sub_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let (src_fmt, mut ocr_cues) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let (fmt, decoded) =
+            load_decoded_bitmap_subtitle_cues(Path::new(&trimmed_path), sub_pb.as_deref())?;
+        let mut out_cues: Vec<pinshot_core::BilingualSubtitleCue> = Vec::new();
+        for (idx, cue) in decoded.iter().enumerate() {
+            let Ok(ocr_frame) = pinshot_media::composite_bitmap_cue_for_ocr(cue) else {
+                continue;
+            };
+            let fid = format!("bsub_{idx}");
+            let Ok(ocr_res) = st.recognize_frame_ocr(&ocr_frame, &fid, None) else {
+                continue;
+            };
+            let text = ocr_res
+                .full_text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.is_empty() {
+                continue;
+            }
+            // Merge identical consecutive bitmap frames (e.g. fade-in/out duplicates)
+            if let Some(prev) = out_cues.last_mut() {
+                if prev.primary_text == text && cue.start_ms <= prev.end_ms.saturating_add(400) {
+                    prev.end_ms = prev.end_ms.max(cue.end_ms);
+                    continue;
+                }
+            }
+            out_cues.push(pinshot_core::BilingualSubtitleCue {
+                id: format!("bocr_{}", out_cues.len() + 1),
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms.max(cue.start_ms.saturating_add(250)),
+                primary_text: text,
+                secondary_text: String::new(),
+                style_name: "Default".to_string(),
+                alignment: 2,
+                speaker: String::new(),
+            });
+        }
+        Ok::<(String, Vec<pinshot_core::BilingualSubtitleCue>), String>((fmt, out_cues))
+    })
+    .await
+    .map_err(|e| format!("图形字幕离线 OCR 线程异常: {e}"))??;
+
+    if auto_translate.unwrap_or(false) && !ocr_cues.is_empty() {
+        let t_cfg = state
+            .settings
+            .lock()
+            .map(|s| s.translation_config.clone())
+            .unwrap_or_default();
+        let t_sec = state.load_translation_secret().unwrap_or_default();
+        let tgt = target_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("zh-CN");
+        for batch in ocr_cues.chunks_mut(24) {
+            let inputs: Vec<(String, String)> = batch
+                .iter()
+                .map(|c| (c.id.clone(), c.primary_text.clone()))
+                .collect();
+            if let Ok((trs, _)) =
+                crate::commands::translate::translate_cues_with_zero_config_fallback(
+                    &t_cfg, &t_sec, &inputs, tgt,
+                )
+                .await
+            {
+                for tr in trs {
+                    if let Some(c) = batch.iter_mut().find(|x| x.id == tr.id) {
+                        c.secondary_text = tr.translated_text;
+                    }
+                }
+            }
+        }
+    }
+
+    let use_ass = output_format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("ass"));
+    let exported_text = if use_ass {
+        pinshot_core::export_bilingual_ass(&ocr_cues, "Noto Sans SC")
+    } else {
+        pinshot_core::export_bilingual_srt(&ocr_cues)
+    };
+
+    let saved_path = if let Some(out_raw) = output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let validated = crate::state::validate_export_target_path(
+            out_raw,
+            &["srt", "ass", "vtt"],
+            &state.app_data_dir,
+        )?;
+        tokio::fs::write(&validated, exported_text.as_bytes())
+            .await
+            .map_err(|e| format!("写入识别字幕文件失败: {e}"))?;
+        validated.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+
+    Ok(BitmapOcrSubtitleResult {
+        format: if use_ass {
+            "ass".to_string()
+        } else {
+            format!("{src_fmt}_srt")
+        },
+        cue_count: ocr_cues.len(),
+        cues: ocr_cues,
+        srt_text: exported_text,
+        saved_path,
+    })
+}
+
 #[cfg(test)]
 mod silence_wav_tests {
     use super::*;

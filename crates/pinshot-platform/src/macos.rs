@@ -488,3 +488,170 @@ pub fn set_desktop_icons_hidden(hidden: bool) -> PlatformResult<bool> {
     let _ = Command::new("killall").arg("Finder").status();
     Ok(hidden)
 }
+
+// ============================================================================
+// Native macOS CoreGraphics 2-Axis Scroll Wheel Injection & Cross-Monitor Capture
+// ============================================================================
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventCreateScrollWheelEvent(
+        source: *const std::ffi::c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        ...
+    ) -> *mut std::ffi::c_void;
+    fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+/// Injects a native macOS CoreGraphics 2-axis scroll wheel event (`wheelCount = 2`):
+/// - `vertical_down_notches`: positive scrolls downward (sent as negative `wheel1` line units)
+/// - `horizontal_right_notches`: positive scrolls rightward to reveal right columns (sent as negative `wheel2` line units)
+/// Matches Windows `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` semantics for hands-free wide-table scrolling.
+#[cfg(target_os = "macos")]
+pub fn scroll_wheel_2axis(
+    vertical_down_notches: i32,
+    horizontal_right_notches: i32,
+) -> PlatformResult<()> {
+    const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+
+    if !unsafe { pinshot_macos_has_accessibility_permission() } {
+        return Err(PlatformError::Input(
+            "未授予 macOS 辅助功能权限，无法注入双轴自动滚轮事件".to_string(),
+        ));
+    }
+    let v_step = vertical_down_notches.clamp(-24, 24);
+    let h_step = horizontal_right_notches.clamp(-24, 24);
+    if v_step == 0 && h_step == 0 {
+        return Ok(());
+    }
+    let wheel1 = -v_step;
+    let wheel2 = -h_step;
+    unsafe {
+        let evt = CGEventCreateScrollWheelEvent(
+            std::ptr::null(),
+            K_CG_SCROLL_EVENT_UNIT_LINE,
+            2,
+            wheel1,
+            wheel2,
+        );
+        if evt.is_null() {
+            return Err(PlatformError::Input(
+                "CGEventCreateScrollWheelEvent 返回空事件，无法注入横向滚轮".to_string(),
+            ));
+        }
+        CGEventPost(K_CG_HID_EVENT_TAP, evt);
+        CFRelease(evt.cast());
+    }
+    Ok(())
+}
+
+/// Injects a native macOS horizontal scroll wheel step (`wheelCount = 2`, `wheel1 = 0`, `wheel2 = -right_notches`).
+#[cfg(target_os = "macos")]
+pub fn scroll_wheel_horizontal(right_notches: i32) -> PlatformResult<()> {
+    scroll_wheel_2axis(0, right_notches)
+}
+
+/// Captures every connected macOS monitor and composites them at exact physical pixel coordinates
+/// into a single union bounding rectangle `(min_x, min_y, total_w, total_h)` for cross-monitor capture.
+pub fn capture_virtual_desktop_all_monitors() -> PlatformResult<(DisplayTargetInfo, RgbaFrame)> {
+    let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
+    if monitors.is_empty() {
+        return Err(PlatformError::Capture("未检测到任何活动显示器".to_string()));
+    }
+
+    let mut captured_tiles: Vec<(i32, i32, f64, bool, RgbaFrame)> = Vec::with_capacity(monitors.len());
+    for m in &monitors {
+        let scale = f64::from(m.scale_factor().unwrap_or(1.0)).max(0.5);
+        let img = m
+            .capture_image()
+            .map_err(|e| PlatformError::Capture(format!("跨屏捕获显示器失败: {e}")))?;
+        let cw = img.width();
+        let ch = img.height();
+        let (phys_x, phys_y, _, _) = crate::common::scale_monitor_origin_and_size_to_physical(
+            m.x().unwrap_or(0),
+            m.y().unwrap_or(0),
+            m.width().unwrap_or(cw),
+            m.height().unwrap_or(ch),
+            scale,
+            true,
+        );
+        let frame = RgbaFrame::new(cw, ch, img.into_raw())?;
+        captured_tiles.push((phys_x, phys_y, scale, m.is_primary().unwrap_or(false), frame));
+    }
+
+    let min_x = captured_tiles.iter().map(|t| t.0).min().unwrap_or(0);
+    let min_y = captured_tiles.iter().map(|t| t.1).min().unwrap_or(0);
+    let max_x = captured_tiles
+        .iter()
+        .map(|t| t.0.saturating_add(t.4.width as i32))
+        .max()
+        .unwrap_or(1);
+    let max_y = captured_tiles
+        .iter()
+        .map(|t| t.1.saturating_add(t.4.height as i32))
+        .max()
+        .unwrap_or(1);
+
+    let total_w = (max_x - min_x).clamp(1, 16_384) as u32;
+    let total_h = (max_y - min_y).clamp(1, 16_384) as u32;
+    if u64::from(total_w) * u64::from(total_h) > 134_217_728 {
+        return Err(PlatformError::Capture(
+            "多显示器联合画布像素超出安全内存上限".to_string(),
+        ));
+    }
+
+    let mut canvas = vec![0u8; (total_w as usize) * (total_h as usize) * 4];
+    for px in canvas.chunks_mut(4) {
+        px.copy_from_slice(&[15, 23, 42, 255]);
+    }
+    let dst_stride = (total_w as usize) * 4;
+
+    for (ox, oy, _, _, tile) in &captured_tiles {
+        let base_x = (*ox - min_x).max(0) as usize;
+        let base_y = (*oy - min_y).max(0) as usize;
+        let copy_w = (tile.width as usize).min((total_w as usize).saturating_sub(base_x));
+        let copy_h = (tile.height as usize).min((total_h as usize).saturating_sub(base_y));
+        let src_stride = (tile.width as usize) * 4;
+        let copy_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let s_off = row * src_stride;
+            let d_off = (base_y + row) * dst_stride + base_x * 4;
+            canvas[d_off..d_off + copy_bytes]
+                .copy_from_slice(&tile.rgba[s_off..s_off + copy_bytes]);
+        }
+    }
+
+    let primary_scale = captured_tiles
+        .iter()
+        .find(|t| t.3)
+        .or_else(|| captured_tiles.first())
+        .map(|t| t.2)
+        .unwrap_or(1.0);
+    let info = DisplayTargetInfo {
+        display_id: u32::MAX,
+        name: format!(
+            "跨显示器联合桌面 ({} 屏 · {}×{})",
+            captured_tiles.len(),
+            total_w,
+            total_h
+        ),
+        x: min_x,
+        y: min_y,
+        width_px: total_w,
+        height_px: total_h,
+        scale_factor: primary_scale,
+        is_default: true,
+    };
+    let unified = RgbaFrame::new(total_w, total_h, canvas)?;
+    Ok((info, unified))
+}

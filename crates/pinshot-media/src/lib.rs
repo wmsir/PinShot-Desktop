@@ -1,4 +1,5 @@
 pub mod ffmpeg_plugin;
+pub mod karaoke_pgs_tags;
 pub mod media_probe;
 pub mod native_engine;
 pub mod presets;
@@ -18,6 +19,14 @@ pub use ffmpeg_plugin::{
     is_ffmpeg_version_sufficient, parse_ffmpeg_semver, parse_ffmpeg_version_output,
     parse_sha256_text, FfmpegPluginManager, OfficialFfmpegDownloadPlan, FFMPEG_MIN_MAJOR_VERSION,
     FFMPEG_MIN_VERSION_LABEL, FFMPEG_OFFICIAL_SITE_URL, FFMPEG_RECOMMENDED_VERSION_LABEL,
+};
+pub use karaoke_pgs_tags::{
+    composite_bitmap_cue_for_ocr, decode_base64_std, encode_base64_std,
+    encode_bitmap_cues_to_payload, find_companion_lyrics, isolate_vocals_pcm16_wav,
+    isolate_vocals_pcm16_wav_file, parse_pgs_sup_subtitles, parse_vobsub_subtitles,
+    read_audio_metadata_and_lyrics, write_audio_metadata_and_lyrics, AudioMetadataAndLyrics,
+    AudioMetadataUpdate, BitmapSubtitleCuePayload, CompanionLyricsMatch, DecodedBitmapSubtitleCue,
+    VocalIsolationReport,
 };
 pub use media_probe::{
     build_live_stream_ffmpeg_args, extract_embedded_cover_jpeg_ffmpeg,

@@ -2338,3 +2338,181 @@ pub fn move_file_to_trash(path: &std::path::Path) -> PlatformResult<()> {
     }
     Ok(())
 }
+
+// ============================================================================
+// Native Win32 2-Axis Scroll Wheel Injection (MOUSEEVENTF_WHEEL + MOUSEEVENTF_HWHEEL)
+// & Cross-Monitor Spanning Virtual Desktop Capture
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinMouseInputData {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinMouseInputEvent {
+    input_type: u32,
+    mi: WinMouseInputData,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SendInput(c_inputs: u32, p_inputs: *const WinMouseInputEvent, cb_size: i32) -> u32;
+}
+
+/// Injects native Win32 vertical (`MOUSEEVENTF_WHEEL`) and/or horizontal (`MOUSEEVENTF_HWHEEL`)
+/// mouse-wheel events matching macOS 2-axis `CGEventCreateScrollWheelEvent` semantics:
+/// - `vertical_down_notches`: positive scrolls downward
+/// - `horizontal_right_notches`: positive scrolls rightward across wide tables
+pub fn scroll_wheel_2axis(
+    vertical_down_notches: i32,
+    horizontal_right_notches: i32,
+) -> PlatformResult<()> {
+    const INPUT_MOUSE: u32 = 0;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const MOUSEEVENTF_HWHEEL: u32 = 0x01000;
+    const WHEEL_DELTA: i32 = 120;
+
+    let v_step = vertical_down_notches.clamp(-24, 24);
+    let h_step = horizontal_right_notches.clamp(-24, 24);
+    let mut events: Vec<WinMouseInputEvent> = Vec::with_capacity(2);
+    if v_step != 0 {
+        let delta = (-v_step).saturating_mul(WHEEL_DELTA) as u32;
+        events.push(WinMouseInputEvent {
+            input_type: INPUT_MOUSE,
+            mi: WinMouseInputData {
+                dx: 0,
+                dy: 0,
+                mouse_data: delta,
+                dw_flags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dw_extra_info: 0,
+            },
+        });
+    }
+    if h_step != 0 {
+        let delta = h_step.saturating_mul(WHEEL_DELTA) as u32;
+        events.push(WinMouseInputEvent {
+            input_type: INPUT_MOUSE,
+            mi: WinMouseInputData {
+                dx: 0,
+                dy: 0,
+                mouse_data: delta,
+                dw_flags: MOUSEEVENTF_HWHEEL,
+                time: 0,
+                dw_extra_info: 0,
+            },
+        });
+    }
+    if events.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe {
+        SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            std::mem::size_of::<WinMouseInputEvent>() as i32,
+        )
+    };
+    if sent == 0 {
+        return Err(PlatformError::Input(
+            "Win32 SendInput 注入滚轮事件被系统拦截（可能目标窗口为管理员权限）".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Injects a native Win32 horizontal scroll wheel step (`MOUSEEVENTF_HWHEEL`).
+pub fn scroll_wheel_horizontal(right_notches: i32) -> PlatformResult<()> {
+    scroll_wheel_2axis(0, right_notches)
+}
+
+/// Captures every connected Windows monitor and composites them at exact physical pixel positions
+/// into a single union bounding rectangle `(min_x, min_y, total_w, total_h)` for cross-monitor capture.
+pub fn capture_virtual_desktop_all_monitors() -> PlatformResult<(DisplayTargetInfo, RgbaFrame)> {
+    let monitors = xcap::Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
+    if monitors.is_empty() {
+        return Err(PlatformError::Capture("未检测到任何活动显示器".to_string()));
+    }
+
+    let mut tiles: Vec<(i32, i32, f64, bool, RgbaFrame)> = Vec::with_capacity(monitors.len());
+    for m in &monitors {
+        let img = m
+            .capture_image()
+            .map_err(|e| PlatformError::Capture(format!("跨屏捕获显示器失败: {e}")))?;
+        let mx = m.x().unwrap_or(0);
+        let my = m.y().unwrap_or(0);
+        let scale = f64::from(m.scale_factor().unwrap_or(1.0)).max(0.5);
+        let primary = m.is_primary().unwrap_or(false);
+        let frame = RgbaFrame::new(img.width(), img.height(), img.into_raw())?;
+        tiles.push((mx, my, scale, primary, frame));
+    }
+
+    let min_x = tiles.iter().map(|t| t.0).min().unwrap_or(0);
+    let min_y = tiles.iter().map(|t| t.1).min().unwrap_or(0);
+    let max_x = tiles
+        .iter()
+        .map(|t| t.0.saturating_add(t.4.width as i32))
+        .max()
+        .unwrap_or(1);
+    let max_y = tiles
+        .iter()
+        .map(|t| t.1.saturating_add(t.4.height as i32))
+        .max()
+        .unwrap_or(1);
+
+    let total_w = (max_x - min_x).clamp(1, 16_384) as u32;
+    let total_h = (max_y - min_y).clamp(1, 16_384) as u32;
+    if u64::from(total_w) * u64::from(total_h) > 134_217_728 {
+        return Err(PlatformError::Capture(
+            "多显示器联合画布像素超出安全内存上限".to_string(),
+        ));
+    }
+
+    let mut canvas = vec![0u8; (total_w as usize) * (total_h as usize) * 4];
+    for px in canvas.chunks_mut(4) {
+        px.copy_from_slice(&[15, 23, 42, 255]);
+    }
+    let dst_stride = (total_w as usize) * 4;
+
+    for (ox, oy, _, _, tile) in &tiles {
+        let base_x = (*ox - min_x).max(0) as usize;
+        let base_y = (*oy - min_y).max(0) as usize;
+        let copy_w = (tile.width as usize).min((total_w as usize).saturating_sub(base_x));
+        let copy_h = (tile.height as usize).min((total_h as usize).saturating_sub(base_y));
+        let src_stride = (tile.width as usize) * 4;
+        let copy_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let s_off = row * src_stride;
+            let d_off = (base_y + row) * dst_stride + base_x * 4;
+            canvas[d_off..d_off + copy_bytes]
+                .copy_from_slice(&tile.rgba[s_off..s_off + copy_bytes]);
+        }
+    }
+
+    let primary_scale = tiles
+        .iter()
+        .find(|t| t.3)
+        .or_else(|| tiles.first())
+        .map(|t| t.2)
+        .unwrap_or(1.0);
+    let info = DisplayTargetInfo {
+        display_id: u32::MAX,
+        name: format!("跨显示器联合桌面 ({} 屏 · {}×{})", tiles.len(), total_w, total_h),
+        x: min_x,
+        y: min_y,
+        width_px: total_w,
+        height_px: total_h,
+        scale_factor: primary_scale,
+        is_default: true,
+    };
+    let unified = RgbaFrame::new(total_w, total_h, canvas)?;
+    Ok((info, unified))
+}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     addItemToSplitDock,
     closePinWindow,
@@ -8,6 +9,8 @@
     frameUrl,
     getAppSettings,
     getPinMeta,
+    isTauriRuntime,
+    mediaUrl,
     nudgePinPosition,
     ocrPinImage,
     openExternalUrl,
@@ -22,6 +25,16 @@
     subscribeEvent,
     updatePinTransform,
   } from '../lib/api';
+  import {
+    checkAndDockPinToEdge,
+    decodePinAnimatedFrame,
+    getPinDynamicMedia,
+    getPinEdgeDockState,
+    setPinEdgePeekExpanded,
+    undockPinFromEdge,
+    type PinDynamicMediaState,
+    type PinEdgeDockState,
+  } from '../lib/apiCaptureStudioV17';
   import {
     computePinChromeMode,
     computePinMediaGeometry,
@@ -51,6 +64,31 @@
   let viewportH = $state(typeof window !== 'undefined' ? window.innerHeight : 320);
   let shellEl = $state<HTMLDivElement | null>(null);
   let badgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Item 8: Dynamic Animated GIF/APNG/WebP & Video Clip Pinning + Screen-Edge Magnetic Peek Docking
+  let dynamicMedia = $state<PinDynamicMediaState | null>(null);
+  let edgeDock = $state<PinEdgeDockState | null>(null);
+  let dynVideoEl = $state<HTMLVideoElement | null>(null);
+  let mediaPlaying = $state(true);
+  let mediaLoop = $state(true);
+  let mediaMuted = $state(true);
+  let mediaRate = $state<0.5 | 1 | 2>(1);
+  let animStepFrameId = $state<string | null>(null);
+  let animStepIndex = $state(0);
+  let moveCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let peekLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isEdgeDocked = $derived(Boolean(edgeDock && edgeDock.edge !== 'none'));
+  const isEdgePeekCollapsed = $derived(
+    Boolean(edgeDock && edgeDock.edge !== 'none' && edgeDock.peekCollapsed)
+  );
+  const dynamicMediaSrc = $derived.by(() => {
+    if (!dynamicMedia) return '';
+    if (!dynamicMedia.isVideo && dynamicMedia.inlineDataUrl) {
+      return dynamicMedia.inlineDataUrl;
+    }
+    return dynamicMedia.mediaId ? mediaUrl(dynamicMedia.mediaId) : '';
+  });
 
   const chromeMode = $derived(computePinChromeMode(viewportW, viewportH));
   const mediaGeom = $derived(
@@ -208,6 +246,9 @@
     let un1: (() => void) | null = null;
     let un2: (() => void) | null = null;
     let un3: (() => void) | null = null;
+    let un4: (() => void) | null = null;
+    let un5: (() => void) | null = null;
+    let unMoved: (() => void) | null = null;
 
     syncViewportSize();
     const onResize = () => syncViewportSize();
@@ -220,6 +261,17 @@
         // Keep subscribing so pin-updated / pins-updated can still recover metadata
       }
       if (disposed) return;
+
+      void getPinDynamicMedia(pinId)
+        .then((dyn) => {
+          if (!disposed) dynamicMedia = dyn;
+        })
+        .catch(() => {});
+      void getPinEdgeDockState(pinId)
+        .then((dock) => {
+          if (!disposed) edgeDock = dock;
+        })
+        .catch(() => {});
 
       const fn1 = await subscribeEvent<PinWindowMeta>('pin-updated', (updated) => {
         if (!disposed && updated && updated.pinId === pinId) {
@@ -253,8 +305,61 @@
       });
       if (disposed) {
         fn3();
-      } else {
-        un3 = fn3;
+        return;
+      }
+      un3 = fn3;
+
+      const fn4 = await subscribeEvent<PinDynamicMediaState>(
+        'pin-dynamic-media-updated',
+        (dyn) => {
+          if (!disposed && dyn && dyn.pinId === pinId) {
+            dynamicMedia = dyn;
+          }
+        }
+      );
+      if (disposed) {
+        fn4();
+        return;
+      }
+      un4 = fn4;
+
+      const fn5 = await subscribeEvent<PinEdgeDockState>('pin-edge-dock-updated', (dock) => {
+        if (!disposed && dock && dock.pinId === pinId) {
+          edgeDock = dock;
+          requestAnimationFrame(syncViewportSize);
+        }
+      });
+      if (disposed) {
+        fn5();
+        return;
+      }
+      un5 = fn5;
+
+      if (isTauriRuntime()) {
+        try {
+          const stopMoved = await getCurrentWindow().onMoved(() => {
+            if (disposed || !meta || meta.locked || meta.collapsed || meta.thumbnailMode) return;
+            if (edgeDock && (edgeDock.edge !== 'none' || edgeDock.locked)) return;
+            if (moveCheckTimer) clearTimeout(moveCheckTimer);
+            moveCheckTimer = setTimeout(() => {
+              moveCheckTimer = null;
+              if (disposed || !meta || meta.locked) return;
+              if (edgeDock && (edgeDock.edge !== 'none' || edgeDock.locked)) return;
+              const label = dynamicMedia?.fileName || (meta.isTextCard ? '文字便签' : '置顶贴图');
+              void checkAndDockPinToEdge(pinId, 12, '#38bdf8', label)
+                .then((dock) => {
+                  if (!disposed && dock.edge !== 'none') {
+                    edgeDock = dock;
+                  }
+                })
+                .catch(() => {});
+            }, 220);
+          });
+          if (disposed) stopMoved();
+          else unMoved = stopMoved;
+        } catch {
+          // Ignore window move hook errors in non-desktop previews
+        }
       }
     })();
 
@@ -264,7 +369,12 @@
       if (un1) un1();
       if (un2) un2();
       if (un3) un3();
+      if (un4) un4();
+      if (un5) un5();
+      if (unMoved) unMoved();
       if (badgeTimer) clearTimeout(badgeTimer);
+      if (moveCheckTimer) clearTimeout(moveCheckTimer);
+      if (peekLeaveTimer) clearTimeout(peekLeaveTimer);
     };
   });
 
@@ -523,6 +633,132 @@
     flashHud(`${Math.round(nextScale * 100)}%`);
   }
 
+  async function handleToggleDynamicPlay(): Promise<void> {
+    if (!dynamicMedia) return;
+    if (dynamicMedia.isVideo && dynVideoEl) {
+      if (dynVideoEl.paused || dynVideoEl.ended) {
+        dynVideoEl.playbackRate = mediaRate;
+        await dynVideoEl.play().catch(() => {});
+        mediaPlaying = true;
+      } else {
+        dynVideoEl.pause();
+        mediaPlaying = false;
+      }
+      return;
+    }
+    if (mediaPlaying) {
+      mediaPlaying = false;
+      try {
+        const fr = await decodePinAnimatedFrame(dynamicMedia.pinId, animStepIndex);
+        animStepFrameId = fr.frameId;
+        animStepIndex = fr.frameIndex;
+        flashHud(`已暂停 · 第 ${fr.frameIndex + 1}/${fr.frameCount} 帧`);
+      } catch (err) {
+        flashHud(String(err));
+      }
+    } else {
+      mediaPlaying = true;
+      animStepFrameId = null;
+      flashHud('继续循环播放');
+    }
+  }
+
+  async function handleStepDynamicFrame(delta: number): Promise<void> {
+    if (!dynamicMedia) return;
+    if (dynamicMedia.isVideo && dynVideoEl) {
+      dynVideoEl.pause();
+      mediaPlaying = false;
+      const dur = Number.isFinite(dynVideoEl.duration) ? dynVideoEl.duration : 0;
+      const nextTime = Math.max(0, Math.min(dur || 9999, dynVideoEl.currentTime + delta / 30));
+      dynVideoEl.currentTime = nextTime;
+      flashHud(`逐帧 ${nextTime.toFixed(2)}s`);
+      return;
+    }
+    mediaPlaying = false;
+    const total = Math.max(1, dynamicMedia.frameCount || 1);
+    const nextIdx = (animStepIndex + delta + total) % total;
+    try {
+      const fr = await decodePinAnimatedFrame(dynamicMedia.pinId, nextIdx);
+      animStepFrameId = fr.frameId;
+      animStepIndex = fr.frameIndex;
+      flashHud(`第 ${fr.frameIndex + 1}/${fr.frameCount} 帧`);
+    } catch (err) {
+      flashHud(String(err));
+    }
+  }
+
+  function handleCycleDynamicRate(): void {
+    const nextRate: 0.5 | 1 | 2 = mediaRate === 1 ? 2 : mediaRate === 2 ? 0.5 : 1;
+    mediaRate = nextRate;
+    if (dynVideoEl) {
+      dynVideoEl.playbackRate = nextRate;
+    }
+    flashHud(`倍速 ${nextRate}×`);
+  }
+
+  function handleToggleDynamicLoop(): void {
+    mediaLoop = !mediaLoop;
+    if (dynVideoEl) {
+      dynVideoEl.loop = mediaLoop;
+    }
+    flashHud(mediaLoop ? '循环播放开' : '单次播放');
+  }
+
+  function handleToggleDynamicMute(): void {
+    mediaMuted = !mediaMuted;
+    if (dynVideoEl) {
+      dynVideoEl.muted = mediaMuted;
+    }
+    flashHud(mediaMuted ? '已静音' : '已开启声音');
+  }
+
+  function handleShellMouseEnter(): void {
+    hovered = true;
+    syncViewportSize();
+    if (peekLeaveTimer) {
+      clearTimeout(peekLeaveTimer);
+      peekLeaveTimer = null;
+    }
+    if (isEdgePeekCollapsed && meta) {
+      void setPinEdgePeekExpanded(meta.pinId, true)
+        .then((dock) => {
+          edgeDock = dock;
+        })
+        .catch(() => {});
+    }
+  }
+
+  function handleShellMouseLeave(): void {
+    hovered = false;
+    if (isEdgeDocked && edgeDock && !edgeDock.peekCollapsed && !edgeDock.locked && meta) {
+      if (peekLeaveTimer) clearTimeout(peekLeaveTimer);
+      peekLeaveTimer = setTimeout(() => {
+        peekLeaveTimer = null;
+        if (!hovered && meta && edgeDock && edgeDock.edge !== 'none' && !edgeDock.locked) {
+          void setPinEdgePeekExpanded(meta.pinId, false)
+            .then((dock) => {
+              edgeDock = dock;
+            })
+            .catch(() => {});
+        }
+      }, 280);
+    }
+  }
+
+  async function handleUndockFromEdge(lockOff: boolean): Promise<void> {
+    if (!meta) return;
+    if (peekLeaveTimer) {
+      clearTimeout(peekLeaveTimer);
+      peekLeaveTimer = null;
+    }
+    try {
+      edgeDock = await undockPinFromEdge(meta.pinId, lockOff);
+      flashHud(lockOff ? '已取消贴边并锁定自由浮窗' : '已取消边缘贴边');
+    } catch (err) {
+      flashHud(String(err));
+    }
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (!meta) return;
     const lower = e.key.toLowerCase();
@@ -649,15 +885,11 @@
     class:click-through={meta.clickThrough}
     class:thumbnail-mode={Boolean(meta.thumbnailMode)}
     class:locked={Boolean(meta.locked)}
+    class:edge-peek-mode={isEdgePeekCollapsed}
     role="region"
     aria-label="桌面置顶贴图窗口"
-    onmouseenter={() => {
-      hovered = true;
-      syncViewportSize();
-    }}
-    onmouseleave={() => {
-      hovered = false;
-    }}
+    onmouseenter={handleShellMouseEnter}
+    onmouseleave={handleShellMouseLeave}
     onfocusin={() => {
       hovered = true;
       syncViewportSize();
@@ -671,7 +903,21 @@
     onwheel={handleWheel}
     oncontextmenu={openNativeMenu}
   >
-    {#if meta.collapsed}
+    {#if isEdgePeekCollapsed && edgeDock}
+      <button
+        type="button"
+        class="edge-peek-strip"
+        data-edge={edgeDock.edge}
+        aria-label={`展开贴边收纳的贴图（${edgeDock.label || '置顶贴图'}）`}
+        title={`悬停或点击展开：${edgeDock.label || '置顶贴图'}`}
+        onclick={() => meta && void setPinEdgePeekExpanded(meta.pinId, true).then((d) => (edgeDock = d))}
+      >
+        <span
+          class="peek-glow-bar"
+          style={`background: ${edgeDock.accentColor || '#38bdf8'}; box-shadow: 0 0 10px ${edgeDock.accentColor || '#38bdf8'};`}
+        ></span>
+      </button>
+    {:else if meta.collapsed}
       <!-- Compact Collapsed Title Chip -->
       <div
         class="collapsed-bar hud-glass"
@@ -736,6 +982,42 @@
               ondblclick={(e) => e.stopPropagation()}
             >{meta.cardText}</pre>
           </div>
+        {:else if dynamicMedia && dynamicMedia.isVideo}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            bind:this={dynVideoEl}
+            src={dynamicMediaSrc}
+            class="pin-img"
+            autoplay
+            playsinline
+            loop={mediaLoop}
+            muted={mediaMuted}
+            style:width={mediaGeom.widthCss}
+            style:height={mediaGeom.heightCss}
+            style:opacity={meta.opacity}
+            style:transform={mediaGeom.transformCss}
+            style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
+            onloadedmetadata={() => {
+              if (dynVideoEl) {
+                dynVideoEl.playbackRate = mediaRate;
+              }
+            }}
+            onplay={() => (mediaPlaying = true)}
+            onpause={() => (mediaPlaying = false)}
+          ></video>
+        {:else if dynamicMedia}
+          <img
+            src={animStepFrameId ? frameUrl(animStepFrameId) : dynamicMediaSrc || frameUrl(meta.frameId)}
+            alt="桌面置顶动态贴图内容"
+            class="pin-img"
+            class:thumb-cover={Boolean(meta.thumbnailMode)}
+            draggable="false"
+            style:width={mediaGeom.widthCss}
+            style:height={mediaGeom.heightCss}
+            style:opacity={meta.opacity}
+            style:transform={mediaGeom.transformCss}
+            style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
+          />
         {:else}
           <img
             src={frameUrl(meta.frameId)}
@@ -889,6 +1171,27 @@
             </button>
           {/if}
 
+          {#if isEdgeDocked}
+            <button
+              type="button"
+              class="micro-btn primary"
+              title="从屏幕边缘取消贴边并恢复自由悬浮"
+              aria-label="取消边缘自动隐藏贴边"
+              onclick={() => void handleUndockFromEdge(false)}
+            >
+              取消贴边
+            </button>
+            <button
+              type="button"
+              class="micro-btn"
+              title="取消贴边并锁定不再自动贴边"
+              aria-label="取消贴边并锁定不自动贴边"
+              onclick={() => void handleUndockFromEdge(true)}
+            >
+              锁定
+            </button>
+          {/if}
+
           <button
             type="button"
             class="micro-btn icon-only"
@@ -907,6 +1210,73 @@
           >
             ✕
           </button>
+        </div>
+      {/if}
+
+      {#if dynamicMedia && !meta.clickThrough && !meta.thumbnailMode}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="media-playbar hud-glass"
+          role="toolbar"
+          tabindex="-1"
+          aria-label="动态贴图播放控制栏"
+          onmousedown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            class="micro-btn primary"
+            aria-label={mediaPlaying ? '暂停动图或视频播放' : '继续播放动图或视频'}
+            onclick={() => void handleToggleDynamicPlay()}
+          >
+            {mediaPlaying ? '⏸ 暂停' : '▶ 播放'}
+          </button>
+          <button
+            type="button"
+            class="micro-btn icon-only"
+            title="上一帧"
+            aria-label="步退到上一帧"
+            onclick={() => void handleStepDynamicFrame(-1)}
+          >
+            ⏮
+          </button>
+          <button
+            type="button"
+            class="micro-btn icon-only"
+            title="下一帧"
+            aria-label="步进到下一帧"
+            onclick={() => void handleStepDynamicFrame(1)}
+          >
+            ⏭
+          </button>
+          <button
+            type="button"
+            class="micro-btn"
+            class:primary={mediaLoop}
+            aria-pressed={mediaLoop}
+            aria-label={mediaLoop ? '关闭循环播放' : '开启循环播放'}
+            onclick={handleToggleDynamicLoop}
+          >
+            循环
+          </button>
+          {#if dynamicMedia.isVideo}
+            <button
+              type="button"
+              class="micro-btn"
+              aria-pressed={!mediaMuted}
+              aria-label={mediaMuted ? '取消视频贴图静音' : '静音视频贴图'}
+              onclick={handleToggleDynamicMute}
+            >
+              {mediaMuted ? '🔇' : '🔊'}
+            </button>
+            <button
+              type="button"
+              class="micro-btn mono"
+              aria-label={`切换视频播放倍速，当前 ${mediaRate} 倍`}
+              onclick={handleCycleDynamicRate}
+            >
+              {mediaRate}×
+            </button>
+          {/if}
         </div>
       {/if}
 
@@ -1278,5 +1648,64 @@
     display: flex;
     gap: 4px;
     flex-shrink: 0;
+  }
+
+  .pin-shell.edge-peek-mode {
+    border-radius: 4px;
+  }
+
+  .pin-shell.edge-peek-mode::after {
+    display: none;
+  }
+
+  .edge-peek-strip {
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: none;
+    background: rgba(15, 23, 42, 0.92);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .peek-glow-bar {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 99px;
+    background: #38bdf8;
+    box-shadow: 0 0 10px #38bdf8;
+    opacity: 0.92;
+  }
+
+  .media-playbar {
+    position: absolute;
+    bottom: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 3px 6px;
+    border-radius: 99px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: calc(100% - 12px);
+    overflow-x: auto;
+    scrollbar-width: none;
+    z-index: 31;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+
+  .pin-shell.hovered .media-playbar,
+  .pin-shell:focus-within .media-playbar {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .media-playbar::-webkit-scrollbar {
+    display: none;
   }
 </style>

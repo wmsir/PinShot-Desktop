@@ -14,6 +14,11 @@ struct PinShotApp: App {
                 .environmentObject(playerController)
                 .environmentObject(studio)
                 .preferredColorScheme(.dark)
+                .onOpenURL { incomingUrl in
+                    if incomingUrl.scheme?.lowercased() == "pinshot" {
+                        let _ = IosSharedImportBridge.appGroupId
+                    }
+                }
                 .task {
                     await FwptTelemetryService.pingOnStartupIfAllowed()
                 }

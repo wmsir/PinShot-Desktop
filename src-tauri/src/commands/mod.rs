@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod clipboard;
 pub mod doc_studio;
+pub mod doc_v17;
 pub mod license;
 pub mod live_assist;
 pub mod media;
@@ -13,6 +14,7 @@ pub mod settings;
 pub mod sop;
 pub mod split;
 pub mod storage;
+pub mod studio_export;
 pub mod tools;
 pub mod translate;
 pub mod upload;

@@ -76,6 +76,21 @@
     type CameraPipTrackInfo,
     type CameraPipVisualShape,
   } from '../lib/apiCaptureUltimate';
+  import {
+    clampDualAudioGain,
+    createDefaultDualAudioMixConfig,
+    createDefaultKeystrokeHudConfig,
+    exportStudioDualStreamVideo,
+    formatDualAudioGainPct,
+    getActiveKeystrokesAtMs,
+    loadStudioKeystrokeTrack,
+    saveStudioKeystrokeTrack,
+    type DualStreamAudioMixConfig,
+    type KeystrokeHudConfig,
+    type KeystrokeHudPosition,
+    type KeystrokeHudTheme,
+    type RecordedKeystrokeEvent,
+  } from '../lib/apiCaptureStudioV17';
   import { clampVideoSegment, formatSecondsPrecise } from '../lib/videoSegment';
 
   type InspectorTab = 'canvas' | 'camera' | 'pip' | 'annotate' | 'audio' | 'export';
@@ -177,6 +192,17 @@
   let selectedAnnId = $state<string | null>(null);
   let selectedCueId = $state<string | null>(null);
 
+  // Item 6: Studio Keystroke HUD Track state
+  let keystrokeHud = $state<KeystrokeHudConfig>(createDefaultKeystrokeHudConfig());
+  let keystrokeEvents = $state<RecordedKeystrokeEvent[]>([]);
+  let selectedKeyIdx = $state<number | null>(null);
+  let keystrokePersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Item 7: Frame-Accurate Dual-Stream PiP & Dual-Audio Mix Export state
+  let dualAudioMix = $state<DualStreamAudioMixConfig>(createDefaultDualAudioMixConfig());
+  let pipShadowStrength = $state(0.55);
+  let pipSpeakerPulseEnabled = $state(true);
+
   // Studio export options
   let exportFormat = $state<StudioExportFormat>('mp4_h264');
   let exportResolution = $state<StudioExportResolution>('1080p');
@@ -213,6 +239,9 @@
   );
   const selectedAnn = $derived(project?.annotations.find((a) => a.id === selectedAnnId) ?? null);
   const selectedCue = $derived(project?.captions.cues.find((c) => c.id === selectedCueId) ?? null);
+  const selectedKeyEvent = $derived(
+    selectedKeyIdx !== null ? (keystrokeEvents[selectedKeyIdx] ?? null) : null
+  );
   const cursorMotionBlur = $derived(
     ((project?.cursor as ExtendedCursorConfig | undefined)?.motionBlur ?? 0.35)
   );
@@ -427,6 +456,125 @@
     ctx.lineWidth = Math.max(1.5, Math.min(w, h) * 0.016);
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
     ctx.stroke();
+    ctx.restore();
+  }
+
+  function scheduleKeystrokeTrackPersist(): void {
+    scheduleMutateRender();
+    if (keystrokePersistTimer) clearTimeout(keystrokePersistTimer);
+    keystrokePersistTimer = setTimeout(() => {
+      keystrokePersistTimer = null;
+      if (viewDisposed || !session) return;
+      void saveStudioKeystrokeTrack(session.videoPath, keystrokeHud, keystrokeEvents).catch(
+        () => {}
+      );
+    }, 260);
+  }
+
+  function patchKeystrokeHud(partial: Partial<KeystrokeHudConfig>): void {
+    keystrokeHud = { ...keystrokeHud, ...partial };
+    scheduleKeystrokeTrackPersist();
+  }
+
+  function handleAddKeystrokeAtPlayhead(): void {
+    const ev: RecordedKeystrokeEvent = {
+      timestampMs: Math.round(currentSrcMs),
+      label: 'Ctrl + Shift + P',
+      modifiers: ['Ctrl', 'Shift'],
+      isShortcut: true,
+    };
+    const next = [...keystrokeEvents, ev].sort((a, b) => a.timestampMs - b.timestampMs);
+    keystrokeEvents = next;
+    keystrokeHud = { ...keystrokeHud, enabled: true };
+    selectedKeyIdx = next.indexOf(ev);
+    inspectorTab = 'annotate';
+    scheduleKeystrokeTrackPersist();
+  }
+
+  function drawKeystrokeHudPillsOnCanvas(
+    ctx: CanvasRenderingContext2D,
+    canvasW: number,
+    canvasH: number,
+    cfg: KeystrokeHudConfig,
+    events: RecordedKeystrokeEvent[],
+    srcMs: number
+  ): void {
+    if (!cfg.enabled || events.length === 0) return;
+    const active = getActiveKeystrokesAtMs(events, srcMs, cfg.holdDurationMs, 3);
+    if (active.length === 0) return;
+
+    const palette: Record<
+      KeystrokeHudTheme,
+      { bg: string; border: string; fg: string }
+    > = {
+      glass_dark: {
+        bg: 'rgba(15, 23, 42, 0.86)',
+        border: 'rgba(148, 163, 184, 0.55)',
+        fg: '#f8fafc',
+      },
+      frost_light: {
+        bg: 'rgba(248, 250, 252, 0.92)',
+        border: 'rgba(148, 163, 184, 0.6)',
+        fg: '#0f172a',
+      },
+      neon_accent: {
+        bg: 'rgba(17, 24, 39, 0.90)',
+        border: 'rgba(56, 189, 248, 0.95)',
+        fg: '#7dd3fc',
+      },
+      minimal_mono: {
+        bg: 'rgba(24, 24, 27, 0.84)',
+        border: 'rgba(161, 161, 170, 0.45)',
+        fg: '#fafafa',
+      },
+    };
+    const colors = palette[cfg.theme] ?? palette.glass_dark;
+    const scale = Math.max(0.7, Math.min(1.8, cfg.scale || 1.0));
+    const fontSize = Math.round(Math.max(13, canvasH * 0.026 * scale));
+    const padX = Math.round(fontSize * 0.85);
+    const pillH = Math.round(fontSize * 1.9);
+    const gap = Math.round(fontSize * 0.65);
+
+    ctx.save();
+    ctx.font = `700 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const widths = active.map((a) => Math.round(ctx.measureText(a.event.label).width + padX * 2));
+    const totalW = widths.reduce((acc, w) => acc + w, 0) + gap * Math.max(0, widths.length - 1);
+    const margin = Math.max(18, Math.round(canvasH * 0.045));
+    let curX = Math.round((canvasW - totalW) * 0.5);
+    let y = canvasH - pillH - margin;
+    if (cfg.position === 'bottom_left') {
+      curX = margin;
+    } else if (cfg.position === 'bottom_right') {
+      curX = Math.max(margin, canvasW - totalW - margin);
+    } else if (cfg.position === 'top_center') {
+      y = margin;
+    }
+
+    for (let i = 0; i < active.length; i++) {
+      const item = active[i];
+      const pw = widths[i];
+      const r = Math.min(12, Math.round(pillH * 0.36));
+      ctx.save();
+      ctx.globalAlpha = item.alpha;
+      ctx.shadowColor = 'rgba(2, 6, 23, 0.48)';
+      ctx.shadowBlur = 12;
+      ctx.shadowOffsetY = 4;
+      ctx.fillStyle = colors.bg;
+      ctx.beginPath();
+      ctx.roundRect(curX, y, pw, pillH, r);
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = colors.border;
+      ctx.stroke();
+      ctx.fillStyle = colors.fg;
+      ctx.fillText(item.event.label, curX + pw * 0.5, y + pillH * 0.5 + 0.5);
+      ctx.restore();
+      curX += pw + gap;
+    }
     ctx.restore();
   }
 
@@ -701,6 +849,14 @@
           pipTrack
         );
       }
+      drawKeystrokeHudPillsOnCanvas(
+        ctx,
+        lastCanvasLayout.canvasWidth,
+        lastCanvasLayout.canvasHeight,
+        keystrokeHud,
+        keystrokeEvents,
+        currentSrcMs
+      );
     }
   }
 
@@ -718,6 +874,10 @@
     selectedZoomId = null;
     selectedAnnId = null;
     selectedCueId = null;
+    selectedKeyIdx = null;
+    keystrokeHud = createDefaultKeystrokeHudConfig();
+    keystrokeEvents = [];
+    dualAudioMix = createDefaultDualAudioMixConfig();
     pipTrack = null;
     pipVideoReady = false;
     if (!next) {
@@ -741,13 +901,18 @@
       img.src = frameUrl(next.coverFrameId);
     }
     try {
-      const [loaded, loadedPip] = await Promise.all([
+      const [loaded, loadedPip, loadedKeys] = await Promise.all([
         loadVideoStudioProject(next.videoPath),
         loadCameraPipSidecar(next.videoPath).catch(() => null),
+        loadStudioKeystrokeTrack(next.videoPath).catch(() => null),
       ]);
       if (seq !== projectLoadSeq || viewDisposed) return;
       project = loaded;
       pipTrack = loadedPip;
+      if (loadedKeys) {
+        keystrokeHud = loadedKeys.config;
+        keystrokeEvents = loadedKeys.events;
+      }
       detectedDurationMs = Math.max(500, loaded.durationMs || next.durationMs || 1000);
       selectedSegId = loaded.segments[0]?.id ?? null;
       selectedZoomId = loaded.zoomSegments[0]?.id ?? null;
@@ -920,6 +1085,10 @@
       if (pipPersistTimer) {
         clearTimeout(pipPersistTimer);
         pipPersistTimer = null;
+      }
+      if (keystrokePersistTimer) {
+        clearTimeout(keystrokePersistTimer);
+        keystrokePersistTimer = null;
       }
       if (pipVideoEl) {
         pipVideoEl.pause();
@@ -1264,31 +1433,91 @@
       }
       const resTarget = exportFormat === 'gif' ? '720p' : exportResolution;
       const baseStamps = renderStudioOverlayStampsForExport(project, resTarget);
-      let pipStamps: StudioOverlayStamp[] = [];
-      if (pipTrack && pipTrack.enabled && pipVideoReady) {
-        exportProgress = {
-          percent: 4,
-          stage: '正在合成摄像头画中画轨道…',
-          currentFrame: 0,
-          totalFrames: 1,
-        };
-        pipStamps = await buildCameraPipExportStamps(project, resTarget);
+      const useDualStreamPipeline = Boolean(
+        (pipTrack && pipTrack.enabled) ||
+          dualAudioMix.voiceDuckingEnabled ||
+          dualAudioMix.muteSystemAudio ||
+          dualAudioMix.muteCameraMic ||
+          Math.abs(dualAudioMix.systemAudioGain - 1.0) > 0.01 ||
+          Math.abs(dualAudioMix.cameraMicGain - 1.0) > 0.01 ||
+          (keystrokeHud.enabled && keystrokeEvents.length > 0)
+      );
+
+      if (useDualStreamPipeline) {
+        if (session) {
+          await saveStudioKeystrokeTrack(session.videoPath, keystrokeHud, keystrokeEvents).catch(
+            () => {}
+          );
+        }
+        const dualRes = await exportStudioDualStreamVideo({
+          studioRequest: {
+            project,
+            format: exportFormat,
+            resolution: exportFormat === 'gif' ? '720p' : exportResolution,
+            fps: exportFormat === 'gif' ? Math.min(15, exportFps) : exportFps,
+            targetPath: targetPath ?? null,
+            uploadAfter: exportUploadAfter,
+            overlayStamps: baseStamps,
+          },
+          pipConfig: {
+            enabled: Boolean(pipTrack && pipTrack.enabled),
+            pipVideoPath: pipTrack?.pipVideoPath ?? null,
+            corner: pipTrack?.corner ?? 'bottom_right',
+            shape: pipTrack?.shape ?? 'circle',
+            scale: pipTrack?.scale ?? 1.0,
+            mirrored: pipTrack?.mirrored ?? true,
+            shadowStrength: pipShadowStrength,
+            speakerPulseEnabled: pipSpeakerPulseEnabled,
+            hiddenSegmentIds: pipTrack?.hiddenSegmentIds ?? [],
+            hiddenRanges: (pipTrack?.hiddenRanges ?? []).map((r) => ({
+              startMs: r.startMs,
+              endMs: r.endMs,
+            })),
+          },
+          audioMix: dualAudioMix,
+          keystrokeHud,
+          keystrokes: keystrokeEvents,
+        });
+        lastExportedFilePath = dualRes.outputPath || '';
+        lastExportedUrl = dualRes.uploadedUrl || '';
+        const tags: string[] = [];
+        if (dualRes.pipComposited) tags.push('双流画中画');
+        if (dualRes.dualAudioMixed) tags.push('双音轨混音');
+        if (dualRes.duckingApplied) tags.push('人声闪避');
+        if (dualRes.keystrokeEventsRendered > 0) {
+          tags.push(`${dualRes.keystrokeEventsRendered} 条按键提示`);
+        }
+        const tagSummary = tags.length > 0 ? ` [${tags.join(' · ')}]` : '';
+        statusMsg = dualRes.uploadedUrl
+          ? `双流成片已导出并上传云端${tagSummary}：${dualRes.uploadedUrl}`
+          : `演播室成片已导出${tagSummary}（${dualRes.width}×${dualRes.height} · ${formatFileSize(dualRes.fileSizeBytes)}）：${dualRes.outputPath}`;
+      } else {
+        let pipStamps: StudioOverlayStamp[] = [];
+        if (pipTrack && pipTrack.enabled && pipVideoReady) {
+          exportProgress = {
+            percent: 4,
+            stage: '正在合成摄像头画中画轨道…',
+            currentFrame: 0,
+            totalFrames: 1,
+          };
+          pipStamps = await buildCameraPipExportStamps(project, resTarget);
+        }
+        const stamps = pipStamps.length > 0 ? [...baseStamps, ...pipStamps] : baseStamps;
+        const res = await exportStudioVideo({
+          project,
+          format: exportFormat,
+          resolution: exportFormat === 'gif' ? '720p' : exportResolution,
+          fps: exportFormat === 'gif' ? Math.min(15, exportFps) : exportFps,
+          targetPath: targetPath ?? null,
+          uploadAfter: exportUploadAfter,
+          overlayStamps: stamps,
+        });
+        lastExportedFilePath = res.outputPath || '';
+        lastExportedUrl = res.uploadedUrl || '';
+        statusMsg = res.uploadedUrl
+          ? `成片已导出并上传云端（分享链接已复制）：${res.uploadedUrl}`
+          : `演播室成片已导出（${res.width}×${res.height} · ${formatFileSize(res.fileSizeBytes)}）：${res.outputPath}`;
       }
-      const stamps = pipStamps.length > 0 ? [...baseStamps, ...pipStamps] : baseStamps;
-      const res = await exportStudioVideo({
-        project,
-        format: exportFormat,
-        resolution: exportFormat === 'gif' ? '720p' : exportResolution,
-        fps: exportFormat === 'gif' ? Math.min(15, exportFps) : exportFps,
-        targetPath: targetPath ?? null,
-        uploadAfter: exportUploadAfter,
-        overlayStamps: stamps,
-      });
-      lastExportedFilePath = res.outputPath || '';
-      lastExportedUrl = res.uploadedUrl || '';
-      statusMsg = res.uploadedUrl
-        ? `成片已导出并上传云端（分享链接已复制）：${res.uploadedUrl}`
-        : `演播室成片已导出（${res.width}×${res.height} · ${formatFileSize(res.fileSizeBytes)}）：${res.outputPath}`;
     } catch (err) {
       statusMsg = `演播室导出失败：${errText(err)}`;
     } finally {
@@ -2250,6 +2479,36 @@
                 </div>
               </div>
             {/if}
+
+            <!-- Track 5: Editable Keystroke HUD Track -->
+            {#if keystrokeHud.enabled || keystrokeEvents.length > 0}
+              <div class="track-row">
+                <div class="track-label">按键轨</div>
+                <div class="track-lane">
+                  {#each keystrokeEvents as kev, kIdx (`${kev.timestampMs}_${kIdx}`)}
+                    <button
+                      type="button"
+                      class="key-block"
+                      class:selected={selectedKeyIdx === kIdx}
+                      style:left={pct(kev.timestampMs)}
+                      style:width={widthPct(
+                        kev.timestampMs,
+                        Math.min(totalSrcMs, kev.timestampMs + keystrokeHud.holdDurationMs)
+                      )}
+                      aria-label={`按键事件 ${kev.label}（${formatMsPrecise(kev.timestampMs)}）`}
+                      onclick={() => {
+                        selectedKeyIdx = kIdx;
+                        inspectorTab = 'annotate';
+                        seekToSrcMs(kev.timestampMs + 60);
+                      }}
+                    >
+                      <span class="block-text mono">⌨ {kev.label}</span>
+                    </button>
+                  {/each}
+                  <div class="playhead-hair" style:left={pct(currentSrcMs)}></div>
+                </div>
+              </div>
+            {/if}
           </section>
         {/if}
       </main>
@@ -2855,6 +3114,27 @@
                     />
                     <span>水平镜像翻转人像画面</span>
                   </label>
+
+                  <label class="chk-row">
+                    <input
+                      type="checkbox"
+                      bind:checked={pipSpeakerPulseEnabled}
+                      aria-label="开启说话人声能量脉冲光环"
+                    />
+                    <span>说话人声能量脉冲光环（导出时随人声高亮）</span>
+                  </label>
+
+                  <label class="slider-row">
+                    <span>画中画投影浓度（{Math.round(pipShadowStrength * 100)}%）</span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      bind:value={pipShadowStrength}
+                      aria-label="调节摄像头画中画立体投影浓度"
+                    />
+                  </label>
                 {/if}
               </div>
 
@@ -3106,6 +3386,148 @@
                         }}
                       />
                     </label>
+                  </div>
+                {/if}
+              </div>
+
+              <!-- Keystroke HUD Track Section (Item 6) -->
+              <div class="ctrl-group feature-highlight">
+                <div class="row-between">
+                  <span class="ctrl-title">
+                    按键与快捷键提示轨（{keystrokeEvents.length} 条）
+                  </span>
+                  <button
+                    type="button"
+                    class="mini-chip"
+                    aria-label="在当前播放头添加一条快捷键提示"
+                    onclick={handleAddKeystrokeAtPlayhead}
+                  >
+                    + 添加按键
+                  </button>
+                </div>
+
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={keystrokeHud.enabled}
+                    aria-label="在演播室预览与导出成片中渲染按键提示胶囊"
+                    onchange={(e) => patchKeystrokeHud({ enabled: e.currentTarget.checked })}
+                  />
+                  <span>在预览与导出视频中渲染按键提示层</span>
+                </label>
+
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={keystrokeHud.showAllKeys}
+                    aria-label="允许显示普通单字符输入按键"
+                    onchange={(e) => patchKeystrokeHud({ showAllKeys: e.currentTarget.checked })}
+                  />
+                  <span>显示全部按键（默认仅显示快捷键与功能键，防止密码泄露）</span>
+                </label>
+
+                <span class="ctrl-title">显示位置</span>
+                <div class="ratio-grid" role="group" aria-label="选择按键提示显示位置">
+                  {#each [
+                    ['bottom_center', '底部居中'],
+                    ['bottom_left', '左下角'],
+                    ['bottom_right', '右下角'],
+                    ['top_center', '顶部居中'],
+                  ] as [posId, posLbl]}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={keystrokeHud.position === posId}
+                      aria-label={`按键提示位置设为${posLbl}`}
+                      onclick={() =>
+                        patchKeystrokeHud({ position: posId as KeystrokeHudPosition })}
+                    >
+                      {posLbl}
+                    </button>
+                  {/each}
+                </div>
+
+                <span class="ctrl-title">视觉主题</span>
+                <div class="ratio-grid" role="group" aria-label="选择按键提示视觉主题">
+                  {#each [
+                    ['glass_dark', '暗夜玻璃'],
+                    ['frost_light', '磨砂浅色'],
+                    ['neon_accent', '霓虹高亮'],
+                    ['minimal_mono', '极简等宽'],
+                  ] as [thId, thLbl]}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={keystrokeHud.theme === thId}
+                      aria-label={`按键提示主题设为${thLbl}`}
+                      onclick={() => patchKeystrokeHud({ theme: thId as KeystrokeHudTheme })}
+                    >
+                      {thLbl}
+                    </button>
+                  {/each}
+                </div>
+
+                <label class="slider-row">
+                  <span>停留时长（{keystrokeHud.holdDurationMs} ms）</span>
+                  <input
+                    type="range"
+                    min="500"
+                    max="3200"
+                    step="50"
+                    value={keystrokeHud.holdDurationMs}
+                    aria-label="调整按键胶囊停留时长"
+                    oninput={(e) =>
+                      patchKeystrokeHud({ holdDurationMs: Number(e.currentTarget.value) })}
+                  />
+                </label>
+
+                <label class="slider-row">
+                  <span>胶囊缩放（{keystrokeHud.scale.toFixed(2)}×）</span>
+                  <input
+                    type="range"
+                    min="0.7"
+                    max="1.8"
+                    step="0.05"
+                    value={keystrokeHud.scale}
+                    aria-label="调整按键胶囊显示缩放比例"
+                    oninput={(e) => patchKeystrokeHud({ scale: Number(e.currentTarget.value) })}
+                  />
+                </label>
+
+                {#if selectedKeyEvent && selectedKeyIdx !== null}
+                  <div class="sub-box">
+                    <div class="row-between">
+                      <strong>编辑选中按键</strong>
+                      <button
+                        type="button"
+                        class="mini-chip danger"
+                        aria-label="删除选中的按键事件"
+                        onclick={() => {
+                          const idxToRemove = selectedKeyIdx;
+                          if (idxToRemove === null) return;
+                          keystrokeEvents = keystrokeEvents.filter((_, i) => i !== idxToRemove);
+                          selectedKeyIdx = null;
+                          scheduleKeystrokeTrackPersist();
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      class="text-input mono"
+                      value={selectedKeyEvent.label}
+                      aria-label="编辑按键胶囊显示文本"
+                      oninput={(e) => {
+                        const val = e.currentTarget.value;
+                        const idxEdit = selectedKeyIdx;
+                        if (idxEdit === null) return;
+                        keystrokeEvents = keystrokeEvents.map((k, i) =>
+                          i === idxEdit ? { ...k, label: val } : k
+                        );
+                        scheduleKeystrokeTrackPersist();
+                      }}
+                    />
                   </div>
                 {/if}
               </div>
@@ -3440,6 +3862,118 @@
                   />
                   <span>自动响度提升 + 软限幅防破音（适合解说教程）</span>
                 </label>
+              </div>
+
+              <!-- Dual-Audio Stream Mix & Voice Ducking (Item 7) -->
+              <div class="ctrl-group feature-highlight">
+                <span class="ctrl-title">双音轨独立混音与人声闪避（导出生效）</span>
+
+                <div class="row-between">
+                  <span class="ctrl-title">
+                    系统音频增益（{formatDualAudioGainPct(
+                      dualAudioMix.systemAudioGain,
+                      dualAudioMix.muteSystemAudio
+                    )}）
+                  </span>
+                  <button
+                    type="button"
+                    class="mini-chip"
+                    class:danger={dualAudioMix.muteSystemAudio}
+                    aria-pressed={dualAudioMix.muteSystemAudio}
+                    aria-label={dualAudioMix.muteSystemAudio ? '取消静音系统音轨' : '静音系统音轨'}
+                    onclick={() =>
+                      (dualAudioMix = {
+                        ...dualAudioMix,
+                        muteSystemAudio: !dualAudioMix.muteSystemAudio,
+                      })}
+                  >
+                    {dualAudioMix.muteSystemAudio ? '已静音' : '静音系统音'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="2"
+                  step="0.05"
+                  value={dualAudioMix.systemAudioGain}
+                  aria-label="调节系统音频独立增益（0% 到 200%）"
+                  oninput={(e) =>
+                    (dualAudioMix = {
+                      ...dualAudioMix,
+                      systemAudioGain: clampDualAudioGain(Number(e.currentTarget.value)),
+                    })}
+                />
+
+                <div class="row-between">
+                  <span class="ctrl-title">
+                    摄像头 / 麦克风人声增益（{formatDualAudioGainPct(
+                      dualAudioMix.cameraMicGain,
+                      dualAudioMix.muteCameraMic
+                    )}）
+                  </span>
+                  <button
+                    type="button"
+                    class="mini-chip"
+                    class:danger={dualAudioMix.muteCameraMic}
+                    aria-pressed={dualAudioMix.muteCameraMic}
+                    aria-label={dualAudioMix.muteCameraMic
+                      ? '取消静音摄像头麦克风人声'
+                      : '静音摄像头麦克风人声'}
+                    onclick={() =>
+                      (dualAudioMix = {
+                        ...dualAudioMix,
+                        muteCameraMic: !dualAudioMix.muteCameraMic,
+                      })}
+                  >
+                    {dualAudioMix.muteCameraMic ? '已静音' : '静音人声'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="2"
+                  step="0.05"
+                  value={dualAudioMix.cameraMicGain}
+                  aria-label="调节摄像头或麦克风人声独立增益（0% 到 200%）"
+                  oninput={(e) =>
+                    (dualAudioMix = {
+                      ...dualAudioMix,
+                      cameraMicGain: clampDualAudioGain(Number(e.currentTarget.value)),
+                    })}
+                />
+
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={dualAudioMix.voiceDuckingEnabled}
+                    aria-label="开启人声闪避自动压低背景系统音量"
+                    onchange={(e) =>
+                      (dualAudioMix = {
+                        ...dualAudioMix,
+                        voiceDuckingEnabled: e.currentTarget.checked,
+                      })}
+                  />
+                  <span>人声闪避（解说说话时自动压低系统背景音）</span>
+                </label>
+
+                {#if dualAudioMix.voiceDuckingEnabled}
+                  <label class="slider-row">
+                    <span>闪避压低深度（{dualAudioMix.duckingReductionDb.toFixed(0)} dB）</span>
+                    <input
+                      type="range"
+                      min="-24"
+                      max="-3"
+                      step="1"
+                      value={dualAudioMix.duckingReductionDb}
+                      aria-label="调节人声闪避压低背景音的分贝深度"
+                      oninput={(e) =>
+                        (dualAudioMix = {
+                          ...dualAudioMix,
+                          duckingReductionDb: Number(e.currentTarget.value),
+                        })}
+                    />
+                  </label>
+                {/if}
               </div>
 
             <!-- TAB 5: Studio Export & Cloud Short-Link Share -->
@@ -4574,6 +5108,30 @@
   .srt-modal :global(.btn-secondary:hover:not(:disabled)) {
     background: rgba(51, 65, 85, 0.96);
     border-color: rgba(148, 163, 184, 0.48);
+    color: #ffffff;
+  }
+
+  .key-block {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    min-width: 34px;
+    border-radius: 5px;
+    border: 1px solid rgba(56, 189, 248, 0.65);
+    background: rgba(14, 165, 233, 0.28);
+    color: #e0f2fe;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 0 5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .key-block.selected {
+    background: rgba(2, 132, 199, 0.85);
+    border-color: #ffffff;
     color: #ffffff;
   }
 </style>

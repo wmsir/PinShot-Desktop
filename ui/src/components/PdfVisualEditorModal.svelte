@@ -6,15 +6,24 @@
     docPdfRenderPagesPreview,
     frameUrl,
     pickLocalImagePath,
+    pickMultipleDocumentPaths,
     pickSaveFilePath,
   } from '../lib/api';
   import {
-    docPdfFillForms,
     docPdfInspectForms,
     docPdfStampStraddleSeal,
     type PdfAcroFormField,
     type PdfFormFillItem,
   } from '../lib/apiScannerVaultUltimate';
+  import {
+    docPdfFillFormsLossless,
+    docPdfGenerateSigningCert,
+    docPdfSignDigital,
+    docPdfVerifySignatures,
+    type DigitalSignIdentityMode,
+    type GeneratedSigningIdentity,
+    type PdfSignatureVerifyReport,
+  } from '../lib/apiDocV17';
 
   export type PdfStampShape = 'circle' | 'oval' | 'rect';
   export type PdfAnnotationKind =
@@ -140,11 +149,27 @@
   let tamperSealEnabled = $state(false);
   let lastTamperDigest = $state('');
 
-  // Interactive PDF Form (AcroForm) Inspector & Filler State
+  // Interactive PDF Form (AcroForm), Digital Sign & Verify Drawer State
   let showFormDrawer = $state(false);
+  let rightDrawerTab = $state<'form' | 'sign' | 'verify'>('form');
   let acroFields = $state<PdfAcroFormField[]>([]);
   let formAddTamperSeal = $state(true);
   let activeFormFieldName = $state('');
+
+  // Item 12: Cryptographic X.509 / PKCS#7 Digital Sign & Verify State
+  let signMode = $state<DigitalSignIdentityMode>('self_issued');
+  let signCommonName = $state('合同签章人');
+  let signOrganization = $state('个人电子签章身份');
+  let signEmail = $state('');
+  let signReason = $state('确认文档条款并防篡改签封');
+  let signLocation = $state('本地签章');
+  let signAddVisibleStamp = $state(true);
+  let signCertPem = $state('');
+  let signKeyPem = $state('');
+  let signPkcs12Path = $state('');
+  let signPkcs12Password = $state('');
+  let generatedCertInfo = $state<GeneratedSigningIdentity | null>(null);
+  let verifyReport = $state<PdfSignatureVerifyReport | null>(null);
 
   // Dragging / Drawing on Canvas
   let overlayCanvasEl = $state<HTMLCanvasElement | null>(null);
@@ -260,6 +285,11 @@
         acroFields = await docPdfInspectForms(path, pwd.trim() || null);
       } catch {
         acroFields = [];
+      }
+      try {
+        verifyReport = await docPdfVerifySignatures(path);
+      } catch {
+        verifyReport = null;
       }
     } catch (e) {
       const msg = String(e);
@@ -1038,7 +1068,7 @@
     const target = await pickSaveFilePath(`${stem}_已填表.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
     if (!target) return;
 
-    loadingMsg = '正在将填写的表单内容与防伪摘要写入标准 PDF…';
+    loadingMsg = '正在以无损增量更新方式将填写的表单字段写入标准 PDF…';
     localError = '';
     try {
       const updates: PdfFormFillItem[] = acroFields.map((f) => ({
@@ -1046,7 +1076,7 @@
         value: f.value,
         checked: f.kind === 'checkbox' ? f.checked : null,
       }));
-      const res = await docPdfFillForms({
+      const res = await docPdfFillFormsLossless({
         pdfPath,
         password: unlockPassword.trim() || null,
         updates,
@@ -1054,14 +1084,119 @@
         targetPath: target,
       });
       lastTamperDigest = res.sha256Digest;
-      const sealMsg = formAddTamperSeal
-        ? `（防伪摘要 SHA-256: ${res.sha256Digest.slice(0, 16)}…）`
+      const modeTip = res.losslessIncremental
+        ? '（无损增量更新，100% 保留原文矢量字库与书签链接）'
         : '';
-      onNotify?.(`已导出填写后的 PDF（共写入 ${res.filledCount} 项）${sealMsg}：${res.savedPath}`);
+      const sealMsg = formAddTamperSeal
+        ? ` · 摘要 ${res.sha256Digest.slice(0, 16)}…`
+        : '';
+      onNotify?.(
+        `已导出填写后的 PDF（共写入 ${res.filledCount} 项）${modeTip}${sealMsg}：${res.savedPath}`
+      );
       onSaved?.(res.savedPath);
       onClose();
     } catch (e) {
       localError = `导出已填表 PDF 失败：${String(e)}`;
+    } finally {
+      loadingMsg = '';
+    }
+  }
+
+  async function generateLocalSigningCertNow(): Promise<void> {
+    loadingMsg = '正在生成本地自签发 X.509 数字证书与私钥…';
+    localError = '';
+    try {
+      const ident = await docPdfGenerateSigningCert({
+        commonName: signCommonName.trim() || '本地签章人',
+        organization: signOrganization.trim() || '个人签章身份',
+        email: signEmail.trim() || null,
+        validityDays: 365,
+      });
+      generatedCertInfo = ident;
+      signCertPem = ident.certPem;
+      signKeyPem = ident.privateKeyPem;
+      onNotify?.(`已生成数字签章身份（指纹 ${ident.sha256Fingerprint.slice(0, 16)}…）`);
+    } catch (e) {
+      localError = `生成本地签章证书失败：${String(e)}`;
+    } finally {
+      loadingMsg = '';
+    }
+  }
+
+  async function pickPkcs12CertFile(): Promise<void> {
+    const picked = await pickMultipleDocumentPaths('选择 PKCS#12 数字证书文件 (.p12 / .pfx)', [
+      'p12',
+      'pfx',
+    ]);
+    if (picked.length > 0) {
+      signPkcs12Path = picked[0];
+    }
+  }
+
+  async function signPdfDigitallyNow(): Promise<void> {
+    if (!pdfPath) return;
+    const stem = fileBaseName(pdfPath).replace(/\.pdf$/i, '') || '数字签章文档';
+    const target = await pickSaveFilePath(`${stem}_数字签章.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+
+    loadingMsg = '正在执行密码学数字签章并追加防篡改增量签封…';
+    localError = '';
+    try {
+      const res = await docPdfSignDigital({
+        pdfPath,
+        password: unlockPassword.trim() || null,
+        mode: signMode,
+        signerName: signCommonName.trim() || '本地签章人',
+        organization: signOrganization.trim() || null,
+        email: signEmail.trim() || null,
+        certPem: signMode === 'pem' ? signCertPem : null,
+        keyPem: signMode === 'pem' ? signKeyPem : null,
+        pkcs12Path: signMode === 'pkcs12' ? signPkcs12Path : null,
+        pkcs12Password: signMode === 'pkcs12' ? signPkcs12Password : null,
+        reason: signReason.trim() || null,
+        location: signLocation.trim() || null,
+        visibleStamp: signAddVisibleStamp
+          ? {
+              pageIndex: activePage?.sourcePageIndex ?? activeIdx,
+              rectNorm: [0.56, 0.78, 0.36, 0.12],
+            }
+          : null,
+        targetPath: target,
+      });
+      lastTamperDigest = res.sha256Digest;
+      onNotify?.(`已完成数字签章（签章人：${res.signerCn}）：${res.savedPath}`);
+      onSaved?.(res.savedPath);
+      try {
+        verifyReport = await docPdfVerifySignatures(res.savedPath);
+        rightDrawerTab = 'verify';
+        showFormDrawer = true;
+      } catch {
+        // Non-fatal
+      }
+    } catch (e) {
+      localError = `PDF 数字签章失败：${String(e)}`;
+    } finally {
+      loadingMsg = '';
+    }
+  }
+
+  async function verifyPdfSignaturesNow(): Promise<void> {
+    if (!pdfPath) return;
+    loadingMsg = '正在校验 PDF 全部数字签名字节范围与证书完整性…';
+    localError = '';
+    try {
+      verifyReport = await docPdfVerifySignatures(pdfPath);
+      showFormDrawer = true;
+      rightDrawerTab = 'verify';
+      if (verifyReport.totalSignatures === 0) {
+        onNotify?.('当前 PDF 未检出数字签名');
+      } else if (verifyReport.allValid) {
+        onNotify?.(`验真通过：全部 ${verifyReport.totalSignatures} 处数字签名完整有效`);
+      } else {
+        onNotify?.('警告：检测到文档在签名范围内被篡改或签名校验失败', true);
+      }
+    } catch (e) {
+      localError = `验证数字签名失败：${String(e)}`;
     } finally {
       loadingMsg = '';
     }
@@ -1165,19 +1300,57 @@
         <div class="editor-head-actions">
           <button
             type="button"
-            class={`btn btn-sm ${showFormDrawer ? 'btn-soft' : 'btn-secondary'}`}
-            aria-label="识别并填写 PDF 交互表单字段"
+            class={`btn btn-sm ${showFormDrawer && rightDrawerTab === 'form' ? 'btn-soft' : 'btn-secondary'}`}
+            aria-label="识别并无损填写 PDF 交互表单字段"
             disabled={Boolean(loadingMsg)}
             onclick={() => {
-              if (!showFormDrawer && acroFields.length === 0) {
-                void inspectPdfFormsNow();
+              if (showFormDrawer && rightDrawerTab === 'form') {
+                showFormDrawer = false;
               } else {
-                showFormDrawer = !showFormDrawer;
+                rightDrawerTab = 'form';
+                if (acroFields.length === 0) {
+                  void inspectPdfFormsNow();
+                } else {
+                  showFormDrawer = true;
+                }
               }
             }}
           >
             <Icon name="file-text" size={13} />
             <span>表单填写{acroFields.length > 0 ? ` (${acroFields.length})` : ''}</span>
+          </button>
+          <button
+            type="button"
+            class={`btn btn-sm ${showFormDrawer && rightDrawerTab === 'sign' ? 'btn-soft' : 'btn-secondary'}`}
+            aria-label="打开 PDF 数字证书签章面板"
+            disabled={Boolean(loadingMsg)}
+            onclick={() => {
+              if (showFormDrawer && rightDrawerTab === 'sign') {
+                showFormDrawer = false;
+              } else {
+                rightDrawerTab = 'sign';
+                showFormDrawer = true;
+              }
+            }}
+          >
+            <Icon name="key" size={13} />
+            <span>数字签章</span>
+          </button>
+          <button
+            type="button"
+            class={`btn btn-sm ${showFormDrawer && rightDrawerTab === 'verify' ? 'btn-soft' : 'btn-secondary'}`}
+            aria-label="打开 PDF 数字签名验真面板"
+            disabled={Boolean(loadingMsg)}
+            onclick={() => {
+              if (showFormDrawer && rightDrawerTab === 'verify') {
+                showFormDrawer = false;
+              } else {
+                void verifyPdfSignaturesNow();
+              }
+            }}
+          >
+            <Icon name="shield-check" size={13} />
+            <span>签名验真{verifyReport && verifyReport.totalSignatures > 0 ? ` (${verifyReport.totalSignatures})` : ''}</span>
           </button>
           <button
             type="button"
@@ -1681,110 +1854,346 @@
         </div>
 
         {#if showFormDrawer}
-          <aside class="acroform-drawer" aria-label="PDF 交互表单字段检查与填写面板">
-            <div class="form-drawer-head">
-              <strong>
-                <Icon name="file-text" size={14} />
-                <span>PDF 表单填写（{acroFields.length} 项）</span>
-              </strong>
+          <aside class="acroform-drawer" aria-label="PDF 表单填写、数字签章与验真工作面板">
+            <div class="drawer-tab-bar" role="tablist" aria-label="右侧工具抽屉切换">
               <button
                 type="button"
-                class="btn btn-secondary btn-sm"
-                aria-label="重新扫描 PDF 表单字段"
-                disabled={Boolean(loadingMsg)}
-                onclick={inspectPdfFormsNow}
+                role="tab"
+                aria-selected={rightDrawerTab === 'form'}
+                aria-label="切换到 PDF 无损表单填写页签"
+                class={`drawer-tab-btn ${rightDrawerTab === 'form' ? 'active' : ''}`}
+                onclick={() => (rightDrawerTab = 'form')}
               >
-                <Icon name="refresh" size={12} />
-                <span>刷新</span>
+                表单 ({acroFields.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightDrawerTab === 'sign'}
+                aria-label="切换到 PDF 数字证书签章页签"
+                class={`drawer-tab-btn ${rightDrawerTab === 'sign' ? 'active' : ''}`}
+                onclick={() => (rightDrawerTab = 'sign')}
+              >
+                数字签章
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightDrawerTab === 'verify'}
+                aria-label="切换到 PDF 数字签名验真页签"
+                class={`drawer-tab-btn ${rightDrawerTab === 'verify' ? 'active' : ''}`}
+                onclick={() => void verifyPdfSignaturesNow()}
+              >
+                验真 ({verifyReport?.totalSignatures ?? 0})
               </button>
             </div>
 
-            {#if acroFields.length === 0}
-              <div class="form-empty-note">
-                <p>当前文档未包含内置交互表单域。若是普通扫描表或静态表格，可直接使用上方「涂改液改字」或「自由文字」在任意栏位填字。</p>
+            {#if rightDrawerTab === 'form'}
+              <div class="form-drawer-head">
+                <strong>
+                  <Icon name="file-text" size={14} />
+                  <span>无损增量填表（{acroFields.length} 项）</span>
+                </strong>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="重新扫描 PDF 表单字段"
+                  disabled={Boolean(loadingMsg)}
+                  onclick={inspectPdfFormsNow}
+                >
+                  <Icon name="refresh" size={12} />
+                  <span>刷新</span>
+                </button>
               </div>
-            {:else}
-              <div class="form-fields-scroll">
-                {#each acroFields as fld (fld.objectNum + ':' + fld.name)}
-                  <div
-                    class={`form-field-item ${activeFormFieldName === fld.name ? 'active' : ''}`}
-                    role="group"
-                    aria-label={`表单字段 ${fld.label}`}
-                  >
-                    <div class="form-field-top">
-                      <span class="thumb-num mono">P{fld.pageIndex + 1}</span>
-                      <button
-                        type="button"
-                        class="field-jump-btn"
-                        aria-label={`定位到字段 ${fld.label}`}
-                        onclick={() => focusAcroFieldPage(fld)}
-                      >
-                        {fld.label}
-                      </button>
-                    </div>
-                    {#if fld.kind === 'checkbox'}
-                      <label class="opt-inline">
-                        <input
-                          type="checkbox"
-                          aria-label={`勾选表单项 ${fld.label}`}
-                          checked={fld.checked}
-                          disabled={fld.readOnly}
-                          onchange={(e) => {
-                            focusAcroFieldPage(fld);
-                            updateAcroFieldChecked(
-                              fld.name,
-                              (e.currentTarget as HTMLInputElement).checked
-                            );
-                          }}
-                        />
-                        <span>{fld.checked ? '已勾选 (✓)' : '未勾选'}</span>
-                      </label>
-                    {:else}
-                      <input
-                        type="text"
-                        class="mini-input form-full-input"
-                        placeholder={fld.readOnly ? '只读字段' : `填写 ${fld.label}`}
-                        aria-label={`填写表单字段 ${fld.label}`}
-                        value={fld.value}
-                        readonly={fld.readOnly}
-                        onfocus={() => focusAcroFieldPage(fld)}
-                        oninput={(e) =>
-                          updateAcroFieldText(
-                            fld.name,
-                            (e.currentTarget as HTMLInputElement).value
-                          )}
-                      />
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            {/if}
 
-            <div class="form-drawer-foot">
-              <label class="opt-inline">
-                <input
-                  type="checkbox"
-                  aria-label="在填表导出尾页附加 SHA-256 防伪核验签封摘要"
-                  bind:checked={formAddTamperSeal}
-                />
-                <span>附加 SHA-256 防伪核验签封</span>
-              </label>
-              {#if lastTamperDigest}
-                <div class="digest-chip mono" title={lastTamperDigest}>
-                  SHA-256: {lastTamperDigest.slice(0, 20)}…
+              {#if acroFields.length === 0}
+                <div class="form-empty-note">
+                  <p>当前文档未包含内置交互表单域。若是普通扫描表或静态表格，可直接使用上方「涂改液改字」或「自由文字」在任意栏位填字。</p>
+                </div>
+              {:else}
+                <div class="form-fields-scroll">
+                  {#each acroFields as fld (fld.objectNum + ':' + fld.name)}
+                    <div
+                      class={`form-field-item ${activeFormFieldName === fld.name ? 'active' : ''}`}
+                      role="group"
+                      aria-label={`表单字段 ${fld.label}`}
+                    >
+                      <div class="form-field-top">
+                        <span class="thumb-num mono">P{fld.pageIndex + 1}</span>
+                        <button
+                          type="button"
+                          class="field-jump-btn"
+                          aria-label={`定位到字段 ${fld.label}`}
+                          onclick={() => focusAcroFieldPage(fld)}
+                        >
+                          {fld.label}
+                        </button>
+                      </div>
+                      {#if fld.kind === 'checkbox'}
+                        <label class="opt-inline">
+                          <input
+                            type="checkbox"
+                            aria-label={`勾选表单项 ${fld.label}`}
+                            checked={fld.checked}
+                            disabled={fld.readOnly}
+                            onchange={(e) => {
+                              focusAcroFieldPage(fld);
+                              updateAcroFieldChecked(
+                                fld.name,
+                                (e.currentTarget as HTMLInputElement).checked
+                              );
+                            }}
+                          />
+                          <span>{fld.checked ? '已勾选 (✓)' : '未勾选'}</span>
+                        </label>
+                      {:else}
+                        <input
+                          type="text"
+                          class="mini-input form-full-input"
+                          placeholder={fld.readOnly ? '只读字段' : `填写 ${fld.label}`}
+                          aria-label={`填写表单字段 ${fld.label}`}
+                          value={fld.value}
+                          readonly={fld.readOnly}
+                          onfocus={() => focusAcroFieldPage(fld)}
+                          oninput={(e) =>
+                            updateAcroFieldText(
+                              fld.name,
+                              (e.currentTarget as HTMLInputElement).value
+                            )}
+                        />
+                      {/if}
+                    </div>
+                  {/each}
                 </div>
               {/if}
-              <button
-                type="button"
-                class="btn btn-primary btn-sm"
-                aria-label="保存并导出已填写表单的 PDF 文档"
-                disabled={(acroFields.length === 0 && !formAddTamperSeal) || Boolean(loadingMsg)}
-                onclick={exportFilledFormPdf}
-              >
-                <Icon name="save" size={13} />
-                <span>导出已填表 PDF</span>
-              </button>
-            </div>
+
+              <div class="form-drawer-foot">
+                <label class="opt-inline">
+                  <input
+                    type="checkbox"
+                    aria-label="在填表导出时附加 SHA-256 防伪核验摘要"
+                    bind:checked={formAddTamperSeal}
+                  />
+                  <span>附加 SHA-256 防伪核验摘要</span>
+                </label>
+                {#if lastTamperDigest}
+                  <div class="digest-chip mono" title={lastTamperDigest}>
+                    SHA-256: {lastTamperDigest.slice(0, 20)}…
+                  </div>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  aria-label="以无损增量更新方式保存已填写表单的 PDF 文档"
+                  disabled={(acroFields.length === 0 && !formAddTamperSeal) || Boolean(loadingMsg)}
+                  onclick={exportFilledFormPdf}
+                >
+                  <Icon name="save" size={13} />
+                  <span>无损导出已填表 PDF</span>
+                </button>
+              </div>
+            {:else if rightDrawerTab === 'sign'}
+              <div class="form-drawer-head">
+                <strong>
+                  <Icon name="key" size={14} />
+                  <span>数字证书签章 (PKCS#7)</span>
+                </strong>
+              </div>
+
+              <div class="form-fields-scroll">
+                <div class="form-field-item">
+                  <span class="opt-hint">签章证书来源</span>
+                  <select
+                    class="mini-select form-full-input"
+                    aria-label="选择数字签章证书来源"
+                    bind:value={signMode}
+                  >
+                    <option value="self_issued">一键生成本地签章身份 (X.509)</option>
+                    <option value="pkcs12">导入 PKCS#12 证书 (.p12 / .pfx)</option>
+                    <option value="pem">粘贴 PEM 证书与私钥</option>
+                  </select>
+                </div>
+
+                {#if signMode === 'self_issued'}
+                  <div class="form-field-item">
+                    <input
+                      type="text"
+                      class="mini-input form-full-input"
+                      placeholder="签章人姓名 / CN"
+                      aria-label="输入数字签章人姓名"
+                      bind:value={signCommonName}
+                    />
+                    <input
+                      type="text"
+                      class="mini-input form-full-input"
+                      placeholder="所属组织 / 部门（可选）"
+                      aria-label="输入签章人所属组织"
+                      bind:value={signOrganization}
+                    />
+                    <input
+                      type="email"
+                      class="mini-input form-full-input"
+                      placeholder="联系邮箱（可选）"
+                      aria-label="输入签章人联系邮箱"
+                      bind:value={signEmail}
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      aria-label="预览并生成本地自签发 X.509 签章证书"
+                      disabled={Boolean(loadingMsg)}
+                      onclick={generateLocalSigningCertNow}
+                    >
+                      <Icon name="sparkles" size={12} />
+                      <span>生成/刷新本地签章身份</span>
+                    </button>
+                    {#if generatedCertInfo}
+                      <div class="digest-chip mono" title={generatedCertInfo.sha256Fingerprint}>
+                        指纹: {generatedCertInfo.sha256Fingerprint.slice(0, 18)}…
+                      </div>
+                    {/if}
+                  </div>
+                {:else if signMode === 'pkcs12'}
+                  <div class="form-field-item">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      aria-label="选择本地 .p12 或 .pfx 证书文件"
+                      onclick={pickPkcs12CertFile}
+                    >
+                      <Icon name="folder" size={12} />
+                      <span>{signPkcs12Path ? fileBaseName(signPkcs12Path) : '选择 .p12 / .pfx 文件'}</span>
+                    </button>
+                    <input
+                      type="password"
+                      class="mini-input form-full-input"
+                      placeholder="证书保护密码（无密码可留空）"
+                      aria-label="输入 .p12 或 .pfx 证书密码"
+                      bind:value={signPkcs12Password}
+                    />
+                  </div>
+                {:else}
+                  <div class="form-field-item">
+                    <textarea
+                      rows="4"
+                      class="mini-textarea mono"
+                      placeholder="粘贴 -----BEGIN CERTIFICATE----- PEM 证书"
+                      aria-label="粘贴 PEM 格式 X.509 证书内容"
+                      bind:value={signCertPem}
+                    ></textarea>
+                    <textarea
+                      rows="4"
+                      class="mini-textarea mono"
+                      placeholder="粘贴 -----BEGIN PRIVATE KEY----- 私钥"
+                      aria-label="粘贴 PEM 格式私钥内容"
+                      bind:value={signKeyPem}
+                    ></textarea>
+                  </div>
+                {/if}
+
+                <div class="form-field-item">
+                  <input
+                    type="text"
+                    class="mini-input form-full-input"
+                    placeholder="签署原因（如：审批通过）"
+                    aria-label="输入数字签署原因"
+                    bind:value={signReason}
+                  />
+                  <input
+                    type="text"
+                    class="mini-input form-full-input"
+                    placeholder="签署地点（可选）"
+                    aria-label="输入数字签署地点"
+                    bind:value={signLocation}
+                  />
+                  <label class="opt-inline">
+                    <input
+                      type="checkbox"
+                      aria-label="在当前页右下角附加可视化数字签章印记"
+                      bind:checked={signAddVisibleStamp}
+                    />
+                    <span>当前页右下角显示可视化签章框</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-drawer-foot">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  aria-label="执行数字签章并导出已签封 PDF"
+                  disabled={Boolean(loadingMsg)}
+                  onclick={signPdfDigitallyNow}
+                >
+                  <Icon name="shield-check" size={13} />
+                  <span>立即数字签章并导出 PDF</span>
+                </button>
+              </div>
+            {:else}
+              <div class="form-drawer-head">
+                <strong>
+                  <Icon name="shield-check" size={14} />
+                  <span>签名验真结果</span>
+                </strong>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="重新校验当前 PDF 的全部数字签名"
+                  disabled={Boolean(loadingMsg)}
+                  onclick={verifyPdfSignaturesNow}
+                >
+                  <Icon name="refresh" size={12} />
+                  <span>重新验真</span>
+                </button>
+              </div>
+
+              {#if !verifyReport || verifyReport.totalSignatures === 0}
+                <div class="form-empty-note">
+                  <p>当前 PDF 文档中未检测到标准数字签名。可切换至「数字签章」页签为其追加防篡改数字签名。</p>
+                </div>
+              {:else}
+                <div class="form-fields-scroll">
+                  {#each verifyReport.signatures as sig (sig.objectNum)}
+                    <div class="form-field-item">
+                      <div class="form-field-top">
+                        <span
+                          class={`sig-status-pill ${
+                            sig.status === 'valid'
+                              ? 'sig-ok'
+                              : sig.status === 'valid_with_subsequent_updates'
+                                ? 'sig-warn'
+                                : 'sig-bad'
+                          }`}
+                        >
+                          {sig.status === 'valid'
+                            ? '签名有效'
+                            : sig.status === 'valid_with_subsequent_updates'
+                              ? '签后有增量更新'
+                              : '已被篡改/无效'}
+                        </span>
+                      </div>
+                      <div class="sig-meta-line"><strong>签章人：</strong>{sig.signerCn || '未知'}</div>
+                      {#if sig.issuerCn}
+                        <div class="sig-meta-line"><strong>签发机构：</strong>{sig.issuerCn}</div>
+                      {/if}
+                      {#if sig.signingTime}
+                        <div class="sig-meta-line mono"><strong>签署时间：</strong>{sig.signingTime}</div>
+                      {/if}
+                      {#if sig.validFrom && sig.validTo}
+                        <div class="sig-meta-line mono">
+                          <strong>证书有效期：</strong>{sig.validFrom.slice(0, 10)} ~ {sig.validTo.slice(0, 10)}
+                        </div>
+                      {/if}
+                      <div class="sig-meta-line">
+                        <strong>摘要校验：</strong>{sig.digestMatches ? '一致 ✓' : '不匹配 ✗'} ·
+                        <strong>覆盖全文：</strong>{sig.coversWholeDocument ? '是' : '存在后续修订'}
+                      </div>
+                      <div class="opt-hint">{sig.summary}</div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
           </aside>
         {/if}
       </div>
@@ -2090,6 +2499,70 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .drawer-tab-bar {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .drawer-tab-btn {
+    height: 26px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0 4px;
+  }
+
+  .drawer-tab-btn.active {
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
+    border-color: var(--brand-primary);
+  }
+
+  .mini-textarea {
+    width: 100%;
+    padding: 5px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 10.5px;
+    resize: vertical;
+  }
+
+  .sig-status-pill {
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .sig-ok {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+  }
+
+  .sig-warn {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .sig-bad {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .sig-meta-line {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+    word-break: break-all;
   }
 
   .page-sidebar {

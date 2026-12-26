@@ -4,6 +4,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import PhotoAiPanel, { type PhotoAiAppliedPayload } from '../components/PhotoAiPanel.svelte';
+  import PhotoAnimTimelineBar from '../components/PhotoAnimTimelineBar.svelte';
   import PhotoArchiveAndGifModal, {
     type ArchiveGifStudioTab,
   } from '../components/PhotoArchiveAndGifModal.svelte';
@@ -34,7 +35,6 @@
     openPhotoFolderInViewer,
     openPhotoInEditor,
     openSplitCompare,
-    photoExportAnimationFrames,
     photoExtractAnimationFrame,
     photoExtractIcoEntry,
     photoExtractPdfImages,
@@ -132,6 +132,9 @@
     type SpotHealStroke,
   } from '../lib/photoBeauty';
   import { modalFocus, preferredScrollBehavior } from '../lib/uiUtils';
+  import {
+    isArchivePasswordRequiredError,
+  } from '../lib/apiPhotoV17';
   import {
     formatFileSize,
     type PhotoEditorSession,
@@ -333,6 +336,7 @@
   let showGalleryWallModal = $state(false);
   let showArchiveGifModal = $state(false);
   let archiveGifInitialTab = $state<ArchiveGifStudioTab>('archive');
+  let pendingLockedArchivePath = $state<string | null>(null);
   let showQuadCompareModal = $state(false);
   let showPsdLayersDrawer = $state(false);
   let activeArchive = $state<ArchiveInspectResult | null>(null);
@@ -392,6 +396,10 @@
   let animFrameIndex = $state(0);
   let animStepUrl = $state<string | null>(null);
   let animStepping = $state(false);
+  let animTimelineBarRef = $state<{
+    togglePlayPause: () => Promise<void>;
+    stepToFrame: (targetIndex: number) => Promise<void>;
+  } | null>(null);
 
   // Live Pixel Eyedropper Loupe (`K`)
   let eyedropperActive = $state(false);
@@ -1102,14 +1110,26 @@
   async function openArchiveDirectly(archivePath: string): Promise<void> {
     loadingPhoto = true;
     loadError = '';
-    const info = await photoInspectArchive(archivePath);
-    activeArchiveFolder = '__ALL__';
-    archiveDecodeCache.clear();
-    workspaceMode = 'viewer';
-    await loadAndHydrateArchiveEntry(info, info.entries[0]?.index ?? 0);
-    flashToast(
-      `已直读打开图包「${info.archiveName}」（共 ${info.totalImages} 张，零临时文件残留）`
-    );
+    try {
+      const info = await photoInspectArchive(archivePath);
+      activeArchiveFolder = '__ALL__';
+      archiveDecodeCache.clear();
+      workspaceMode = 'viewer';
+      await loadAndHydrateArchiveEntry(info, info.entries[0]?.index ?? 0);
+      flashToast(
+        `已直读打开图包「${info.archiveName}」（共 ${info.totalImages} 张，零临时文件残留）`
+      );
+    } catch (err) {
+      loadingPhoto = false;
+      if (isArchivePasswordRequiredError(err)) {
+        pendingLockedArchivePath = archivePath;
+        archiveGifInitialTab = 'archive';
+        showArchiveGifModal = true;
+        flashToast('该压缩包已加密，请输入密码在内存中安全解锁');
+        return;
+      }
+      throw err;
+    }
   }
 
   function exitArchiveMode(): void {
@@ -1420,30 +1440,47 @@
     }
   }
 
-  // ---------- Animated GIF / WebP Frame Stepper & Extractor ----------
+  // ---------- Animated GIF / APNG / WebP Frame Stepper & Timeline Handler ----------
+
+  async function handleAnimTimelineFrameDisplay(
+    dataUrl: string | null,
+    frameIndex: number,
+    isPaused: boolean
+  ): Promise<void> {
+    animPaused = isPaused;
+    animFrameIndex = frameIndex;
+    if (!dataUrl) {
+      animStepUrl = null;
+      return;
+    }
+    try {
+      const img = await loadImageElement(dataUrl);
+      animStepUrl = dataUrl;
+      sourceImage = img;
+      srcWidth = img.naturalWidth || srcWidth;
+      srcHeight = img.naturalHeight || srcHeight;
+      schedulePreviewRender(false);
+    } catch (err) {
+      flashToast(`显示第 ${frameIndex + 1} 帧失败：${errMsg(err)}`);
+    }
+  }
 
   async function stepAnimationFrame(targetIndex: number): Promise<void> {
+    if (animTimelineBarRef) {
+      await animTimelineBarRef.stepToFrame(targetIndex);
+      return;
+    }
     if (!session?.sourcePath || !session.isAnimated || animStepping) return;
     const total = Math.max(1, session.frameCount);
     const wrapped = ((targetIndex % total) + total) % total;
     animPaused = true;
     animFrameIndex = wrapped;
 
-    if (session.formatLabel.toUpperCase() !== 'GIF') {
-      flashToast('当前格式支持实时播放与保存当前画面，单帧拆解支持 GIF 动图');
-      return;
-    }
-
     animStepping = true;
     try {
       const fid = await photoExtractAnimationFrame(session.sourcePath, wrapped);
       const url = frameUrl(fid);
-      const img = await loadImageElement(url);
-      animStepUrl = url;
-      sourceImage = img;
-      srcWidth = img.naturalWidth || srcWidth;
-      srcHeight = img.naturalHeight || srcHeight;
-      schedulePreviewRender(false);
+      await handleAnimTimelineFrameDisplay(url, wrapped, true);
     } catch (err) {
       flashToast(`提取第 ${wrapped + 1} 帧失败：${errMsg(err)}`);
     } finally {
@@ -1453,27 +1490,16 @@
 
   function toggleAnimationPlayPause(): void {
     if (!session?.isAnimated) return;
+    if (animTimelineBarRef) {
+      void animTimelineBarRef.togglePlayPause();
+      return;
+    }
     if (animPaused) {
       animPaused = false;
       animStepUrl = null;
       flashToast('继续播放动图');
     } else {
       void stepAnimationFrame(animFrameIndex);
-    }
-  }
-
-  async function handleExportAllAnimationFrames(): Promise<void> {
-    if (!session?.sourcePath || !session.isAnimated || busyLabel) return;
-    const dir = await pickDirectoryPath('选择动图逐帧导出目标文件夹');
-    if (!dir) return;
-    busyLabel = '正在拆解导出动图全部帧…';
-    try {
-      const count = await photoExportAnimationFrames(session.sourcePath, dir);
-      flashToast(`已成功拆解并导出 ${count} 帧高清 PNG 到 ${dir}`);
-    } catch (err) {
-      flashToast(`动图拆帧失败：${errMsg(err)}`);
-    } finally {
-      busyLabel = '';
     }
   }
 
@@ -4436,82 +4462,21 @@
             </div>
           {/if}
 
-          <!-- Animated GIF / WebP / APNG Floating Playback & Frame Stepper Bar -->
+          <!-- Animated GIF / APNG / Animated WebP Frame-by-Frame Player & 1-Click Unpacker Bar -->
           {#if workspaceMode === 'viewer' && session?.isAnimated && !slideshowActive}
-            <div
-              class="pe-anim-bar no-print"
-              role="toolbar"
-              tabindex="-1"
-              aria-label="动图播放与逐帧拆解控制栏"
-              onpointerdown={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                class="pe-hud-btn primary"
-                title="播放 / 暂停动图 (Space)"
-                aria-label={animPaused ? '恢复播放动图' : '暂停动图并进入逐帧查看'}
-                onclick={toggleAnimationPlayPause}
-              >
-                <Icon name={animPaused ? 'play' : 'pause'} size={12} />
-                {animPaused ? '播放' : '暂停'}
-              </button>
-
-              {#if session.formatLabel.toUpperCase() === 'GIF'}
-                <button
-                  type="button"
-                  class="pe-hud-btn"
-                  disabled={animStepping}
-                  title="上一帧 (,)"
-                  aria-label="切换到动图上一帧"
-                  onclick={() => void stepAnimationFrame(animFrameIndex - 1)}
-                >
-                  ‹ 上一帧
-                </button>
-                <input
-                  type="range"
-                  class="pe-anim-range"
-                  min="0"
-                  max={Math.max(0, session.frameCount - 1)}
-                  step="1"
-                  value={animFrameIndex}
-                  aria-label="拖动定位动图指定帧"
-                  onchange={(e) =>
-                    void stepAnimationFrame(Number((e.currentTarget as HTMLInputElement).value))}
-                />
-                <span class="mono pe-anim-count">
-                  {animFrameIndex + 1} / {session.frameCount}
-                </span>
-                <button
-                  type="button"
-                  class="pe-hud-btn"
-                  disabled={animStepping}
-                  title="下一帧 (.)"
-                  aria-label="切换到动图下一帧"
-                  onclick={() => void stepAnimationFrame(animFrameIndex + 1)}
-                >
-                  下一帧 ›
-                </button>
-                <button
-                  type="button"
-                  class="pe-hud-btn"
-                  aria-label="保存当前定格帧为 PNG 图片"
-                  onclick={() => void handleSaveAs(`_frame_${animFrameIndex + 1}`)}
-                >
-                  存当前帧
-                </button>
-                <button
-                  type="button"
-                  class="pe-hud-btn"
-                  disabled={Boolean(busyLabel)}
-                  aria-label="将动图全部帧批量拆解导出到文件夹"
-                  onclick={handleExportAllAnimationFrames}
-                >
-                  拆解全部帧
-                </button>
-              {:else}
-                <span class="mono pe-anim-count">共 {session.frameCount} 帧 · 实时动画播放中</span>
-              {/if}
-            </div>
+            <PhotoAnimTimelineBar
+              bind:this={animTimelineBarRef}
+              sourcePath={session.sourcePath}
+              formatLabel={session.formatLabel}
+              frameCount={session.frameCount}
+              frameDelaysMs={session.frameDelaysMs}
+              paused={animPaused}
+              currentFrameIndex={animFrameIndex}
+              onFrameDisplay={(url, idx, isPaused) =>
+                void handleAnimTimelineFrameDisplay(url, idx, isPaused)}
+              onSaveCurrentFrame={(idx) => void handleSaveAs(`_frame_${idx + 1}`)}
+              onNotify={flashToast}
+            />
           {/if}
 
           <!-- Eagle-Eye Navigator Minimap (auto-appears when zoomed larger than viewport) -->
@@ -6397,14 +6362,19 @@
         defaultTargetDir={session?.folderPath ?? ''}
         {activeArchive}
         {activeArchiveEntryIndex}
+        initialArchivePath={pendingLockedArchivePath}
         onOpenArchiveInViewer={(archive, entryIndex, decoded) => {
           showArchiveGifModal = false;
+          pendingLockedArchivePath = null;
           workspaceMode = 'viewer';
           activeArchiveFolder = '__ALL__';
           void loadAndHydrateArchiveEntry(archive, entryIndex, decoded);
         }}
         onNotify={flashToast}
-        onClose={() => (showArchiveGifModal = false)}
+        onClose={() => {
+          showArchiveGifModal = false;
+          pendingLockedArchivePath = null;
+        }}
       />
     </div>
   {/if}
@@ -6994,37 +6964,6 @@
     background: rgba(255, 255, 255, 0.18);
     margin: 0 4px;
     flex-shrink: 0;
-  }
-
-  /* Animated GIF Floating Control Bar */
-  .pe-anim-bar {
-    position: absolute;
-    bottom: 62px;
-    left: 50%;
-    transform: translateX(-50%);
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    border-radius: 10px;
-    background: rgba(17, 20, 30, 0.9);
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    color: #f8fafc;
-    font-size: 12px;
-    z-index: 27;
-    max-width: calc(100% - 28px);
-    overflow-x: auto;
-  }
-
-  .pe-anim-range {
-    width: 116px;
-    accent-color: #3b82f6;
-  }
-
-  .pe-anim-count {
-    font-size: 11.5px;
-    color: #cbd5e1;
-    white-space: nowrap;
   }
 
   /* Slideshow, Archive Direct Comic Reader & Dirty Save Floating Banners */

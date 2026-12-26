@@ -435,9 +435,77 @@ jobs:
             "dist-release/PinShot-${VERSION}-android-play.aab" \
             --clobber --repo "$GITHUB_REPOSITORY"
 
+  build-ios:
+    name: Build iOS / iPadOS Unsigned Release IPA (PinShotCore Tests + XcodeGen)
+    needs: verify
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run PinShotCore Swift Package unit tests
+        working-directory: ios/Packages/PinShotCore
+        run: swift test
+
+      - name: Generate Xcode project via XcodeGen
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Build unsigned iOS Release app archive
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project PinShot.xcodeproj \
+            -scheme PinShot \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build-ipa \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package Payload/PinShot.app into unsigned .ipa
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_BUNDLE="ios/build-ipa/Build/Products/Release-iphoneos/PinShot.app"
+          if [[ ! -d "$APP_BUNDLE" ]]; then
+            echo "::error::Missing iOS Release bundle at $APP_BUNDLE" >&2
+            exit 1
+          fi
+          mkdir -p dist-release
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_BUNDLE" "$STAGE_DIR/Payload/PinShot.app"
+          (cd "$STAGE_DIR" && zip -qry "PinShot-${VERSION}-ios-unsigned.ipa" Payload)
+          mv "$STAGE_DIR/PinShot-${VERSION}-ios-unsigned.ipa" "dist-release/PinShot-${VERSION}-ios-unsigned.ipa"
+          ls -lh "dist-release/PinShot-${VERSION}-ios-unsigned.ipa"
+
+      - name: Upload iOS unsigned .ipa to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            "dist-release/PinShot-${VERSION}-ios-unsigned.ipa" \
+            --clobber --repo "$GITHUB_REPOSITORY"
+
   publish-release:
     name: Generate latest.json, SHA256SUMS & Publish Release
-    needs: [verify, ci, build-windows, build-macos, build-android]
+    needs: [verify, ci, build-windows, build-macos, build-android, build-ios]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
@@ -538,7 +606,7 @@ jobs:
           | **macOS Intel (x86_64)** | \`PinShot-${VERSION}-macos-x64.dmg\` | 原生 x64 镜像 |
           | **Android 官网直装包 (APK)** | \`PinShot-${VERSION}-android.apk\` | Media3 + Jellyfin FFmpeg 全格式硬软解、SMB/WebDAV/Emby/网盘海报墙、离线精听与全套手势/快捷键设置 |
           | **Android Google Play 上架包 (AAB)** | \`PinShot-${VERSION}-android-play.aab\` | Google Play Billing 7.1.1 内购合规版（R8 混淆压缩 + 16KB 页对齐 + 严格 HTTPS 安全策略） |
-          | **iOS / iPadOS (Apple App Store)** | 仓库 \`ios/\` Xcode 工程 | 原生 SwiftUI + StoreKit 2 + MobileVLCKit/AVPlayer 双引擎，含 PrivacyInfo.xcprivacy 与 iPad 键盘快捷键 |
+          | **iOS / iPadOS (未签名安装包 IPA)** | \`PinShot-${VERSION}-ios-unsigned.ipa\` | 支持侧载自签与企业重签，内置系统分享扩展、全格式看图、文档扫描与全能影音 |
           | **自动更新清单与校验** | \`latest.json\` / \`SHA256SUMS.txt\` | Tauri v2 更新清单与全平台 SHA-256 校验和 |
 
           > **说明**：核心截屏、标注、手动马赛克/模糊、置顶贴图、离线 OCR、离线扫码与硬件 H.264/H.265 录屏 **无需安装 FFmpeg**，开箱即用；WebM/MOV/MP3 等高级格式可通过设置页按需下载独立 FFmpeg 扩展插件。
