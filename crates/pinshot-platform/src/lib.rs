@@ -461,7 +461,18 @@ pub fn scroll_wheel_2axis(
 
 /// Injects horizontal scroll wheel notches (positive scrolls right, negative scrolls left).
 pub fn scroll_wheel_horizontal(right_notches: i32) -> PlatformResult<()> {
-    scroll_wheel_2axis(0, right_notches)
+    #[cfg(target_os = "windows")]
+    {
+        windows::scroll_wheel_horizontal(right_notches)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::scroll_wheel_horizontal(right_notches)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        scroll_wheel_2axis(0, right_notches)
+    }
 }
 
 /// Captures a single stitched virtual desktop frame spanning all connected monitors.

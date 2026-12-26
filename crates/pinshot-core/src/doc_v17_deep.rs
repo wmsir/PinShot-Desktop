@@ -2,11 +2,11 @@
 //! - Item 11: Lossless PDF Incremental Update (%%EOF Appended XRef + /V & Vector /AP Appearance Stream)
 //! - Item 12: Cryptographic X.509 / PKCS#7 (.p12 / .pfx / PEM) Digital PDF Signing & Verification
 //! - Item 13: Borderless Three-Line Tables, Multi-Page Split-Table Continuation Merge,
-//!            Curved Table Dewarp & Handwritten Formula / Freehand Grid Recognition
+//!   Curved Table Dewarp & Handwritten Formula / Freehand Grid Recognition
 //! - Item 14: Native PDF Running Header & Footer De-Duplication (`word/header1.xml` &
-//!            `word/footer1.xml`), Cross-Page Sentence Joining & Wrapped Inline Figures
+//!   `word/footer1.xml`), Cross-Page Sentence Joining & Wrapped Inline Figures
 //! - Item 15: Projector / Whiteboard / Blackboard Auto-Purify -> Editable `.pptx` &
-//!            Book Scan Printed Page-Number Auto-Reorder
+//!   Book Scan Printed Page-Number Auto-Reorder
 
 use crate::doc_scanner::doc_ultimate_suite::{
     build_stored_zip_v17, escape_xml_v17, pptx_shared_assets_v17,
@@ -3342,7 +3342,7 @@ pub fn reconstruct_three_line_or_borderless_table(
         "borderless".to_string()
     };
 
-    if col_count >= 2 && col_count <= 24 {
+    if (2..=24).contains(&col_count) {
         // Compute normalized column widths
         let mut edges = Vec::with_capacity(col_count + 1);
         edges.push(min_x);

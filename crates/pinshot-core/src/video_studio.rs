@@ -3728,10 +3728,10 @@ mod tests {
         let zooms = generate_cursor_bezier_auto_zooms(&samples, 8_000, 2.2, 0.7);
         assert_eq!(zooms.len(), 2, "expected 1 click cluster + 1 active dwell cluster");
         assert!(zooms[0].end_ms < zooms[1].start_ms, "segments must not overlap");
-        assert!(zooms[0].scale >= 1.5 && zooms[0].scale <= 2.2);
+        assert!((1.5..=2.2).contains(&zooms[0].scale));
         assert!((zooms[0].focus_x - 0.31).abs() < 0.06);
         assert!((zooms[1].focus_x - 0.78).abs() < 0.05);
-        assert!(zooms[0].motion_blur >= 0.15 && zooms[0].motion_blur <= 0.85);
+        assert!((0.15..=0.85).contains(&zooms[0].motion_blur));
 
         // Verify C² cubic-Bezier easing boundary conditions and monotonicity
         assert_eq!(evaluate_cubic_bezier_easing(0.0, 0.33, 0.0, 0.20, 1.0), 0.0);
