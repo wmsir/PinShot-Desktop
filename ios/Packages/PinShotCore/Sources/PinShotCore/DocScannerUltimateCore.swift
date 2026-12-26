@@ -1246,26 +1246,29 @@ public enum PdfAcroFormCore {
     }
 
     fileprivate static func resolveOrderedPageObjectNumbers(objects: [Int: PdfRawObject]) -> [Int] {
+        let sortedObjs = objects.keys.sorted().compactMap { objects[$0] }
         // Walk `/Type /Pages` `/Kids [...]` tree if present to preserve exact document page order
-        if let rootPagesObj = objects.values.first(where: {
-            $0.dictText.contains("/Type") && $0.dictText.contains("/Pages") && !$0.dictText.contains("/Parent")
-        }) ?? objects.values.first(where: { $0.dictText.contains("/Type") && $0.dictText.contains("/Pages") }) {
+        if let rootPagesObj = sortedObjs.first(where: {
+            extractPdfNameValue(forKey: "/Type", in: $0.dictText) == "/Pages"
+                && extractFirstIndirectRef(forKey: "/Parent", in: $0.dictText) == nil
+        }) ?? sortedObjs.first(where: {
+            extractPdfNameValue(forKey: "/Type", in: $0.dictText) == "/Pages"
+        }) {
             var ordered: [Int] = []
             var visited = Set<Int>()
             func visit(_ num: Int) {
                 guard visited.insert(num).inserted, let obj = objects[num] else { return }
                 if let kids = extractIndirectRefList(forKey: "/Kids", in: obj.dictText, objects: objects), !kids.isEmpty {
                     for k in kids { visit(k) }
-                } else {
+                } else if extractPdfNameValue(forKey: "/Type", in: obj.dictText) != "/Pages" {
                     ordered.append(num)
                 }
             }
             visit(rootPagesObj.objectNumber)
             if !ordered.isEmpty { return ordered }
         }
-        return objects.keys.sorted().filter { num in
-            guard let d = objects[num]?.dictText else { return false }
-            return d.contains("/Type") && d.contains("/Page") && !d.contains("/Pages")
+        return sortedObjs.compactMap { obj in
+            extractPdfNameValue(forKey: "/Type", in: obj.dictText) == "/Page" ? obj.objectNumber : nil
         }
     }
 

@@ -3742,14 +3742,19 @@ fn reconstruct_vector_grid_tables(
         }
     }
 
-    if h_lines.len() < 3 || v_lines.len() < 3 {
+    if h_lines.len() < 2 || v_lines.len() < 2 {
         return Vec::new();
     }
 
     let y_grid = cluster_1d_coords(h_lines.iter().map(|l| l.0).collect(), 3.5);
     let x_grid = cluster_1d_coords(v_lines.iter().map(|l| l.0).collect(), 3.5);
 
-    if y_grid.len() < 3 || x_grid.len() < 3 || y_grid.len() > 160 || x_grid.len() > 32 {
+    if y_grid.len() < 2
+        || x_grid.len() < 2
+        || (y_grid.len() == 2 && x_grid.len() == 2)
+        || y_grid.len() > 160
+        || x_grid.len() > 32
+    {
         return Vec::new();
     }
 

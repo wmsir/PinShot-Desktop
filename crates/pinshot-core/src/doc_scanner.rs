@@ -5364,12 +5364,26 @@ fn find_dict_direct_int(dict: &[u8], key: &[u8]) -> Option<i64> {
 }
 
 fn find_dict_string_bytes(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
-    let pos = find_dict_key_value_pos(dict, key)?;
-    match dict.get(pos) {
-        Some(b'<') => parse_pdf_hex_string(dict, pos).map(|(v, _)| v),
-        Some(b'(') => parse_pdf_literal_string(dict, pos).map(|(v, _)| v),
-        _ => None,
+    let mut cursor = 0usize;
+    while cursor < dict.len() {
+        let rel_pos = find_dict_key_value_pos(&dict[cursor..], key)?;
+        let pos = cursor + rel_pos;
+        match dict.get(pos) {
+            Some(b'<') if dict.get(pos + 1) != Some(&b'<') => {
+                if let Some((v, _)) = parse_pdf_hex_string(dict, pos) {
+                    return Some(v);
+                }
+            }
+            Some(b'(') => {
+                if let Some((v, _)) = parse_pdf_literal_string(dict, pos) {
+                    return Some(v);
+                }
+            }
+            _ => {}
+        }
+        cursor = pos;
     }
+    None
 }
 
 fn find_dict_name(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
