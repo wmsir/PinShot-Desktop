@@ -383,7 +383,7 @@ pub fn stop_live_assist_overlay_session(app: &AppHandle) {
 /// Automatically opens `live-assist`, aligns it to the active recording monitor, and forces
 /// window capture inclusion ON so the opaque/mosaic shield is recorded into the video stream.
 #[tauri::command]
-pub fn set_live_assist_masked_windows(
+pub async fn set_live_assist_masked_windows(
     app: AppHandle,
     window_ids: Vec<u32>,
     mask_style: Option<String>,
@@ -446,7 +446,7 @@ pub fn set_live_assist_masked_windows(
 /// When `drawing` is `true`, cursor events are captured by the overlay canvas;
 /// when `false`, the overlay returns to full click-through mode.
 #[tauri::command]
-pub fn set_live_assist_draw_mode(app: AppHandle, drawing: bool) -> Result<bool, String> {
+pub async fn set_live_assist_draw_mode(app: AppHandle, drawing: bool) -> Result<bool, String> {
     DRAWING_MODE.store(drawing, Ordering::SeqCst);
     if drawing && app.get_webview_window(WINDOW_LIVE_ASSIST).is_none() {
         let _ = crate::windows::open_live_assist_window(&app);

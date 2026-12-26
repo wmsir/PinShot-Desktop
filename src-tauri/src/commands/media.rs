@@ -909,7 +909,7 @@ pub async fn start_gif_recording(
 }
 
 #[tauri::command]
-pub fn set_gif_recording_paused(
+pub async fn set_gif_recording_paused(
     app: AppHandle,
     state: State<'_, AppState>,
     paused: bool,
@@ -928,7 +928,7 @@ pub fn set_gif_recording_paused(
 }
 
 #[tauri::command]
-pub fn get_gif_recording_state(
+pub async fn get_gif_recording_state(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<GifRecordingState, String> {
@@ -1343,14 +1343,14 @@ pub async fn start_screen_recording(
 }
 
 #[tauri::command]
-pub fn hide_recorder_bar(app: AppHandle) -> Result<(), String> {
+pub async fn hide_recorder_bar(app: AppHandle) -> Result<(), String> {
     windows::hide_recorder_bar_window(&app);
     let _ = app.emit("recorder-bar-hidden", true);
     Ok(())
 }
 
 #[tauri::command]
-pub fn show_recorder_bar(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn show_recorder_bar(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     let active = state.video_recorder.lock().is_ok_and(|g| g.is_some());
     if !active {
         return Ok(false);
@@ -2975,7 +2975,7 @@ pub async fn restart_screen_recording(
 }
 
 #[tauri::command]
-pub fn add_recording_marker(
+pub async fn add_recording_marker(
     app: AppHandle,
     state: State<'_, AppState>,
     label: Option<String>,
@@ -3058,7 +3058,7 @@ pub async fn open_camera_bubble(
 }
 
 #[tauri::command]
-pub fn close_camera_bubble(
+pub async fn close_camera_bubble(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CameraBubbleConfig, String> {
@@ -3092,7 +3092,7 @@ pub async fn update_camera_bubble(
     config: CameraBubbleConfig,
 ) -> Result<CameraBubbleConfig, String> {
     if !config.enabled {
-        return close_camera_bubble(app, state);
+        return close_camera_bubble(app, state).await;
     }
     open_camera_bubble(app, state, Some(config)).await
 }

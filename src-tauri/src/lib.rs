@@ -333,7 +333,8 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                     .map(|g| g.is_some())
                     .unwrap_or(false);
                 if is_recording {
-                    let _ = commands::media::add_recording_marker(app_owned.clone(), state, None);
+                    let _ =
+                        commands::media::add_recording_marker(app_owned.clone(), state, None).await;
                 } else {
                     windows::maybe_show_tray_toast(
                         &app_owned,
@@ -561,7 +562,7 @@ fn dispatch_native_recording_border_action(
                     let _ = commands::media::restart_screen_recording(app.clone(), state).await;
                 }
                 Act::AddMarker => {
-                    let _ = commands::media::add_recording_marker(app.clone(), state, None);
+                    let _ = commands::media::add_recording_marker(app.clone(), state, None).await;
                 }
                 Act::ToggleMicMute => {
                     let muted = state
@@ -578,9 +579,9 @@ fn dispatch_native_recording_border_action(
                         .and_then(|w| w.is_visible().ok())
                         .unwrap_or(false);
                     if bar_vis {
-                        let _ = commands::media::hide_recorder_bar(app.clone());
+                        let _ = commands::media::hide_recorder_bar(app.clone()).await;
                     } else {
-                        let _ = commands::media::show_recorder_bar(app.clone(), state);
+                        let _ = commands::media::show_recorder_bar(app.clone(), state).await;
                     }
                 }
                 Act::ToggleCameraBubble => {
@@ -590,7 +591,7 @@ fn dispatch_native_recording_border_action(
                         .map(|c| c.enabled)
                         .unwrap_or(false);
                     if is_open {
-                        let _ = commands::media::close_camera_bubble(app.clone(), state);
+                        let _ = commands::media::close_camera_bubble(app.clone(), state).await;
                     } else {
                         let _ = commands::media::open_camera_bubble(app.clone(), state, None).await;
                     }
@@ -627,7 +628,7 @@ fn dispatch_native_recording_border_action(
                         .ok()
                         .and_then(|g| g.as_ref().map(|r| r.is_paused()))
                         .unwrap_or(false);
-                    let _ = commands::media::set_gif_recording_paused(app.clone(), state, !paused);
+                    let _ = commands::media::set_gif_recording_paused(app.clone(), state, !paused).await;
                     let _ = app.emit(&format!("{}-updated", windows::WINDOW_GIF_BAR), true);
                 }
                 Act::ToggleControlBar => {
@@ -1037,7 +1038,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                         .map(|c| c.enabled)
                         .unwrap_or(false);
                     if is_open {
-                        let _ = commands::media::close_camera_bubble(app_owned.clone(), st);
+                        let _ =
+                            commands::media::close_camera_bubble(app_owned.clone(), st).await;
                     } else {
                         let _ = commands::media::open_camera_bubble(app_owned.clone(), st, None)
                             .await;
@@ -1051,21 +1053,24 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_record_region" => dispatch_record_direct(handle, true),
             "tray_toggle_recorder_bar" => {
                 let app_owned = handle.clone();
-                let is_recording = app_owned
-                    .try_state::<AppState>()
-                    .is_some_and(|st| st.video_recorder.lock().is_ok_and(|g| g.is_some()));
-                if is_recording {
-                    let bar_visible = app_owned
-                        .get_webview_window(windows::WINDOW_RECORDER_BAR)
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    if bar_visible {
-                        let _ = commands::media::hide_recorder_bar(app_owned.clone());
-                    } else {
-                        let st = app_owned.state::<AppState>();
-                        let _ = commands::media::show_recorder_bar(app_owned.clone(), st);
+                tauri::async_runtime::spawn(async move {
+                    let is_recording = app_owned
+                        .try_state::<AppState>()
+                        .is_some_and(|st| st.video_recorder.lock().is_ok_and(|g| g.is_some()));
+                    if is_recording {
+                        let bar_visible = app_owned
+                            .get_webview_window(windows::WINDOW_RECORDER_BAR)
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        if bar_visible {
+                            let _ = commands::media::hide_recorder_bar(app_owned.clone()).await;
+                        } else {
+                            let st = app_owned.state::<AppState>();
+                            let _ =
+                                commands::media::show_recorder_bar(app_owned.clone(), st).await;
+                        }
                     }
-                }
+                });
             }
             "tray_gif" => dispatch_hotkey_action(handle, HotkeyAction::GifCapture),
             "tray_color" => dispatch_hotkey_action(handle, HotkeyAction::ColorPicker),
@@ -1088,7 +1093,11 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                 // If recording silently in background with the control bar hidden, clicking the tray
                 // restores the control bar instead of interrupting the recording.
                 if state.video_recorder.lock().is_ok_and(|g| g.is_some()) {
-                    let _ = commands::media::show_recorder_bar(handle.clone(), state);
+                    let app_owned = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_owned.state::<AppState>();
+                        let _ = commands::media::show_recorder_bar(app_owned.clone(), st).await;
+                    });
                     return;
                 }
                 if state.gif_recorder.lock().is_ok_and(|g| g.is_some()) {
@@ -1116,7 +1125,11 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                 let handle = tray.app_handle();
                 let state = handle.state::<AppState>();
                 if state.video_recorder.lock().is_ok_and(|g| g.is_some()) {
-                    let _ = commands::media::show_recorder_bar(handle.clone(), state);
+                    let app_owned = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_owned.state::<AppState>();
+                        let _ = commands::media::show_recorder_bar(app_owned.clone(), st).await;
+                    });
                 } else if state.gif_recorder.lock().is_ok_and(|g| g.is_some()) {
                     let _ = windows::open_gif_bar(handle);
                 } else {

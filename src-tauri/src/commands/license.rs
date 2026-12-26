@@ -2270,6 +2270,7 @@ pub fn get_local_funnel_metrics(state: State<'_, AppState>) -> Result<LocalFunne
 }
 
 const FEEDBACK_API_BASE: &str = "https://fwpt.cn/api/v1/inquiry/feedback";
+const GUEST_INQUIRY_SUBMIT_URL: &str = "https://fwpt.cn/api/v1/inquiry/submit";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2288,52 +2289,118 @@ pub async fn submit_fwpt_feedback(
     app: AppHandle,
     input: FwptFeedbackInput,
 ) -> Result<serde_json::Value, String> {
-    let session = ensure_fresh_access_token(&app).await?;
     let content = input.content.trim();
     if content.chars().count() < 4 {
         return Err("反馈内容请至少填写 4 个字".to_string());
     }
     let client = build_http_client(15)?;
-    let payload = serde_json::json!({
-        "app_key": "pinshot",
-        "app_name": "瞬贴 PinShot",
-        "category": input.category,
-        "rating": input.rating.clamp(1, 5),
-        "title": input.title.trim(),
-        "content": content,
-        "contact": input.contact.trim(),
-        "app_version": APP_VERSION,
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "channel": "desktop",
-        "diagnostics": if input.include_diagnostics {
-            input.diagnostics_summary.unwrap_or_else(|| serde_json::json!({
-                "app": "PinShot Desktop",
-                "version": APP_VERSION,
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH
-            }))
-        } else {
-            serde_json::json!("")
+    let rating = input.rating.clamp(1, 5);
+    let title = input.title.trim();
+    let contact = input.contact.trim();
+
+    if let Ok(session) = ensure_fresh_access_token(&app).await {
+        let payload = serde_json::json!({
+            "app_key": "pinshot",
+            "app_name": "瞬贴 PinShot",
+            "category": input.category,
+            "rating": rating,
+            "title": title,
+            "content": content,
+            "contact": contact,
+            "app_version": APP_VERSION,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "channel": "desktop",
+            "diagnostics": if input.include_diagnostics {
+                input.diagnostics_summary.unwrap_or_else(|| serde_json::json!({
+                    "app": "PinShot Desktop",
+                    "version": APP_VERSION,
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH
+                }))
+            } else {
+                serde_json::json!("")
+            }
+        });
+        let resp = client
+            .post(format!("{FEEDBACK_API_BASE}/submit"))
+            .bearer_auth(&session.access_token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("提交意见反馈失败，请检查网络连接 ({e})"))?;
+        let status = resp.status();
+        let val: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        if !status.is_success() || val.get("code").and_then(|v| v.as_str()) != Some("00000") {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("提交反馈失败，请确认登录状态后重试");
+            return Err(msg.to_string());
         }
+        return Ok(val);
+    }
+
+    // Guest fallback: unauthenticated users can submit desktop feedback immediately without login.
+    let diag_suffix = if input.include_diagnostics {
+        format!(
+            "\n\n[环境摘要] 瞬贴 PinShot v{APP_VERSION} / {} / {} / 评分 {}星",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            rating
+        )
+    } else {
+        format!("\n\n[评分] {}星", rating)
+    };
+    let full_desc = if title.is_empty() {
+        format!("[{}] {}{}", input.category, content, diag_suffix)
+    } else {
+        format!("[{}] 【{}】\n{}{}", input.category, title, content, diag_suffix)
+    };
+    let guest_contact = if contact.is_empty() {
+        format!("瞬贴 PinShot v{APP_VERSION} 免登录反馈")
+    } else {
+        contact.to_string()
+    };
+    let guest_payload = serde_json::json!({
+        "inquiry_type": "custom_dev",
+        "business_type": format!("pinshot_feedback_{}", input.category),
+        "company_name": format!("瞬贴 PinShot v{APP_VERSION} ({})", std::env::consts::OS),
+        "contact_info": guest_contact,
+        "budget": format!("{rating}星"),
+        "description": full_desc,
     });
     let resp = client
-        .post(format!("{FEEDBACK_API_BASE}/submit"))
-        .bearer_auth(&session.access_token)
-        .json(&payload)
+        .post(GUEST_INQUIRY_SUBMIT_URL)
+        .json(&guest_payload)
         .send()
         .await
         .map_err(|e| format!("提交意见反馈失败，请检查网络连接 ({e})"))?;
     let status = resp.status();
     let val: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
-    if !status.is_success() || val.get("code").and_then(|v| v.as_str()) != Some("00000") {
+    let code_ok = val.get("code").and_then(|v| v.as_i64()) == Some(200)
+        || val.get("code").and_then(|v| v.as_str()) == Some("00000");
+    if !status.is_success() || !code_ok {
         let msg = val
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("提交反馈失败，请确认登录状态后重试");
+            .unwrap_or("提交反馈失败，请稍后重试");
         return Err(msg.to_string());
     }
-    Ok(val)
+    let ticket_no = val
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .and_then(|id| id.as_i64())
+        .map(|id| format!("FB-{id}"))
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "code": "00000",
+        "message": "感谢您的反馈！我们已收到您的建议并将尽快处理。",
+        "data": {
+            "guest": true,
+            "ticket_no": ticket_no
+        }
+    }))
 }
 
 #[tauri::command]

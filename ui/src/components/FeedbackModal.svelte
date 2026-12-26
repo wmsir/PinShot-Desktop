@@ -19,6 +19,7 @@
     platformName: string;
     onClose: () => void;
     onOpenLogin: () => void;
+    onCopyDiagnostics?: () => Promise<void> | void;
     onAccountDeleted: () => Promise<void> | void;
     onUnreadChange: (count: number) => void;
     onNotify: (msg: string) => void;
@@ -29,6 +30,7 @@
     platformName,
     onClose,
     onOpenLogin,
+    onCopyDiagnostics,
     onAccountDeleted,
     onUnreadChange,
     onNotify,
@@ -42,6 +44,7 @@
   let contact = $state('');
   let includeDiag = $state(true);
   let submitting = $state(false);
+  let guestSubmitSuccess = $state('');
 
   let tickets = $state<FwptFeedbackTicket[]>([]);
   let unreadCount = $state(0);
@@ -125,11 +128,20 @@
       });
       if (disposed) return;
       const no = res?.data?.ticket_no || '';
-      onNotify(no ? `反馈已提交（工单号 ${no}）` : '反馈已提交，感谢您的宝贵建议');
+      const isGuest = Boolean(res?.data?.guest) || !accountProfile.loggedIn;
+      const doneMsg = no
+        ? `反馈已提交（编号 ${no}），感谢您的宝贵建议！`
+        : '反馈已提交，感谢您的宝贵建议！';
+      onNotify(doneMsg);
       title = '';
       content = '';
-      activeView = 'mine';
-      await refreshTickets();
+      if (isGuest) {
+        guestSubmitSuccess = doneMsg;
+      } else {
+        guestSubmitSuccess = '';
+        activeView = 'mine';
+        await refreshTickets();
+      }
     } catch (err) {
       if (!disposed) {
         onNotify(`提交失败：${err instanceof Error ? err.message : String(err)}`);
@@ -222,22 +234,42 @@
 
     <div class="fb-body">
       {#if !accountProfile.loggedIn}
-        <div class="fb-gate">
+        <div class="fb-gate fb-guest-banner">
           <p>
-            请先登录 <strong>FWPT 账号</strong>后再提交意见建议或查看官方工单回复。您的本地截图、贴图与剪贴板历史始终保存在本机，绝不随反馈自动上传。
+            当前可直接<strong>免登录提交意见反馈</strong>；登录 <strong>FWPT 账号</strong>后可在「我的反馈」查看工单进度与官方回复。您的截图与贴图始终保存在本机，绝不随反馈自动上传。
           </p>
-          <button
-            type="button"
-            class="btn btn-primary"
-            aria-label="立即登录 FWPT 账号以提交意见反馈"
-            onclick={() => {
-              onClose();
-              onOpenLogin();
-            }}
-          >
-            立即登录 FWPT 账号
-          </button>
+          <div class="fb-tabs">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              aria-label="登录 FWPT 账号以跟踪工单进度与官方回复"
+              onclick={() => {
+                onClose();
+                onOpenLogin();
+              }}
+            >
+              登录 FWPT 账号
+            </button>
+            {#if onCopyDiagnostics}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="一键复制脱敏诊断摘要"
+                onclick={() => void onCopyDiagnostics()}
+              >
+                复制脱敏诊断
+              </button>
+            {/if}
+          </div>
         </div>
+        {#if guestSubmitSuccess}
+          <div class="fb-reply" role="status">
+            <div class="fb-reply-head">
+              <span>✓ 已收到您的意见反馈</span>
+            </div>
+            <p class="fb-ticket-text">{guestSubmitSuccess}</p>
+          </div>
+        {/if}
       {:else}
         <div class="fb-user-strip">
           <span class="fb-user-name">当前账号：{accountProfile.name || accountProfile.sub}</span>
@@ -281,8 +313,9 @@
             </button>
           </div>
         </div>
+      {/if}
 
-        {#if activeView === 'submit'}
+      {#if !accountProfile.loggedIn || activeView === 'submit'}
           <form class="fb-form" onsubmit={handleSubmit}>
             <div class="fb-row">
               <select
@@ -361,7 +394,7 @@
               </button>
             </div>
           </form>
-        {:else if activeView === 'mine'}
+        {:else if accountProfile.loggedIn && activeView === 'mine'}
           <div class="fb-list-bar">
             <span class="muted">共 {tickets.length} 条记录</span>
             <div class="fb-tabs">
@@ -390,7 +423,7 @@
 
           {#if tickets.length === 0}
             <p class="fb-empty">暂无历史反馈记录，欢迎向我们提交产品建议。</p>
-          {:else}
+          {:else if accountProfile.loggedIn}
             <div class="fb-tickets">
               {#each tickets as item (item.id)}
                 <div class="fb-ticket">
@@ -415,7 +448,7 @@
               {/each}
             </div>
           {/if}
-        {:else}
+        {:else if accountProfile.loggedIn}
           <div class="fb-danger-box">
             <strong>永久注销 FWPT 账号（自助注销通道）</strong>
             <p>
@@ -455,7 +488,7 @@
                   注销中…
                 {:else if confirmDeleteArmed}
                   再次点击确认永久注销
-                {:else}
+                {:else if accountProfile.loggedIn}
                   确认永久注销
                 {/if}
               </button>
@@ -467,7 +500,6 @@
             {/if}
           </div>
         {/if}
-      {/if}
     </div>
   </div>
 </div>

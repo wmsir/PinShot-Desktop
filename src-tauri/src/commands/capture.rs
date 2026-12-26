@@ -743,7 +743,7 @@ pub fn get_active_capture_session(
 }
 
 #[tauri::command]
-pub fn cancel_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn cancel_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if let Ok(mut preserved) = state.active_capture_preserved.lock() {
         *preserved = false;
     }
@@ -1143,6 +1143,12 @@ pub(crate) fn spawn_post_capture_housekeeping(
 
 /// Shared non-blocking executor for `complete_capture_region_action`,
 /// `complete_capture_action_binary`, and legacy `complete_capture_action`.
+///
+/// Responsiveness invariant: once Pro gating passes for overlay-finishing actions (`copy`, `save`,
+/// `pin`, `dock`, `ocr`, `ocr_silent`), immediately clear `active_capture` and call
+/// `windows::hide_overlay_window(&app)` BEFORE slow beautify/shadow rendering, clipboard CF_DIB+PNG
+/// encoding, disk I/O, pin window creation, or OCR inference so clicking any screenshot button
+/// responds in < 16ms instead of freezing the screen.
 async fn execute_capture_action(
     app: AppHandle,
     state: &AppState,
@@ -1152,6 +1158,105 @@ async fn execute_capture_action(
     beautify: Option<BeautifyConfig>,
     target_path: Option<String>,
 ) -> Result<CaptureActionResponse, String> {
+    let act = action.trim().to_ascii_lowercase();
+    let active_session = state.active_capture.lock().ok().and_then(|g| g.clone());
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+
+    let source_pin_id = active_session
+        .as_ref()
+        .and_then(|s| s.source_pin_id.clone());
+
+    // 1. Validate Pro gates BEFORE hiding overlay so non-Pro users never lose annotations.
+    if act == "pin" && source_pin_id.is_none() {
+        let app_check = app.clone();
+        let unlocked = tauri::async_runtime::spawn_blocking(move || {
+            app_check
+                .state::<AppState>()
+                .is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
+        })
+        .await
+        .map_err(|e| format!("校验贴图授权失败: {e}"))?;
+        if !unlocked {
+            let app_pw = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                app_pw
+                    .state::<AppState>()
+                    .track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+            })
+            .await;
+            if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+                *trig = Some(ProFeatureKey::UnlimitedPin);
+            }
+            if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+                *preserved = true;
+            }
+            let _ = windows::open_paywall_window(&app);
+            return Err("免费版同时支持 5 张置顶贴图，升级专业版可解锁不限张数贴图".to_string());
+        }
+    } else if act == "ocr" || act == "ocr_silent" {
+        let app_check = app.clone();
+        let unlocked = tauri::async_runtime::spawn_blocking(move || {
+            app_check
+                .state::<AppState>()
+                .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
+        })
+        .await
+        .map_err(|e| format!("校验 OCR 授权失败: {e}"))?;
+        if !unlocked {
+            let app_pw = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                app_pw
+                    .state::<AppState>()
+                    .track_paywall_view(Some(ProFeatureKey::OfflineOcr));
+            })
+            .await;
+            if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+                *trig = Some(ProFeatureKey::OfflineOcr);
+            }
+            if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+                *preserved = true;
+            }
+            let _ = windows::open_paywall_window(&app);
+            return Err(if act == "ocr_silent" {
+                "离线极速识字为 Pro 专业版功能".to_string()
+            } else {
+                "0-MB 原生离线 OCR 为 Pro 专业版功能".to_string()
+            });
+        }
+    }
+
+    // Update `last_capture_region` in memory immediately (<1us) and persist in background task.
+    let mut updated_settings_for_emit: Option<AppSettings> = None;
+    if let (Some(r), Some(sess)) = (rect, active_session.as_ref()) {
+        if sess.mode != CaptureMode::ReAnnotate && r.width >= 8 && r.height >= 8 {
+            if let Ok(mut guard) = state.settings.lock() {
+                guard.last_capture_region = Some(LastCaptureRegion {
+                    display_id: sess.display_id,
+                    region: r,
+                });
+                updated_settings_for_emit = Some(guard.clone());
+            }
+        }
+    }
+
+    // 2. Instant <16ms overlay dismiss BEFORE heavy post-processing (beautify, shadow blur,
+    //    clipboard encode, disk write, pin window build, or OCR inference).
+    let dismiss_overlay_early = matches!(
+        act.as_str(),
+        "copy" | "save" | "pin" | "dock" | "ocr" | "ocr_silent"
+    );
+    if dismiss_overlay_early {
+        let done_cap_fid = state
+            .active_capture
+            .lock()
+            .ok()
+            .and_then(|mut active| active.take().map(|s| s.frame_id));
+        if let Some(old_fid) = done_cap_fid {
+            let _ = state.release_frame_if_unreferenced(&old_fid);
+        }
+        windows::hide_overlay_window(&app);
+    }
+
     let mut beautify_applied = false;
     if let Some(cfg) = beautify {
         if cfg.enabled {
@@ -1184,25 +1289,6 @@ async fn execute_capture_action(
         }
     }
 
-    let active_session = state.active_capture.lock().ok().and_then(|g| g.clone());
-
-    // Update `last_capture_region` in memory immediately (<1us) and persist in background task.
-    let mut updated_settings_for_emit: Option<AppSettings> = None;
-    if let (Some(r), Some(sess)) = (rect, active_session.as_ref()) {
-        if sess.mode != CaptureMode::ReAnnotate && r.width >= 8 && r.height >= 8 {
-            if let Ok(mut guard) = state.settings.lock() {
-                guard.last_capture_region = Some(LastCaptureRegion {
-                    display_id: sess.display_id,
-                    region: r,
-                });
-                updated_settings_for_emit = Some(guard.clone());
-            }
-        }
-    }
-
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-
-    let act = action.trim().to_ascii_lowercase();
     let is_window_capture_session = active_session.as_ref().is_some_and(|s| {
         s.mode == CaptureMode::WindowPick || s.session_id.starts_with("winpick_")
     });
@@ -1231,22 +1317,17 @@ async fn execute_capture_action(
     match act.as_str() {
         "copy" => {
             let frame_clip = Arc::clone(&frame);
-            tauri::async_runtime::spawn_blocking(move || {
+            if let Err(err) = tauri::async_runtime::spawn_blocking(move || {
                 copy_rgba_to_clipboard(&frame_clip).map_err(|e| format!("复制到剪贴板失败: {e}"))
             })
             .await
-            .map_err(|e| format!("复制剪贴板线程异常: {e}"))??;
-
-            // Instant overlay dismiss before background history PNG encode & toast.
-            let done_cap_fid = state
-                .active_capture
-                .lock()
-                .ok()
-                .and_then(|mut active| active.take().map(|s| s.frame_id));
-            if let Some(old_fid) = done_cap_fid {
-                let _ = state.release_frame_if_unreferenced(&old_fid);
+            .map_err(|e| format!("复制剪贴板线程异常: {e}"))
+            .and_then(|r| r)
+            {
+                windows::show_action_result_toast(&app, state, "复制截图失败", &err, "warning");
+                return Err(err);
             }
-            windows::hide_overlay_window(&app);
+
             let qa_fid = if settings.show_quick_access_overlay {
                 push_and_open_quick_access(
                     &app,
@@ -1300,7 +1381,7 @@ async fn execute_capture_action(
             let settings_save = settings.clone();
             let target_clone = target_path.clone();
             let default_dir = state.effective_images_dir();
-            let saved_path = tauri::async_runtime::spawn_blocking(move || {
+            let saved_path = match tauri::async_runtime::spawn_blocking(move || {
                 let saved = save_frame_with_policy(
                     &frame_save,
                     "Shot",
@@ -1314,18 +1395,16 @@ async fn execute_capture_action(
                 Ok::<String, String>(saved)
             })
             .await
-            .map_err(|e| format!("保存截图线程异常: {e}"))??;
+            .map_err(|e| format!("保存截图线程异常: {e}"))
+            .and_then(|r| r)
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    windows::show_action_result_toast(&app, state, "保存截图失败", &err, "warning");
+                    return Err(err);
+                }
+            };
 
-            // Instant overlay dismiss before background history PNG encode & toast.
-            let done_cap_fid = state
-                .active_capture
-                .lock()
-                .ok()
-                .and_then(|mut active| active.take().map(|s| s.frame_id));
-            if let Some(old_fid) = done_cap_fid {
-                let _ = state.release_frame_if_unreferenced(&old_fid);
-            }
-            windows::hide_overlay_window(&app);
             let qa_fid = if settings.show_quick_access_overlay {
                 push_and_open_quick_access(
                     &app,
@@ -1375,17 +1454,19 @@ async fn execute_capture_action(
             })
         }
         "pin" => {
-            let source_pin_id = active_session
-                .as_ref()
-                .and_then(|s| s.source_pin_id.clone());
-
             if let Some(existing_pin_id) = source_pin_id {
-                let meta = crate::commands::pin::replace_existing_pin_frame(
+                let meta = match crate::commands::pin::replace_existing_pin_frame(
                     &app,
                     state,
                     &existing_pin_id,
                     (*frame).clone(),
-                )?;
+                ) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        windows::show_action_result_toast(&app, state, "更新贴图失败", &err, "warning");
+                        return Err(err);
+                    }
+                };
                 let updated_fid = meta.frame_id.clone();
                 if settings.auto_copy_after_capture {
                     let frame_clip = Arc::clone(&frame);
@@ -1394,15 +1475,6 @@ async fn execute_capture_action(
                     })
                     .await;
                 }
-                let done_cap_fid = state
-                    .active_capture
-                    .lock()
-                    .ok()
-                    .and_then(|mut active| active.take().map(|s| s.frame_id));
-                if let Some(old_fid) = done_cap_fid {
-                    let _ = state.release_frame_if_unreferenced(&old_fid);
-                }
-                windows::hide_overlay_window(&app);
                 spawn_post_capture_housekeeping(
                     app,
                     frame,
@@ -1425,33 +1497,6 @@ async fn execute_capture_action(
                     message: "已更新原置顶贴图".to_string(),
                     pin_meta: Some(meta),
                 });
-            }
-
-            let app_check = app.clone();
-            let unlocked = tauri::async_runtime::spawn_blocking(move || {
-                app_check
-                    .state::<AppState>()
-                    .is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
-            })
-            .await
-            .map_err(|e| format!("校验贴图授权失败: {e}"))?;
-
-            if !unlocked {
-                let app_pw = app.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    app_pw
-                        .state::<AppState>()
-                        .track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
-                })
-                .await;
-                if let Ok(mut trig) = state.active_paywall_trigger.lock() {
-                    *trig = Some(ProFeatureKey::UnlimitedPin);
-                }
-                if let Ok(mut preserved) = state.active_capture_preserved.lock() {
-                    *preserved = true;
-                }
-                let _ = windows::open_paywall_window(&app);
-                return Err("免费版同时支持 5 张置顶贴图，升级专业版可解锁不限张数贴图".to_string());
             }
 
             let target_rect = resolve_pin_placement_rect(
@@ -1487,6 +1532,7 @@ async fn execute_capture_action(
                 Ok(m) => m,
                 Err(err) => {
                     let _ = state.release_frame_if_unreferenced(&frame_id);
+                    windows::show_action_result_toast(&app, state, "创建贴图失败", &err, "warning");
                     return Err(err);
                 }
             };
@@ -1497,15 +1543,6 @@ async fn execute_capture_action(
                 })
                 .await;
             }
-            let done_cap_fid = state
-                .active_capture
-                .lock()
-                .ok()
-                .and_then(|mut active| active.take().map(|s| s.frame_id));
-            if let Some(old_fid) = done_cap_fid {
-                let _ = state.release_frame_if_unreferenced(&old_fid);
-            }
-            windows::hide_overlay_window(&app);
             spawn_post_capture_housekeeping(
                 app,
                 frame,
@@ -1531,27 +1568,24 @@ async fn execute_capture_action(
         }
         "dock" => {
             let dock_title = format!("截图 ({}×{})", frame.width, frame.height);
-            let dock_state = crate::commands::split::push_frame_into_split_dock(
+            let dock_state = match crate::commands::split::push_frame_into_split_dock(
                 &app,
                 state,
                 (*frame).clone(),
                 dock_title,
                 None,
-            )?;
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    windows::show_action_result_toast(&app, state, "加入分屏栏失败", &err, "warning");
+                    return Err(err);
+                }
+            };
             let added_fid = dock_state
                 .items
                 .first()
                 .map(|it| it.frame_id.clone())
                 .unwrap_or_default();
-            let done_cap_fid = state
-                .active_capture
-                .lock()
-                .ok()
-                .and_then(|mut active| active.take().map(|s| s.frame_id));
-            if let Some(old_fid) = done_cap_fid {
-                let _ = state.release_frame_if_unreferenced(&old_fid);
-            }
-            windows::hide_overlay_window(&app);
             spawn_post_capture_housekeeping(
                 app,
                 frame,
@@ -1576,33 +1610,6 @@ async fn execute_capture_action(
             })
         }
         "ocr" => {
-            let app_check = app.clone();
-            let unlocked = tauri::async_runtime::spawn_blocking(move || {
-                app_check
-                    .state::<AppState>()
-                    .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
-            })
-            .await
-            .map_err(|e| format!("校验 OCR 授权失败: {e}"))?;
-
-            if !unlocked {
-                let app_pw = app.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    app_pw
-                        .state::<AppState>()
-                        .track_paywall_view(Some(ProFeatureKey::OfflineOcr));
-                })
-                .await;
-                if let Ok(mut trig) = state.active_paywall_trigger.lock() {
-                    *trig = Some(ProFeatureKey::OfflineOcr);
-                }
-                if let Ok(mut preserved) = state.active_capture_preserved.lock() {
-                    *preserved = true;
-                }
-                let _ = windows::open_paywall_window(&app);
-                return Err("0-MB 原生离线 OCR 为 Pro 专业版功能".to_string());
-            }
-
             let (frame_id, entry) = state
                 .frames
                 .lock()
@@ -1612,16 +1619,43 @@ async fn execute_capture_action(
                 let _ = entry.encoded_png();
             });
 
+            let ocr_done = Arc::new(AtomicBool::new(false));
+            let ocr_done_hint = Arc::clone(&ocr_done);
+            let app_hint = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(320)).await;
+                if !ocr_done_hint.load(Ordering::SeqCst) {
+                    if let Some(st) = app_hint.try_state::<AppState>() {
+                        windows::show_action_result_toast(
+                            &app_hint,
+                            &st,
+                            "正在离线识字…",
+                            "识别完成后将自动弹出文字结果窗口",
+                            "info",
+                        );
+                    }
+                }
+            });
+
             let frame_ocr = Arc::clone(&frame);
             let fid_ocr = frame_id.clone();
             let app_ocr = app.clone();
-            let ocr = tauri::async_runtime::spawn_blocking(move || {
+            let ocr_res = tauri::async_runtime::spawn_blocking(move || {
                 app_ocr
                     .state::<AppState>()
                     .recognize_frame_ocr(&frame_ocr, &fid_ocr, None)
             })
             .await
-            .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
+            .map_err(|e| format!("离线 OCR 线程异常: {e}"))
+            .and_then(|r| r);
+            ocr_done.store(true, Ordering::SeqCst);
+            let ocr = match ocr_res {
+                Ok(v) => v,
+                Err(err) => {
+                    windows::show_action_result_toast(&app, state, "离线识字失败", &err, "warning");
+                    return Err(err);
+                }
+            };
 
             let ocr_text = ocr.full_text.clone();
             let prev_ocr_fid = state
@@ -1634,15 +1668,6 @@ async fn execute_capture_action(
                     let _ = state.release_frame_if_unreferenced(&old_ocr_fid);
                 }
             }
-            let done_cap_fid = state
-                .active_capture
-                .lock()
-                .ok()
-                .and_then(|mut active| active.take().map(|s| s.frame_id));
-            if let Some(old_fid) = done_cap_fid {
-                let _ = state.release_frame_if_unreferenced(&old_fid);
-            }
-            windows::hide_overlay_window(&app);
             windows::open_ocr_result_window(&app)?;
             let _ = app.emit("ocr-result-updated", true);
             spawn_post_capture_housekeeping(
@@ -1669,43 +1694,43 @@ async fn execute_capture_action(
             })
         }
         "ocr_silent" => {
-            let app_check = app.clone();
-            let unlocked = tauri::async_runtime::spawn_blocking(move || {
-                app_check
-                    .state::<AppState>()
-                    .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
-            })
-            .await
-            .map_err(|e| format!("校验 OCR 授权失败: {e}"))?;
-
-            if !unlocked {
-                let app_pw = app.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    app_pw
-                        .state::<AppState>()
-                        .track_paywall_view(Some(ProFeatureKey::OfflineOcr));
-                })
-                .await;
-                if let Ok(mut trig) = state.active_paywall_trigger.lock() {
-                    *trig = Some(ProFeatureKey::OfflineOcr);
+            let ocr_done = Arc::new(AtomicBool::new(false));
+            let ocr_done_hint = Arc::clone(&ocr_done);
+            let app_hint = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(320)).await;
+                if !ocr_done_hint.load(Ordering::SeqCst) {
+                    if let Some(st) = app_hint.try_state::<AppState>() {
+                        windows::show_action_result_toast(
+                            &app_hint,
+                            &st,
+                            "正在静默识字…",
+                            "识别完成后将自动写入系统剪贴板",
+                            "info",
+                        );
+                    }
                 }
-                if let Ok(mut preserved) = state.active_capture_preserved.lock() {
-                    *preserved = true;
-                }
-                let _ = windows::open_paywall_window(&app);
-                return Err("离线极速识字为 Pro 专业版功能".to_string());
-            }
+            });
 
             let frame_ocr = Arc::clone(&frame);
             let app_ocr = app.clone();
             let merge_lines = settings.ocr_silent_merge_lines;
-            let ocr = tauri::async_runtime::spawn_blocking(move || {
+            let ocr_res = tauri::async_runtime::spawn_blocking(move || {
                 app_ocr
                     .state::<AppState>()
                     .recognize_frame_ocr(&frame_ocr, "ocr_silent", None)
             })
             .await
-            .map_err(|e| format!("极速静默识字线程异常: {e}"))??;
+            .map_err(|e| format!("极速静默识字线程异常: {e}"))
+            .and_then(|r| r);
+            ocr_done.store(true, Ordering::SeqCst);
+            let ocr = match ocr_res {
+                Ok(v) => v,
+                Err(err) => {
+                    windows::show_action_result_toast(&app, state, "极速识字失败", &err, "warning");
+                    return Err(err);
+                }
+            };
 
             let raw_text = ocr.full_text.trim().to_string();
             let final_text = if merge_lines {
@@ -1721,15 +1746,6 @@ async fn execute_capture_action(
                 })
                 .await;
             }
-            let done_cap_fid = state
-                .active_capture
-                .lock()
-                .ok()
-                .and_then(|mut active| active.take().map(|s| s.frame_id));
-            if let Some(old_fid) = done_cap_fid {
-                let _ = state.release_frame_if_unreferenced(&old_fid);
-            }
-            windows::hide_overlay_window(&app);
             let preview_snippet: String = final_text.chars().take(42).collect();
             let toast_body = if char_count == 0 {
                 "选区内未检测到可识别文字".to_string()
@@ -2240,7 +2256,7 @@ pub fn get_quick_access_items(state: State<'_, AppState>) -> Result<Vec<QuickAcc
 }
 
 #[tauri::command]
-pub fn dismiss_quick_access_item(
+pub async fn dismiss_quick_access_item(
     app: AppHandle,
     state: State<'_, AppState>,
     item_id: String,
@@ -2267,7 +2283,7 @@ pub fn dismiss_quick_access_item(
 }
 
 #[tauri::command]
-pub fn close_quick_access_overlay(
+pub async fn close_quick_access_overlay(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
@@ -2380,7 +2396,7 @@ pub async fn quick_access_pin_item(
         false,
         None,
     )?;
-    let _ = dismiss_quick_access_item(app, state, item_id);
+    let _ = dismiss_quick_access_item(app, state, item_id).await;
     Ok(meta)
 }
 
@@ -2491,7 +2507,7 @@ pub async fn quick_access_delete_item(
             let _ = tauri::async_runtime::spawn_blocking(move || move_file_to_trash(&pb)).await;
         }
     }
-    dismiss_quick_access_item(app, state, item_id)
+    dismiss_quick_access_item(app, state, item_id).await
 }
 
 /// Materializes a Quick Access screenshot/video/GIF to a real local file path and initiates
@@ -4587,6 +4603,12 @@ pub async fn capture_isolated_window(
     if request.window_id.is_some() && fallback_source.is_none() {
         let any_hidden = windows::hide_windows_for_screen_capture(&app);
         windows::wait_for_compositor_after_hide(any_hidden).await;
+    } else if matches!(
+        request.action.trim().to_ascii_lowercase().as_str(),
+        "copy" | "save" | "dock"
+    ) {
+        // Hide overlay immediately (<16ms) before CPU alpha-shadow blur runs in spawn_blocking.
+        windows::hide_overlay_window(&app);
     }
 
     let wid_opt = request.window_id.filter(|&id| id > 0);

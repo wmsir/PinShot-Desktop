@@ -14,7 +14,9 @@
     "split-dock",
     "split-compare",
     "photo-editor",
-    "media-player"
+    "media-player",
+    "quick-access",
+    "annotator"
   ],
   "permissions": [
     "dialog:default"

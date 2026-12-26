@@ -60,9 +60,16 @@ pub fn is_standalone_photo_viewer_mode() -> bool {
     STANDALONE_PHOTO_VIEWER_MODE.load(Ordering::SeqCst)
 }
 static PENDING_REVEAL_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static CLOAKED_TOOL_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn pending_reveal_set() -> &'static Mutex<HashSet<String>> {
     PENDING_REVEAL_WINDOWS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn cloaked_tool_windows_set() -> &'static Mutex<HashSet<String>> {
+    CLOAKED_TOOL_WINDOWS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 pub fn resolve_surface_bg_and_theme(
@@ -193,9 +200,23 @@ pub fn notify_window_ready(app: &AppHandle, label: &str) {
     }
     if let Some(win) = app.get_webview_window(label) {
         let should_focus = win.is_decorated().unwrap_or(true);
+        let _ = win.unminimize();
         let _ = win.show();
+        #[cfg(target_os = "windows")]
+        {
+            let was_cloaked = cloaked_tool_windows_set()
+                .lock()
+                .map(|mut set| set.remove(label))
+                .unwrap_or(false);
+            if was_cloaked {
+                if let Ok(hwnd) = win.hwnd() {
+                    wake_webview_compositor(&win, false);
+                    let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
+                }
+            }
+        }
         if should_focus {
-            let _ = win.set_focus();
+            focus_window_foreground(&win);
         }
         wake_webview_compositor(&win, false);
     }
@@ -1116,6 +1137,7 @@ pub fn show_overlay_for_display(
     let _ = win.set_always_on_top(true);
     let _ = win.show();
     focus_window_foreground(&win);
+    wake_webview_compositor(&win, false);
     let _ = app.emit("capture-session-updated", session);
     Ok(())
 }
@@ -1250,6 +1272,14 @@ pub fn hide_window_reliably(win: &WebviewWindow) {
 
 pub fn hide_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
+        hide_window_reliably(&win);
+    }
+}
+
+/// Immediately hides every visible PinShot window when quitting so clicking "退出软件" gives
+/// 0ms visual feedback while background cleanup and process teardown proceed cleanly.
+pub fn hide_all_windows_for_exit(app: &AppHandle) {
+    for (_label, win) in app.webview_windows() {
         hide_window_reliably(&win);
     }
 }
@@ -1708,11 +1738,23 @@ pub fn open_or_focus_tool_window(
         }
         let _ = win.unminimize();
         let _ = win.show();
+        #[cfg(target_os = "windows")]
+        {
+            let was_cloaked = cloaked_tool_windows_set()
+                .lock()
+                .map(|mut set| set.remove(label))
+                .unwrap_or(false);
+            if was_cloaked {
+                if let Ok(hwnd) = win.hwnd() {
+                    let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
+                }
+            }
+        }
         if should_exclude {
             apply_window_capture_exclusion(&win, true);
         }
         let _ = win.set_always_on_top(always_on_top);
-        let _ = win.set_focus();
+        focus_window_foreground(&win);
         wake_webview_compositor(&win, true);
         let _ = app.emit(&format!("{label}-updated"), true);
         return Ok(());
@@ -1759,16 +1801,27 @@ pub fn open_or_focus_tool_window(
         apply_window_capture_exclusion(&win, true);
     }
     // Keep newly built decorated tool windows hidden until the frontend completes its first
-    // painted frame (`notify_window_ready`), backed by a 450ms safety fallback so windows never
-    // flash solid white on cold WebView2 boot.
+    // painted frame (`notify_window_ready`), backed by a 240ms safety fallback so windows never
+    // flash solid white or stall behind `main` on cold WebView2 boot.
     if decorations {
         if let Ok(mut pending) = pending_reveal_set().lock() {
             pending.insert(label.to_string());
         }
+        #[cfg(target_os = "windows")]
+        if let Ok(hwnd) = win.hwnd() {
+            let hwnd_raw = hwnd.0 as isize;
+            if pinshot_platform::set_window_cloaked(hwnd_raw, true) {
+                if let Ok(mut set) = cloaked_tool_windows_set().lock() {
+                    set.insert(label.to_string());
+                }
+                let _ = pinshot_platform::show_window_no_activate(hwnd_raw);
+                wake_webview_compositor(&win, false);
+            }
+        }
         let app_fb = app.clone();
         let label_fb = label.to_string();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(240)).await;
             notify_window_ready(&app_fb, &label_fb);
         });
     } else {

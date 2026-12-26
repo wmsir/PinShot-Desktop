@@ -506,7 +506,10 @@ pub async fn accept_privacy_consent(
 }
 
 #[tauri::command]
-pub fn withdraw_privacy_consent(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn withdraw_privacy_consent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let reset = PrivacyConsentState::default();
     if let Ok(mut guard) = state.privacy_consent.lock() {
         *guard = reset;
@@ -626,7 +629,7 @@ pub async fn notify_window_ready(
 }
 
 #[tauri::command]
-pub fn exit_application(app: AppHandle) -> Result<(), String> {
+pub async fn exit_application(app: AppHandle) -> Result<(), String> {
     request_graceful_app_exit(&app);
     Ok(())
 }
@@ -785,23 +788,33 @@ pub(crate) fn prepare_for_process_exit(app: &AppHandle) {
 }
 
 /// Initiates a non-blocking, idempotent graceful shutdown from window close events, system tray,
-/// or frontend IPC commands. Hides `main` immediately, runs cleanup off the UI/IPC thread, invokes
-/// `app.exit(0)`, and arms a 2.5s failsafe watchdog so WebView2 teardown can never hang exit.
+/// or frontend IPC commands. Hides every visible window immediately (0ms feedback), arms a hard
+/// 1.2s failsafe process-exit watchdog BEFORE acquiring any cleanup locks (so a wedged recorder
+/// thread or mutex can never prevent exit), runs cleanup off the UI/IPC thread, invokes
+/// `app.exit(0)`, and enforces a 350ms post-exit fallback termination.
 pub(crate) fn request_graceful_app_exit(app: &AppHandle) {
     pinshot_platform::restore_desktop_icons_if_hidden_by_app();
-    windows::hide_main_window(app);
+    windows::hide_all_windows_for_exit(app);
     if EXIT_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let app_exit = app.clone();
-    std::thread::spawn(move || {
-        prepare_for_process_exit(&app_exit);
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(2500));
+    // Arm hard termination watchdog FIRST, strictly BEFORE prepare_for_process_exit(), so no lock
+    // contention or stuck WebView2 message pump can ever turn "退出软件" into a zombie process.
+    let _ = std::thread::Builder::new()
+        .name("pinshot-exit-watchdog".to_string())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_millis(1200));
             std::process::exit(0);
         });
-        app_exit.exit(0);
-    });
+    let app_exit = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("pinshot-exit-cleanup".to_string())
+        .spawn(move || {
+            prepare_for_process_exit(&app_exit);
+            app_exit.exit(0);
+            std::thread::sleep(Duration::from_millis(350));
+            std::process::exit(0);
+        });
 }
 
 /// Returns whether OS desktop icons are currently hidden.

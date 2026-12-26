@@ -1251,6 +1251,172 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
 });
 
 // ============================================================================
+// (h) Sidebar, Window Lifecycle & Capture Overlay Button Responsiveness Guards
+// ============================================================================
+runSection('h', 'Sidebar buttons, async window lifecycle, exit watchdog & instant capture toolbar guards', () => {
+  // 1. Zero synchronous #[tauri::command] pub fn performing window open/close/hide/show or app exit
+  const cmdDir = path.join(ROOT, 'src-tauri/src/commands');
+  for (const rsFile of walkFiles(cmdDir, (_f, name) => name.endsWith('.rs'))) {
+    const raw = readUtf8(rsFile);
+    const cleaned = stripRustComments(raw);
+    const syncCmdRe = /#\[\s*tauri::command(?:\([^)]*\))?\s*\](?:\s*#\[[^\]]*\])*\s*pub\s+fn\s+([A-Za-z0-9_]+)\s*\(/g;
+    let sm;
+    while ((sm = syncCmdRe.exec(cleaned)) !== null) {
+      const fnName = sm[1];
+      const nextCmd = cleaned.indexOf('#[tauri::command', sm.index + sm[0].length);
+      const nextTest = cleaned.indexOf('#[cfg(test)]', sm.index + sm[0].length);
+      const cutCandidates = [nextCmd, nextTest].filter((x) => x !== -1);
+      const sliceEnd = cutCandidates.length > 0 ? Math.min(...cutCandidates) : cleaned.length;
+      const fnSlice = cleaned.slice(sm.index + sm[0].length, Math.min(sliceEnd, sm.index + sm[0].length + 4000));
+      const openIdx = fnSlice.indexOf('{');
+      if (openIdx === -1) continue;
+      let depth = 0;
+      let fnBody = fnSlice.slice(openIdx);
+      for (let i = 0; i < fnBody.length; i++) {
+        if (fnBody[i] === '{') depth++;
+        else if (fnBody[i] === '}') {
+          depth--;
+          if (depth === 0) {
+            fnBody = fnBody.slice(0, i + 1);
+            break;
+          }
+        }
+      }
+      const winOp = /\b(?:WebviewWindowBuilder::new|windows::open_[a-z0-9_]+|windows::close_[a-z0-9_]+|windows::hide_[a-z0-9_]+|windows::show_main_window|windows::show_corner_toast|windows::maybe_show_tray_toast|request_graceful_app_exit)\s*\(/.exec(fnBody);
+      if (winOp) {
+        addError(
+          rsFile,
+          lineNumberAt(cleaned, sm.index),
+          'sync-window-command-banned',
+          `Synchronous #[tauri::command] pub fn ${fnName} calls ${winOp[0].replace(/\($/, '')} (Windows WebView2 IPC deadlock risk); must be pub async fn`
+        );
+      }
+    }
+  }
+
+  // 2. request_graceful_app_exit must arm hard std::process::exit(0) watchdog BEFORE prepare_for_process_exit
+  const settingsRsPath = path.join(ROOT, 'src-tauri/src/commands/settings.rs');
+  if (fs.existsSync(settingsRsPath)) {
+    const settingsSrc = stripRustComments(readUtf8(settingsRsPath));
+    const exitFnStart = settingsSrc.indexOf('fn request_graceful_app_exit(');
+    if (exitFnStart !== -1) {
+      const exitSnippet = settingsSrc.slice(exitFnStart, exitFnStart + 1200);
+      const hardExitPos = exitSnippet.indexOf('std::process::exit(0)');
+      const prepPos = exitSnippet.indexOf('prepare_for_process_exit');
+      if (hardExitPos === -1 || prepPos === -1 || hardExitPos > prepPos) {
+        addError(
+          settingsRsPath,
+          lineNumberAt(settingsSrc, exitFnStart),
+          'exit-watchdog-must-precede-cleanup',
+          'request_graceful_app_exit must arm its std::process::exit(0) watchdog BEFORE prepare_for_process_exit'
+        );
+      }
+    }
+  }
+
+  // 3. DashboardView core modals must be statically imported & sidebar buttons guarded
+  const dashPath = path.join(ROOT, 'ui/src/views/DashboardView.svelte');
+  if (fs.existsSync(dashPath)) {
+    const dashSrc = readUtf8(dashPath);
+    for (const modal of ['FeedbackModal', 'ShortcutSheetModal', 'AccountLoginModal']) {
+      if (!new RegExp(`import\\s+${modal}\\s+from\\s+['"]\\.\\.\\/components\\/${modal}\\.svelte['"]`).test(dashSrc)) {
+        addError(
+          dashPath,
+          1,
+          'core-modal-must-be-static-import',
+          `DashboardView.svelte must statically import ${modal}.svelte so sidebar clicks open in 0ms without lazy-chunk failure`
+        );
+      }
+    }
+    if (dashSrc.includes('onclick={() => void openPhotoViewerEmpty()}')) {
+      addError(
+        dashPath,
+        1,
+        'sidebar-photo-viewer-unguarded',
+        'Sidebar 极速看图 button must bind handleOpenPhotoViewerWindow (with error feedback & busy guard) instead of bare void openPhotoViewerEmpty()'
+      );
+    }
+  }
+
+  // 4. CaptureOverlayView must NEVER call full-4K getImageData(0, 0, naturalWidth/baseCanvas.width)
+  const overlayPath = path.join(ROOT, 'ui/src/views/CaptureOverlayView.svelte');
+  if (fs.existsSync(overlayPath)) {
+    const overlaySrc = readUtf8(overlayPath);
+    if (/getImageData\s*\(\s*0\s*,\s*0\s*,\s*(?:img\.naturalWidth|baseCanvas\.width)/.test(overlaySrc)) {
+      addError(
+        overlayPath,
+        1,
+        'overlay-fullframe-getimagedata-banned',
+        'CaptureOverlayView.svelte must NOT call full-frame 4K getImageData(0, 0, W, H) on the UI thread; use a 1x1 pixel sampler'
+      );
+    }
+    if (!overlaySrc.includes('actionBusyWatchdog') || !overlaySrc.includes('handleInstantCancelCapture')) {
+      addError(
+        overlayPath,
+        1,
+        'overlay-busy-watchdog-missing',
+        'CaptureOverlayView.svelte must implement actionBusyWatchdog and unconditional handleInstantCancelCapture'
+      );
+    }
+  }
+
+  // 5. execute_capture_action must dismiss overlay BEFORE slow beautify/shadow/clipboard/OCR steps
+  const capRsPath = path.join(ROOT, 'src-tauri/src/commands/capture.rs');
+  if (fs.existsSync(capRsPath)) {
+    const capSrc = stripRustComments(readUtf8(capRsPath));
+    const fnStart = capSrc.indexOf('async fn execute_capture_action(');
+    const fnEnd = capSrc.indexOf('pub async fn complete_capture_region_action(', fnStart);
+    if (fnStart !== -1 && fnEnd !== -1) {
+      const body = capSrc.slice(fnStart, fnEnd);
+      const hidePos = body.indexOf('windows::hide_overlay_window(&app)');
+      const clipPos = body.indexOf('copy_rgba_to_clipboard');
+      const ocrPos = body.indexOf('recognize_frame_ocr');
+      if (hidePos === -1 || (clipPos !== -1 && hidePos > clipPos) || (ocrPos !== -1 && hidePos > ocrPos)) {
+        addError(
+          capRsPath,
+          lineNumberAt(capSrc, fnStart),
+          'capture-overlay-must-hide-early',
+          'execute_capture_action must call windows::hide_overlay_window(&app) BEFORE slow clipboard/save/pin/OCR execution'
+        );
+      }
+    }
+  }
+
+  // 6. FloatingToolbar buttons must guard onmousedown
+  const ftPath = path.join(ROOT, 'ui/src/components/FloatingToolbar.svelte');
+  if (fs.existsSync(ftPath)) {
+    const ftSrc = readUtf8(ftPath);
+    const guards = ftSrc.match(/onmousedown=\{guardBtnMouseDown\}/g) ?? [];
+    if (guards.length < 15) {
+      addError(
+        ftPath,
+        1,
+        'floating-toolbar-mousedown-guard-missing',
+        `FloatingToolbar.svelte must guard tool & action buttons with onmousedown={guardBtnMouseDown} (found ${guards.length}, expected >= 15)`
+      );
+    }
+  }
+
+  // 7. Secondary windows dialog & opener capabilities coverage
+  const wsCapPath = path.join(ROOT, 'src-tauri/capabilities/workspace-windows.json');
+  const opCapPath = path.join(ROOT, 'src-tauri/capabilities/external-opener.json');
+  for (const [capFile, requiredWins] of [
+    [wsCapPath, ['main', 'overlay', 'photo-editor', 'media-player', 'quick-access', 'annotator']],
+    [opCapPath, ['main', 'overlay', 'photo-editor', 'quick-access', 'annotator']],
+  ]) {
+    if (fs.existsSync(capFile)) {
+      const cap = JSON.parse(readUtf8(capFile));
+      const wins = Array.isArray(cap.windows) ? cap.windows : [];
+      for (const reqW of requiredWins) {
+        if (!wins.includes(reqW) && !wins.includes('*')) {
+          addError(capFile, 1, 'secondary-window-cap-missing', `${path.basename(capFile)} must include window "${reqW}"`);
+        }
+      }
+    }
+  }
+});
+
+// ============================================================================
 // Report Summary
 // ============================================================================
 const elapsedMs = Date.now() - startTime;

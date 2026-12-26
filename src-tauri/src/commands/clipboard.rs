@@ -325,7 +325,7 @@ pub fn set_clipboard_paused(
 }
 
 #[tauri::command]
-pub fn set_clipboard_queue_mode(
+pub async fn set_clipboard_queue_mode(
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
@@ -768,7 +768,7 @@ pub async fn re_annotate_clipboard_entry(
 }
 
 #[tauri::command]
-pub fn toggle_clipboard_entry_pinned(
+pub async fn toggle_clipboard_entry_pinned(
     app: AppHandle,
     state: State<'_, AppState>,
     entry_id: String,
@@ -796,7 +796,7 @@ pub fn toggle_clipboard_entry_pinned(
 }
 
 #[tauri::command]
-pub fn update_clipboard_entry_note(
+pub async fn update_clipboard_entry_note(
     app: AppHandle,
     state: State<'_, AppState>,
     entry_id: String,
@@ -876,7 +876,7 @@ pub fn add_manual_clipboard_snippet(
 }
 
 #[tauri::command]
-pub fn delete_clipboard_entry(
+pub async fn delete_clipboard_entry(
     app: AppHandle,
     state: State<'_, AppState>,
     entry_id: String,
@@ -918,7 +918,7 @@ pub fn delete_clipboard_entry(
 }
 
 #[tauri::command]
-pub fn clear_clipboard_entries(
+pub async fn clear_clipboard_entries(
     app: AppHandle,
     state: State<'_, AppState>,
     keep_pinned: Option<bool>,
@@ -985,7 +985,7 @@ pub async fn open_clipboard_popup(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn close_clipboard_popup(app: AppHandle) -> Result<(), String> {
+pub async fn close_clipboard_popup(app: AppHandle) -> Result<(), String> {
     windows::hide_clipboard_popup_window(&app);
     Ok(())
 }
@@ -1036,7 +1036,7 @@ pub fn set_teleprompter_text(
 }
 
 #[tauri::command]
-pub fn close_teleprompter_window(app: AppHandle) -> Result<(), String> {
+pub async fn close_teleprompter_window(app: AppHandle) -> Result<(), String> {
     windows::hide_teleprompter_window(&app);
     Ok(())
 }

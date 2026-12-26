@@ -527,8 +527,9 @@ pub async fn open_photo_folder_in_viewer(
 }
 
 /// Opens or focuses the Photo Viewer window cleanly without requiring an initial image path.
+/// Declared `async` so Windows WebView2 window creation runs off the synchronous IPC callback thread.
 #[tauri::command]
-pub fn open_photo_viewer_empty(app: AppHandle) -> Result<(), String> {
+pub async fn open_photo_viewer_empty(app: AppHandle) -> Result<(), String> {
     windows::open_photo_editor_window(&app)
 }
 
@@ -540,7 +541,7 @@ pub fn is_photo_viewer_standalone() -> bool {
 
 /// Switches from the standalone Photo Viewer back to the full PinShot main dashboard window.
 #[tauri::command]
-pub fn open_main_dashboard_from_viewer(app: AppHandle) -> Result<(), String> {
+pub async fn open_main_dashboard_from_viewer(app: AppHandle) -> Result<(), String> {
     windows::show_main_window(&app);
     Ok(())
 }
@@ -866,7 +867,7 @@ pub fn get_active_photo_editor_session(
 }
 
 #[tauri::command]
-pub fn close_photo_editor(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn close_photo_editor(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let prev = state
         .active_photo_editor
         .lock()

@@ -237,6 +237,12 @@
   } from '../lib/types';
 
   import Icon, { type IconName } from '../components/Icon.svelte';
+  import AccountLoginModal from '../components/AccountLoginModal.svelte';
+  import FeedbackModal from '../components/FeedbackModal.svelte';
+  import LegalDocModal from '../components/LegalDocModal.svelte';
+  import OnboardingModal from '../components/OnboardingModal.svelte';
+  import PrivacyConsentModal from '../components/PrivacyConsentModal.svelte';
+  import ShortcutSheetModal from '../components/ShortcutSheetModal.svelte';
   import type HistoryTabComponent from '../components/HistoryTab.svelte';
   import type MediaHubTabComponent from '../components/MediaHubTab.svelte';
   import type DocStudioTabComponent from '../components/DocStudioTab.svelte';
@@ -244,11 +250,6 @@
   import type PinManagerTabComponent from '../components/PinManagerTab.svelte';
   import type SettingsTabComponent from '../components/SettingsTab.svelte';
   import type ProMembershipTabComponent from '../components/ProMembershipTab.svelte';
-  import type PrivacyConsentModalComponent from '../components/PrivacyConsentModal.svelte';
-  import type LegalDocModalComponent from '../components/LegalDocModal.svelte';
-  import type OnboardingModalComponent from '../components/OnboardingModal.svelte';
-  import type ShortcutSheetModalComponent from '../components/ShortcutSheetModal.svelte';
-  import type FeedbackModalComponent from '../components/FeedbackModal.svelte';
   import type StudioRecorderModalComponent from '../components/StudioRecorderModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
 
@@ -265,12 +266,11 @@
   let LoadedPinManagerTab = $state<typeof PinManagerTabComponent | null>(null);
   let LoadedSettingsTab = $state<typeof SettingsTabComponent | null>(null);
   let LoadedProMembershipTab = $state<typeof ProMembershipTabComponent | null>(null);
-  let LoadedPrivacyConsentModal = $state<typeof PrivacyConsentModalComponent | null>(null);
-  let LoadedLegalDocModal = $state<typeof LegalDocModalComponent | null>(null);
-  let LoadedOnboardingModal = $state<typeof OnboardingModalComponent | null>(null);
-  let LoadedShortcutSheetModal = $state<typeof ShortcutSheetModalComponent | null>(null);
-  let LoadedFeedbackModal = $state<typeof FeedbackModalComponent | null>(null);
   let LoadedStudioRecorderModal = $state<typeof StudioRecorderModalComponent | null>(null);
+  let tabChunkErrors = $state<Partial<Record<NavTab | 'studioRecorder', string>>>({});
+  let showQuickLoginModal = $state(false);
+  let openingPhotoViewer = $state(false);
+  let exitingApp = $state(false);
 
   type NavTab = 'launchpad' | 'docs' | 'media' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
 
@@ -580,72 +580,86 @@
     }
   }
 
-  // Lazy-load tab chunks and their Tier-2 IPC payloads strictly on demand.
+  function clearChunkError(key: NavTab | 'studioRecorder'): void {
+    if (tabChunkErrors[key]) {
+      const next = { ...tabChunkErrors };
+      delete next[key];
+      tabChunkErrors = next;
+    }
+  }
+
+  function recordChunkError(key: NavTab | 'studioRecorder', label: string, err: unknown): void {
+    const msg = `${label}模块加载失败：${errText(err)}`;
+    tabChunkErrors = { ...tabChunkErrors, [key]: msg };
+    notify(msg);
+  }
+
+  function loadHeavyTabChunk(tab: NavTab): void {
+    clearChunkError(tab);
+    if (tab === 'docs' && !LoadedDocStudioTab) {
+      void import('../components/DocStudioTab.svelte')
+        .then((m) => (LoadedDocStudioTab = m.default))
+        .catch((err) => recordChunkError('docs', '文档扫描', err));
+    } else if (tab === 'media' && !LoadedMediaHubTab) {
+      void import('../components/MediaHubTab.svelte')
+        .then((m) => (LoadedMediaHubTab = m.default))
+        .catch((err) => recordChunkError('media', '全能影音', err));
+    } else if (tab === 'pins' && !LoadedPinManagerTab) {
+      void import('../components/PinManagerTab.svelte')
+        .then((m) => (LoadedPinManagerTab = m.default))
+        .catch((err) => recordChunkError('pins', '贴图管理', err));
+    } else if (tab === 'clipboard' && !LoadedClipboardTab) {
+      void import('../components/ClipboardTab.svelte')
+        .then((m) => (LoadedClipboardTab = m.default))
+        .catch((err) => recordChunkError('clipboard', '剪贴板管理', err));
+    } else if (tab === 'history' && !LoadedHistoryTab) {
+      void import('../components/HistoryTab.svelte')
+        .then((m) => (LoadedHistoryTab = m.default))
+        .catch((err) => recordChunkError('history', '历史记录', err));
+    } else if (tab === 'settings' && !LoadedSettingsTab) {
+      void import('../components/SettingsTab.svelte')
+        .then((m) => (LoadedSettingsTab = m.default))
+        .catch((err) => recordChunkError('settings', '设置中心', err));
+    } else if (tab === 'pro' && !LoadedProMembershipTab) {
+      void import('../components/ProMembershipTab.svelte')
+        .then((m) => (LoadedProMembershipTab = m.default))
+        .catch((err) => recordChunkError('pro', '专业版 Pro', err));
+    }
+  }
+
+  function ensureStudioRecorderChunkLoaded(): void {
+    if (LoadedStudioRecorderModal) return;
+    clearChunkError('studioRecorder');
+    void import('../components/StudioRecorderModal.svelte')
+      .then((m) => (LoadedStudioRecorderModal = m.default))
+      .catch((err) => {
+        recordChunkError('studioRecorder', '演播室录屏', err);
+        showStudioRecorder = false;
+      });
+  }
+
+  // Lazy-load heavy tab chunks and their Tier-2 IPC payloads strictly on demand with error recovery.
   $effect(() => {
     const tab = activeTab;
-    if (tab === 'docs' && !LoadedDocStudioTab) {
-      void import('../components/DocStudioTab.svelte').then((m) => (LoadedDocStudioTab = m.default));
-    } else if (tab === 'media' && !LoadedMediaHubTab) {
-      void import('../components/MediaHubTab.svelte').then((m) => (LoadedMediaHubTab = m.default));
-    } else if (tab === 'pins' && !LoadedPinManagerTab) {
-      void import('../components/PinManagerTab.svelte').then((m) => (LoadedPinManagerTab = m.default));
-    } else if (tab === 'clipboard') {
-      if (!LoadedClipboardTab) {
-        void import('../components/ClipboardTab.svelte').then((m) => (LoadedClipboardTab = m.default));
-      }
+    loadHeavyTabChunk(tab);
+    if (tab === 'clipboard') {
       void ensureClipboardLoaded(dirtyFlags.clipboard);
       dirtyFlags.clipboard = false;
     } else if (tab === 'history') {
-      if (!LoadedHistoryTab) {
-        void import('../components/HistoryTab.svelte').then((m) => (LoadedHistoryTab = m.default));
-      }
       void ensureHistoryLoaded(dirtyFlags.history);
       dirtyFlags.history = false;
     } else if (tab === 'settings') {
-      if (!LoadedSettingsTab) {
-        void import('../components/SettingsTab.svelte').then((m) => (LoadedSettingsTab = m.default));
-      }
       void ensureSettingsDetailsLoaded();
     } else if (tab === 'pro') {
-      if (!LoadedProMembershipTab) {
-        void import('../components/ProMembershipTab.svelte').then(
-          (m) => (LoadedProMembershipTab = m.default)
-        );
-      }
       void ensureProMetricsLoaded();
     }
   });
 
-  // Lazy-load modal chunks only when opened.
+  // Heavy recorder modal chunk loads on demand with error recovery; core modals are statically bundled.
   $effect(() => {
     if (showStudioRecorder) {
-      if (!LoadedStudioRecorderModal) {
-        void import('../components/StudioRecorderModal.svelte').then(
-          (m) => (LoadedStudioRecorderModal = m.default)
-        );
-      }
+      ensureStudioRecorderChunkLoaded();
       void ensureAudioDevicesLoaded();
-    }
-    if (showShortcutSheet && !LoadedShortcutSheetModal) {
-      void import('../components/ShortcutSheetModal.svelte').then(
-        (m) => (LoadedShortcutSheetModal = m.default)
-      );
-    }
-    if (showFeedbackModal && !LoadedFeedbackModal) {
-      void import('../components/FeedbackModal.svelte').then((m) => (LoadedFeedbackModal = m.default));
-    }
-    if (consent.accepted && showOnboarding && !LoadedOnboardingModal) {
-      void import('../components/OnboardingModal.svelte').then(
-        (m) => (LoadedOnboardingModal = m.default)
-      );
-    }
-    if (consentLoaded && !consent.accepted && !LoadedPrivacyConsentModal) {
-      void import('../components/PrivacyConsentModal.svelte').then(
-        (m) => (LoadedPrivacyConsentModal = m.default)
-      );
-    }
-    if (activeLegalDoc && !LoadedLegalDocModal) {
-      void import('../components/LegalDocModal.svelte').then((m) => (LoadedLegalDocModal = m.default));
     }
   });
 
@@ -658,11 +672,6 @@
     consent = pc;
     consentLoaded = true;
     showOnboarding = pc.accepted && !st.onboardingCompleted;
-    if (!pc.accepted && !LoadedPrivacyConsentModal) {
-      await import('../components/PrivacyConsentModal.svelte')
-        .then((m) => (LoadedPrivacyConsentModal = m.default))
-        .catch(() => {});
-    }
   }
 
   /** Tier-1 secondary hydration (OS displays, keyring entitlement/account, pins, hotkeys) run right after first paint. */
@@ -1147,9 +1156,12 @@
   }
 
   async function handleExitApplication(): Promise<void> {
+    if (exitingApp) return;
+    exitingApp = true;
     try {
       await exitApplication();
     } catch (err) {
+      exitingApp = false;
       notify(`退出软件失败：${errText(err)}`);
     }
   }
@@ -1175,10 +1187,14 @@
   }
 
   async function handleOpenPhotoViewerWindow(): Promise<void> {
+    if (openingPhotoViewer) return;
+    openingPhotoViewer = true;
     try {
       await openPhotoViewerEmpty();
     } catch (err) {
       notify(`打开极速看图窗口失败：${errText(err)}`);
+    } finally {
+      openingPhotoViewer = false;
     }
   }
 
@@ -2031,10 +2047,11 @@
   }
 
   function handleSidebarAccountClick(): void {
-    switchTab('pro');
     if (!accountProfile.loggedIn && !entitlement.accountLoggedIn && !loggingInAccount) {
-      loginModalSignal += 1;
+      showQuickLoginModal = true;
+      return;
     }
+    switchTab('pro');
   }
 
   async function handleLogoutAccount(): Promise<void> {
@@ -2600,14 +2617,15 @@
       <button
         type="button"
         class="nav-item nav-standalone-viewer"
+        disabled={openingPhotoViewer}
         title="独立启动极速看图工作台（支持多标签、动图、PDF/OFD、抠图证件照与批量处理）"
         aria-label="独立打开极速看图窗口"
-        onclick={() => void openPhotoViewerEmpty()}
+        onclick={handleOpenPhotoViewerWindow}
       >
         <span class="nav-icon">
-          <Icon name="image" size={16} />
+          <Icon name={openingPhotoViewer ? 'loader' : 'image'} size={16} />
         </span>
-        <span class="nav-label">极速看图</span>
+        <span class="nav-label">{openingPhotoViewer ? '正在打开看图…' : '极速看图'}</span>
         <span class="nav-count">独立窗</span>
       </button>
     </nav>
@@ -2702,11 +2720,12 @@
         <button
           type="button"
           class="util-btn util-btn-exit"
+          disabled={exitingApp}
           aria-label="完全退出瞬贴 PinShot 软件"
           onclick={handleExitApplication}
         >
-          <Icon name="log-out" size={15} />
-          <span>退出软件</span>
+          <Icon name={exitingApp ? 'loader' : 'log-out'} size={15} />
+          <span>{exitingApp ? '正在退出…' : '退出软件'}</span>
         </button>
       </div>
 
@@ -3365,6 +3384,22 @@
     {:else if activeTab === 'docs'}
       {#if LoadedDocStudioTab}
         <LoadedDocStudioTab active={activeTab === 'docs'} onNotify={notify} />
+      {:else}
+        <div class="card tab-loading-card" role="status" aria-live="polite">
+          <span>{tabChunkErrors.docs ?? '正在加载文档扫描工作台…'}</span>
+          {#if tabChunkErrors.docs}
+            <button type="button" class="btn btn-sm btn-primary" aria-label="重新加载文档扫描模块" onclick={() => loadHeavyTabChunk('docs')}>重试加载</button>
+          {/if}
+        </div>
+      {/if}
+    {:else if activeTab === 'media'}
+      {#if !LoadedMediaHubTab}
+        <div class="card tab-loading-card" role="status" aria-live="polite">
+          <span>{tabChunkErrors.media ?? '正在加载全能影音工作台…'}</span>
+          {#if tabChunkErrors.media}
+            <button type="button" class="btn btn-sm btn-primary" aria-label="重新加载全能影音模块" onclick={() => loadHeavyTabChunk('media')}>重试加载</button>
+          {/if}
+        </div>
       {/if}
     {:else if activeTab === 'pins'}
       {#if LoadedPinManagerTab}
@@ -3933,6 +3968,13 @@
         onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
         onOpenUrl={openExternalUrl}
       />
+      {:else}
+        <div class="card tab-loading-card" role="status" aria-live="polite">
+          <span>{tabChunkErrors[activeTab] ?? '正在加载功能模块…'}</span>
+          {#if tabChunkErrors[activeTab]}
+            <button type="button" class="btn btn-sm btn-primary" aria-label="重新加载当前功能模块" onclick={() => loadHeavyTabChunk(activeTab)}>重试加载</button>
+          {/if}
+        </div>
       {/if}
     {/if}
   </main>
@@ -4186,18 +4228,26 @@
   />
 {/if}
 
-{#if showShortcutSheet && LoadedShortcutSheetModal}
-  <LoadedShortcutSheetModal hotkeys={settings.hotkeys} onClose={() => (showShortcutSheet = false)} />
+{#if showShortcutSheet}
+  <ShortcutSheetModal hotkeys={settings.hotkeys} onClose={() => (showShortcutSheet = false)} />
 {/if}
 
-{#if showFeedbackModal && LoadedFeedbackModal}
-  <LoadedFeedbackModal
+{#if showFeedbackModal}
+  <FeedbackModal
     {accountProfile}
     platformName={permissions.platformName}
     onClose={() => (showFeedbackModal = false)}
     onOpenLogin={() => {
-      activeTab = 'pro';
-      loginModalSignal += 1;
+      showFeedbackModal = false;
+      showQuickLoginModal = true;
+    }}
+    onCopyDiagnostics={async () => {
+      try {
+        await copySupportDiagnostics();
+        notify('已复制脱敏诊断报告到剪贴板');
+      } catch (err) {
+        notify(errText(err));
+      }
     }}
     onAccountDeleted={async () => {
       accountProfile = await getFwptAccountProfile().catch(() => ({
@@ -4217,8 +4267,15 @@
   />
 {/if}
 
-{#if consent.accepted && showOnboarding && LoadedOnboardingModal}
-  <LoadedOnboardingModal
+<AccountLoginModal
+  open={showQuickLoginModal}
+  onClose={() => (showQuickLoginModal = false)}
+  onLoginSubmit={handleLoginAccountDirect}
+  onRegisterSubmit={handleRegisterAccountDirect}
+/>
+
+{#if consent.accepted && showOnboarding}
+  <OnboardingModal
     onComplete={async (startTrialNow = false) => {
       showOnboarding = false;
       try {
@@ -4235,8 +4292,8 @@
   />
 {/if}
 
-{#if consentLoaded && !consent.accepted && LoadedPrivacyConsentModal}
-  <LoadedPrivacyConsentModal
+{#if consentLoaded && !consent.accepted}
+  <PrivacyConsentModal
     onAccept={async () => {
       consent = await acceptPrivacyConsent();
       entitlement = await getEntitlementStatus();
@@ -4251,8 +4308,8 @@
   />
 {/if}
 
-{#if activeLegalDoc && LoadedLegalDocModal}
-  <LoadedLegalDocModal
+{#if activeLegalDoc}
+  <LegalDocModal
     initialTab={activeLegalDoc}
     onClose={() => (activeLegalDoc = null)}
   />
@@ -4597,6 +4654,18 @@
     min-height: 540px;
     display: flex;
     flex-direction: column;
+  }
+
+  .tab-loading-card {
+    margin: 24px auto;
+    max-width: 480px;
+    padding: 20px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13px;
+    color: var(--text-secondary);
   }
 
   .media-hub-host.is-inactive {

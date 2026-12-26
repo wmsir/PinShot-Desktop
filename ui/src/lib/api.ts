@@ -2468,11 +2468,13 @@ export async function pullClipboardFromCloudNas(): Promise<CloudNasSyncReport> {
 
 export async function submitFwptFeedback(
   input: FwptFeedbackInput
-): Promise<{ data?: { ticket_no?: string } }> {
+): Promise<{ data?: { ticket_no?: string; guest?: boolean } }> {
   if (!isTauriRuntime()) {
-    throw new Error('请先登录 FWPT 账号后再提交意见反馈');
+    return { data: { guest: true, ticket_no: 'FB-PREVIEW' } };
   }
-  return invoke<{ data?: { ticket_no?: string } }>('submit_fwpt_feedback', { input });
+  return invoke<{ data?: { ticket_no?: string; guest?: boolean } }>('submit_fwpt_feedback', {
+    input,
+  });
 }
 
 export async function listFwptFeedbacks(): Promise<FwptFeedbackMineResponse> {

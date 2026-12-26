@@ -302,6 +302,8 @@
   let scanningQr = $state(false);
   let uploading = $state(false);
   let actionBusy = $state(false);
+  let activeActionKind = $state<string | null>(null);
+  let actionBusyWatchdog: ReturnType<typeof setTimeout> | null = null;
   let switchingDisplay = $state(false);
   let fallbackDisplays = $state<DisplayTargetInfo[]>([]);
   let qrOverlay = $state<QrScanResultData | null>(null);
@@ -310,13 +312,56 @@
   let frameLoadWatchdog: ReturnType<typeof setTimeout> | null = null;
   let overlayDisposed = false;
 
-  // Non-reactive CPU pixel cache & rAF coalescing handles (zero GPU stalls on 4K mousemove)
-  let basePixels: Uint8ClampedArray | null = null;
-  let basePixelW = 0;
-  let basePixelH = 0;
+  // Lightweight 1×1 offscreen pixel sampler (4 bytes readback vs 33 MB full-4K getImageData freeze!)
+  let pixelSampleCanvas: HTMLCanvasElement | null = null;
+  let pixelSampleCtx: CanvasRenderingContext2D | null = null;
   let pendingMoveRaf: number | null = null;
   let pendingMoveSample: { x: number; y: number; shiftKey: boolean } | null = null;
   let pendingRedrawRaf: number | null = null;
+
+  function beginOverlayAction(kind: string): void {
+    actionBusy = true;
+    activeActionKind = kind;
+    if (actionBusyWatchdog !== null) {
+      clearTimeout(actionBusyWatchdog);
+    }
+    actionBusyWatchdog = setTimeout(() => {
+      actionBusyWatchdog = null;
+      if (!overlayDisposed && actionBusy) {
+        actionBusy = false;
+        activeActionKind = null;
+        showNotice('操作响应超时，已恢复工具栏交互，请重试或按 Esc 退出');
+      }
+    }, 8000);
+  }
+
+  function endOverlayAction(): void {
+    if (actionBusyWatchdog !== null) {
+      clearTimeout(actionBusyWatchdog);
+      actionBusyWatchdog = null;
+    }
+    actionBusy = false;
+    activeActionKind = null;
+  }
+
+  function guardToolbarMouseDown(e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  function handleInstantCancelCapture(): void {
+    endOverlayAction();
+    uploading = false;
+    redacting = false;
+    scanningQr = false;
+    switchingDisplay = false;
+    if (isTauriRuntime()) {
+      void getCurrentWindow()
+        .hide()
+        .catch(() => {});
+    }
+    void cancelCapture().catch(() => {});
+  }
 
   const isPro = $derived(entitlement.isPro);
   const isEyedropper = $derived(session?.mode === 'eyedropper');
@@ -437,6 +482,10 @@
       clearTimeout(beautifySaveTimer);
       beautifySaveTimer = null;
     }
+    if (actionBusyWatchdog !== null) {
+      clearTimeout(actionBusyWatchdog);
+      actionBusyWatchdog = null;
+    }
     if (frameLoadWatchdog !== null) {
       clearTimeout(frameLoadWatchdog);
       frameLoadWatchdog = null;
@@ -462,9 +511,7 @@
 
   function clearAllSessionState(): void {
     cancelPendingRafs();
-    basePixels = null;
-    basePixelW = 0;
-    basePixelH = 0;
+    endOverlayAction();
     // Shrink hidden prewarmed 4K GPU/CPU canvas backing stores immediately so idle overlay RAM stays tiny.
     if (baseCanvas) {
       baseCanvas.width = 1;
@@ -520,9 +567,7 @@
 
   function loadSessionFrame(next: CaptureSessionData): void {
     cancelPendingRafs();
-    basePixels = null;
-    basePixelW = 0;
-    basePixelH = 0;
+    endOverlayAction();
     session = next;
     frameLoaded = false;
     selection = null;
@@ -602,30 +647,12 @@
       }
       baseCanvas.width = img.naturalWidth;
       baseCanvas.height = img.naturalHeight;
-      const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
+      // Keep baseCanvas GPU-accelerated (never pass willReadFrequently:true or call full-4K
+      // getImageData(0, 0, W, H) on the main thread, which stalls overlay buttons 350-800ms!).
+      const ctx = baseCanvas.getContext('2d');
       if (ctx) {
         ctx.clearRect(0, 0, img.naturalWidth, img.naturalHeight);
         ctx.drawImage(img, 0, 0);
-        // Only perform eager full-frame GPU->CPU pixel readback when pixel sampling is immediately active
-        // (standard/eyedropper with magnifier); region recording/GIF/scroll/OCR skip the 33 MB 4K readback!
-        const eagerPixels =
-          next.mode === 'eyedropper' ||
-          ((next.mode === 'standard' || next.mode === 're_annotate') && settings.showMagnifier);
-        if (eagerPixels) {
-          try {
-            basePixels = ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight).data;
-            basePixelW = img.naturalWidth;
-            basePixelH = img.naturalHeight;
-          } catch {
-            basePixels = null;
-            basePixelW = 0;
-            basePixelH = 0;
-          }
-        } else {
-          basePixels = null;
-          basePixelW = img.naturalWidth;
-          basePixelH = img.naturalHeight;
-        }
       }
       frameLoaded = true;
 
@@ -665,35 +692,32 @@
     img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
   }
 
-  function ensureBasePixels(): boolean {
-    if (basePixels && basePixelW > 0 && basePixelH > 0) return true;
-    if (!baseCanvas || !frameLoaded || baseCanvas.width <= 1 || baseCanvas.height <= 1) return false;
-    try {
-      const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return false;
-      basePixels = ctx.getImageData(0, 0, baseCanvas.width, baseCanvas.height).data;
-      basePixelW = baseCanvas.width;
-      basePixelH = baseCanvas.height;
-      return true;
-    } catch {
-      basePixels = null;
-      return false;
-    }
+  function ensurePixelSampler(): CanvasRenderingContext2D | null {
+    if (pixelSampleCtx) return pixelSampleCtx;
+    if (typeof document === 'undefined') return null;
+    pixelSampleCanvas = document.createElement('canvas');
+    pixelSampleCanvas.width = 1;
+    pixelSampleCanvas.height = 1;
+    pixelSampleCtx = pixelSampleCanvas.getContext('2d', { willReadFrequently: true });
+    return pixelSampleCtx;
   }
 
   function sampleColorAt(cssX: number, cssY: number): void {
-    if (!frameLoaded) return;
-    if (!basePixels) {
-      if (!settings.showMagnifier && !isEyedropper && activeTool !== 'eraser') return;
-      if (!ensureBasePixels()) return;
-    }
-    if (!basePixels || basePixelW <= 0 || basePixelH <= 0) return;
+    if (!frameLoaded || !baseCanvas || baseCanvas.width <= 1 || baseCanvas.height <= 1) return;
+    if (!settings.showMagnifier && !isEyedropper && activeTool !== 'eraser') return;
+    const sctx = ensurePixelSampler();
+    if (!sctx) return;
     const relX = imageStageRect.width > 0 ? (cssX - imageStageRect.x) / imageStageRect.width : 0;
     const relY = imageStageRect.height > 0 ? (cssY - imageStageRect.y) / imageStageRect.height : 0;
-    const px = Math.max(0, Math.min(basePixelW - 1, Math.round(relX * basePixelW)));
-    const py = Math.max(0, Math.min(basePixelH - 1, Math.round(relY * basePixelH)));
-    const off = (py * basePixelW + px) * 4;
-    cursorSample = formatRgbSample(basePixels[off], basePixels[off + 1], basePixels[off + 2]);
+    const px = Math.max(0, Math.min(baseCanvas.width - 1, Math.round(relX * baseCanvas.width)));
+    const py = Math.max(0, Math.min(baseCanvas.height - 1, Math.round(relY * baseCanvas.height)));
+    try {
+      sctx.drawImage(baseCanvas, px, py, 1, 1, 0, 0, 1, 1);
+      const pxData = sctx.getImageData(0, 0, 1, 1).data;
+      cursorSample = formatRgbSample(pxData[0], pxData[1], pxData[2]);
+    } catch {
+      // Ignore transient readback failure
+    }
   }
 
   let overlayPixelPatchCache = new Map<string, ImageData>();
@@ -2223,7 +2247,7 @@
       const ok = await requireProPreservingCapture('offline_ocr');
       if (!ok) return;
     }
-    actionBusy = true;
+    beginOverlayAction(action);
     try {
       let targetPath: string | undefined = undefined;
       if (action === 'save') {
@@ -2368,7 +2392,7 @@
     } catch (err) {
       showNotice(String(err));
     } finally {
-      actionBusy = false;
+      endOverlayAction();
     }
   }
 
@@ -2580,7 +2604,7 @@
 
   async function handleFullscreenCaptureAction(action: 'copy' | 'pin'): Promise<void> {
     if (!session || actionBusy) return;
-    actionBusy = true;
+    beginOverlayAction(action);
     try {
       const fullRect = getFullDisplayPhysicalRect();
       const res = await completeCaptureRegionAction({
@@ -2597,7 +2621,7 @@
     } catch (err) {
       showNotice(String(err));
     } finally {
-      actionBusy = false;
+      endOverlayAction();
     }
   }
 
@@ -2770,7 +2794,7 @@
         activeTool = 'select';
         showNotice('已返回选择模式（再按一次 Esc 退出截图）');
       } else {
-        void cancelCapture();
+        handleInstantCancelCapture();
       }
       return;
     }
@@ -3107,6 +3131,7 @@
               class:active={session.displayId === disp.displayId}
               disabled={switchingDisplay}
               aria-label={`切换到显示器 ${idx + 1}${disp.isDefault ? '（主屏）' : ''} (${disp.widthPx}×${disp.heightPx})`}
+              onmousedown={guardToolbarMouseDown}
               onclick={() => switchToDisplay(disp.displayId)}
             >
               <span>🖥 显示器 {idx + 1}{disp.isDefault ? ' (主)' : ''}</span>
@@ -3127,6 +3152,7 @@
             disabled={steppingHistory}
             title="回溯上一张历史截图 (,)"
             aria-label="回溯上一张历史截图"
+            onmousedown={guardToolbarMouseDown}
             onclick={() => stepCaptureHistory(-1)}
           >
             ◀ 上一张 (,)
@@ -3138,6 +3164,7 @@
               disabled={steppingHistory}
               title="切换下一张历史截图 (.)"
               aria-label="切换下一张历史截图"
+              onmousedown={guardToolbarMouseDown}
               onclick={() => stepCaptureHistory(1)}
             >
               下一张 (.) ▶
@@ -3161,15 +3188,17 @@
               class="mon-btn active"
               disabled={actionBusy}
               aria-label="确定截取并复制当前显示器全屏"
+              onmousedown={guardToolbarMouseDown}
               onclick={() => handleFullscreenCaptureAction('copy')}
             >
-              ✓ 确定截取全屏 (Enter)
+              {activeActionKind === 'copy' ? '复制中…' : '✓ 确定截取全屏 (Enter)'}
             </button>
             <button
               type="button"
               class="mon-btn"
               disabled={actionBusy}
               aria-label="选中当前显示器全屏并进入标注"
+              onmousedown={guardToolbarMouseDown}
               onclick={handleFullscreenAnnotate}
             >
               ✏ 全屏标注
@@ -3179,15 +3208,17 @@
               class="mon-btn"
               disabled={actionBusy}
               aria-label="将当前显示器全屏一键置顶贴图"
+              onmousedown={guardToolbarMouseDown}
               onclick={() => handleFullscreenCaptureAction('pin')}
             >
-              📌 全屏贴图
+              {activeActionKind === 'pin' ? '贴图中…' : '📌 全屏贴图'}
             </button>
             <button
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出截图"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3205,6 +3236,7 @@
               class="mon-btn record-primary"
               disabled={actionBusy}
               aria-label="确定立即开始录制当前显示器全屏"
+              onmousedown={guardToolbarMouseDown}
               onclick={handleSwitchToFullscreenRecord}
             >
               ⏺ 确定开始全屏录屏 (Enter)
@@ -3214,7 +3246,8 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出录屏准备"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3232,6 +3265,7 @@
               class="mon-btn active"
               disabled={actionBusy}
               aria-label="确定对当前显示器全屏开始滚动长截图"
+              onmousedown={guardToolbarMouseDown}
               onclick={handleFullscreenScroll}
             >
               ↕ 确定长截当前全屏 (Enter)
@@ -3241,7 +3275,8 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出滚动长截图"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3259,7 +3294,8 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出 GIF 录制选区"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3283,6 +3319,7 @@
               class:active={isolatedWindowShadow}
               aria-pressed={isolatedWindowShadow}
               aria-label="开关单窗口圆角透明悬浮阴影"
+              onmousedown={guardToolbarMouseDown}
               onclick={() => (isolatedWindowShadow = !isolatedWindowShadow)}
             >
               {isolatedWindowShadow ? '✓ 透明悬浮阴影' : '直角无阴影'}
@@ -3291,7 +3328,8 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出单窗口截图"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3309,7 +3347,8 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出静默识字"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3327,7 +3366,8 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出 OCR 选区"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3345,7 +3385,8 @@
               type="button"
               class="mon-btn cancel-btn"
               aria-label="取消并退出扫码选区"
-              onclick={() => cancelCapture()}
+              onmousedown={guardToolbarMouseDown}
+              onclick={handleInstantCancelCapture}
             >
               ✕ 取消
             </button>
@@ -3390,7 +3431,8 @@
             type="button"
             class="mon-btn"
             aria-label="退出屏幕取色器"
-            onclick={() => cancelCapture()}
+            onmousedown={guardToolbarMouseDown}
+            onclick={handleInstantCancelCapture}
           >
             ✕
           </button>
@@ -3400,7 +3442,7 @@
   {/if}
 
   <!-- Subtle Bottom Shortcut Hint Strip before selection -->
-  {#if frameLoaded && !selecting && !selection && !isEyedropper}
+  {#if session && !selecting && !selection && !isEyedropper}
     <div class="bottom-hint hud-glass" role="status">
       {supportsFullscreenConfirm
         ? '默认选中当前显示器全屏 · 点顶部「确定」或按 Enter 立即生效 · 左键拖拽自选（按住 Space 边拖边移） · X 十字线 · Esc 退出'
@@ -3408,8 +3450,8 @@
     </div>
   {/if}
 
-  <!-- All-in-One Floating Capture Mode Dock + 3s/5s/10s Self-Timer + Repeat Previous Region -->
-  {#if frameLoaded && !selecting && !qrOverlay && !isEyedropper && session && session.mode !== 're_annotate' && (!selection || selection.y + selection.height < viewportH - 124)}
+  <!-- All-in-One Floating Capture Mode Dock + 3s/5s/10s Self-Timer + Repeat Previous Region (immediately interactive on frame 0) -->
+  {#if !selecting && !qrOverlay && !isEyedropper && session && session.mode !== 're_annotate' && (!selection || selection.y + selection.height < viewportH - 124)}
     <div
       class="capture-dock hud-glass"
       role="toolbar"
@@ -3430,6 +3472,7 @@
             disabled={actionBusy || timerRunning}
             aria-pressed={isCurrent}
             aria-label={`切换到${dm.label}模式`}
+            onmousedown={guardToolbarMouseDown}
             onclick={() => void handleDockSwitchMode(dm.mode)}
           >
             <span class="dock-ico" aria-hidden="true">{dm.icon}</span>
@@ -3447,6 +3490,7 @@
           aria-pressed={isolatedWindowShadow}
           aria-label="切换单窗口圆角透明悬浮阴影"
           title="开启后抓取单窗口自带圆角与透明通道高斯悬浮阴影，粘贴到文档/演示稿无桌面壁纸杂边"
+          onmousedown={guardToolbarMouseDown}
           onclick={() => (isolatedWindowShadow = !isolatedWindowShadow)}
         >
           <span>{isolatedWindowShadow ? '✓ 透明阴影' : '无阴影'}</span>
@@ -3465,6 +3509,7 @@
             disabled={actionBusy || timerRunning}
             title={`关闭冻结画面倒计时 ${sec} 秒，方便展开悬停菜单或右键菜单后自动干净抓拍`}
             aria-label={`${sec} 秒延时捕捉`}
+            onmousedown={guardToolbarMouseDown}
             onclick={() => void handleTriggerTimedCapture(sec)}
           >
             {sec}s
@@ -3482,6 +3527,7 @@
           ? `一键按上次选区 (${effectiveLastRegion?.region.width}×${effectiveLastRegion?.region.height}) 重新抓拍并复制（按住 Shift 点击仅在屏幕恢复选框）`
           : '完成一次区域截图后即可一键复刻上次选区'}
         aria-label="复刻上次选区立即截图"
+        onmousedown={guardToolbarMouseDown}
         onclick={(e) => void handleRepeatPreviousRegion(e)}
       >
         <span>↺ 复刻上次选区</span>
@@ -3636,6 +3682,7 @@
           class="mon-btn record-primary"
           disabled={actionBusy}
           aria-label="确认开始录制当前框选区域"
+          onmousedown={guardToolbarMouseDown}
           onclick={handleStartRecord}
         >
           ⏺ 确认开始录屏 (Enter)
@@ -3647,6 +3694,7 @@
           disabled={actionBusy}
           title="切换是否录制系统声音"
           aria-label="切换录制系统声音"
+          onmousedown={guardToolbarMouseDown}
           onclick={() => (settings = { ...settings, recordingSystemAudio: !settings.recordingSystemAudio })}
         >
           {settings.recordingSystemAudio ? '🔊 系统声' : '🔇 静音'}
@@ -3658,6 +3706,7 @@
           disabled={actionBusy}
           title="切换是否录制麦克风人声"
           aria-label="切换录制麦克风"
+          onmousedown={guardToolbarMouseDown}
           onclick={() => (settings = { ...settings, recordingMicrophone: !settings.recordingMicrophone })}
         >
           {settings.recordingMicrophone ? '🎙 麦克风' : '🎙 关麦'}
@@ -3668,6 +3717,7 @@
           disabled={actionBusy}
           title="清除当前框选区域重新拖拽"
           aria-label="重新框选录屏区域"
+          onmousedown={guardToolbarMouseDown}
           onclick={() => (selection = null)}
         >
           ↺ 重选
@@ -3677,6 +3727,7 @@
           class="mon-btn"
           disabled={actionBusy}
           aria-label="改为选中整个显示器并确认全屏录屏"
+          onmousedown={guardToolbarMouseDown}
           onclick={() => {
             selection = { ...imageStageRect };
             showNotice('已切换为全屏选区，点击「确认开始录屏」开始录制');
@@ -3688,7 +3739,8 @@
           type="button"
           class="mon-btn cancel-btn"
           aria-label="取消录屏"
-          onclick={() => cancelCapture()}
+          onmousedown={guardToolbarMouseDown}
+          onclick={handleInstantCancelCapture}
         >
           ✕ 取消
         </button>
@@ -3708,6 +3760,7 @@
           class="mon-btn record-primary"
           disabled={actionBusy}
           aria-label="确认开始录制当前区域 GIF 动图"
+          onmousedown={guardToolbarMouseDown}
           onclick={handleStartGif}
         >
           🎞 确认录制 GIF (Enter)
@@ -3717,6 +3770,7 @@
           class="mon-btn"
           disabled={actionBusy}
           aria-label="重新框选 GIF 录制区域"
+          onmousedown={guardToolbarMouseDown}
           onclick={() => (selection = null)}
         >
           ↺ 重选
@@ -3725,7 +3779,8 @@
           type="button"
           class="mon-btn cancel-btn"
           aria-label="取消 GIF 录制"
-          onclick={() => cancelCapture()}
+          onmousedown={guardToolbarMouseDown}
+          onclick={handleInstantCancelCapture}
         >
           ✕ 取消
         </button>
@@ -3760,6 +3815,7 @@
         {scanningQr}
         {uploading}
         busy={actionBusy}
+        activeAction={activeActionKind}
         onSelectTool={handleSelectTool}
         onSelectColor={handleSelectColor}
         onSelectStroke={handleSelectStroke}
@@ -3795,7 +3851,7 @@
         onPin={() => finalizeAction('pin')}
         onSave={() => finalizeAction('save')}
         onCopy={() => finalizeAction('copy')}
-        onCancel={() => cancelCapture()}
+        onCancel={handleInstantCancelCapture}
       />
     {/if}
   {/if}

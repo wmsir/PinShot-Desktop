@@ -7,7 +7,14 @@
     "overlay",
     "pin-*",
     "paywall",
-    "ocr-result"
+    "ocr-result",
+    "photo-editor",
+    "video-preview",
+    "clipboard-popup",
+    "quick-access",
+    "split-dock",
+    "split-compare",
+    "annotator"
   ],
   "permissions": [
     "opener:default"

@@ -515,6 +515,7 @@ extern "C" {
 /// Injects a native macOS CoreGraphics 2-axis scroll wheel event (`wheelCount = 2`):
 /// - `vertical_down_notches`: positive scrolls downward (sent as negative `wheel1` line units)
 /// - `horizontal_right_notches`: positive scrolls rightward to reveal right columns (sent as negative `wheel2` line units)
+///
 /// Matches Windows `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` semantics for hands-free wide-table scrolling.
 #[cfg(target_os = "macos")]
 pub fn scroll_wheel_2axis(

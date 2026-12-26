@@ -47,6 +47,7 @@
     scanningQr?: boolean;
     uploading?: boolean;
     busy?: boolean;
+    activeAction?: string | null;
     onSelectTool: (tool: AnnotationToolId) => void;
     onSelectColor: (color: string) => void;
     onSelectStroke: (width: number) => void;
@@ -107,6 +108,7 @@
     scanningQr = false,
     uploading = false,
     busy = false,
+    activeAction = null,
     onSelectTool,
     onSelectColor,
     onSelectStroke,
@@ -175,6 +177,11 @@
     )
   );
   const normalizedTextBg = $derived(normalizeTextBackgroundColor(textBgColor));
+
+  function guardBtnMouseDown(e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -200,6 +207,7 @@
           title={`${tool.label} (${tool.shortcut})${tool.isPro && !isPro ? ' · Pro' : ''}`}
           aria-label={`${tool.label}（快捷键 ${tool.shortcut}）`}
           aria-pressed={activeTool === tool.id}
+          onmousedown={guardBtnMouseDown}
           onclick={() => onSelectTool(tool.id)}
         >
           <span>{tool.icon}</span>
@@ -219,6 +227,7 @@
         disabled={!canUndo}
         title="撤销 (Ctrl+Z)"
         aria-label="撤销上一步标注"
+        onmousedown={guardBtnMouseDown}
         onclick={onUndo}
       >
         ↶
@@ -229,6 +238,7 @@
         disabled={!canRedo}
         title="重做 (Ctrl+Y)"
         aria-label="重做标注"
+        onmousedown={guardBtnMouseDown}
         onclick={onRedo}
       >
         ↷
@@ -240,6 +250,7 @@
           disabled={annotationsCount === 0}
           title="清空全部标注 (Ctrl+Shift+Delete，可撤销)"
           aria-label="清空全部标注"
+          onmousedown={guardBtnMouseDown}
           onclick={onClearAnnotations}
         >
           ⌫
@@ -256,6 +267,7 @@
         disabled={redacting || busy}
         title="离线识别敏感信息并一键打码"
         aria-label="离线智能脱敏"
+        onmousedown={guardBtnMouseDown}
         onclick={onSmartRedact}
       >
         <span>{redacting ? '脱敏中…' : '智能脱敏'}</span>
@@ -268,6 +280,7 @@
         disabled={scanningQr || busy}
         title="离线扫描选区内的二维码"
         aria-label="离线扫描二维码"
+        onmousedown={guardBtnMouseDown}
         onclick={onScanQr}
       >
         {scanningQr ? '识别中…' : '扫二维码'}
@@ -280,6 +293,7 @@
         disabled={busy}
         title="圆角阴影与渐变背景美化"
         aria-label="开关截图美化面板"
+        onmousedown={guardBtnMouseDown}
         onclick={onToggleBeautify}
       >
         <span>美化</span>
@@ -292,9 +306,10 @@
         disabled={busy}
         title="离线 OCR 提取选区文字"
         aria-label="系统原生离线 OCR 识字"
+        onmousedown={guardBtnMouseDown}
         onclick={onOcr}
       >
-        <span>OCR</span>
+        <span>{activeAction === 'ocr' || activeAction === 'ocr_silent' ? '识字中…' : 'OCR'}</span>
         {#if !isPro}<span class="pill-pro">PRO</span>{/if}
       </button>
 
@@ -305,6 +320,7 @@
           disabled={busy}
           title="对当前选区启动滚动长截图"
           aria-label="开始滚动长截图"
+          onmousedown={guardBtnMouseDown}
           onclick={onStartScroll}
         >
           <span>长截图</span>
@@ -319,6 +335,7 @@
           disabled={busy}
           title="对当前选区录制 GIF 动图"
           aria-label="开始选区 GIF 录制"
+          onmousedown={guardBtnMouseDown}
           onclick={onStartGif}
         >
           <span>GIF</span>
@@ -333,6 +350,7 @@
           disabled={busy}
           title="对当前选区硬件录屏 MP4"
           aria-label="开始选区 MP4 录屏"
+          onmousedown={guardBtnMouseDown}
           onclick={onStartRecord}
         >
           <span>录屏</span>
@@ -347,6 +365,7 @@
           disabled={busy}
           title="在独立可缩放标注工作台窗口中继续精修"
           aria-label="打开独立标注工作台窗口"
+          onmousedown={guardBtnMouseDown}
           onclick={onOpenStandaloneAnnotator}
         >
           <span>独立窗</span>
@@ -586,6 +605,7 @@
         class="act-btn danger"
         title="取消截图 (Esc)"
         aria-label="取消并退出截图"
+        onmousedown={guardBtnMouseDown}
         onclick={onCancel}
       >
         ✕ 取消
@@ -596,9 +616,10 @@
         disabled={busy}
         title="保存文件 (Ctrl+S)"
         aria-label="保存截图到文件"
+        onmousedown={guardBtnMouseDown}
         onclick={onSave}
       >
-        💾 保存
+        {activeAction === 'save' ? '保存中…' : '💾 保存'}
       </button>
       {#if onUpload}
         <button
@@ -607,6 +628,7 @@
           disabled={busy || uploading}
           title={`上传截图至自建图床并自动复制链接${!isPro ? ' · Pro' : ''}`}
           aria-label="上传截图到云端图床并自动复制链接"
+          onmousedown={guardBtnMouseDown}
           onclick={onUpload}
         >
           <span>{uploading ? '上传中…' : '☁ 上传'}</span>
@@ -622,9 +644,10 @@
           disabled={busy}
           title="将选区放入单显示器侧边分屏停靠栏 (Ctrl+D)"
           aria-label="将选区加入侧边分屏停靠栏"
+          onmousedown={guardBtnMouseDown}
           onclick={onDock}
         >
-          ◫ 分屏栏
+          {activeAction === 'dock' ? '加入中…' : '◫ 分屏栏'}
         </button>
       {/if}
       <button
@@ -633,9 +656,10 @@
         disabled={busy}
         title="桌面置顶贴图 (P)"
         aria-label="将选区创建为置顶贴图"
+        onmousedown={guardBtnMouseDown}
         onclick={onPin}
       >
-        📌 贴图
+        {activeAction === 'pin' ? '贴图中…' : '📌 贴图'}
       </button>
       <button
         type="button"
@@ -643,9 +667,10 @@
         disabled={busy}
         title="复制到剪贴板 (Ctrl+C / Enter)"
         aria-label="复制截图到系统剪贴板"
+        onmousedown={guardBtnMouseDown}
         onclick={onCopy}
       >
-        {busy ? '处理中…' : '✓ 复制'}
+        {activeAction === 'copy' ? '复制中…' : busy ? '处理中…' : '✓ 复制'}
       </button>
     </div>
   </div>
