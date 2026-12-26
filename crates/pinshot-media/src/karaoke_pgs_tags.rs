@@ -277,7 +277,7 @@ pub fn isolate_vocals_pcm16_wav(input_wav_bytes: &[u8]) -> Result<(Vec<u8>, Voca
     let fast_coeff = (-1.0 / (0.002 * sr).max(1.0)).exp();
     let slow_coeff = (-1.0 / (0.045 * sr).max(1.0)).exp();
 
-    let mut hp_180 = BiquadFilter::highpass(sr, 180.0, 0.7071);
+    let mut hp_180 = BiquadFilter::highpass(sr, 180.0, std::f64::consts::FRAC_1_SQRT_2);
     let presence_freq = 4200.0_f64.min(sr * 0.42);
     let mut eq_4k2 = BiquadFilter::peaking_eq(sr, presence_freq, 1.1, 5.2);
 
@@ -977,10 +977,10 @@ pub fn read_flac_metadata_bytes(bytes: &[u8]) -> AudioMetadataAndLyrics {
                             "TITLE" => meta.title = v.trim().to_string(),
                             "ARTIST" => meta.artist = v.trim().to_string(),
                             "ALBUM" => meta.album = v.trim().to_string(),
-                            "LYRICS" | "UNSYNCEDLYRICS" => {
-                                if meta.lyrics.is_empty() || has_lrc_timestamps(v) {
-                                    meta.lyrics = v.trim().to_string();
-                                }
+                            "LYRICS" | "UNSYNCEDLYRICS"
+                                if meta.lyrics.is_empty() || has_lrc_timestamps(v) =>
+                            {
+                                meta.lyrics = v.trim().to_string();
                             }
                             _ => {}
                         }
