@@ -3501,7 +3501,7 @@ pub async fn save_camera_pip_sidecar(
             let _ = fs::create_dir_all(parent);
         }
 
-        if let Some(ref raw_b64) = request
+        if let Some(raw_b64) = request
             .webm_base64
             .as_ref()
             .filter(|s| !s.trim().is_empty())
@@ -3522,7 +3522,7 @@ pub async fn save_camera_pip_sidecar(
             }
             fs::write(&safe_webm, &bytes)
                 .map_err(|e| format!("保存摄像头画中画视频文件失败: {e}"))?;
-        } else if let Some(ref src_local) = request
+        } else if let Some(src_local) = request
             .local_pip_video_path
             .as_ref()
             .filter(|s| !s.trim().is_empty())

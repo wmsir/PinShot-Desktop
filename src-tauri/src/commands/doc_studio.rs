@@ -4517,7 +4517,7 @@ pub async fn doc_save_mistake_item(
 
         let target_frame: RgbaFrame = if let Some(rf) = frame_from_store {
             (*rf).clone()
-        } else if let Some(ref src_path) = request
+        } else if let Some(src_path) = request
             .source_file_path
             .as_ref()
             .filter(|s| !s.trim().is_empty())

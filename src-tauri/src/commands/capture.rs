@@ -2943,7 +2943,7 @@ pub async fn save_annotation_project_sidecar(
             let base_png_file = format!("{safe_key}.base.png");
             let base_png_target = dir.join(&base_png_file);
 
-            let (eff_w, eff_h) = if let Some(ref raw_b64) = request
+            let (eff_w, eff_h) = if let Some(raw_b64) = request
                 .base_png_base64
                 .as_ref()
                 .filter(|s| !s.trim().is_empty())
@@ -3031,18 +3031,19 @@ pub async fn save_annotation_project_sidecar(
                 .unwrap_or_else(|e| e.into_inner());
             let mut index = read_annotation_project_index(&dir);
             index.aliases.insert(safe_key.clone(), safe_key.clone());
-            for opt_alias in [
+            for raw_a in [
                 request.project_key.as_deref(),
                 Some(resolved_hist_id.as_str()),
                 Some(resolved_hist_path.as_str()),
                 Some(saved_path.as_str()),
                 Some(qa_fid.as_str()),
                 Some(sess_id.as_str()),
-            ] {
-                if let Some(raw_a) = opt_alias {
-                    if let Some(norm_a) = normalize_annotation_lookup_token(raw_a) {
-                        index.aliases.insert(norm_a, safe_key.clone());
-                    }
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(norm_a) = normalize_annotation_lookup_token(raw_a) {
+                    index.aliases.insert(norm_a, safe_key.clone());
                 }
             }
             index.order.retain(|k| k != &safe_key);
@@ -4335,8 +4336,8 @@ fn box_blur_alpha_1d_horizontal(src: &[f32], dst: &mut [f32], w: usize, h: usize
         for x in 1..=r {
             acc += row[x.min(w - 1)];
         }
-        for x in 0..w {
-            out_row[x] = acc * inv;
+        for (x, out_cell) in out_row.iter_mut().enumerate().take(w) {
+            *out_cell = acc * inv;
             let leave_idx = x.saturating_sub(r);
             let enter_idx = (x + r + 1).min(w - 1);
             acc += row[enter_idx] - row[leave_idx];
@@ -4682,7 +4683,7 @@ pub async fn drag_out_existing_file(
 ) -> Result<(), String> {
     let mut resolved_opt: Option<PathBuf> = None;
 
-    if let Some(ref hid) = history_id.as_ref().filter(|s| !s.trim().is_empty()) {
+    if let Some(hid) = history_id.as_ref().filter(|s| !s.trim().is_empty()) {
         let hist_entry = state
             .history
             .lock()
@@ -4721,7 +4722,7 @@ pub async fn drag_out_existing_file(
 
     let target_file = if let Some(p) = resolved_opt {
         p
-    } else if let Some(ref hid) = history_id.as_ref().filter(|s| !s.trim().is_empty()) {
+    } else if let Some(hid) = history_id.as_ref().filter(|s| !s.trim().is_empty()) {
         let frame = state
             .load_frame_or_history(hid.trim())
             .ok_or_else(|| "目标文件已被移动或清理，无法直拖发送".to_string())?;
@@ -4760,7 +4761,7 @@ pub async fn drag_out_capture_file(
     frame_id: Option<String>,
     file_path: Option<String>,
 ) -> Result<(), String> {
-    if let Some(ref qa_id) = item_id.as_ref().filter(|s| !s.trim().is_empty()) {
+    if let Some(qa_id) = item_id.as_ref().filter(|s| !s.trim().is_empty()) {
         return start_quick_access_file_drag(state, qa_id.trim().to_string()).await;
     }
     if let Some(fp) = file_path.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -5090,8 +5091,8 @@ mod tests {
     #[test]
     fn isolated_window_alpha_shadow_keeps_outer_corners_transparent_and_adds_gaussian_halo() {
         let mut src_rgba = vec![0u8; 64 * 48 * 4];
-        for px in src_rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&[240, 245, 250, 255]);
+        for px in src_rgba.as_chunks_mut::<4>().0 {
+            *px = [240, 245, 250, 255];
         }
         let src = RgbaFrame::new(64, 48, src_rgba).expect("window frame");
         let out = render_isolated_window_alpha_shadow(&src, 10, 32, 12.0).expect("shadowed window");
