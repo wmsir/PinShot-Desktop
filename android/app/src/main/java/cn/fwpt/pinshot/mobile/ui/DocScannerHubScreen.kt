@@ -115,6 +115,7 @@ import cn.fwpt.pinshot.mobile.core.CloudDriveDocItem
 import cn.fwpt.pinshot.mobile.core.ConvertedFileRecord
 import cn.fwpt.pinshot.mobile.core.DEFAULT_CLOUD_DRIVE_QUICK_PRESETS
 import cn.fwpt.pinshot.mobile.core.DocScannerAlgorithms
+import cn.fwpt.pinshot.mobile.core.DocScannerUltimateEngine
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
 import cn.fwpt.pinshot.mobile.core.IdCardTemplate
 import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityState
@@ -692,28 +693,61 @@ fun DocScannerHubScreen(
                 PdfConversionOp.PDF_TO_DOCX -> {
                     busyMessage = "正在识别并转换 PDF 为可编辑 Word (.docx)..."
                     val res = withContext(Dispatchers.IO) {
-                        AndroidDocHubBridge.convertPdfToDocx(
-                            context = appContext,
-                            pdfUri = uri,
-                            title = displayTitle,
-                            embedOriginalImages = pdfEmbedOriginalImages,
-                            extractTables = docxExtractTables
-                        ).mapCatching { (bytes, ocrRes) ->
-                            val fname = "${displayTitle}.docx"
-                            val rec = recordExportedFile(
-                                bytes = bytes,
-                                fileName = fname,
-                                format = "docx",
-                                sourceTag = "PDF转Word",
-                                mimeType = MIME_DOCX
-                            ).getOrThrow()
-                            rec to ocrRes
+                        val rawBytes = runCatching {
+                            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        }.getOrNull()
+                        val nativeExtract = if (rawBytes != null && !pdfEmbedOriginalImages) {
+                            DocScannerUltimateEngine.extractNativeElectronicPdf(rawBytes)
+                        } else null
+                        if (nativeExtract != null && nativeExtract.hasElectronicText) {
+                            runCatching {
+                                val bytes = DocScannerUltimateEngine.buildStyledDocxFromNativePdf(displayTitle, nativeExtract)
+                                val rec = recordExportedFile(
+                                    bytes = bytes,
+                                    fileName = "${displayTitle}.docx",
+                                    format = "docx",
+                                    sourceTag = "电子PDF原版转Word",
+                                    mimeType = MIME_DOCX
+                                ).getOrThrow()
+                                val plainPreview = nativeExtract.pages.joinToString("\n\n") { pg ->
+                                    pg.runs.joinToString(" ") { it.text }
+                                }
+                                Triple(rec, null as OcrStructuredResult?, plainPreview)
+                            }
+                        } else {
+                            AndroidDocHubBridge.convertPdfToDocx(
+                                context = appContext,
+                                pdfUri = uri,
+                                title = displayTitle,
+                                embedOriginalImages = pdfEmbedOriginalImages,
+                                extractTables = docxExtractTables
+                            ).mapCatching { (bytes, ocrRes) ->
+                                val fname = "${displayTitle}.docx"
+                                val rec = recordExportedFile(
+                                    bytes = bytes,
+                                    fileName = fname,
+                                    format = "docx",
+                                    sourceTag = "PDF转Word",
+                                    mimeType = MIME_DOCX
+                                ).getOrThrow()
+                                Triple(rec, ocrRes, "")
+                            }
                         }
                     }
                     busyMessage = ""
-                    res.onSuccess { (rec, ocrRes) ->
-                        if (ocrRes.rawText.isNotBlank()) applyOcrResult(ocrRes, 1)
-                        val tblHint = if (docxExtractTables && ocrRes.table != null) "（含原生表格）" else ""
+                    res.onSuccess { (rec, ocrRes, electronicPreview) ->
+                        if (ocrRes != null && ocrRes.rawText.isNotBlank()) {
+                            applyOcrResult(ocrRes, 1)
+                        } else if (electronicPreview.isNotBlank()) {
+                            ocrRawText = electronicPreview
+                            ocrEditedText = electronicPreview
+                            ocrCharCount = electronicPreview.length
+                        }
+                        val tblHint = when {
+                            ocrRes == null -> "（已保留字号颜色、超链接与矢量表格）"
+                            docxExtractTables && ocrRes.table != null -> "（含原生表格）"
+                            else -> ""
+                        }
                         postMessage("已生成 Word 文档$tblHint：${rec.title}（${formatDocBytes(rec.sizeBytes)}）")
                         onShareFile(File(rec.filePath), MIME_DOCX)
                     }.onFailure { postMessage("PDF 转 Word 失败：${it.message}") }
@@ -722,20 +756,39 @@ fun DocScannerHubScreen(
                 PdfConversionOp.PDF_TO_XLSX -> {
                     busyMessage = "正在提取 PDF 表格并生成 Excel (.xlsx)..."
                     val res = withContext(Dispatchers.IO) {
-                        AndroidDocHubBridge.convertPdfToXlsx(
-                            context = appContext,
-                            pdfUri = uri,
-                            sheetName = displayTitle.take(24)
-                        ).mapCatching { (bytes, table) ->
-                            val fname = "${displayTitle}.xlsx"
-                            val rec = recordExportedFile(
-                                bytes = bytes,
-                                fileName = fname,
-                                format = "xlsx",
-                                sourceTag = "PDF转Excel",
-                                mimeType = MIME_XLSX
-                            ).getOrThrow()
-                            rec to table
+                        val rawBytes = runCatching {
+                            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        }.getOrNull()
+                        val nativeExtract = rawBytes?.let { DocScannerUltimateEngine.extractNativeElectronicPdf(it) }
+                        val nativeTables = nativeExtract?.pages?.flatMap { it.tables }.orEmpty()
+                        if (nativeExtract != null && nativeExtract.hasElectronicText && nativeTables.isNotEmpty()) {
+                            runCatching {
+                                val bytes = DocScannerUltimateEngine.buildXlsxFromNativePdf(displayTitle.take(24), nativeExtract)
+                                val rec = recordExportedFile(
+                                    bytes = bytes,
+                                    fileName = "${displayTitle}.xlsx",
+                                    format = "xlsx",
+                                    sourceTag = "电子PDF矢量转Excel",
+                                    mimeType = MIME_XLSX
+                                ).getOrThrow()
+                                rec to nativeTables.first()
+                            }
+                        } else {
+                            AndroidDocHubBridge.convertPdfToXlsx(
+                                context = appContext,
+                                pdfUri = uri,
+                                sheetName = displayTitle.take(24)
+                            ).mapCatching { (bytes, table) ->
+                                val fname = "${displayTitle}.xlsx"
+                                val rec = recordExportedFile(
+                                    bytes = bytes,
+                                    fileName = fname,
+                                    format = "xlsx",
+                                    sourceTag = "PDF转Excel",
+                                    mimeType = MIME_XLSX
+                                ).getOrThrow()
+                                rec to table
+                            }
                         }
                     }
                     busyMessage = ""
@@ -753,22 +806,42 @@ fun DocScannerHubScreen(
                     val mode = pptxLayoutMode
                     busyMessage = "正在将 PDF 逐页生成 PPT（${mode.label}）..."
                     val res = withContext(Dispatchers.IO) {
-                        AndroidDocHubBridge.convertPdfToPptx(
-                            context = appContext,
-                            pdfUri = uri,
-                            title = displayTitle,
-                            quality = 86,
-                            layoutMode = mode
-                        ).mapCatching { (bytes, pageCount) ->
-                            val fname = "${displayTitle}.pptx"
-                            val rec = recordExportedFile(
-                                bytes = bytes,
-                                fileName = fname,
-                                format = "pptx",
-                                sourceTag = "PDF转PPT(${mode.label})",
-                                mimeType = MIME_PPTX
-                            ).getOrThrow()
-                            rec to pageCount
+                        val rawBytes = runCatching {
+                            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        }.getOrNull()
+                        val nativeExtract = if (rawBytes != null && mode == PptxLayoutMode.EDITABLE_OVERLAY) {
+                            DocScannerUltimateEngine.extractNativeElectronicPdf(rawBytes)
+                        } else null
+                        if (nativeExtract != null && nativeExtract.hasElectronicText) {
+                            runCatching {
+                                val bytes = DocScannerUltimateEngine.buildPptxFromNativePdf(displayTitle, nativeExtract)
+                                val rec = recordExportedFile(
+                                    bytes = bytes,
+                                    fileName = "${displayTitle}.pptx",
+                                    format = "pptx",
+                                    sourceTag = "电子PDF原版转PPT",
+                                    mimeType = MIME_PPTX
+                                ).getOrThrow()
+                                rec to nativeExtract.pages.size
+                            }
+                        } else {
+                            AndroidDocHubBridge.convertPdfToPptx(
+                                context = appContext,
+                                pdfUri = uri,
+                                title = displayTitle,
+                                quality = 86,
+                                layoutMode = mode
+                            ).mapCatching { (bytes, pageCount) ->
+                                val fname = "${displayTitle}.pptx"
+                                val rec = recordExportedFile(
+                                    bytes = bytes,
+                                    fileName = fname,
+                                    format = "pptx",
+                                    sourceTag = "PDF转PPT(${mode.label})",
+                                    mimeType = MIME_PPTX
+                                ).getOrThrow()
+                                rec to pageCount
+                            }
                         }
                     }
                     busyMessage = ""
@@ -1069,6 +1142,11 @@ fun DocScannerHubScreen(
     var vaultSyncStatusText by remember { mutableStateOf("") }
     var visualEditPdfUri by remember { mutableStateOf<Uri?>(null) }
     var visualEditPdfTitle by remember { mutableStateOf("") }
+    var showMistakeBankDialog by remember { mutableStateOf(false) }
+    var showDualAntiGlareDialog by remember { mutableStateOf(false) }
+    var showFullPdfTranslateDialog by remember { mutableStateOf(false) }
+    var showStraddleAndFormDialog by remember { mutableStateOf(false) }
+    var straddleAndFormInitialTab by remember { mutableIntStateOf(0) }
 
     val visualPdfEditorPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -1421,6 +1499,33 @@ fun DocScannerHubScreen(
                             }
                         }
                     },
+                    onSuppressMoireActivePage = {
+                        val idx = activePageIndex
+                        if (idx in scanPages.indices) {
+                            val cur = scanPages[idx]
+                            scope.launch {
+                                busyMessage = "正在抑制屏幕拍摄摩尔纹与高频彩纹干扰..."
+                                val res = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        val bmp = StudioBitmapEngine.loadBitmapFromFile(cur.processedPath, 2000)
+                                            ?: error("无法读取当前扫描页")
+                                        val cleaned = DocScannerUltimateBridge.applyScreenMoireFilterBitmap(bmp)
+                                        val outFile = AndroidDocHubBridge.saveBitmapToScannerDir(appContext, cleaned, "moire_clean")
+                                        if (cleaned !== bmp) cleaned.recycle()
+                                        bmp.recycle()
+                                        cur.copy(processedPath = outFile.absolutePath)
+                                    }
+                                }
+                                busyMessage = ""
+                                res.onSuccess { updated ->
+                                    scanPages = scanPages.mapIndexed { i, p -> if (i == idx) updated else p }
+                                    postMessage("已消除当前页屏幕拍摄摩尔纹与彩纹")
+                                }.onFailure { err -> postMessage("去摩尔纹处理失败：${err.message}") }
+                            }
+                        }
+                    },
+                    onOpenDualAntiGlare = { showDualAntiGlareDialog = true },
+                    onOpenMistakeBank = { showMistakeBankDialog = true },
                     onToggleLiveAutoShutter = { enabled ->
                         liveAutoShutterEnabled = enabled
                         liveEdgeTracker.reset()
@@ -1972,7 +2077,8 @@ fun DocScannerHubScreen(
                         val norm = normalizeTableRows(editableTableRows, cols)
                         val md = DocScannerAlgorithms.tableToMarkdown(RecognizedTable(norm, cols))
                         onCopyText("Markdown 表格", md)
-                    }
+                    },
+                    onNotify = { postMessage(it) }
                 )
 
                 2 -> PdfConverterSubTabContent(
@@ -1983,6 +2089,16 @@ fun DocScannerHubScreen(
                             arrayOf(MIME_DOCX, MIME_XLSX, MIME_PPTX, "application/zip", "*/*")
                         )
                     },
+                    onStartFullPdfTranslate = { showFullPdfTranslateDialog = true },
+                    onStartContractStraddleSeal = {
+                        straddleAndFormInitialTab = 0
+                        showStraddleAndFormDialog = true
+                    },
+                    onStartPdfAcroFormFill = {
+                        straddleAndFormInitialTab = 1
+                        showStraddleAndFormDialog = true
+                    },
+                    onStartExamMistakeComposer = { showMistakeBankDialog = true },
                     onStartPdfToImages = { showPdfToImagesOptionsDialog = true },
                     onStartPdfToWord = { showPdfToWordOptionsDialog = true },
                     onStartPdfToExcel = {
@@ -2343,7 +2459,13 @@ fun DocScannerHubScreen(
                         convertedFiles = updated
                         scope.launch(Dispatchers.IO) { AndroidDocHubBridge.saveConvertedFiles(appContext, updated) }
                         postMessage("已删除「${rec.title}」")
-                    }
+                    },
+                    onSaveVaultDownloadedFile = { bytes, fname, fmt, tag, mime ->
+                        recordExportedFile(bytes, fname, fmt, tag, true, mime)
+                    },
+                    onShareRawFile = onShareFile,
+                    onSetBusy = { busyMessage = it },
+                    onNotify = { postMessage(it) }
                 )
 
                 else -> VerticalProToolsSubTabContent(
@@ -2362,6 +2484,73 @@ fun DocScannerHubScreen(
     // =========================================================================
     // Dialogs & Modal Sheets
     // =========================================================================
+
+    if (showMistakeBankDialog) {
+        ExamMistakeBankDialog(
+            activeScanBitmapPaths = scanPages.map { it.originalPath },
+            onSavePracticePdf = { bytes, fileName ->
+                recordExportedFile(bytes, fileName, "pdf", "错题练习卷", true, MIME_PDF)
+            },
+            onShareFile = onShareFile,
+            onNotify = { postMessage(it) },
+            onDismiss = { showMistakeBankDialog = false }
+        )
+    }
+
+    if (showDualAntiGlareDialog) {
+        DualShotAntiGlareDialog(
+            onAddFusedToScanner = { fusedBmp ->
+                showDualAntiGlareDialog = false
+                scope.launch {
+                    busyMessage = "正在将无反光合成证件照导入扫描工作台..."
+                    val pageRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            try {
+                                ingestBitmapAsScanPage(fusedBmp)
+                            } finally {
+                                fusedBmp.recycle()
+                            }
+                        }
+                    }
+                    busyMessage = ""
+                    pageRes.onSuccess { newPage ->
+                        scanPages = scanPages + newPage
+                        activePageIndex = scanPages.lastIndex
+                        selectedSubTab = 0
+                        postMessage("已合成无反光证件扫描页并加入列表（当前共 ${scanPages.size} 页）")
+                    }.onFailure { err ->
+                        postMessage("导入无反光合成图失败：${err.message}")
+                    }
+                }
+            },
+            onNotify = { postMessage(it) },
+            onDismiss = { showDualAntiGlareDialog = false }
+        )
+    }
+
+    if (showFullPdfTranslateDialog) {
+        PdfFullTranslationDialog(
+            onTranslateText = onTranslateText,
+            onSaveExportedPdf = { bytes, fileName ->
+                recordExportedFile(bytes, fileName, "pdf", "PDF双语翻译", true, MIME_PDF)
+            },
+            onShareFile = onShareFile,
+            onNotify = { postMessage(it) },
+            onDismiss = { showFullPdfTranslateDialog = false }
+        )
+    }
+
+    if (showStraddleAndFormDialog) {
+        PdfStraddleSealAndAcroFormDialog(
+            initialTab = straddleAndFormInitialTab,
+            onSaveExportedPdf = { bytes, fileName, tag ->
+                recordExportedFile(bytes, fileName, "pdf", tag, true, MIME_PDF)
+            },
+            onShareFile = onShareFile,
+            onNotify = { postMessage(it) },
+            onDismiss = { showStraddleAndFormDialog = false }
+        )
+    }
 
     val editingPdfUri = visualEditPdfUri
     if (editingPdfUri != null) {
@@ -3039,6 +3228,9 @@ private fun ScannerSubTabContent(
     onSplitActiveBookSpread: () -> Unit,
     onDecurveActiveBookPage: () -> Unit,
     onEraseFingersActivePage: () -> Unit,
+    onSuppressMoireActivePage: () -> Unit,
+    onOpenDualAntiGlare: () -> Unit,
+    onOpenMistakeBank: () -> Unit,
     onToggleLiveAutoShutter: (Boolean) -> Unit,
     onDocTitleChange: (String) -> Unit,
     onWatermarkChange: (String) -> Unit,
@@ -3104,6 +3296,24 @@ private fun ScannerSubTabContent(
                     Icon(Icons.Default.Badge, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("证件 A4", fontSize = 12.sp)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = onOpenDualAntiGlare,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = STUDIO_BTN_PAD
+                ) {
+                    Text("双拍防反光", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onOpenMistakeBank,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = STUDIO_BTN_PAD
+                ) {
+                    Text("智能错题本组卷", fontSize = 12.sp)
                 }
             }
             Row(
@@ -3273,6 +3483,12 @@ private fun ScannerSubTabContent(
                     }
                     OutlinedButton(onClick = onEraseFingersActivePage, contentPadding = STUDIO_BTN_PAD, shape = RoundedCornerShape(9.dp)) {
                         Text("去边缘手指", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(onClick = onSuppressMoireActivePage, contentPadding = STUDIO_BTN_PAD, shape = RoundedCornerShape(9.dp)) {
+                        Text("去屏幕摩尔纹", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(onClick = onOpenMistakeBank, contentPadding = STUDIO_BTN_PAD, shape = RoundedCornerShape(9.dp)) {
+                        Text("拆题入错题本", fontSize = 11.5.sp)
                     }
                 }
             }
@@ -3700,7 +3916,8 @@ private fun OcrTableSubTabContent(
     onRemoveLastTableColumn: () -> Unit,
     onExportTableXlsx: () -> Unit,
     onExportTableCsv: () -> Unit,
-    onCopyTableMarkdown: () -> Unit
+    onCopyTableMarkdown: () -> Unit,
+    onNotify: (String) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -3784,6 +4001,13 @@ private fun OcrTableSubTabContent(
                 label = { Text("识别正文（支持直接编辑校对）") },
                 placeholder = { Text("点击上方「单图识字」或「多图批量识字」，识别结果将显示在此处") }
             )
+
+            if (ocrEditedText.isNotBlank()) {
+                OcrTtsProofreadingBar(
+                    ocrText = ocrEditedText,
+                    onNotify = onNotify
+                )
+            }
 
             // Export & Translate Controls
             FlowRow(
@@ -4036,6 +4260,10 @@ private fun PdfConverterSubTabContent(
     convertedFiles: List<ConvertedFileRecord>,
     onStartVisualPdfEditor: () -> Unit,
     onStartReverseOfficeToPdf: () -> Unit,
+    onStartFullPdfTranslate: () -> Unit,
+    onStartContractStraddleSeal: () -> Unit,
+    onStartPdfAcroFormFill: () -> Unit,
+    onStartExamMistakeComposer: () -> Unit,
     onStartPdfToImages: () -> Unit,
     onStartPdfToWord: () -> Unit,
     onStartPdfToExcel: () -> Unit,
@@ -4069,6 +4297,14 @@ private fun PdfConverterSubTabContent(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ConverterActionTile("PDF 页面精编与红章", "重排旋转 · 涂改液改字 · 高亮 · 电子红章", "精编", Modifier.weight(1f), onStartVisualPdfEditor)
                     ConverterActionTile("Word/Excel/PPT 转 PDF", "离线高保真反向排版生成多页 PDF", "转PDF", Modifier.weight(1f), onStartReverseOfficeToPdf)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ConverterActionTile("PDF 整篇双语翻译", "多页版式保持 · 左右双栏对照或原位回填", "双语", Modifier.weight(1f), onStartFullPdfTranslate)
+                    ConverterActionTile("多页合同骑缝章", "矢量红章按总页数自动纵向均分贴右缘", "骑缝章", Modifier.weight(1f), onStartContractStraddleSeal)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ConverterActionTile("PDF 表单识别填写", "识别交互表单域与坐标填空 · 防篡改摘要", "填表", Modifier.weight(1f), onStartPdfAcroFormFill)
+                    ConverterActionTile("试卷错题本组卷", "自动切题去手写 · 按学科筛题排 A4 练习卷", "组卷", Modifier.weight(1f), onStartExamMistakeComposer)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ConverterActionTile("PDF 转 Word", "还原段落与表格 (.docx)", "DOCX", Modifier.weight(1f), onStartPdfToWord)
@@ -4278,7 +4514,11 @@ private fun CloudDriveAndVaultSubTabContent(
     onDeleteSavedScannedDoc: (ScannedDocumentRecord) -> Unit,
     onShareConvertedFile: (ConvertedFileRecord) -> Unit,
     onUploadConvertedFileToCurrentDir: (ConvertedFileRecord) -> Unit,
-    onDeleteConvertedFile: (ConvertedFileRecord) -> Unit
+    onDeleteConvertedFile: (ConvertedFileRecord) -> Unit,
+    onSaveVaultDownloadedFile: suspend (ByteArray, String, String, String, String) -> Result<ConvertedFileRecord>,
+    onShareRawFile: (File, String) -> Unit,
+    onSetBusy: (String) -> Unit,
+    onNotify: (String) -> Unit
 ) {
     val filteredRemote = remember(remoteDocs, cloudFilter, cloudSearchQuery) {
         DocScannerAlgorithms.filterCloudDocs(remoteDocs, cloudFilter, cloudSearchQuery)
@@ -4291,6 +4531,14 @@ private fun CloudDriveAndVaultSubTabContent(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Zero-Config Official OneID Personal Cloud Document Vault Card
+        OneIdPersonalCloudVaultCard(
+            localConvertedFiles = convertedFiles,
+            onSaveDownloadedFile = onSaveVaultDownloadedFile,
+            onShareFile = onShareRawFile,
+            onSetBusy = onSetBusy,
+            onNotify = onNotify
+        )
         // Cloud / NAS Source Picker Card
         StudioSectionCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -4325,7 +4573,7 @@ private fun CloudDriveAndVaultSubTabContent(
             }
 
             Text(
-                "支持阿里云盘、百度网盘、OneDrive 安全授权登录（PKCE + 后台静默续期），以及夸克网盘、群晖 / 飞牛 / 极空间与 SMB 共享；一键双向同步 /PinShot-DocVault/",
+                "支持阿里云盘、百度网盘、OneDrive 安全授权登录（PKCE + 后台静默续期），以及主流个人网盘、群晖 / 飞牛 / 极空间与 SMB 共享；一键双向同步 /PinShot-DocVault/",
                 fontSize = 11.sp,
                 color = StudioPalette.TextMuted
             )
@@ -4366,7 +4614,7 @@ private fun CloudDriveAndVaultSubTabContent(
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text("快捷添加阿里云盘 / 百度 / 夸克", fontSize = 12.sp)
+                        Text("快捷添加阿里云盘 / 百度 / WebDAV", fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = onOpenCloudConfigTab,
@@ -5014,7 +5262,7 @@ private fun SignaturePadDialog(
 }
 
 // =============================================================================
-// Quick Cloud Drive Direct Setup Dialog (Aliyun Drive / Baidu Netdisk / Quark / WebDAV)
+// Quick Cloud Drive Direct Setup Dialog (Aliyun Drive / Baidu Netdisk / WebDAV)
 // =============================================================================
 @Composable
 private fun QuickCloudDriveSetupDialog(

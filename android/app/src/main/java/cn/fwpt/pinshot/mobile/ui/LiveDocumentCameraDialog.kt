@@ -84,9 +84,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import cn.fwpt.pinshot.mobile.core.DocScannerAlgorithms
+import cn.fwpt.pinshot.mobile.core.DocScannerUltimateEngine
 import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityState
 import cn.fwpt.pinshot.mobile.core.LiveEdgeStabilityTracker
 import cn.fwpt.pinshot.mobile.core.NormPoint
+import cn.fwpt.pinshot.mobile.core.PageTurnEvaluation
+import cn.fwpt.pinshot.mobile.core.PageTurnPhase
 import cn.fwpt.pinshot.mobile.core.ScanQuad
 import kotlinx.coroutines.delay
 import java.io.File
@@ -254,6 +257,8 @@ fun LiveDocumentCameraDialog(
     val latestOnFallback by rememberUpdatedState(onFallbackToSystemCamera)
 
     var autoShutterEnabled by remember { mutableStateOf(initialAutoShutter) }
+    var pageTurnModeEnabled by remember { mutableStateOf(false) }
+    var pageTurnEval by remember { mutableStateOf<PageTurnEvaluation?>(null) }
     var torchEnabled by remember { mutableStateOf(false) }
     var hasFlashUnit by remember { mutableStateOf(false) }
     var cameraReady by remember { mutableStateOf(false) }
@@ -279,12 +284,15 @@ fun LiveDocumentCameraDialog(
         )
     }
     val autoShutterRef = remember { AtomicBoolean(initialAutoShutter) }
+    val pageTurnModeRef = remember { AtomicBoolean(false) }
+    val pageTurnMachine = remember { DocScannerUltimateEngine.PageTurnAutoShutterMachine() }
     val captureInFlight = remember { AtomicBoolean(false) }
     val lastAnalyzeMs = remember { AtomicLong(0L) }
     val fallbackTriggered = remember { AtomicBoolean(false) }
 
     SideEffect {
         autoShutterRef.set(autoShutterEnabled)
+        pageTurnModeRef.set(pageTurnModeEnabled)
     }
 
     LaunchedEffect(showShutterFlash) {
@@ -306,6 +314,7 @@ fun LiveDocumentCameraDialog(
         if (!captureInFlight.compareAndSet(false, true)) return
         val nowMs = SystemClock.elapsedRealtime()
         tracker.markAutoCaptured(nowMs)
+        pageTurnMachine.markManualOrAutoCaptured(nowMs)
         isCapturing = true
         cooldownNotice = true
 
@@ -405,8 +414,13 @@ fun LiveDocumentCameraDialog(
                             val validDoc = isMeaningfulDetectedQuad(detected)
                             val state = tracker.update(detected, isValidDocument = validDoc, nowMs = nowMs)
                             val inCooldown = tracker.isInCooldown(nowMs)
+                            val turnState = pageTurnMachine.evaluate(rgba, fw, fh, nowMs)
 
-                            val shouldFireAuto = autoShutterRef.get() &&
+                            val shouldFirePageTurn = pageTurnModeRef.get() &&
+                                turnState.shouldFireShutter &&
+                                !captureInFlight.get()
+                            val shouldFireAuto = !pageTurnModeRef.get() &&
+                                autoShutterRef.get() &&
                                 state.shouldAutoCapture &&
                                 !inCooldown &&
                                 !captureInFlight.get()
@@ -416,8 +430,11 @@ fun LiveDocumentCameraDialog(
                                 analyzedFrameW = fw
                                 analyzedFrameH = fh
                                 liveState = state
+                                pageTurnEval = turnState
                                 cooldownNotice = inCooldown
-                                if (shouldFireAuto) {
+                                if (shouldFirePageTurn) {
+                                    performCapture(if (validDoc) state.lockedQuad else null)
+                                } else if (shouldFireAuto) {
                                     performCapture(state.lockedQuad)
                                 }
                             }
@@ -594,22 +611,44 @@ fun LiveDocumentCameraDialog(
                 // Auto-Shutter Toggle Pill
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = if (autoShutterEnabled) Color(0xCC059669) else Color(0x99334155),
+                    color = if (autoShutterEnabled && !pageTurnModeEnabled) Color(0xCC059669) else Color(0x99334155),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .clickable {
                             autoShutterEnabled = !autoShutterEnabled
+                            if (autoShutterEnabled) pageTurnModeEnabled = false
                             tracker.reset()
                             onAutoShutterChanged(autoShutterEnabled)
                         }
                 ) {
                     Text(
-                        text = if (autoShutterEnabled) "自动稳拍 开" else "自动稳拍 关",
+                        text = if (autoShutterEnabled && !pageTurnModeEnabled) "自动稳拍 开" else "自动稳拍 关",
                         color = Color.White,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                }
+
+                // Hands-free Page-Turn Stillness Auto-Shutter Pill
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (pageTurnModeEnabled) Color(0xCC2563EB) else Color(0x99334155),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable {
+                            pageTurnModeEnabled = !pageTurnModeEnabled
+                            pageTurnMachine.reset(requirePageTurnFirst = sessionCapturedCount > 0)
+                        }
+                ) {
+                    Text(
+                        text = if (pageTurnModeEnabled) "翻页连拍 开" else "翻页连拍",
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                     )
                 }
 
@@ -687,6 +726,16 @@ fun LiveDocumentCameraDialog(
                             bindError.isNotBlank() -> bindError
                             !cameraReady -> "正在初始化高清实时取景..."
                             isCapturing -> "正在高清拍摄并自动切边..."
+                            pageTurnModeEnabled -> {
+                                val pt = pageTurnEval
+                                when (pt?.phase) {
+                                    PageTurnPhase.TURNING_PAGE -> "检测到翻页动作，铺平书页静止后将自动连拍..."
+                                    PageTurnPhase.COOLDOWN_WAIT_TURN -> "已拍 $sessionCapturedCount 页 · 请翻至下一页（免手触自动连拍）"
+                                    PageTurnPhase.SETTLING_STILLNESS -> "翻页完成 · 静止对焦中 (清晰度 ${pt.laplacianSharpness.roundToInt()})"
+                                    PageTurnPhase.TRIGGER_SHUTTER -> "清晰度达标 · 正在自动快门..."
+                                    else -> "免手触翻页连拍已开启 · 每次翻页静止即自动拍摄"
+                                }
+                            }
                             cooldownNotice && sessionCapturedCount > 0 ->
                                 "已连续拍摄 $sessionCapturedCount 页，请翻至下一页或点击完成"
                             isLocked && autoShutterEnabled ->
@@ -730,7 +779,18 @@ fun LiveDocumentCameraDialog(
                             }
                         }
 
-                        if (autoShutterEnabled && cameraReady && !cooldownNotice) {
+                        if (pageTurnModeEnabled && cameraReady) {
+                            val ptProg = ((pageTurnEval?.stillnessElapsedMs ?: 0L).toFloat() / 600f).coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { ptProg },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = Color(0xFF38BDF8),
+                                trackColor = Color.White.copy(alpha = 0.18f)
+                            )
+                        } else if (autoShutterEnabled && cameraReady && !cooldownNotice) {
                             LinearProgressIndicator(
                                 progress = { steadyProgress },
                                 modifier = Modifier

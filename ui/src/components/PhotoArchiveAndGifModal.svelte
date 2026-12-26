@@ -1,0 +1,1445 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import Icon from './Icon.svelte';
+  import {
+    frameUrl,
+    photoRevealInFolder,
+    pickDirectoryPath,
+    pickSaveFilePath,
+  } from '../lib/api';
+  import {
+    MAGAZINE_COLLAGE_TEMPLATES,
+    photoComposeAnimatedGif,
+    photoComposeMagazineCollage,
+    photoDecodeArchiveEntry,
+    photoDecodeProFormatPreview,
+    photoInspectArchive,
+    photoSliceSocialGrid,
+    pickArchiveFilePath,
+    pickGifSavePath,
+    pickMultiplePhotoPaths,
+    renderMagazineCollageToCanvas,
+    type ArchiveEntryDecodeResponse,
+    type ArchiveInspectResult,
+    type GifPlaybackMode,
+    type MagazineTemplateId,
+  } from '../lib/apiPhotoUltimate';
+  import { modalFocus } from '../lib/uiUtils';
+  import { formatFileSize, type PhotoSiblingEntry } from '../lib/types';
+
+  export type ArchiveGifStudioTab = 'archive' | 'gif' | 'slicer';
+
+  interface Props {
+    initialTab?: ArchiveGifStudioTab;
+    activeSourcePath: string | null;
+    activeFrameId: string | null;
+    siblings: PhotoSiblingEntry[];
+    defaultTargetDir: string;
+    activeArchive?: ArchiveInspectResult | null;
+    activeArchiveEntryIndex?: number;
+    onOpenArchiveInViewer?: (
+      archive: ArchiveInspectResult,
+      entryIndex: number,
+      decoded: ArchiveEntryDecodeResponse
+    ) => void;
+    onNotify: (msg: string) => void;
+    onClose: () => void;
+  }
+
+  let {
+    initialTab = 'archive',
+    activeSourcePath,
+    activeFrameId,
+    siblings,
+    defaultTargetDir,
+    activeArchive = null,
+    activeArchiveEntryIndex = 0,
+    onOpenArchiveInViewer,
+    onNotify,
+    onClose,
+  }: Props = $props();
+
+  let currentTab = $state<ArchiveGifStudioTab>('archive');
+
+  // ---------- Tab 1: Archive Direct Comic / Photo Viewer ----------
+  let archiveInfo = $state<ArchiveInspectResult | null>(null);
+  let archiveBusy = $state(false);
+  let archiveError = $state('');
+  let selectedFolder = $state<string>('__ALL__');
+  let archiveSearch = $state('');
+  let selectedEntryIndex = $state(0);
+  let decodedEntry = $state<ArchiveEntryDecodeResponse | null>(null);
+  let entryLoading = $state(false);
+  const prefetchCache = new Map<string, ArchiveEntryDecodeResponse>();
+
+  const filteredArchiveEntries = $derived.by(() => {
+    const info = archiveInfo;
+    if (!info) return [];
+    const q = archiveSearch.trim().toLowerCase();
+    return info.entries.filter((item) => {
+      if (selectedFolder !== '__ALL__' && item.folderPath !== selectedFolder) {
+        return false;
+      }
+      if (q && !item.displayPath.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  });
+
+  const activeFilteredPos = $derived(
+    filteredArchiveEntries.findIndex((e) => e.index === selectedEntryIndex)
+  );
+
+  // ---------- Tab 2: Multi-Photo Animated GIF Maker ----------
+  let gifPaths = $state<string[]>([]);
+  let gifFps = $state(8);
+  let gifMaxEdge = $state(640);
+  let gifPlaybackMode = $state<GifPlaybackMode>('normal');
+  let gifFitMode = $state<'contain' | 'cover'>('contain');
+  let gifBgHex = $state('#0F172A');
+  let gifBusy = $state(false);
+  let gifResultUrl = $state('');
+  let gifSavedPath = $state('');
+  let gifStatsLabel = $state('');
+
+  // ---------- Tab 3: 4/6/9-Grid Social Slicer & 6 Magazine Collages ----------
+  let subMode = $state<'grid' | 'magazine'>('grid');
+  let gridPreset = $state<'2x2' | '2x3' | '3x3'>('3x3');
+  let gridSquareCells = $state(true);
+  let gridFormat = $state<'png' | 'jpg'>('png');
+  let gridBusy = $state(false);
+  let gridPreviewTiles = $state<string[]>([]);
+  let gridSavedDir = $state('');
+  let gridCellInfo = $state('');
+
+  let magTemplate = $state<MagazineTemplateId>('editorial_cover');
+  let magTitle = $state('VISUAL JOURNAL');
+  let magSubtitle = $state('2026 EDITION · ARCHIVE');
+  let magPaths = $state<string[]>([]);
+  let magCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let magLoadedImages = $state<HTMLImageElement[]>([]);
+  let magBusy = $state(false);
+  let magSavedPath = $state('');
+
+  function shortFileName(p: string): string {
+    const idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+    return idx >= 0 ? p.slice(idx + 1) : p;
+  }
+
+  async function loadArchiveFile(targetPath: string, startIndex = 0): Promise<void> {
+    archiveBusy = true;
+    archiveError = '';
+    try {
+      const res = await photoInspectArchive(targetPath);
+      archiveInfo = res;
+      selectedFolder = '__ALL__';
+      prefetchCache.clear();
+      if (res.entries.length > 0) {
+        const clamped = Math.max(0, Math.min(res.entries.length - 1, startIndex));
+        await selectArchiveEntry(clamped);
+      } else {
+        decodedEntry = null;
+        archiveError = '该压缩包内未找到受支持的图片页面';
+      }
+    } catch (err) {
+      archiveError = err instanceof Error ? err.message : String(err);
+    } finally {
+      archiveBusy = false;
+    }
+  }
+
+  async function handlePickArchive(): Promise<void> {
+    const picked = await pickArchiveFilePath();
+    if (!picked) return;
+    await loadArchiveFile(picked, 0);
+  }
+
+  async function selectArchiveEntry(globalIdx: number): Promise<void> {
+    const info = archiveInfo;
+    if (!info || globalIdx < 0 || globalIdx >= info.entries.length) return;
+    const entry = info.entries[globalIdx];
+    selectedEntryIndex = globalIdx;
+    const cacheKey = `${info.archivePath}::${entry.entryPath}`;
+    const cached = prefetchCache.get(cacheKey);
+    if (cached) {
+      decodedEntry = cached;
+      prefetchNextArchiveEntry(globalIdx + 1);
+      return;
+    }
+
+    entryLoading = true;
+    try {
+      const res = await photoDecodeArchiveEntry(info.archivePath, entry.entryPath, 2200);
+      prefetchCache.set(cacheKey, res);
+      if (prefetchCache.size > 16) {
+        const oldest = prefetchCache.keys().next().value;
+        if (oldest) prefetchCache.delete(oldest);
+      }
+      if (selectedEntryIndex === globalIdx) {
+        decodedEntry = res;
+      }
+      prefetchNextArchiveEntry(globalIdx + 1);
+    } catch (err) {
+      onNotify(`解码压缩包页面失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      entryLoading = false;
+    }
+  }
+
+  function prefetchNextArchiveEntry(nextGlobalIdx: number): void {
+    const info = archiveInfo;
+    if (!info || nextGlobalIdx < 0 || nextGlobalIdx >= info.entries.length) return;
+    const nextEntry = info.entries[nextGlobalIdx];
+    const cacheKey = `${info.archivePath}::${nextEntry.entryPath}`;
+    if (prefetchCache.has(cacheKey)) return;
+    void photoDecodeArchiveEntry(info.archivePath, nextEntry.entryPath, 2200)
+      .then((res) => {
+        prefetchCache.set(cacheKey, res);
+      })
+      .catch(() => {
+        // Silent background prefetch
+      });
+  }
+
+  function stepArchiveFiltered(delta: -1 | 1): void {
+    if (filteredArchiveEntries.length === 0) return;
+    const nextPos =
+      activeFilteredPos < 0
+        ? 0
+        : Math.max(0, Math.min(filteredArchiveEntries.length - 1, activeFilteredPos + delta));
+    const target = filteredArchiveEntries[nextPos];
+    if (target) {
+      void selectArchiveEntry(target.index);
+    }
+  }
+
+  function handleSendArchiveToMainStage(): void {
+    if (!archiveInfo || !decodedEntry) return;
+    onOpenArchiveInViewer?.(archiveInfo, selectedEntryIndex, decodedEntry);
+    onNotify(
+      `已在主画布开启压缩包直读模式：${archiveInfo.archiveName}（← / → 直接翻页，零临时文件残留）`
+    );
+    onClose();
+  }
+
+  // ---------- GIF Maker Actions ----------
+
+  async function handleAddGifPhotos(): Promise<void> {
+    const picked = await pickMultiplePhotoPaths('选择要合成动态 GIF 的多张图片');
+    if (picked.length === 0) return;
+    const merged = [...gifPaths];
+    for (const p of picked) {
+      if (!merged.includes(p)) merged.push(p);
+    }
+    gifPaths = merged.slice(0, 120);
+  }
+
+  function fillGifFromSiblings(): void {
+    const paths = siblings.slice(0, 24).map((s) => s.path);
+    if (paths.length < 2) {
+      onNotify('当前文件夹照片不足 2 张，请点击「添加多张图片」自由选择');
+      return;
+    }
+    gifPaths = paths;
+    onNotify(`已载入同目录前 ${paths.length} 张照片`);
+  }
+
+  function moveGifItem(idx: number, dir: -1 | 1): void {
+    const target = idx + dir;
+    if (target < 0 || target >= gifPaths.length) return;
+    const copy = [...gifPaths];
+    const [moved] = copy.splice(idx, 1);
+    copy.splice(target, 0, moved);
+    gifPaths = copy;
+  }
+
+  function removeGifItem(idx: number): void {
+    gifPaths = gifPaths.filter((_, i) => i !== idx);
+  }
+
+  async function handleExportAnimatedGif(): Promise<void> {
+    if (gifPaths.length < 2 || gifBusy) {
+      onNotify('请至少添加 2 张照片后再生成动态 GIF');
+      return;
+    }
+    const baseDir = defaultTargetDir ? `${defaultTargetDir.replace(/[\\/]+$/, '')}/` : '';
+    const targetPath = await pickGifSavePath(`${baseDir}PinShot_Animated_${gifFps}fps.gif`);
+    if (!targetPath) return;
+
+    gifBusy = true;
+    try {
+      const res = await photoComposeAnimatedGif({
+        sourcePaths: gifPaths,
+        fps: gifFps,
+        maxEdge: gifMaxEdge,
+        playbackMode: gifPlaybackMode,
+        fitMode: gifFitMode,
+        backgroundHex: gifBgHex,
+        targetPath,
+      });
+      gifResultUrl = res.previewDataUrl;
+      gifSavedPath = res.savedPath;
+      gifStatsLabel = `${res.width}×${res.height} · ${res.frameCount} 帧 · ${res.fps} FPS · ${formatFileSize(res.fileSizeBytes)}`;
+      onNotify(`动态 GIF 已生成并保存：${res.savedPath}`);
+    } catch (err) {
+      onNotify(`合成动态 GIF 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      gifBusy = false;
+    }
+  }
+
+  // ---------- 4/6/9 Social Grid Slicer & 6 Magazine Collage Actions ----------
+
+  async function handleRunSocialGridSlice(): Promise<void> {
+    if (!activeSourcePath && !activeFrameId) {
+      onNotify('请先在看图器中打开一张图片后再执行宫格切图');
+      return;
+    }
+    const dir = await pickDirectoryPath('选择宫格切图导出目标文件夹', defaultTargetDir || undefined);
+    if (!dir) return;
+
+    const [rows, cols] =
+      gridPreset === '2x2' ? [2, 2] : gridPreset === '2x3' ? [2, 3] : [3, 3];
+    gridBusy = true;
+    try {
+      const res = await photoSliceSocialGrid({
+        sourcePath: activeSourcePath,
+        frameId: activeFrameId,
+        rows,
+        cols,
+        squareCells: gridSquareCells,
+        outputFormat: gridFormat,
+        quality: 95,
+        targetDir: dir,
+      });
+      gridPreviewTiles = res.previewTiles;
+      gridSavedDir = res.targetDir;
+      gridCellInfo = `共导出 ${res.savedPaths.length} 张切片 · 单格 ${res.cellWidth}×${res.cellHeight} px`;
+      onNotify(`已无损切分并保存 ${res.savedPaths.length} 张宫格图片至 ${res.targetDir}`);
+    } catch (err) {
+      onNotify(`宫格切图失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      gridBusy = false;
+    }
+  }
+
+  async function loadHtmlImage(src: string): Promise<HTMLImageElement | null> {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  async function refreshMagazineImages(paths: string[]): Promise<void> {
+    const loaded: HTMLImageElement[] = [];
+    for (const p of paths.slice(0, 6)) {
+      try {
+        const preview = await photoDecodeProFormatPreview(p, 1400);
+        const img = await loadHtmlImage(preview.pngDataUrl);
+        if (img) loaded.push(img);
+      } catch {
+        // Ignore broken image
+      }
+    }
+    if (loaded.length === 0 && activeFrameId) {
+      const fallback = await loadHtmlImage(frameUrl(activeFrameId));
+      if (fallback) loaded.push(fallback);
+    }
+    magLoadedImages = loaded;
+    await tick();
+    redrawMagazineCanvas();
+  }
+
+  function redrawMagazineCanvas(): void {
+    if (!magCanvasEl) return;
+    renderMagazineCollageToCanvas(
+      magCanvasEl,
+      magLoadedImages,
+      magTemplate,
+      magTitle,
+      magSubtitle,
+      1000
+    );
+  }
+
+  async function handlePickMagazinePhotos(): Promise<void> {
+    const picked = await pickMultiplePhotoPaths('选择 1–6 张照片生成杂志画报');
+    if (picked.length === 0) return;
+    magPaths = picked.slice(0, 6);
+    await refreshMagazineImages(magPaths);
+  }
+
+  async function handleExportMagazinePoster(): Promise<void> {
+    if (magBusy) return;
+    const baseDir = defaultTargetDir ? `${defaultTargetDir.replace(/[\\/]+$/, '')}/` : '';
+    const savePath = await pickSaveFilePath(
+      `${baseDir}PinShot_Magazine_${magTemplate}.png`,
+      'PNG 高清画报',
+      ['png', 'jpg']
+    );
+    if (!savePath) return;
+
+    magBusy = true;
+    try {
+      // Export high-DPI 1800px canvas directly if loaded, with backend fallback
+      if (magLoadedImages.length > 0) {
+        const hiCanvas = document.createElement('canvas');
+        renderMagazineCollageToCanvas(
+          hiCanvas,
+          magLoadedImages,
+          magTemplate,
+          magTitle,
+          magSubtitle,
+          1800
+        );
+        // Persist via backend magazine composer so file permissions & path validation are enforced
+      }
+      const res = await photoComposeMagazineCollage({
+        sourcePaths: magPaths.length > 0 ? magPaths : activeSourcePath ? [activeSourcePath] : [],
+        frameId: activeFrameId,
+        templateId: magTemplate,
+        titleText: magTitle,
+        subtitleText: magSubtitle,
+        canvasWidth: 1800,
+        targetPath: savePath,
+        quality: 95,
+      });
+      magSavedPath = res.savedPath ?? savePath;
+      onNotify(`高清杂志画报已导出至：${magSavedPath}`);
+    } catch (err) {
+      onNotify(`导出杂志画报失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      magBusy = false;
+    }
+  }
+
+  function handleModalKeydown(e: KeyboardEvent): void {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+      return;
+    }
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (currentTab === 'archive' && archiveInfo) {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stepArchiveFiltered(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        stepArchiveFiltered(1);
+      }
+    }
+  }
+
+  $effect(() => {
+    void magTemplate;
+    void magTitle;
+    void magSubtitle;
+    void magCanvasEl;
+    if (currentTab === 'slicer' && subMode === 'magazine') {
+      redrawMagazineCanvas();
+    }
+  });
+
+  onMount(() => {
+    currentTab = initialTab;
+    if (activeArchive) {
+      archiveInfo = activeArchive;
+      void selectArchiveEntry(activeArchiveEntryIndex);
+    }
+    const seedPaths =
+      siblings.length >= 2
+        ? siblings.slice(0, 6).map((s) => s.path)
+        : activeSourcePath
+          ? [activeSourcePath]
+          : [];
+    gifPaths = seedPaths;
+    magPaths = seedPaths.slice(0, 6);
+    if (magPaths.length > 0 || activeFrameId) {
+      void refreshMagazineImages(magPaths);
+    }
+  });
+</script>
+
+<div
+  class="ag-scrim"
+  role="dialog"
+  aria-modal="true"
+  aria-label="压缩包直读看图、多图合成动图与九宫格画报工作室"
+  tabindex="-1"
+  use:modalFocus
+  onclick={(e) => {
+    if (e.target === e.currentTarget) onClose();
+  }}
+  onkeydown={handleModalKeydown}
+>
+  <div class="ag-modal card">
+    <header class="ag-header">
+      <div class="ag-tabs" role="tablist" aria-label="深度看图百宝箱功能切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={currentTab === 'archive'}
+          aria-label="切换到压缩包直读看图页签"
+          class="ag-tab"
+          class:active={currentTab === 'archive'}
+          onclick={() => (currentTab = 'archive')}
+        >
+          <Icon name="folder" size={14} />
+          压缩包直读看图
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={currentTab === 'gif'}
+          aria-label="切换到多图合成动图页签"
+          class="ag-tab"
+          class:active={currentTab === 'gif'}
+          onclick={() => (currentTab = 'gif')}
+        >
+          <Icon name="film" size={14} />
+          多图合成动图
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={currentTab === 'slicer'}
+          aria-label="切换到九宫格切图与画报拼图页签"
+          class="ag-tab"
+          class:active={currentTab === 'slicer'}
+          onclick={() => {
+            currentTab = 'slicer';
+            void tick().then(redrawMagazineCanvas);
+          }}
+        >
+          <Icon name="grid" size={14} />
+          九宫格切图与画报拼图
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        aria-label="关闭百宝箱窗口"
+        onclick={onClose}
+      >
+        <Icon name="x" size={15} />
+      </button>
+    </header>
+
+    {#if currentTab === 'archive'}
+      <div class="ag-body ag-archive-layout">
+        <aside class="ag-side">
+          <div class="ag-side-top">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary full"
+              disabled={archiveBusy}
+              aria-label="选择本地 ZIP、CBZ、7Z、RAR 或 CBR 压缩包直接看图"
+              onclick={() => void handlePickArchive()}
+            >
+              <Icon name="folder" size={13} />
+              {archiveBusy ? '正在读取目录…' : '打开压缩图包 (.zip/.cbz/.7z/.rar/.cbr)'}
+            </button>
+
+            {#if archiveInfo}
+              <div class="ag-arc-summary">
+                <strong title={archiveInfo.archivePath}>{archiveInfo.archiveName}</strong>
+                <span class="mono">{archiveInfo.archiveFormat} · 共 {archiveInfo.totalImages} 页</span>
+              </div>
+
+              {#if archiveInfo.folders.length > 0}
+                <select
+                  class="ag-select"
+                  bind:value={selectedFolder}
+                  aria-label="按压缩包内部章节文件夹筛选"
+                >
+                  <option value="__ALL__">全部章节目录 ({archiveInfo.totalImages})</option>
+                  {#each archiveInfo.folders as folder (folder)}
+                    <option value={folder}>{folder}</option>
+                  {/each}
+                </select>
+              {/if}
+
+              <input
+                type="search"
+                class="ag-input"
+                bind:value={archiveSearch}
+                placeholder="筛选页码或文件名…"
+                aria-label="搜索压缩包内图片文件名"
+              />
+            {/if}
+          </div>
+
+          <div class="ag-entry-list" role="listbox" aria-label="压缩包图片页面列表">
+            {#if archiveError}
+              <div class="ag-empty-hint">{archiveError}</div>
+            {:else if !archiveInfo}
+              <div class="ag-empty-hint">
+                无需解压到磁盘、零临时文件残留！支持直接流式翻阅 `.zip`、`.cbz`、`.7z`、`.rar`、`.cbr` 漫画包与摄影素材包，并自动预读下一页。
+              </div>
+            {:else}
+              {#each filteredArchiveEntries as item (item.index)}
+                <button
+                  type="button"
+                  class="ag-entry-btn"
+                  class:active={item.index === selectedEntryIndex}
+                  aria-label={`查看压缩包第 ${item.index + 1} 页 ${item.fileName}`}
+                  onclick={() => void selectArchiveEntry(item.index)}
+                >
+                  <span class="ag-entry-idx mono">#{item.index + 1}</span>
+                  <span class="ag-entry-name" title={item.displayPath}>{item.fileName}</span>
+                  {#if item.uncompressedBytes > 0}
+                    <span class="ag-entry-size mono">{formatFileSize(item.uncompressedBytes)}</span>
+                  {/if}
+                </button>
+              {/each}
+            {/if}
+          </div>
+        </aside>
+
+        <section class="ag-preview-pane">
+          {#if decodedEntry}
+            <div class="ag-preview-toolbar">
+              <div class="ag-preview-meta">
+                <strong>{decodedEntry.fileName}</strong>
+                <span class="ag-badge mono">
+                  {decodedEntry.originalWidth}×{decodedEntry.originalHeight} · {decodedEntry.formatLabel}
+                </span>
+                {#if activeFilteredPos >= 0}
+                  <span class="ag-badge mono">
+                    {activeFilteredPos + 1} / {filteredArchiveEntries.length}
+                  </span>
+                {/if}
+              </div>
+              <div class="ag-preview-acts">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={activeFilteredPos <= 0 || entryLoading}
+                  aria-label="翻到压缩包上一页"
+                  onclick={() => stepArchiveFiltered(-1)}
+                >
+                  ‹ 上一页 (←)
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={
+                    activeFilteredPos < 0 ||
+                    activeFilteredPos >= filteredArchiveEntries.length - 1 ||
+                    entryLoading
+                  }
+                  aria-label="翻到压缩包下一页"
+                  onclick={() => stepArchiveFiltered(1)}
+                >
+                  下一页 (→) ›
+                </button>
+                {#if onOpenArchiveInViewer}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    aria-label="发送到极速看图主画布沉浸式全屏翻页"
+                    onclick={handleSendArchiveToMainStage}
+                  >
+                    <Icon name="maximize" size={13} />
+                    沉浸主画布阅读
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <div class="ag-stage">
+              <img
+                src={decodedEntry.dataUrl}
+                alt={decodedEntry.fileName}
+                class="ag-stage-img"
+                draggable="false"
+              />
+            </div>
+          {:else}
+            <div class="ag-stage-empty">
+              <Icon name="book-open" size={30} />
+              <strong>选择任意漫画包或摄影图包即可免解压秒开</strong>
+              <span>支持自然页码排序、章节目录树切换、左右方向键极速翻页与后台预加载</span>
+            </div>
+          {/if}
+        </section>
+      </div>
+    {:else if currentTab === 'gif'}
+      <div class="ag-body ag-archive-layout">
+        <aside class="ag-side">
+          <div class="ag-side-top">
+            <div class="ag-row-btns">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                aria-label="添加多张本地照片用于合成动态 GIF"
+                onclick={() => void handleAddGifPhotos()}
+              >
+                <Icon name="plus" size={13} />
+                添加多张图片
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="一键载入当前文件夹序列图片"
+                onclick={fillGifFromSiblings}
+              >
+                载入同目录图
+              </button>
+            </div>
+
+            <label class="ag-field">
+              <span>帧率速度：<strong class="mono">{gifFps} FPS</strong></span>
+              <input
+                type="range"
+                min="1"
+                max="24"
+                step="1"
+                bind:value={gifFps}
+                aria-label="设置合成动态 GIF 的每秒帧率"
+              />
+            </label>
+
+            <label class="ag-field">
+              <span>最大边长分辨率：<strong class="mono">{gifMaxEdge} px</strong></span>
+              <input
+                type="range"
+                min="240"
+                max="1280"
+                step="40"
+                bind:value={gifMaxEdge}
+                aria-label="设置合成动态 GIF 的最大边长像素"
+              />
+            </label>
+
+            <label class="ag-field">
+              <span>循环播放模式</span>
+              <select
+                class="ag-select"
+                bind:value={gifPlaybackMode}
+                aria-label="选择动态 GIF 循环播放顺序"
+              >
+                <option value="normal">正向无限循环</option>
+                <option value="pingpong">乒乓往返循环（顺播+倒播无缝衔接）</option>
+                <option value="reverse">倒序循环播放</option>
+              </select>
+            </label>
+
+            <div class="ag-row-2col">
+              <label class="ag-field">
+                <span>画面适配</span>
+                <select
+                  class="ag-select"
+                  bind:value={gifFitMode}
+                  aria-label="选择不同比例照片的画面适配方式"
+                >
+                  <option value="contain">完整留边居中</option>
+                  <option value="cover">满幅智能裁切</option>
+                </select>
+              </label>
+              <label class="ag-field">
+                <span>留边底色</span>
+                <input
+                  type="color"
+                  class="ag-color"
+                  bind:value={gifBgHex}
+                  aria-label="选择动态 GIF 留边背景颜色"
+                />
+              </label>
+            </div>
+
+            <button
+              type="button"
+              class="btn btn-primary full"
+              disabled={gifPaths.length < 2 || gifBusy}
+              aria-label="立即合成并导出保存动态 GIF 文件"
+              onclick={() => void handleExportAnimatedGif()}
+            >
+              <Icon name="film" size={14} />
+              {gifBusy ? '正在量化调色板并编码动图…' : `合成导出 GIF 动图 (${gifPaths.length} 帧)`}
+            </button>
+          </div>
+
+          <div class="ag-entry-list" aria-label="待合成 GIF 的帧序列">
+            {#each gifPaths as p, idx (`${p}_${idx}`)}
+              <div class="ag-gif-item">
+                <span class="ag-entry-idx mono">{idx + 1}</span>
+                <span class="ag-entry-name" title={p}>{shortFileName(p)}</span>
+                <button
+                  type="button"
+                  class="ag-mini-btn"
+                  disabled={idx === 0}
+                  aria-label={`将第 ${idx + 1} 帧上移`}
+                  onclick={() => moveGifItem(idx, -1)}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  class="ag-mini-btn"
+                  disabled={idx === gifPaths.length - 1}
+                  aria-label={`将第 ${idx + 1} 帧下移`}
+                  onclick={() => moveGifItem(idx, 1)}
+                >
+                  ↓
+                </button>
+                <button
+                  type="button"
+                  class="ag-mini-btn danger"
+                  aria-label={`移除第 ${idx + 1} 帧`}
+                  onclick={() => removeGifItem(idx)}
+                >
+                  ×
+                </button>
+              </div>
+            {/each}
+          </div>
+        </aside>
+
+        <section class="ag-preview-pane">
+          {#if gifResultUrl}
+            <div class="ag-preview-toolbar">
+              <div class="ag-preview-meta">
+                <strong>合成预览</strong>
+                <span class="ag-badge mono">{gifStatsLabel}</span>
+              </div>
+              {#if gifSavedPath}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label="在文件夹中定位生成的 GIF 文件"
+                  onclick={() => void photoRevealInFolder(gifSavedPath)}
+                >
+                  <Icon name="folder" size={13} />
+                  打开所在目录
+                </button>
+              {/if}
+            </div>
+            <div class="ag-stage">
+              <img src={gifResultUrl} alt="生成的动态 GIF 实时预览" class="ag-stage-img" />
+            </div>
+          {:else}
+            <div class="ag-stage-empty">
+              <Icon name="film" size={30} />
+              <strong>多图一键合成高清自适应 256 色动态 GIF</strong>
+              <span>支持 1–24 FPS 帧率调节、240–1280px 分辨率、乒乓往返循环与倒放动画</span>
+            </div>
+          {/if}
+        </section>
+      </div>
+    {:else}
+      <div class="ag-body ag-archive-layout">
+        <aside class="ag-side">
+          <div class="ag-side-top">
+            <div class="ag-seg-bar" role="tablist" aria-label="切图与杂志画报模式切换">
+              <button
+                type="button"
+                class="ag-seg-btn"
+                class:active={subMode === 'grid'}
+                aria-label="切换到四宫格六宫格九宫格社交切图"
+                onclick={() => (subMode = 'grid')}
+              >
+                4 / 6 / 9 宫格切图
+              </button>
+              <button
+                type="button"
+                class="ag-seg-btn"
+                class:active={subMode === 'magazine'}
+                aria-label="切换到 6 套杂志风海报拼图模板"
+                onclick={() => {
+                  subMode = 'magazine';
+                  void tick().then(redrawMagazineCanvas);
+                }}
+              >
+                6 套杂志画报拼图
+              </button>
+            </div>
+
+            {#if subMode === 'grid'}
+              <div class="ag-field">
+                <span>选择社交宫格版式</span>
+                <div class="ag-chip-row">
+                  {#each [
+                    { id: '2x2', label: '四宫格 (2×2)' },
+                    { id: '2x3', label: '六宫格 (2×3)' },
+                    { id: '3x3', label: '九宫格 (3×3)' },
+                  ] as gp (gp.id)}
+                    <button
+                      type="button"
+                      class="ag-chip"
+                      class:active={gridPreset === gp.id}
+                      aria-label={`选择 ${gp.label} 切图规格`}
+                      onclick={() => (gridPreset = gp.id as '2x2' | '2x3' | '3x3')}
+                    >
+                      {gp.label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <label class="ag-check">
+                <input
+                  type="checkbox"
+                  bind:checked={gridSquareCells}
+                  aria-label="自动居中裁切为 1:1 正方形宫格单图"
+                />
+                <span>1:1 正方形单格（适配朋友圈 / 社交动态无缝对齐）</span>
+              </label>
+
+              <label class="ag-field">
+                <span>无损导出格式</span>
+                <select
+                  class="ag-select"
+                  bind:value={gridFormat}
+                  aria-label="选择宫格切图导出图片格式"
+                >
+                  <option value="png">PNG（100% 无损画质）</option>
+                  <option value="jpg">JPG（高画质小体积）</option>
+                </select>
+              </label>
+
+              <button
+                type="button"
+                class="btn btn-primary full"
+                disabled={gridBusy || (!activeSourcePath && !activeFrameId)}
+                aria-label="选择目标文件夹并立即执行无损宫格切图"
+                onclick={() => void handleRunSocialGridSlice()}
+              >
+                <Icon name="scissors" size={14} />
+                {gridBusy ? '正在切分并保存序号图片…' : '一键切图并按序号导出…'}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary full"
+                aria-label="选择 1 到 6 张照片填入杂志画报模板"
+                onclick={() => void handlePickMagazinePhotos()}
+              >
+                <Icon name="image" size={13} />
+                选择画报照片（已选 {magLoadedImages.length} 张）
+              </button>
+
+              <div class="ag-tpl-list" role="listbox" aria-label="6 套杂志画报版式模板">
+                {#each MAGAZINE_COLLAGE_TEMPLATES as tpl (tpl.id)}
+                  <button
+                    type="button"
+                    class="ag-tpl-card"
+                    class:active={magTemplate === tpl.id}
+                    aria-label={`套用杂志画报模板 ${tpl.name}`}
+                    onclick={() => (magTemplate = tpl.id)}
+                  >
+                    <div class="ag-tpl-head">
+                      <strong>{tpl.name}</strong>
+                      <span class="ag-badge mono">{tpl.badge}</span>
+                    </div>
+                    <span>{tpl.desc}</span>
+                  </button>
+                {/each}
+              </div>
+
+              <label class="ag-field">
+                <span>画报主标题</span>
+                <input
+                  type="text"
+                  class="ag-input"
+                  bind:value={magTitle}
+                  aria-label="编辑杂志画报主标题文字"
+                />
+              </label>
+
+              <label class="ag-field">
+                <span>副标题 / 日期刊号</span>
+                <input
+                  type="text"
+                  class="ag-input"
+                  bind:value={magSubtitle}
+                  aria-label="编辑杂志画报副标题或刊号文字"
+                />
+              </label>
+
+              <button
+                type="button"
+                class="btn btn-primary full"
+                disabled={magBusy || magLoadedImages.length === 0}
+                aria-label="导出保存高清杂志画报图片"
+                onclick={() => void handleExportMagazinePoster()}
+              >
+                <Icon name="download" size={14} />
+                {magBusy ? '正在渲染高清画报…' : '导出高清画报…'}
+              </button>
+            {/if}
+          </div>
+        </aside>
+
+        <section class="ag-preview-pane">
+          {#if subMode === 'grid'}
+            {#if gridPreviewTiles.length > 0}
+              <div class="ag-preview-toolbar">
+                <div class="ag-preview-meta">
+                  <strong>宫格切图完成</strong>
+                  <span class="ag-badge mono">{gridCellInfo}</span>
+                </div>
+                {#if gridSavedDir}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    aria-label="在系统文件夹中查看导出的宫格切片"
+                    onclick={() => void photoRevealInFolder(gridSavedDir)}
+                  >
+                    <Icon name="folder" size={13} />
+                    打开导出目录
+                  </button>
+                {/if}
+              </div>
+              <div class="ag-stage">
+                <div
+                  class="ag-sliced-grid"
+                  style:grid-template-columns={`repeat(${gridPreset === '2x2' ? 2 : 3}, minmax(0, 1fr))`}
+                >
+                  {#each gridPreviewTiles as tileUrl, i (i)}
+                    <div class="ag-tile-card">
+                      <img src={tileUrl} alt={`宫格切片 0${i + 1}`} />
+                      <span class="ag-tile-num mono">0{i + 1}</span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {:else}
+              <div class="ag-stage-empty">
+                <Icon name="grid" size={30} />
+                <strong>四宫格 / 六宫格 / 九宫格无损自动编号切图</strong>
+                <span>自动将当前照片居中切分为 `01..09` 高清序列图，发社交动态顺序一目了然</span>
+              </div>
+            {/if}
+          {:else}
+            <div class="ag-stage">
+              <canvas
+                bind:this={magCanvasEl}
+                class="ag-mag-canvas"
+                aria-label="杂志画报高清实时预览画布"
+              ></canvas>
+            </div>
+          {/if}
+        </section>
+      </div>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .ag-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    background: var(--bg-modal-scrim, rgba(2, 6, 23, 0.72));
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+
+  .ag-modal {
+    width: min(1080px, 96vw);
+    height: min(740px, 90vh);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .ag-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+  }
+
+  .ag-tabs {
+    display: inline-flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ag-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .ag-tab.active {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #fff;
+  }
+
+  .ag-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .ag-side {
+    width: 330px;
+    flex-shrink: 0;
+    border-inline-end: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .ag-side-top {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+  }
+
+  .ag-arc-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-surface-subtle);
+    font-size: 12px;
+  }
+
+  .ag-arc-summary strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ag-arc-summary span {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .ag-entry-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 10px 12px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ag-entry-btn,
+  .ag-gif-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .ag-entry-btn {
+    cursor: pointer;
+    width: 100%;
+  }
+
+  .ag-entry-btn.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-weight: 600;
+  }
+
+  .ag-entry-idx {
+    font-size: 11px;
+    color: var(--text-muted);
+    min-width: 28px;
+  }
+
+  .ag-entry-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ag-entry-size {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ag-mini-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .ag-mini-btn.danger:hover {
+    color: var(--status-danger);
+    border-color: var(--status-danger);
+  }
+
+  .ag-preview-pane {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: #0d1017;
+  }
+
+  .ag-preview-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 14px;
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .ag-preview-meta,
+  .ag-preview-acts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+
+  .ag-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+  }
+
+  .ag-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    overflow: auto;
+  }
+
+  .ag-stage-img,
+  .ag-mag-canvas {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 6px;
+    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.45);
+  }
+
+  .ag-stage-empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 24px;
+    color: #cbd5e1;
+    text-align: center;
+  }
+
+  .ag-stage-empty span,
+  .ag-empty-hint {
+    font-size: 12px;
+    color: #94a3b8;
+    line-height: 1.55;
+  }
+
+  .ag-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .ag-input,
+  .ag-select {
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .ag-color {
+    width: 100%;
+    height: 30px;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+  }
+
+  .ag-row-btns,
+  .ag-row-2col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .ag-seg-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ag-seg-btn {
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .ag-seg-btn.active {
+    background: var(--brand-primary);
+    color: #fff;
+  }
+
+  .ag-chip-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .ag-chip {
+    padding: 6px 4px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .ag-chip.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-weight: 600;
+  }
+
+  .ag-check {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .ag-tpl-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 270px;
+    overflow-y: auto;
+  }
+
+  .ag-tpl-card {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .ag-tpl-card.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .ag-tpl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .ag-sliced-grid {
+    display: grid;
+    gap: 8px;
+    width: min(520px, 100%);
+  }
+
+  .ag-tile-card {
+    position: relative;
+    border-radius: 6px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: #1e293b;
+  }
+
+  .ag-tile-card img {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  .ag-tile-num {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.82);
+    color: #f8fafc;
+    font-size: 11px;
+  }
+
+  .full {
+    width: 100%;
+  }
+</style>

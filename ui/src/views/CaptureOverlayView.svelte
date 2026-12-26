@@ -73,15 +73,26 @@
     type AspectRatioPreset,
     type BeautifyConfig,
     type CaptureHistoryItem,
+    type CaptureMode,
     type CaptureSessionData,
     type ColorCopyFormat,
     type DisplayTargetInfo,
     type EntitlementStatus,
+    type LastCaptureRegion,
     type ProFeatureKey,
     type QrScanResultData,
     type RectArea,
     type WatermarkConfig,
   } from '../lib/types';
+  import {
+    captureIsolatedWindow,
+    capturePreviousRegion,
+    getPreviousCaptureRegion,
+    saveAnnotationProjectSidecar,
+    setActiveCaptureMode,
+    startTimedCapture,
+    type SelfTimerDelaySecs,
+  } from '../lib/apiCaptureUltimate';
 
   import FloatingToolbar from '../components/FloatingToolbar.svelte';
   import MagnifierLoupe from '../components/MagnifierLoupe.svelte';
@@ -127,6 +138,14 @@
   let cursorY = $state(0);
   let cursorSample = $state(formatRgbSample(15, 23, 42));
   let hoveredSnapRect = $state<RectArea | null>(null);
+  let hoveredWindowId = $state<number | null>(null);
+  let hoveredWindowTitle = $state('');
+  let selectedWindowId = $state<number | null>(null);
+  let isolatedWindowShadow = $state(true);
+  let previousRegionCache = $state<LastCaptureRegion | null>(null);
+  let timerRunning = $state(false);
+  let timerCountdownSec = $state(0);
+  let timerIntervalHandle: ReturnType<typeof setInterval> | null = null;
 
   // Annotations (reactive historyVersion ensures Svelte 5 $derived updates Undo/Redo buttons)
   const history = new AnnotationHistory();
@@ -218,13 +237,18 @@
     }
     return redactionStrength;
   });
-  const hasSavedLastRegion = $derived(
-    Boolean(
-      settings.lastCaptureRegion &&
-        settings.lastCaptureRegion.region.width >= 8 &&
-        settings.lastCaptureRegion.region.height >= 8
-    )
+  const effectiveLastRegion = $derived<LastCaptureRegion | null>(
+    previousRegionCache &&
+      previousRegionCache.region.width >= 8 &&
+      previousRegionCache.region.height >= 8
+      ? previousRegionCache
+      : settings.lastCaptureRegion &&
+          settings.lastCaptureRegion.region.width >= 8 &&
+          settings.lastCaptureRegion.region.height >= 8
+        ? settings.lastCaptureRegion
+        : null
   );
+  const hasSavedLastRegion = $derived(Boolean(effectiveLastRegion));
   const dimPillSizePx = $derived.by(() => {
     if (!selection) return { w: 0, h: 0 };
     if (baseCanvas && frameLoaded) {
@@ -462,6 +486,9 @@
     showSizePopover = false;
     customStepNext = null;
     hoveredSnapRect = null;
+    hoveredWindowId = null;
+    hoveredWindowTitle = '';
+    selectedWindowId = null;
     resetAnnotations([]);
     draftItem = null;
     selectedAnnId = null;
@@ -505,6 +532,9 @@
     showSizePopover = false;
     customStepNext = null;
     hoveredSnapRect = null;
+    hoveredWindowId = null;
+    hoveredWindowTitle = '';
+    selectedWindowId = null;
     resetAnnotations([]);
     draftItem = null;
     selectedAnnId = null;
@@ -894,14 +924,18 @@
 
     void (async () => {
       try {
-        const [st, ent, active, dispList] = await Promise.all([
+        const [st, ent, active, dispList, prevReg] = await Promise.all([
           getAppSettings(),
           getEntitlementStatus(),
           getActiveCaptureSession(),
           listDisplays().catch(() => [] as DisplayTargetInfo[]),
+          getPreviousCaptureRegion().catch(() => null),
         ]);
         if (disposed) return;
         settings = st;
+        if (prevReg) {
+          previousRegionCache = prevReg;
+        }
         eyedropperFormat = st.eyedropperDefaultFormat ?? 'hex';
         beautifyConfig = { ...st.beautifyConfig };
         entitlement = ent;
@@ -934,6 +968,24 @@
         }),
         subscribeEvent('capture-session-cleared', () => {
           if (!disposed) clearAllSessionState();
+        }),
+        subscribeEvent<RectArea>('capture-restore-selection', (restored) => {
+          if (disposed || !restored || restored.width < 8 || restored.height < 8) return;
+          const applyRestored = (): void => {
+            if (disposed) return;
+            const safeDpr = dpr > 0 ? dpr : 1;
+            const cssW = Math.max(16, Math.min(viewportW, Math.round(restored.width / safeDpr)));
+            const cssH = Math.max(16, Math.min(viewportH, Math.round(restored.height / safeDpr)));
+            const nx = Math.max(0, Math.min(viewportW - cssW, Math.round(restored.x / safeDpr)));
+            const ny = Math.max(0, Math.min(viewportH - cssH, Math.round(restored.y / safeDpr)));
+            selection = { x: nx, y: ny, width: cssW, height: cssH };
+            showNotice('延时捕捉完成，已按预设选区锁定最新画面');
+          };
+          if (frameLoaded) {
+            applyRestored();
+          } else {
+            setTimeout(applyRestored, 120);
+          }
         }),
         subscribeEvent('entitlement-updated', async () => {
           if (!disposed) entitlement = await getEntitlementStatus();
@@ -971,11 +1023,19 @@
       window.removeEventListener('resize', onResize);
       for (const fn of unlisteners) fn();
       if (noticeTimer) clearTimeout(noticeTimer);
+      if (timerIntervalHandle) {
+        clearInterval(timerIntervalHandle);
+        timerIntervalHandle = null;
+      }
     };
   });
 
   function findSnapCandidate(cssX: number, cssY: number): RectArea | null {
-    if (!session || !settings.enableSmartSnap) return null;
+    if (!session || (!settings.enableSmartSnap && session.mode !== 'window_pick')) {
+      hoveredWindowId = null;
+      hoveredWindowTitle = '';
+      return null;
+    }
     const scale = dpr > 0 ? dpr : 1;
     const px = cssX * scale;
     const py = cssY * scale;
@@ -983,12 +1043,16 @@
     // 1. Prefer visible OS window tree rects (smallest enclosing window)
     let best: RectArea | null = null;
     let bestArea = Number.MAX_SAFE_INTEGER;
+    let bestWinId: number | null = null;
+    let bestWinTitle = '';
     for (const w of session.windowRects) {
       const r = w.rect;
       if (px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height) {
         const area = r.width * r.height;
         if (area < bestArea && r.width >= 40 && r.height >= 40) {
           bestArea = area;
+          bestWinId = typeof w.windowId === 'number' ? w.windowId : null;
+          bestWinTitle = w.title || w.appName || '';
           best = {
             x: Math.round(r.x / scale),
             y: Math.round(r.y / scale),
@@ -998,6 +1062,8 @@
         }
       }
     }
+    hoveredWindowId = bestWinId;
+    hoveredWindowTitle = bestWinTitle;
     if (best) return best;
 
     // 2. Fallback to pixel-based SmartSnap candidates
@@ -1542,9 +1608,13 @@
       if (!selection || (selection.width < 8 && selection.height < 8)) {
         if (hoveredSnapRect) {
           selection = { ...hoveredSnapRect };
+          selectedWindowId = hoveredWindowId;
         } else {
           selection = null;
+          selectedWindowId = null;
         }
+      } else {
+        selectedWindowId = null;
       }
       // Auto-trigger lightweight non-recording modes right after dragging region.
       // Video recording (`record_region`) and GIF recording (`gif_region`) ALWAYS wait for explicit
@@ -1827,7 +1897,7 @@
   }
 
   function applyLastCaptureRegion(): void {
-    const saved = settings.lastCaptureRegion?.region;
+    const saved = effectiveLastRegion?.region;
     if (!saved || saved.width < 8 || saved.height < 8) {
       showNotice('暂无可恢复的上次截图选区');
       return;
@@ -1841,6 +1911,152 @@
     selection = { x: nx, y: ny, width: cssW, height: cssH };
     showSizePopover = false;
     showNotice(`已恢复上次选区 (${saved.width} × ${saved.height} px)`);
+  }
+
+  function translateAnnotationsToCropLocal(
+    items: AnnotationItem[],
+    sel: RectArea,
+    scaleX: number,
+    scaleY: number
+  ): AnnotationItem[] {
+    const sx = scaleX > 0 ? scaleX : 1;
+    const sy = scaleY > 0 ? scaleY : 1;
+    return items.map((it) => ({
+      ...it,
+      strokeWidth: Math.max(1, Math.round(it.strokeWidth * sx)),
+      fontSize: it.fontSize ? Math.max(10, Math.round(it.fontSize * sx)) : undefined,
+      mosaicBlockSize: it.mosaicBlockSize
+        ? Math.max(4, Math.round(it.mosaicBlockSize * sx))
+        : undefined,
+      blurRadius: it.blurRadius ? Math.max(2, Math.round(it.blurRadius * sx)) : undefined,
+      startX: (it.startX - sel.x) * sx,
+      startY: (it.startY - sel.y) * sy,
+      endX: (it.endX - sel.x) * sx,
+      endY: (it.endY - sel.y) * sy,
+      controlX: typeof it.controlX === 'number' ? (it.controlX - sel.x) * sx : undefined,
+      controlY: typeof it.controlY === 'number' ? (it.controlY - sel.y) * sy : undefined,
+      points: it.points.map((pt) => ({
+        x: (pt.x - sel.x) * sx,
+        y: (pt.y - sel.y) * sy,
+      })),
+    }));
+  }
+
+  const DOCK_MODES: Array<{ mode: CaptureMode; icon: string; label: string }> = [
+    { mode: 'standard', icon: '⬚', label: '区域截图' },
+    { mode: 'window_pick', icon: '🪟', label: '单窗口抓取' },
+    { mode: 'scroll', icon: '↕', label: '滚动长图' },
+    { mode: 'record_region', icon: '⏺', label: '区域录屏' },
+    { mode: 'gif_region', icon: '🎞', label: '录制 GIF' },
+    { mode: 'ocr', icon: '🔤', label: '区域识字' },
+  ];
+
+  const TIMER_DELAYS: readonly SelfTimerDelaySecs[] = [3, 5, 10];
+
+  async function handleDockSwitchMode(nextMode: CaptureMode): Promise<void> {
+    if (!session || actionBusy || timerRunning) return;
+    if (textDraft) commitTextDraft();
+    const currentEffective =
+      session.mode === 'record_fullscreen' ? 'record_region' : session.mode;
+    if (currentEffective === nextMode && !selection) return;
+    try {
+      const updated = await setActiveCaptureMode(nextMode);
+      if (overlayDisposed) return;
+      session = updated ?? { ...session, mode: nextMode };
+      const modeName = DOCK_MODES.find((m) => m.mode === nextMode)?.label ?? '当前';
+      if (selection) {
+        if (nextMode === 'scroll') {
+          void handleStartScroll();
+          return;
+        }
+        if (nextMode === 'ocr') {
+          void finalizeAction('ocr');
+          return;
+        }
+      }
+      if (nextMode === 'window_pick') {
+        hoveredSnapRect = findSnapCandidate(cursorX, cursorY);
+        showNotice('单窗口抓取：悬停高亮窗口单击选中，支持圆角透明悬浮阴影');
+      } else {
+        showNotice(`已切换至「${modeName}」模式`);
+      }
+    } catch (err) {
+      showNotice(`切换模式失败：${String(err)}`);
+    }
+  }
+
+  async function handleTriggerTimedCapture(delaySecs: SelfTimerDelaySecs): Promise<void> {
+    if (!session || actionBusy || timerRunning) return;
+    if (textDraft) commitTextDraft();
+    const region = selection ? computePhysicalRegionForSelection() : null;
+    const dispId = session.displayId;
+    const targetMode: CaptureMode =
+      session.mode === 're_annotate' ? 'standard' : session.mode;
+
+    timerRunning = true;
+    timerCountdownSec = delaySecs;
+    showNotice(`${delaySecs} 秒延时捕捉已启动：冻结遮罩即将收起，请展开菜单等待自动抓拍`);
+    if (timerIntervalHandle) clearInterval(timerIntervalHandle);
+    timerIntervalHandle = setInterval(() => {
+      if (timerCountdownSec > 1) {
+        timerCountdownSec -= 1;
+      }
+    }, 1000);
+
+    try {
+      const res = await startTimedCapture({
+        delaySecs,
+        region,
+        displayId: dispId,
+        mode: targetMode,
+        autoCopy: false,
+      });
+      if (res.kind === 'direct_region' && res.actionResponse?.success) {
+        playShutterClick(settings.playShutterSound);
+      }
+    } catch (err) {
+      if (!overlayDisposed) {
+        showNotice(`延时捕捉未完成：${String(err)}`);
+      }
+    } finally {
+      if (timerIntervalHandle) {
+        clearInterval(timerIntervalHandle);
+        timerIntervalHandle = null;
+      }
+      timerRunning = false;
+      timerCountdownSec = 0;
+    }
+  }
+
+  async function handleRepeatPreviousRegion(e?: MouseEvent): Promise<void> {
+    if (actionBusy || timerRunning) return;
+    if (!effectiveLastRegion) {
+      const fetched = await getPreviousCaptureRegion().catch(() => null);
+      if (fetched) {
+        previousRegionCache = fetched;
+      }
+    }
+    if (!effectiveLastRegion) {
+      showNotice('暂无上次截图选区记录，请先完成一次区域截图');
+      return;
+    }
+    if (e?.shiftKey) {
+      applyLastCaptureRegion();
+      return;
+    }
+    actionBusy = true;
+    try {
+      const res = await capturePreviousRegion(true);
+      if (res.success) {
+        playShutterClick(settings.playShutterSound);
+      } else if (res.message) {
+        showNotice(res.message);
+      }
+    } catch (err) {
+      showNotice(`复刻上次选区失败：${String(err)}`);
+    } finally {
+      actionBusy = false;
+    }
   }
 
   function handleToggleShapeFilled(): void {
@@ -2033,6 +2249,15 @@
         width: cropRect.width,
         height: cropRect.height,
       };
+      const snapSessionId = session?.sessionId ?? null;
+      const snapBaseFrameId = session?.frameId ?? null;
+      const snapMode = session?.mode ?? 'standard';
+      const snapWinId = selectedWindowId;
+      const snapSelection = { ...selection };
+      const snapAnnotations = annotations.map((it) => ({ ...it, points: [...it.points] }));
+      const snapScaleX = cropRect.width / Math.max(1, snapSelection.width);
+      const snapScaleY = cropRect.height / Math.max(1, snapSelection.height);
+
       const useBeautify = showBeautifyPanel && isPro;
       const canvasWatermark: WatermarkConfig | undefined =
         action !== 'ocr' &&
@@ -2053,7 +2278,23 @@
         : undefined;
 
       let res;
-      if (annotations.length === 0 && !canvasWatermark && session?.frameId) {
+      if (
+        snapMode === 'window_pick' &&
+        isolatedWindowShadow &&
+        snapAnnotations.length === 0 &&
+        !useBeautify &&
+        (action === 'copy' || action === 'save' || action === 'pin' || action === 'dock')
+      ) {
+        res = await captureIsolatedWindow({
+          windowId: snapWinId,
+          frameId: snapBaseFrameId,
+          cropRect,
+          action,
+          isolatedShadow: true,
+          cornerRadiusPx: 12,
+          targetPath: targetPath ?? null,
+        });
+      } else if (annotations.length === 0 && !canvasWatermark && session?.frameId) {
         // Zero-IPC fast path: crop directly inside Rust RAM store (<1ms, zero pixel transfer!)
         res = await completeCaptureRegionAction({
           frameId: session.frameId,
@@ -2086,6 +2327,37 @@
           beautify: beautifyPayload,
           targetPath,
         });
+      }
+
+      if (res.success) {
+        previousRegionCache = {
+          region: cropRect,
+          displayId: session?.displayId ?? 0,
+        };
+        if (
+          (action === 'copy' || action === 'save' || action === 'pin') &&
+          (snapAnnotations.length > 0 || useBeautify) &&
+          snapBaseFrameId
+        ) {
+          const localAnns = translateAnnotationsToCropLocal(
+            snapAnnotations,
+            snapSelection,
+            snapScaleX,
+            snapScaleY
+          );
+          void saveAnnotationProjectSidecar({
+            sourceSessionId: snapSessionId,
+            quickAccessFrameId: res.frameId ?? null,
+            savedPath: res.savedPath ?? targetPath ?? null,
+            baseFrameId: snapBaseFrameId,
+            baseCropRect: cropRect,
+            canvasWidth: cropRect.width,
+            canvasHeight: cropRect.height,
+            annotations: localAnns,
+            beautify: useBeautify ? beautifyConfig : null,
+            showBeautifyPanel: useBeautify,
+          }).catch(() => {});
+        }
       }
 
       if (res.success && (action === 'copy' || action === 'save')) {
@@ -3000,7 +3272,21 @@
             aria-label="单窗口透明阴影截图引导栏"
             onmousedown={(e) => e.stopPropagation()}
           >
-            <span class="mode-sub">🪟 悬停高亮任意窗口，左键单击即自动选中（支持柔和透明阴影边距）</span>
+            <span class="mode-sub">
+              🪟 {hoveredWindowTitle
+                ? `已锁定窗口「${hoveredWindowTitle.slice(0, 28)}」· 左键单击抓取`
+                : '悬停高亮任意窗口，左键单击自动选中'}
+            </span>
+            <button
+              type="button"
+              class="mon-btn"
+              class:active={isolatedWindowShadow}
+              aria-pressed={isolatedWindowShadow}
+              aria-label="开关单窗口圆角透明悬浮阴影"
+              onclick={() => (isolatedWindowShadow = !isolatedWindowShadow)}
+            >
+              {isolatedWindowShadow ? '✓ 透明悬浮阴影' : '直角无阴影'}
+            </button>
             <button
               type="button"
               class="mon-btn cancel-btn"
@@ -3117,8 +3403,96 @@
   {#if frameLoaded && !selecting && !selection && !isEyedropper}
     <div class="bottom-hint hud-glass" role="status">
       {supportsFullscreenConfirm
-        ? '默认选中当前显示器全屏 · 点顶部「确定」或按 Enter 立即生效 · 左键拖拽自选（按住 Space 可边拖边移） · X 切换十字线 · 右键 / Esc 退出'
-        : '左键拖拽框选目标区域（按住 Space 可边拖边移） · X 切换十字线 · 右键 / Esc 退出'}{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
+        ? '默认选中当前显示器全屏 · 点顶部「确定」或按 Enter 立即生效 · 左键拖拽自选（按住 Space 边拖边移） · X 十字线 · Esc 退出'
+        : '左键拖拽框选目标区域（按住 Space 边拖边移） · X 切换十字线 · 右键 / Esc 退出'}{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
+    </div>
+  {/if}
+
+  <!-- All-in-One Floating Capture Mode Dock + 3s/5s/10s Self-Timer + Repeat Previous Region -->
+  {#if frameLoaded && !selecting && !qrOverlay && !isEyedropper && session && session.mode !== 're_annotate' && (!selection || selection.y + selection.height < viewportH - 124)}
+    <div
+      class="capture-dock hud-glass"
+      role="toolbar"
+      tabindex="-1"
+      aria-label="全能捕捉模式坞"
+      onmousedown={(e) => e.stopPropagation()}
+    >
+      <div class="dock-group" role="group" aria-label="捕捉模式一键切换">
+        {#each DOCK_MODES as dm (dm.mode)}
+          {@const isCurrent =
+            session.mode === dm.mode ||
+            (dm.mode === 'record_region' && session.mode === 'record_fullscreen') ||
+            (dm.mode === 'ocr' && session.mode === 'ocr_silent')}
+          <button
+            type="button"
+            class="dock-btn"
+            class:active={isCurrent}
+            disabled={actionBusy || timerRunning}
+            aria-pressed={isCurrent}
+            aria-label={`切换到${dm.label}模式`}
+            onclick={() => void handleDockSwitchMode(dm.mode)}
+          >
+            <span class="dock-ico" aria-hidden="true">{dm.icon}</span>
+            <span>{dm.label}</span>
+          </button>
+        {/each}
+      </div>
+
+      {#if session.mode === 'window_pick'}
+        <span class="dock-sep" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="dock-btn"
+          class:active={isolatedWindowShadow}
+          aria-pressed={isolatedWindowShadow}
+          aria-label="切换单窗口圆角透明悬浮阴影"
+          title="开启后抓取单窗口自带圆角与透明通道高斯悬浮阴影，粘贴到文档/演示稿无桌面壁纸杂边"
+          onclick={() => (isolatedWindowShadow = !isolatedWindowShadow)}
+        >
+          <span>{isolatedWindowShadow ? '✓ 透明阴影' : '无阴影'}</span>
+        </button>
+      {/if}
+
+      <span class="dock-sep" aria-hidden="true"></span>
+
+      <div class="dock-group" role="group" aria-label="延时自拍捕捉">
+        <span class="dock-tag">⏱ 延时</span>
+        {#each TIMER_DELAYS as sec (sec)}
+          <button
+            type="button"
+            class="dock-btn timer-chip mono"
+            class:active={timerRunning && timerCountdownSec === sec}
+            disabled={actionBusy || timerRunning}
+            title={`关闭冻结画面倒计时 ${sec} 秒，方便展开悬停菜单或右键菜单后自动干净抓拍`}
+            aria-label={`${sec} 秒延时捕捉`}
+            onclick={() => void handleTriggerTimedCapture(sec)}
+          >
+            {sec}s
+          </button>
+        {/each}
+      </div>
+
+      <span class="dock-sep" aria-hidden="true"></span>
+
+      <button
+        type="button"
+        class="dock-btn repeat-btn"
+        disabled={actionBusy || timerRunning || !hasSavedLastRegion}
+        title={hasSavedLastRegion
+          ? `一键按上次选区 (${effectiveLastRegion?.region.width}×${effectiveLastRegion?.region.height}) 重新抓拍并复制（按住 Shift 点击仅在屏幕恢复选框）`
+          : '完成一次区域截图后即可一键复刻上次选区'}
+        aria-label="复刻上次选区立即截图"
+        onclick={(e) => void handleRepeatPreviousRegion(e)}
+      >
+        <span>↺ 复刻上次选区</span>
+      </button>
+    </div>
+  {/if}
+
+  {#if timerRunning}
+    <div class="timer-toast hud-glass" role="status" aria-live="assertive">
+      <span class="timer-pulse" aria-hidden="true"></span>
+      <span>延时捕捉倒计时 <strong class="mono">{timerCountdownSec}s</strong> · 请展开目标菜单</span>
     </div>
   {/if}
 
@@ -3228,7 +3602,7 @@
             aria-label="恢复上次截图的选区坐标与尺寸"
             onclick={applyLastCaptureRegion}
           >
-            ↺ 恢复上次选区 ({settings.lastCaptureRegion?.region.width}×{settings.lastCaptureRegion?.region.height})
+            ↺ 恢复上次选区 ({effectiveLastRegion?.region.width}×{effectiveLastRegion?.region.height})
           </button>
         {/if}
       </div>
@@ -4175,16 +4549,134 @@
 
   .bottom-hint {
     position: fixed;
-    bottom: 18px;
+    bottom: 66px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 48;
-    padding: 6px 14px;
+    padding: 5px 13px;
     border-radius: var(--radius-pill);
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 500;
     color: #e2e8f0;
     pointer-events: none;
     white-space: nowrap;
+  }
+
+  .capture-dock {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 59;
+    max-width: calc(100vw - 24px);
+    padding: 6px 10px;
+    border-radius: var(--radius-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    box-shadow: 0 14px 36px rgba(2, 6, 23, 0.55);
+  }
+
+  .dock-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .dock-sep {
+    width: 1px;
+    height: 18px;
+    background: rgba(255, 255, 255, 0.18);
+    flex-shrink: 0;
+  }
+
+  .dock-tag {
+    font-size: 11px;
+    font-weight: 700;
+    color: #94a3b8;
+    padding: 0 3px;
+    white-space: nowrap;
+  }
+
+  .dock-btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-pill);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    background: rgba(255, 255, 255, 0.07);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .dock-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+  }
+
+  .dock-btn.active {
+    background: #1d5ce0;
+    color: #ffffff;
+  }
+
+  .dock-btn:disabled {
+    opacity: 0.42;
+    cursor: default;
+  }
+
+  .dock-ico {
+    font-size: 12px;
+    line-height: 1;
+  }
+
+  .dock-btn.timer-chip {
+    padding: 0 8px;
+    background: rgba(14, 165, 233, 0.16);
+    color: #bae6fd;
+  }
+
+  .dock-btn.timer-chip:hover:not(:disabled) {
+    background: rgba(14, 165, 233, 0.34);
+    color: #ffffff;
+  }
+
+  .dock-btn.repeat-btn {
+    background: rgba(16, 185, 129, 0.18);
+    color: #a7f3d0;
+  }
+
+  .dock-btn.repeat-btn:hover:not(:disabled) {
+    background: rgba(16, 185, 129, 0.34);
+    color: #ffffff;
+  }
+
+  .timer-toast {
+    position: fixed;
+    top: 102px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 66;
+    padding: 7px 14px;
+    border-radius: var(--radius-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #f8fafc;
+  }
+
+  .timer-pulse {
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    background: #38bdf8;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.28);
   }
 </style>

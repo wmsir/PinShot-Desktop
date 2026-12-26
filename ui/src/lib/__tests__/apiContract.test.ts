@@ -50,7 +50,14 @@ function walkFiles(dir: string, exts: string[]): string[] {
 
 describe('api.ts contract & UI compliance', () => {
   it('every invoke() command in api.ts exists in src-tauri/src/lib.rs generate_handler![]', () => {
-    const apiSrc = readFileSync(resolve(__dirname, '../api.ts'), 'utf8');
+    const apiSrc = [
+      '../api.ts',
+      '../apiPhotoUltimate.ts',
+      '../apiCaptureUltimate.ts',
+      '../apiScannerVaultUltimate.ts',
+    ]
+      .map((relPath) => readFileSync(resolve(__dirname, relPath), 'utf8'))
+      .join('\n');
     const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
 
     const invoked = [...apiSrc.matchAll(/invoke(?:<[^>]+>)?\(\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
@@ -392,6 +399,39 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('auto_cut_video_silences');
     expect(invoked).toContain('detect_scroll_subviewport');
     expect(invoked).toContain('set_live_assist_masked_windows');
+    // v1.16.0 Full 18-Item Ultimate Commercial Parity & Official OneID Personal Cloud Vault
+    expect(invoked).toContain('photo_inspect_archive');
+    expect(invoked).toContain('photo_decode_archive_entry');
+    expect(invoked).toContain('photo_compose_animated_gif');
+    expect(invoked).toContain('photo_slice_social_grid');
+    expect(invoked).toContain('photo_compose_magazine_collage');
+    expect(invoked).toContain('photo_render_psd_layers');
+    expect(invoked).toContain('photo_export_psd_layer_png');
+    expect(invoked).toContain('save_annotation_project_sidecar');
+    expect(invoked).toContain('load_annotation_project_sidecar');
+    expect(invoked).toContain('start_timed_capture');
+    expect(invoked).toContain('capture_previous_region');
+    expect(invoked).toContain('start_auto_scroll_driver');
+    expect(invoked).toContain('set_scroll_capture_direction');
+    expect(invoked).toContain('capture_isolated_window');
+    expect(invoked).toContain('drag_out_existing_file');
+    expect(invoked).toContain('save_camera_pip_sidecar');
+    expect(invoked).toContain('update_camera_pip_track');
+    expect(invoked).toContain('doc_vault_get_quota');
+    expect(invoked).toContain('doc_vault_list');
+    expect(invoked).toContain('doc_vault_mkdir');
+    expect(invoked).toContain('doc_vault_upload_file');
+    expect(invoked).toContain('doc_vault_download_file');
+    expect(invoked).toContain('doc_vault_trash_action');
+    expect(invoked).toContain('doc_vault_sync_local_folder');
+    expect(invoked).toContain('doc_extract_exam_questions');
+    expect(invoked).toContain('doc_compose_mistake_exam_pdf');
+    expect(invoked).toContain('doc_merge_anti_glare_shots');
+    expect(invoked).toContain('doc_translate_pdf_document');
+    expect(invoked).toContain('doc_pdf_stamp_straddle_seal');
+    expect(invoked).toContain('doc_pdf_inspect_forms');
+    expect(invoked).toContain('doc_pdf_fill_forms');
+    expect(invoked).toContain('doc_evaluate_page_turn_shutter');
     expect(DEFAULT_BEAUTIFY_PRESETS.length).toBeGreaterThanOrEqual(12);
     expect(CAPTURE_SIZE_PRESETS.length).toBeGreaterThanOrEqual(5);
   });
@@ -488,7 +528,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.15.0');
+    expect(APP_VERSION).toBe('1.16.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

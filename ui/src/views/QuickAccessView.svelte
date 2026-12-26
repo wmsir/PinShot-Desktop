@@ -19,6 +19,11 @@
     startQuickAccessFileDrag,
     subscribeEvent,
   } from '../lib/api';
+  import {
+    dragOutCaptureFile,
+    listAnnotationProjectKeys,
+    openAnnotationProjectInAnnotator,
+  } from '../lib/apiCaptureUltimate';
   import type { AppSettings, QuickAccessItem } from '../lib/types';
 
   type QuickAccessItemExt = QuickAccessItem & {
@@ -42,11 +47,15 @@
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let suppressNextClick = false;
   let dragCleanup: (() => void) | null = null;
+  let editableKeySet = $state<Set<string>>(new Set());
 
   const activeItem = $derived<QuickAccessItemExt | null>(
     items.length > 0 ? items[Math.min(activeIndex, items.length - 1)] : null
   );
   const activeIsMedia = $derived(activeItem ? isVideoOrGif(activeItem) : false);
+  const activeHasEditableLayers = $derived(
+    activeItem && !activeIsMedia ? itemHasEditableProject(activeItem) : false
+  );
   const progressPct = $derived(
     autoDismissSec > 0 && !lockedOpen
       ? Math.max(0, Math.min(100, (remainingMs / (autoDismissSec * 1000)) * 100))
@@ -86,9 +95,45 @@
     remainingMs = autoDismissSec > 0 ? autoDismissSec * 1000 : 0;
   }
 
+  function candidateProjectKeys(item: QuickAccessItemExt): string[] {
+    return [item.id, item.frameId, item.historyId ?? '', item.savedPath ?? ''].filter((k) =>
+      Boolean(k && k.trim())
+    );
+  }
+
+  function itemHasEditableProject(item: QuickAccessItemExt | null): boolean {
+    if (!item) return false;
+    return candidateProjectKeys(item).some((k) => editableKeySet.has(k));
+  }
+
+  function resolveProjectLookupKey(item: QuickAccessItemExt): string {
+    const keys = candidateProjectKeys(item);
+    for (const k of keys) {
+      if (editableKeySet.has(k)) return k;
+    }
+    return item.historyId || item.savedPath || item.frameId || item.id;
+  }
+
+  async function refreshEditableProjects(list: QuickAccessItemExt[]): Promise<void> {
+    const allKeys: string[] = [];
+    for (const it of list) {
+      if (isVideoOrGif(it)) continue;
+      for (const k of candidateProjectKeys(it)) {
+        if (!allKeys.includes(k)) allKeys.push(k);
+      }
+    }
+    if (allKeys.length === 0) {
+      editableKeySet = new Set();
+      return;
+    }
+    const matched = await listAnnotationProjectKeys(allKeys).catch(() => [] as string[]);
+    editableKeySet = new Set(matched);
+  }
+
   function applyItems(next: QuickAccessItemExt[]): void {
     const prevTopId = items[0]?.id ?? '';
     items = next;
+    void refreshEditableProjects(next);
     if (next.length <= 1) {
       stackExpanded = false;
     }
@@ -119,14 +164,27 @@
 
   async function triggerFileDrag(itemId: string): Promise<void> {
     resetCountdown();
+    const found = items.find((it) => it.id === itemId);
     try {
-      await startQuickAccessFileDrag(itemId);
-    } catch (err) {
-      showFeedback(err instanceof Error ? err.message : String(err), 'err');
+      if (found) {
+        await dragOutCaptureFile({
+          itemId: found.id,
+          frameId: found.frameId,
+          filePath: found.savedPath || null,
+        });
+      } else {
+        await startQuickAccessFileDrag(itemId);
+      }
+    } catch {
+      try {
+        await startQuickAccessFileDrag(itemId);
+      } catch (err) {
+        showFeedback(err instanceof Error ? err.message : String(err), 'err');
+      }
     }
   }
 
-  function handleThumbMouseDown(e: MouseEvent, itemId: string): void {
+  function handleThumbPointerDown(e: PointerEvent, itemId: string): void {
     if (e.button !== 0 || busyAction) return;
     if (dragCleanup) {
       dragCleanup();
@@ -137,17 +195,18 @@
     let moved = false;
 
     const cleanup = (): void => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
       if (dragCleanup === cleanup) {
         dragCleanup = null;
       }
     };
 
-    const onMove = (me: MouseEvent): void => {
+    const onMove = (pe: PointerEvent): void => {
       if (moved) return;
-      const dist = Math.hypot(me.clientX - startX, me.clientY - startY);
-      if (dist >= DRAG_THRESHOLD_PX) {
+      const dist = Math.hypot(pe.clientX - startX, pe.clientY - startY);
+      if (dist > DRAG_THRESHOLD_PX) {
         moved = true;
         suppressNextClick = true;
         cleanup();
@@ -160,8 +219,9 @@
     };
 
     dragCleanup = cleanup;
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
   async function handleCopy(itemId?: string): Promise<void> {
@@ -194,11 +254,25 @@
       await runAction('video-edit', async () => {
         await quickAccessOpenVideoEditor(id);
       });
+    } else if (itemHasEditableProject(target)) {
+      await runAction('reedit-layers', async () => {
+        await openAnnotationProjectInAnnotator(resolveProjectLookupKey(target));
+        showFeedback('已打开非破坏矢量图层');
+      });
     } else {
       await runAction('annotate', async () => {
         await quickAccessAnnotateItem(id);
       });
     }
+  }
+
+  async function handleReEditVectorLayers(item?: QuickAccessItemExt): Promise<void> {
+    const target = item ?? activeItem;
+    if (!target || isVideoOrGif(target)) return;
+    await runAction('reedit-layers', async () => {
+      await openAnnotationProjectInAnnotator(resolveProjectLookupKey(target));
+      showFeedback('已还原非破坏矢量图层');
+    });
   }
 
   async function handlePin(): Promise<void> {
@@ -275,6 +349,7 @@
     let disposed = false;
     let unlistenItems: (() => void) | null = null;
     let unlistenSettings: (() => void) | null = null;
+    let unlistenProjects: (() => void) | null = null;
 
     void (async () => {
       try {
@@ -303,12 +378,19 @@
           resetCountdown();
         }
       });
+      const un3 = await subscribeEvent('annotation-projects-updated', () => {
+        if (!disposed) {
+          void refreshEditableProjects(items);
+        }
+      });
       if (disposed) {
         un1();
         un2();
+        un3();
       } else {
         unlistenItems = un1;
         unlistenSettings = un2;
+        unlistenProjects = un3;
       }
     })();
 
@@ -337,6 +419,7 @@
       }
       if (unlistenItems) unlistenItems();
       if (unlistenSettings) unlistenSettings();
+      if (unlistenProjects) unlistenProjects();
       if (feedbackTimer) clearTimeout(feedbackTimer);
       if (tickTimer) clearInterval(tickTimer);
     };
@@ -440,14 +523,15 @@
       <div class="qa-stack-list" role="list" aria-label="最近捕获叠排列表">
         {#each items as item, idx (item.id)}
           {@const itemIsMedia = isVideoOrGif(item)}
+          {@const itemEditable = !itemIsMedia && itemHasEditableProject(item)}
           {@const durText = formatDurationLabel(item.durationSec)}
           <div class="qa-stack-row" class:current={idx === activeIndex} role="listitem">
             <button
               type="button"
               class="qa-stack-thumb-btn"
-              title="按住拖拽直接发给聊天/应用 · 单击切换预览"
-              aria-label={`预览或拖拽 ${item.title}`}
-              onmousedown={(e) => handleThumbMouseDown(e, item.id)}
+              title="按住缩略图可直拖发送文件 · 单击切换预览"
+              aria-label={`按住直拖发送文件或切换预览 ${item.title}`}
+              onpointerdown={(e) => handleThumbPointerDown(e, item.id)}
               onclick={() => {
                 if (suppressNextClick) {
                   suppressNextClick = false;
@@ -481,18 +565,34 @@
                 resetCountdown();
               }}
             >
-              <span class="qa-stack-title">{item.title || item.actionLabel}</span>
+              <span class="qa-stack-title">
+                {item.title || item.actionLabel}
+                {#if itemEditable}
+                  <span class="qa-inline-layer-tag">图层可改</span>
+                {/if}
+              </span>
               <span class="qa-stack-sub mono">
                 {item.width}×{item.height} · {item.formatLabel}{#if itemIsMedia && durText} · {durText}{/if}
               </span>
             </button>
 
             <div class="qa-stack-row-btns">
+              {#if itemEditable}
+                <button
+                  type="button"
+                  class="icon-btn active"
+                  title="二次编辑图层（还原纯净原图与可移动标注）"
+                  aria-label={`二次编辑图层 ${item.title}`}
+                  onclick={() => void handleReEditVectorLayers(item)}
+                >
+                  <Icon name="layers" size={12} />
+                </button>
+              {/if}
               <button
                 type="button"
                 class="icon-btn"
-                title="拖拽导出到聊天窗口或桌面"
-                aria-label={`拖拽导出 ${item.title}`}
+                title="直拖发送文件到聊天窗口或桌面"
+                aria-label={`直拖发送文件 ${item.title}`}
                 onclick={() => void triggerFileDrag(item.id)}
               >
                 <Icon name="external-link" size={12} />
@@ -523,8 +623,12 @@
       <button
         type="button"
         class="qa-preview"
-        aria-label={activeIsMedia ? '拖拽导出或点击进入视频剪辑' : '拖拽导出或点击进入标注与美化'}
-        onmousedown={(e) => handleThumbMouseDown(e, activeItem.id)}
+        aria-label={activeIsMedia
+          ? '按住缩略图可直拖发送文件，单击进入视频剪辑'
+          : activeHasEditableLayers
+            ? '按住缩略图可直拖发送文件，单击二次编辑图层'
+            : '按住缩略图可直拖发送文件，单击进入标注与美化'}
+        onpointerdown={(e) => handleThumbPointerDown(e, activeItem.id)}
         onclick={() => void handlePrimaryEdit(activeItem)}
       >
         <img
@@ -542,14 +646,21 @@
               <span class="mono">{formatDurationLabel(activeItem.durationSec)}</span>
             {/if}
           </span>
+        {:else if activeHasEditableLayers}
+          <span class="qa-layer-badge" title="已保存纯净底图与非破坏矢量标注图层">
+            <Icon name="layers" size={11} />
+            <span>图层可改</span>
+          </span>
         {/if}
 
         <span class="qa-preview-hint">
-          <Icon name={activeIsMedia ? 'scissors' : 'edit'} size={13} />
+          <span class="qa-grip-dots" aria-hidden="true">⠿</span>
           <span>
             {activeIsMedia
-              ? '拖拽缩略图直接发给聊天/应用 · 点击剪辑'
-              : '拖拽缩略图直接发给聊天/应用 · 点击标注'}
+              ? '按住缩略图可直拖发送文件 · 点击剪辑'
+              : activeHasEditableLayers
+                ? '按住缩略图可直拖发送文件 · 点击二次编辑图层'
+                : '按住缩略图可直拖发送文件 · 点击标注'}
           </span>
         </span>
         {#if autoDismissSec > 0 && !lockedOpen}
@@ -588,6 +699,18 @@
           >
             <Icon name="scissors" size={13} />
             <span>剪辑</span>
+          </button>
+        {:else if activeHasEditableLayers}
+          <button
+            type="button"
+            class="act-btn layer-edit-btn"
+            disabled={Boolean(busyAction)}
+            title="还原纯净底图与可编辑矢量图层（移箭头、改文字、删打码、换样机外壳）"
+            aria-label="二次编辑当前截图的非破坏矢量图层"
+            onclick={() => void handleReEditVectorLayers(activeItem)}
+          >
+            <Icon name="layers" size={13} />
+            <span>二次编辑图层</span>
           </button>
         {:else}
           <button
@@ -855,6 +978,55 @@
     font-size: 10.5px;
     font-weight: 700;
     pointer-events: none;
+  }
+
+  .qa-layer-badge {
+    position: absolute;
+    top: 7px;
+    left: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: rgba(6, 78, 59, 0.88);
+    border: 1px solid rgba(52, 211, 153, 0.55);
+    color: #d1fae5;
+    font-size: 10.5px;
+    font-weight: 700;
+    pointer-events: none;
+  }
+
+  .qa-grip-dots {
+    font-size: 13px;
+    line-height: 1;
+    color: #38bdf8;
+  }
+
+  .qa-inline-layer-tag {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(16, 185, 129, 0.22);
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    color: #a7f3d0;
+    font-size: 9.5px;
+    font-weight: 700;
+    vertical-align: middle;
+  }
+
+  .act-btn.layer-edit-btn {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: rgba(52, 211, 153, 0.48);
+    color: #d1fae5;
+    font-size: 10.5px;
+    padding: 0 4px;
+  }
+
+  .act-btn.layer-edit-btn:hover:not(:disabled) {
+    background: rgba(16, 185, 129, 0.34);
+    color: #ffffff;
   }
 
   .qa-preview-hint {

@@ -10,6 +10,7 @@ private enum IosViewerSubMode {
 
 private enum IosViewerActiveModal: String, Identifiable {
     case exifInfo, cutoutId, magicEraser, visionAiStudio, batchToolkit, duplicates, printSheet
+    case archiveReader, creativeStudio, multiSyncCompare, slideshowTheater, rawDevelopBench, psdInspector, cadViewer
     case annotate, photoEditor, ocr, qr, splitCompare
     var id: String { rawValue }
 }
@@ -75,11 +76,40 @@ struct PhotoViewerWorkspaceView: View {
     // Pickers & Modal sheets
     @State private var showFileImporter: Bool = false
     @State private var activeModal: IosViewerActiveModal? = nil
+    @State private var activeRawData: Data? = nil
+    @State private var activeArchiveURL: URL? = nil
+    @State private var creativeSeedImages: [UIImage] = []
     @State private var compareImages: [UIImage] = []
     @State private var dupClusters: [DuplicateCluster] = []
     @State private var dupScanning: Bool = false
     @State private var dupMaxHamming: Int = 6
     @State private var shareFileURL: URL? = nil
+
+    private var viewerAllowedContentTypes: [UTType] {
+        var list: [UTType] = [.image, .pdf, .zip, .rawImage]
+        for ext in ["cbz", "psd", "psb", "dwg", "dxf", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2"] {
+            if let t = UTType(filenameExtension: ext), !list.contains(t) {
+                list.append(t)
+            }
+        }
+        list.append(.data)
+        return list
+    }
+
+    private var activeFileExtension: String {
+        guard let item = activeItem else { return "" }
+        let ext = URL(fileURLWithPath: item.sourceKey).pathExtension.lowercased()
+        if !ext.isEmpty { return ext }
+        return item.formatLabel.lowercased()
+    }
+
+    private var isActivePsd: Bool {
+        PsdDocumentDecoder.isPsdExtension(activeFileExtension)
+    }
+
+    private var isActiveCad: Bool {
+        CadDwgDxfParser.isCadExtension(activeFileExtension)
+    }
 
     private var gpsClusters: [PhotoGpsCluster] {
         PhotoViewerAlgorithms.clusterPhotosByGpsLocation(items: albumItems)
@@ -172,7 +202,7 @@ struct PhotoViewerWorkspaceView: View {
         }
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.image, .pdf],
+            allowedContentTypes: viewerAllowedContentTypes,
             allowsMultipleSelection: false
         ) { res in
             if case .success(let urls) = res, let url = urls.first {
@@ -229,7 +259,7 @@ struct PhotoViewerWorkspaceView: View {
 
     private var headerSubtitle: String {
         guard let item = activeItem else {
-            return "全格式看图 · 动图拆帧 · PDF 阅读 · 抠图证件照 · 批量处理"
+            return "全格式看图 · 压缩包漫画直读 · RAW 显影 · PSD/CAD · 动图与杂志拼图"
         }
         var parts = [item.formatLabel]
         if pdfPageCount > 0 {
@@ -402,13 +432,13 @@ struct PhotoViewerWorkspaceView: View {
                         Text("瞬贴极速看图")
                             .font(.headline)
                             .foregroundStyle(StudioTheme.textPrimary)
-                        Text("支持 60+ 图片格式、动图逐帧播放与拆解、PDF 多页阅读、智能抠图证件照、魔法消除笔、相似图清理、创意宫格拼图与多页 AirPrint 打印")
+                        Text("支持 60+ 图像与相机 RAW 显影、ZIP/CBZ 压缩包免解压翻页看图、PSD 图层透视拆解、DWG/DXF 工程图纸测距、2~4 图同步缩放对比、动态 GIF / 九宫格切图 / 杂志画册拼图与配乐幻灯片")
                             .font(.caption)
                             .foregroundStyle(StudioTheme.textMuted)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 28)
                         HStack(spacing: 10) {
-                            Button("打开图片 / PDF") { showFileImporter = true }
+                            Button("打开图片 / 压缩包 / 图纸") { showFileImporter = true }
                                 .buttonStyle(.borderedProminent)
                             Button("浏览相册图库") { subMode = .gallery }
                                 .buttonStyle(.bordered)
@@ -578,6 +608,21 @@ struct PhotoViewerWorkspaceView: View {
                         }
                     }
                 }
+                if activeArchiveURL != nil {
+                    dockChip("压缩包翻页", active: true) { activeModal = .archiveReader }
+                }
+                if isActivePsd && activeRawData != nil {
+                    dockChip("PSD图层", active: true) { activeModal = .psdInspector }
+                }
+                if isActiveCad && activeRawData != nil {
+                    dockChip("CAD图纸", active: true) { activeModal = .cadViewer }
+                }
+                dockChip("RAW显影", active: CameraRawFormatDetector.isCameraRawExtension(activeFileExtension)) {
+                    activeModal = .rawDevelopBench
+                }
+                dockChip("GIF/切图/杂志") { openCreativeStudioModal() }
+                dockChip("多图同步对比") { openMultiSyncCompareModal() }
+                dockChip("配乐幻灯片") { activeModal = .slideshowTheater }
                 dockChip("视觉精修工坊", active: true) { activeModal = .visionAiStudio }
                 dockChip("抠图证件照") { activeModal = .cutoutId }
                 dockChip("消除笔") { activeModal = .magicEraser }
@@ -671,8 +716,25 @@ struct PhotoViewerWorkspaceView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
+                    Button("GIF/九宫格/杂志") {
+                        openCreativeStudioModal()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button("配乐幻灯片") {
+                        activeModal = .slideshowTheater
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    if selectedKeys.count >= 2 && selectedKeys.count <= 4 {
+                        Button("\(selectedKeys.count)图同步对比") {
+                            openMultiSyncCompareModal()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
                     if selectedKeys.count == 2 {
-                        Button("双图对比") {
+                        Button("双图卷帘对比") {
                             Task {
                                 let pair = filteredAlbum.filter { selectedKeys.contains($0.sourceKey) }.prefix(2)
                                 var loaded: [UIImage] = []
@@ -914,7 +976,8 @@ struct PhotoViewerWorkspaceView: View {
     @ViewBuilder
     private func modalContent(for modal: IosViewerActiveModal) -> some View {
         switch modal {
-        case .exifInfo, .cutoutId, .magicEraser, .visionAiStudio, .batchToolkit, .duplicates, .printSheet:
+        case .exifInfo, .cutoutId, .magicEraser, .visionAiStudio, .batchToolkit, .duplicates, .printSheet,
+             .archiveReader, .creativeStudio, .multiSyncCompare, .slideshowTheater, .rawDevelopBench, .psdInspector, .cadViewer:
             viewerToolModalContent(for: modal)
         case .annotate, .photoEditor, .ocr, .qr, .splitCompare:
             studioHandoffModalContent(for: modal)
@@ -1032,6 +1095,84 @@ struct PhotoViewerWorkspaceView: View {
                 onClose: { activeModal = nil }
             )
 
+        case .archiveReader:
+            if let url = activeArchiveURL {
+                IosArchiveDirectReaderSheet(
+                    archiveURL: url,
+                    onNotify: { bannerMessage = $0 }
+                )
+            }
+
+        case .creativeStudio:
+            IosCreativeGifGridCollageSheet(
+                initialImages: creativeSeedImages.isEmpty ? [displayedImage].compactMap { $0 } : creativeSeedImages,
+                onShareURL: { url in
+                    activeModal = nil
+                    shareFileURL = url
+                },
+                onNotify: { bannerMessage = $0 }
+            )
+
+        case .multiSyncCompare:
+            IosMultiPhotoSyncCompareSheet(
+                initialImages: compareImages,
+                onNotify: { bannerMessage = $0 }
+            )
+
+        case .slideshowTheater:
+            let startIdx = filteredAlbum.firstIndex(where: { $0.sourceKey == activeItem?.sourceKey }) ?? 0
+            IosSlideshowTheaterSheet(
+                items: filteredAlbum.isEmpty ? [activeItem].compactMap { $0 } : filteredAlbum,
+                startIndex: startIdx
+            )
+
+        case .rawDevelopBench:
+            if let img = displayedImage {
+                let fileUrl: URL? = (activeItem?.isPhotosAsset == false)
+                    ? activeItem.map { URL(fileURLWithPath: $0.sourceKey) }
+                    : nil
+                IosRawDevelopBenchSheet(
+                    rawData: activeRawData,
+                    fileURL: fileUrl,
+                    extensionHint: activeFileExtension,
+                    fallbackImage: img,
+                    onApply: { developed in
+                        activeImage = developed
+                        activeModal = nil
+                        bannerMessage = "已应用 RAW 传感器线性显影效果"
+                    },
+                    onSaveToPhotos: { developed in
+                        Task {
+                            let res = await StudioImageEngine.saveImageToPhotos(developed)
+                            bannerMessage = (try? res.get()) != nil ? "显影高清成品已保存至系统相册" : "保存相册失败"
+                            activeModal = nil
+                        }
+                    }
+                )
+            }
+
+        case .psdInspector:
+            if let raw = activeRawData {
+                IosPsdLayerInspectorSheet(
+                    psdData: raw,
+                    fileName: activeItem?.displayName ?? "图层文档.psd",
+                    onShareURL: { url in
+                        activeModal = nil
+                        shareFileURL = url
+                    },
+                    onNotify: { bannerMessage = $0 }
+                )
+            }
+
+        case .cadViewer:
+            if let raw = activeRawData {
+                IosCadDwgDxfViewerSheet(
+                    cadData: raw,
+                    fileName: activeItem?.displayName ?? "工程图纸.dwg",
+                    onNotify: { bannerMessage = $0 }
+                )
+            }
+
         default:
             EmptyView()
         }
@@ -1145,11 +1286,84 @@ struct PhotoViewerWorkspaceView: View {
         importLocalFileURL(url)
     }
 
+    private func openCreativeStudioModal() {
+        Task {
+            var seeds: [UIImage] = []
+            let chosen = filteredAlbum.filter { selectedKeys.contains($0.sourceKey) }.prefix(9)
+            for it in chosen {
+                if let d = await PhotoViewerNativeEngine.loadRawData(for: it),
+                   let img = PhotoViewerNativeEngine.decodeDownsampledImage(data: d, maxPixel: 1600) {
+                    seeds.append(img)
+                }
+            }
+            if seeds.isEmpty, let cur = displayedImage {
+                seeds.append(cur)
+            }
+            creativeSeedImages = seeds
+            activeModal = .creativeStudio
+        }
+    }
+
+    private func openMultiSyncCompareModal() {
+        Task {
+            var loaded: [UIImage] = []
+            let targets = filteredAlbum.filter { selectedKeys.contains($0.sourceKey) }.prefix(4)
+            for it in targets {
+                if let d = await PhotoViewerNativeEngine.loadRawData(for: it),
+                   let img = PhotoViewerNativeEngine.decodeDownsampledImage(data: d, maxPixel: 1800) {
+                    loaded.append(img)
+                }
+            }
+            if loaded.count < 2 {
+                if let cur = displayedImage { loaded = [cur] }
+                for sib in filteredAlbum.prefix(4) where sib.sourceKey != activeItem?.sourceKey && loaded.count < 2 {
+                    if let d = await PhotoViewerNativeEngine.loadRawData(for: sib),
+                       let img = PhotoViewerNativeEngine.decodeDownsampledImage(data: d, maxPixel: 1800) {
+                        loaded.append(img)
+                    }
+                }
+            }
+            compareImages = loaded
+            activeModal = .multiSyncCompare
+        }
+    }
+
+    private static func makeCadBlueprintPlaceholderImage() -> UIImage {
+        let size = CGSize(width: 960, height: 600)
+        return UIGraphicsImageRenderer(size: size).image { ctx in
+            let cg = ctx.cgContext
+            UIColor(red: 11/255, green: 18/255, blue: 32/255, alpha: 1.0).setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+            UIColor.cyan.withAlphaComponent(0.18).setStroke()
+            cg.setLineWidth(1.0)
+            for x in stride(from: CGFloat(0), through: size.width, by: 48) {
+                cg.move(to: CGPoint(x: x, y: 0))
+                cg.addLine(to: CGPoint(x: x, y: size.height))
+            }
+            for y in stride(from: CGFloat(0), through: size.height, by: 48) {
+                cg.move(to: CGPoint(x: 0, y: y))
+                cg.addLine(to: CGPoint(x: size.width, y: y))
+            }
+            cg.strokePath()
+            let title = "CAD 工程图纸（点击底部「CAD图纸」开启图层开关与两点测距）" as NSString
+            title.draw(
+                at: CGPoint(x: 160, y: 286),
+                withAttributes: [
+                    .font: UIFont.boldSystemFont(ofSize: 22),
+                    .foregroundColor: UIColor.cyan
+                ]
+            )
+        }
+    }
+
     private func importLocalFileURL(_ url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let ext = url.pathExtension.lowercased()
         let isPdf = ext == "pdf"
+        let isArchive = ZipDirectArchiveReader.isArchiveExtension(ext)
+        let isCad = CadDwgDxfParser.isCadExtension(ext)
+        let isPsd = PsdDocumentDecoder.isPsdExtension(ext)
         let fname = url.lastPathComponent.isEmpty ? (isPdf ? "document.pdf" : "image.jpg") : url.lastPathComponent
         let dest: URL
         if url.path.hasPrefix(studio.exportsDir.path) && FileManager.default.fileExists(atPath: url.path) {
@@ -1162,7 +1376,7 @@ struct PhotoViewerWorkspaceView: View {
         let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
         var localLat: Double? = nil
         var localLon: Double? = nil
-        if !isPdf, let raw = try? Data(contentsOf: dest) {
+        if !isPdf && !isArchive && !isCad && !isPsd, let raw = try? Data(contentsOf: dest) {
             let ex = PhotoViewerNativeEngine.readExifMetadata(from: raw)
             localLat = ex.gpsLat
             localLon = ex.gpsLon
@@ -1197,21 +1411,91 @@ struct PhotoViewerWorkspaceView: View {
         animSeq = nil; animFrameIdx = 0; animPlaying = true
         pdfPageCount = 0; pdfPageIdx = 0
         activeExif = PhotoExifInfo(); activeHistogram = nil
+        activeRawData = nil; activeArchiveURL = nil
         loading = true
 
+        let ext: String = {
+            let pExt = URL(fileURLWithPath: item.sourceKey).pathExtension.lowercased()
+            return pExt.isEmpty ? item.formatLabel.lowercased() : pExt
+        }()
+
         Task {
-            if item.isPdf {
+            if !item.isPhotosAsset && ZipDirectArchiveReader.isArchiveExtension(ext) {
+                let archiveURL = URL(fileURLWithPath: item.sourceKey)
+                activeArchiveURL = archiveURL
+                let coverImg: UIImage? = await Task.detached(priority: .userInitiated) {
+                    guard case .success(let idx) = ZipDirectArchiveReader.inspectArchive(at: archiveURL),
+                          let first = idx.entries.first,
+                          case .success(let bytes) = ZipDirectArchiveReader.readEntryData(at: archiveURL, entry: first) else {
+                        return nil
+                    }
+                    return PhotoViewerNativeEngine.decodeDownsampledImage(data: bytes, maxPixel: 2200)
+                }.value
+                activeImage = coverImg
+                loading = false
+                activeModal = .archiveReader
+            } else if item.isPdf {
                 let url = URL(fileURLWithPath: item.sourceKey)
                 let cnt = PhotoViewerNativeEngine.getPdfPageCount(url: url)
                 pdfPageCount = max(1, cnt)
                 activeImage = PhotoViewerNativeEngine.renderPdfPage(url: url, pageIndex: 0)
                 loading = false
+            } else if !item.isPhotosAsset && CadDwgDxfParser.isCadExtension(ext) {
+                let cadURL = URL(fileURLWithPath: item.sourceKey)
+                let raw = try? Data(contentsOf: cadURL)
+                activeRawData = raw
+                var previewImg: UIImage? = nil
+                if let raw,
+                   case .success(let sc) = CadDwgDxfParser.parseCadData(raw),
+                   let prev = sc.embeddedPreviewData {
+                    previewImg = UIImage(data: prev)
+                }
+                activeImage = previewImg ?? Self.makeCadBlueprintPlaceholderImage()
+                loading = false
+                activeModal = .cadViewer
+            } else if !item.isPhotosAsset && PsdDocumentDecoder.isPsdExtension(ext) {
+                let psdURL = URL(fileURLWithPath: item.sourceKey)
+                if let raw = try? Data(contentsOf: psdURL) {
+                    activeRawData = raw
+                    let rendered: UIImage? = await Task.detached(priority: .userInitiated) {
+                        if case .success(let doc) = PsdDocumentDecoder.decodePsd(data: raw) {
+                            var vis = Set(doc.layers.filter(\.visibleByDefault).map(\.index))
+                            if vis.isEmpty { vis = Set(doc.layers.map(\.index)) }
+                            if let comp = PhotoViewerUltimateNativeEngine.renderPsdComposite(document: doc, visibleIndices: vis) {
+                                return comp
+                            }
+                        }
+                        return PhotoViewerNativeEngine.decodeDownsampledImage(data: raw, maxPixel: 2400)
+                    }.value
+                    activeImage = rendered
+                    loading = false
+                    bannerMessage = "已载入 PSD 图层文档，点击下方「PSD图层」可开关图层或导出单层透明 PNG"
+                } else {
+                    loading = false
+                    bannerMessage = "无法读取 PSD 图层文件"
+                }
             } else if let raw = await PhotoViewerNativeEngine.loadRawData(for: item) {
-                let decoded = PhotoViewerNativeEngine.decodeDownsampledImage(data: raw, maxPixel: 2400)
+                activeRawData = raw
+                let localUrl: URL? = item.isPhotosAsset ? nil : URL(fileURLWithPath: item.sourceKey)
+                var decoded: UIImage? = nil
+                var hist: PhotoHistogram? = nil
+                if CameraRawFormatDetector.isCameraRawExtension(ext),
+                   let rawDev = PhotoViewerUltimateNativeEngine.developRawOrPhoto(
+                       rawData: raw,
+                       fileURL: localUrl,
+                       extensionHint: ext,
+                       fallbackImage: nil,
+                       params: RawDevelopParameters()
+                   ) {
+                    decoded = rawDev.image
+                    hist = rawDev.histogram
+                } else {
+                    decoded = PhotoViewerNativeEngine.decodeDownsampledImage(data: raw, maxPixel: 2400)
+                }
                 let exif = PhotoViewerNativeEngine.readExifMetadata(from: raw)
                 let seq = PhotoViewerNativeEngine.decodeAnimatedOrMultiPageFrames(from: raw)
-                var hist: PhotoHistogram? = nil
-                if let small = PhotoViewerNativeEngine.decodeDownsampledImage(data: raw, maxPixel: 360),
+                if hist == nil,
+                   let small = PhotoViewerNativeEngine.decodeDownsampledImage(data: raw, maxPixel: 360),
                    let (rgba, w, h) = StudioImageEngine.rgbaData(from: small) {
                     hist = PhotoViewerAlgorithms.computeHistogram(rgba: rgba, width: w, height: h)
                 }

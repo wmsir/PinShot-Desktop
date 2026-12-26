@@ -3978,6 +3978,10 @@ export async function setLiveAssistMaskedWindows(
   });
 }
 
+export * from './apiPhotoUltimate';
+export * from './apiCaptureUltimate';
+export * from './apiScannerVaultUltimate';
+
 export async function detectScrollSubviewport(
   firstImagePath: string,
   secondImagePath: string

@@ -3,29 +3,37 @@ use crate::commands::upload::{
 };
 use crate::state::AppState;
 use crate::windows;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use pinshot_core::{
-    apply_hdr_soft_tone_map_rgba, decode_qr_from_rgba, detect_smart_snap_regions,
-    format_export_file_name, render_beautified_rgba, AppSettings, BeautifyConfig,
-    BeautifyFrameStyle, CaptureHistoryKind, CaptureMode, CaptureSessionData, ColorSwatchItem,
+    analyze_scroll_frame, apply_hdr_soft_tone_map_rgba, compose_scroll_rgba, decode_qr_from_rgba,
+    detect_smart_snap_regions, format_export_file_name, render_beautified_rgba, AppSettings,
+    BeautifyConfig, CaptureHistoryKind, CaptureMode, CaptureSessionData, ColorSwatchItem,
     CornerToastPayload, DisplayTargetInfo, ImageExportFormat, ImageUploadResult,
     LastCaptureRegion, OcrEngineMode, PinWindowMeta, PixelColorSample, ProFeatureKey,
-    QuickAccessItem, RectArea,
+    QuickAccessItem, RectArea, ScrollStitchProgress, ScrollStitchStatus,
+    DEFAULT_MAX_SCROLL_HEIGHT_PX, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
+    SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
 use pinshot_platform::desktop_env::TempCleanWallpaperGuard;
 use pinshot_platform::file_drag::start_native_file_drag;
 use pinshot_platform::{
-    are_desktop_icons_hidden, capture_display, capture_window_by_id, copy_rgba_to_clipboard,
+    are_desktop_icons_hidden, capture_display, capture_display_region, capture_window_by_id,
+    compute_global_region_bounds, compute_global_region_center, copy_rgba_to_clipboard,
     copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
-    encode_rgba_image, get_cursor_position_physical, inspect_ppocr_install,
-    list_displays as platform_list_displays, list_visible_window_rects, move_file_to_trash,
-    now_epoch_ms, sample_rgba_color, save_rgba_to_dir, select_display_for_cursor,
+    encode_rgba_image, encode_rgba_png_fast, get_cursor_position_physical, inspect_ppocr_install,
+    is_cursor_inside_global_rect, list_displays as platform_list_displays,
+    list_visible_window_rects, move_cursor_physical, move_file_to_trash, now_epoch_ms,
+    sample_rgba_color, save_rgba_to_dir, scroll_wheel_down, select_display_for_cursor,
     set_desktop_icons_hidden, warmup_ppocr_sessions, RgbaFrame,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
@@ -782,6 +790,18 @@ pub async fn start_delayed_capture(
         .unwrap_or(3);
     let secs = delay_seconds.unwrap_or(default_secs).clamp(1, 30);
 
+    if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+        *preserved = false;
+    }
+    let prev_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take().map(|s| s.frame_id));
+    if let Some(old_fid) = prev_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
+    }
+    let _ = app.emit("capture-session-cleared", true);
     windows::hide_main_window(&app);
     windows::hide_overlay_window_silent(&app);
     windows::hide_clipboard_popup_window(&app);
@@ -1075,6 +1095,14 @@ pub(crate) fn spawn_post_capture_housekeeping(
 
             // Background offline OCR full-text indexing for Pro history search (zero UI freeze)
             if let Some(saved_item) = saved {
+                link_history_item_to_recent_annotation_project(
+                    &app_bg,
+                    &st.app_data_dir,
+                    &saved_item.id,
+                    &saved_item.file_path,
+                    saved_item.width,
+                    saved_item.height,
+                );
                 let auto_index = current_settings
                     .as_ref()
                     .map(|s| s.auto_index_history_ocr)
@@ -1172,29 +1200,18 @@ async fn execute_capture_action(
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
     let act = action.trim().to_ascii_lowercase();
+    let is_window_capture_session = active_session.as_ref().is_some_and(|s| {
+        s.mode == CaptureMode::WindowPick || s.session_id.starts_with("winpick_")
+    });
     if !beautify_applied
         && settings.window_capture_shadow_padding
-        && active_session
-            .as_ref()
-            .is_some_and(|s| s.mode == CaptureMode::WindowPick)
+        && is_window_capture_session
         && act != "ocr"
+        && act != "ocr_silent"
         && act != "qr"
     {
-        let win_shadow = BeautifyConfig {
-            enabled: true,
-            transparent_bg: true,
-            padding_px: 28,
-            corner_radius_px: 10,
-            shadow_blur_px: 26,
-            frame_style: BeautifyFrameStyle::None,
-            show_window_chrome: false,
-            inset_px: 0,
-            ..Default::default()
-        };
         let (next_frame, applied) = tauri::async_runtime::spawn_blocking(move || {
-            match render_beautified_rgba(&frame.rgba, frame.width, frame.height, &win_shadow)
-                .and_then(|(rgba, w, h)| RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string()))
-            {
+            match render_isolated_window_alpha_shadow(&frame, 12, 44, 18.0) {
                 Ok(shadowed) => (shadowed, true),
                 Err(_) => (frame, false),
             }
@@ -1240,6 +1257,13 @@ async fn execute_capture_action(
             } else {
                 String::new()
             };
+            record_recent_capture_correlation(
+                active_session.as_ref().map(|s| s.session_id.as_str()),
+                &qa_fid,
+                "",
+                frame.width,
+                frame.height,
+            );
             spawn_post_capture_housekeeping(
                 app,
                 frame,
@@ -1312,6 +1336,13 @@ async fn execute_capture_action(
             } else {
                 String::new()
             };
+            record_recent_capture_correlation(
+                active_session.as_ref().map(|s| s.session_id.as_str()),
+                &qa_fid,
+                &saved_path,
+                frame.width,
+                frame.height,
+            );
             spawn_post_capture_housekeeping(
                 app,
                 frame,
@@ -2536,6 +2567,2235 @@ pub async fn open_standalone_annotator(
     Ok(())
 }
 
+// ============================================================================
+// Item 6: Non-Destructive Re-Editable Vector Annotation Projects
+// ============================================================================
+
+const ANNOTATION_PROJECTS_DIR_NAME: &str = "annotation_projects";
+const ANNOTATION_PROJECT_INDEX_FILE: &str = "_index.json";
+const MAX_ANNOTATION_PROJECTS: usize = 400;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AnnotationProjectIndex {
+    aliases: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RecentCaptureCorrelation {
+    session_id: String,
+    qa_frame_id: String,
+    saved_path: String,
+    history_id: String,
+    history_file_path: String,
+    width: u32,
+    height: u32,
+    created_at: u64,
+}
+
+static ANNOTATION_INDEX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static RECENT_CAPTURE_CORRELATIONS: OnceLock<Mutex<VecDeque<RecentCaptureCorrelation>>> =
+    OnceLock::new();
+static PENDING_ANNOTATOR_LOOKUP_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn annotation_index_mutex() -> &'static Mutex<()> {
+    ANNOTATION_INDEX_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn recent_correlations_slot() -> &'static Mutex<VecDeque<RecentCaptureCorrelation>> {
+    RECENT_CAPTURE_CORRELATIONS.get_or_init(|| Mutex::new(VecDeque::with_capacity(32)))
+}
+
+fn pending_annotator_key_slot() -> &'static Mutex<Option<String>> {
+    PENDING_ANNOTATOR_LOOKUP_KEY.get_or_init(|| Mutex::new(None))
+}
+
+fn record_recent_capture_correlation(
+    session_id: Option<&str>,
+    qa_frame_id: &str,
+    saved_path: &str,
+    width: u32,
+    height: u32,
+) {
+    let mut guard = recent_correlations_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= 32 {
+        let _ = guard.pop_front();
+    }
+    guard.push_back(RecentCaptureCorrelation {
+        session_id: session_id.unwrap_or("").trim().to_string(),
+        qa_frame_id: qa_frame_id.trim().to_string(),
+        saved_path: saved_path.trim().to_string(),
+        history_id: String::new(),
+        history_file_path: String::new(),
+        width,
+        height,
+        created_at: now_epoch_ms(),
+    });
+}
+
+fn link_history_item_to_recent_annotation_project(
+    app: &AppHandle,
+    app_data_dir: &Path,
+    history_id: &str,
+    history_file_path: &str,
+    width: u32,
+    height: u32,
+) {
+    let now = now_epoch_ms();
+    let mut candidate_keys: Vec<String> = Vec::new();
+    {
+        let mut guard = recent_correlations_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.iter_mut().rev().find(|c| {
+            c.history_id.is_empty()
+                && c.width == width
+                && c.height == height
+                && now.saturating_sub(c.created_at) <= 8_000
+        }) {
+            entry.history_id = history_id.to_string();
+            entry.history_file_path = history_file_path.to_string();
+            if !entry.session_id.is_empty() {
+                candidate_keys.push(entry.session_id.clone());
+            }
+            if !entry.qa_frame_id.is_empty() {
+                candidate_keys.push(entry.qa_frame_id.clone());
+            }
+            if !entry.saved_path.is_empty() {
+                candidate_keys.push(entry.saved_path.clone());
+            }
+        }
+    }
+
+    if candidate_keys.is_empty() {
+        return;
+    }
+
+    let _lock = annotation_index_mutex()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = annotation_projects_dir(app_data_dir);
+    let mut index = read_annotation_project_index(&dir);
+    let mut matched_project_key: Option<String> = None;
+    for raw_k in &candidate_keys {
+        if let Some(norm) = normalize_annotation_lookup_token(raw_k) {
+            if let Some(pk) = index.aliases.get(&norm) {
+                if project_sidecar_exists(&dir, pk) {
+                    matched_project_key = Some(pk.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(pk) = matched_project_key {
+        let mut changed = false;
+        for alias in [history_id, history_file_path] {
+            if let Some(norm) = normalize_annotation_lookup_token(alias) {
+                if index.aliases.insert(norm, pk.clone()).is_none() {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            write_annotation_project_index(&dir, &index);
+            let _ = app.emit("annotation-projects-updated", &pk);
+        }
+    }
+}
+
+fn annotation_projects_dir(app_data_dir: &Path) -> PathBuf {
+    let dir = app_data_dir.join(ANNOTATION_PROJECTS_DIR_NAME);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Strictly sanitizes or SHA-256 hashes a project identifier into a safe ASCII filename stem
+/// (`[A-Za-z0-9_-]{4,64}`), rejecting any path traversal or OS separator characters.
+pub fn sanitize_annotation_project_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let digest = Sha256::digest(uuid::Uuid::new_v4().as_bytes());
+        return format!("prj_{}", hex_encode_lower(&digest[..16]));
+    }
+    let is_clean_id = trimmed.len() >= 4
+        && trimmed.len() <= 64
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains(':')
+        && !trimmed.contains('.')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if is_clean_id {
+        return trimmed.to_string();
+    }
+    let normalized = normalize_path_for_hash(trimmed);
+    let digest = Sha256::digest(normalized.as_bytes());
+    format!("prj_{}", hex_encode_lower(&digest[..20]))
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_path_for_hash(raw: &str) -> String {
+    let decoded = normalize_local_image_path(raw);
+    let unified = decoded.trim().replace('\\', "/");
+    if cfg!(target_os = "windows") {
+        unified.to_lowercase()
+    } else {
+        unified
+    }
+}
+
+fn normalize_annotation_lookup_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(sanitize_annotation_project_key(trimmed))
+}
+
+fn project_json_path(dir: &Path, safe_key: &str) -> PathBuf {
+    dir.join(format!("{safe_key}.pinshot.json"))
+}
+
+fn project_base_png_path(dir: &Path, safe_key: &str) -> PathBuf {
+    dir.join(format!("{safe_key}.base.png"))
+}
+
+fn project_sidecar_exists(dir: &Path, safe_key: &str) -> bool {
+    project_json_path(dir, safe_key).is_file() && project_base_png_path(dir, safe_key).is_file()
+}
+
+fn read_annotation_project_index(dir: &Path) -> AnnotationProjectIndex {
+    let p = dir.join(ANNOTATION_PROJECT_INDEX_FILE);
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AnnotationProjectIndex>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_annotation_project_index(dir: &Path, index: &AnnotationProjectIndex) {
+    let p = dir.join(ANNOTATION_PROJECT_INDEX_FILE);
+    if let Ok(bytes) = serde_json::to_vec_pretty(index) {
+        let tmp = dir.join("_index.json.tmp");
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, &p).or_else(|_| {
+                let _ = fs::remove_file(&p);
+                fs::rename(&tmp, &p)
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredAnnotationProjectFile {
+    version: u32,
+    project_key: String,
+    base_png_file: String,
+    canvas_width: u32,
+    canvas_height: u32,
+    annotations: serde_json::Value,
+    annotation_count: usize,
+    #[serde(default)]
+    beautify: Option<serde_json::Value>,
+    #[serde(default)]
+    show_beautify_panel: bool,
+    #[serde(default)]
+    mockup: Option<serde_json::Value>,
+    #[serde(default)]
+    saved_path: String,
+    #[serde(default)]
+    history_id: String,
+    updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAnnotationProjectRequest {
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub history_id: Option<String>,
+    #[serde(default)]
+    pub saved_path: Option<String>,
+    #[serde(default)]
+    pub quick_access_frame_id: Option<String>,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    #[serde(default)]
+    pub base_frame_id: Option<String>,
+    #[serde(default)]
+    pub base_crop_rect: Option<RectArea>,
+    #[serde(default)]
+    pub base_png_base64: Option<String>,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub annotations: serde_json::Value,
+    #[serde(default)]
+    pub beautify: Option<serde_json::Value>,
+    #[serde(default)]
+    pub show_beautify_panel: Option<bool>,
+    #[serde(default)]
+    pub mockup: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationProjectSummary {
+    pub project_key: String,
+    pub annotation_count: usize,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedAnnotationProjectSidecar {
+    pub project_key: String,
+    pub base_frame_id: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub annotations: serde_json::Value,
+    pub annotation_count: usize,
+    pub beautify: Option<serde_json::Value>,
+    pub show_beautify_panel: bool,
+    pub mockup: Option<serde_json::Value>,
+    pub saved_path: String,
+    pub history_id: String,
+    pub updated_at: u64,
+}
+
+fn resolve_project_key_from_lookup(dir: &Path, lookup_key: &str) -> Option<String> {
+    let norm = normalize_annotation_lookup_token(lookup_key)?;
+    if project_sidecar_exists(dir, &norm) {
+        return Some(norm);
+    }
+    let index = read_annotation_project_index(dir);
+    let mapped = index.aliases.get(&norm)?.clone();
+    let safe_mapped = sanitize_annotation_project_key(&mapped);
+    project_sidecar_exists(dir, &safe_mapped).then_some(safe_mapped)
+}
+
+/// Persists a non-destructive vector annotation project sidecar (`<key>.pinshot.json` + clean `<key>.base.png`)
+/// under `<app_data_dir>/annotation_projects/`, indexing by history ID, saved file path, and Quick Access frame ID.
+#[tauri::command]
+pub async fn save_annotation_project_sidecar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: SaveAnnotationProjectRequest,
+) -> Result<AnnotationProjectSummary, String> {
+    let annotation_count = request.annotations.as_array().map_or(0, Vec::len);
+    let primary_seed = request
+        .project_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            request
+                .history_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            request
+                .saved_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            request
+                .quick_access_frame_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            request
+                .source_session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    let safe_key = sanitize_annotation_project_key(primary_seed);
+
+    let preloaded_base: Option<Arc<RgbaFrame>> = request
+        .base_frame_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|fid| state.load_frame_or_history(fid));
+
+    let app_data_dir = state.app_data_dir.clone();
+    let summary = tauri::async_runtime::spawn_blocking(
+        move || -> Result<AnnotationProjectSummary, String> {
+            let dir = annotation_projects_dir(&app_data_dir);
+            let base_png_file = format!("{safe_key}.base.png");
+            let base_png_target = dir.join(&base_png_file);
+
+            let (eff_w, eff_h) = if let Some(ref raw_b64) = request
+                .base_png_base64
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let payload_str = raw_b64
+                    .split_once(',')
+                    .map(|(_, rhs)| rhs)
+                    .unwrap_or(raw_b64.as_str());
+                let decoded_bytes = BASE64_STANDARD
+                    .decode(payload_str.trim())
+                    .map_err(|e| format!("解析底图数据失败: {e}"))?;
+                let frame = decode_image_bytes(&decoded_bytes)
+                    .map_err(|e| format!("校验干净底图失败: {e}"))?;
+                let png =
+                    encode_rgba_png_fast(&frame).map_err(|e| format!("编码干净底图失败: {e}"))?;
+                fs::write(&base_png_target, &png)
+                    .map_err(|e| format!("写入非破坏底图失败: {e}"))?;
+                (frame.width, frame.height)
+            } else if let Some(src_frame) = preloaded_base {
+                let final_frame = if let Some(crop_r) = request.base_crop_rect {
+                    let clamped = clamp_rect_to_bounds(crop_r, src_frame.width, src_frame.height)
+                        .ok_or_else(|| "底图裁剪区域超出边界".to_string())?;
+                    crop_rgba(&src_frame, clamped).map_err(|e| format!("裁剪干净底图失败: {e}"))?
+                } else {
+                    (*src_frame).clone()
+                };
+                let png = encode_rgba_png_fast(&final_frame)
+                    .map_err(|e| format!("编码干净底图失败: {e}"))?;
+                fs::write(&base_png_target, &png)
+                    .map_err(|e| format!("写入非破坏底图失败: {e}"))?;
+                (final_frame.width, final_frame.height)
+            } else if base_png_target.is_file() {
+                (request.canvas_width.max(1), request.canvas_height.max(1))
+            } else {
+                return Err("缺少可保存的干净原始底图数据".to_string());
+            };
+
+            let mut resolved_hist_id = request.history_id.clone().unwrap_or_default();
+            let mut resolved_hist_path = String::new();
+            let qa_fid = request.quick_access_frame_id.clone().unwrap_or_default();
+            let saved_path = request.saved_path.clone().unwrap_or_default();
+            let sess_id = request.source_session_id.clone().unwrap_or_default();
+
+            {
+                let guard = recent_correlations_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = guard.iter().rev().find(|c| {
+                    (!qa_fid.trim().is_empty() && c.qa_frame_id == qa_fid.trim())
+                        || (!saved_path.trim().is_empty() && c.saved_path == saved_path.trim())
+                        || (!sess_id.trim().is_empty() && c.session_id == sess_id.trim())
+                }) {
+                    if resolved_hist_id.trim().is_empty() && !hit.history_id.is_empty() {
+                        resolved_hist_id = hit.history_id.clone();
+                    }
+                    if !hit.history_file_path.is_empty() {
+                        resolved_hist_path = hit.history_file_path.clone();
+                    }
+                }
+            }
+
+            let updated_at = now_epoch_ms();
+            let stored = StoredAnnotationProjectFile {
+                version: 1,
+                project_key: safe_key.clone(),
+                base_png_file,
+                canvas_width: eff_w,
+                canvas_height: eff_h,
+                annotations: request.annotations,
+                annotation_count,
+                beautify: request.beautify,
+                show_beautify_panel: request.show_beautify_panel.unwrap_or(false),
+                mockup: request.mockup,
+                saved_path: saved_path.clone(),
+                history_id: resolved_hist_id.clone(),
+                updated_at,
+            };
+            let json_bytes = serde_json::to_vec_pretty(&stored)
+                .map_err(|e| format!("序列化图层工程失败: {e}"))?;
+            fs::write(project_json_path(&dir, &safe_key), &json_bytes)
+                .map_err(|e| format!("保存图层工程文件失败: {e}"))?;
+
+            let _lock = annotation_index_mutex()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut index = read_annotation_project_index(&dir);
+            index.aliases.insert(safe_key.clone(), safe_key.clone());
+            for opt_alias in [
+                request.project_key.as_deref(),
+                Some(resolved_hist_id.as_str()),
+                Some(resolved_hist_path.as_str()),
+                Some(saved_path.as_str()),
+                Some(qa_fid.as_str()),
+                Some(sess_id.as_str()),
+            ] {
+                if let Some(raw_a) = opt_alias {
+                    if let Some(norm_a) = normalize_annotation_lookup_token(raw_a) {
+                        index.aliases.insert(norm_a, safe_key.clone());
+                    }
+                }
+            }
+            index.order.retain(|k| k != &safe_key);
+            index.order.push_back(safe_key.clone());
+            while index.order.len() > MAX_ANNOTATION_PROJECTS {
+                if let Some(evicted) = index.order.pop_front() {
+                    let _ = fs::remove_file(project_json_path(&dir, &evicted));
+                    let _ = fs::remove_file(project_base_png_path(&dir, &evicted));
+                    index.aliases.retain(|_, v| v != &evicted);
+                }
+            }
+            write_annotation_project_index(&dir, &index);
+
+            Ok(AnnotationProjectSummary {
+                project_key: safe_key,
+                annotation_count,
+                canvas_width: eff_w,
+                canvas_height: eff_h,
+                updated_at,
+            })
+        },
+    )
+    .await
+    .map_err(|e| format!("保存非破坏图层工程线程异常: {e}"))??;
+
+    let _ = app.emit("annotation-projects-updated", &summary.project_key);
+    Ok(summary)
+}
+
+fn load_project_sidecar_into_store_sync(
+    app_data_dir: &Path,
+    frames_store: &Arc<Mutex<crate::state::PixelFrameStore>>,
+    lookup_key: &str,
+) -> Result<Option<LoadedAnnotationProjectSidecar>, String> {
+    let dir = annotation_projects_dir(app_data_dir);
+    let Some(safe_key) = resolve_project_key_from_lookup(&dir, lookup_key) else {
+        return Ok(None);
+    };
+    let json_raw = fs::read_to_string(project_json_path(&dir, &safe_key))
+        .map_err(|e| format!("读取图层工程元数据失败: {e}"))?;
+    let stored: StoredAnnotationProjectFile =
+        serde_json::from_str(&json_raw).map_err(|e| format!("解析图层工程 JSON 失败: {e}"))?;
+    let _ = &stored.base_png_file;
+
+    let base_path = project_base_png_path(&dir, &safe_key);
+    let base_frame =
+        decode_image_file(&base_path).map_err(|e| format!("解码图层工程干净底图失败: {e}"))?;
+    let (cw, ch) = (base_frame.width, base_frame.height);
+    let (base_frame_id, entry) = frames_store
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .insert_and_get_entry(base_frame, "proj_base");
+    let _ = entry.encoded_png();
+
+    Ok(Some(LoadedAnnotationProjectSidecar {
+        project_key: safe_key,
+        base_frame_id,
+        canvas_width: cw,
+        canvas_height: ch,
+        annotations: stored.annotations,
+        annotation_count: stored.annotation_count,
+        beautify: stored.beautify,
+        show_beautify_panel: stored.show_beautify_panel,
+        mockup: stored.mockup,
+        saved_path: stored.saved_path,
+        history_id: stored.history_id,
+        updated_at: stored.updated_at,
+    }))
+}
+
+#[tauri::command]
+pub async fn load_annotation_project_sidecar(
+    state: State<'_, AppState>,
+    lookup_key: String,
+) -> Result<Option<LoadedAnnotationProjectSidecar>, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    let frames_store = Arc::clone(&state.frames);
+    tauri::async_runtime::spawn_blocking(move || {
+        load_project_sidecar_into_store_sync(&app_data_dir, &frames_store, &lookup_key)
+    })
+    .await
+    .map_err(|e| format!("加载图层工程线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn has_annotation_project_sidecar(
+    state: State<'_, AppState>,
+    lookup_key: String,
+) -> Result<bool, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = annotation_projects_dir(&app_data_dir);
+        resolve_project_key_from_lookup(&dir, &lookup_key).is_some()
+    })
+    .await
+    .map_err(|e| format!("检查图层工程状态线程异常: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_annotation_project_keys(
+    state: State<'_, AppState>,
+    lookup_keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = annotation_projects_dir(&app_data_dir);
+        let index = read_annotation_project_index(&dir);
+        let mut matched = Vec::new();
+        for raw in lookup_keys.into_iter().take(500) {
+            let Some(norm) = normalize_annotation_lookup_token(&raw) else {
+                continue;
+            };
+            let hit = if project_sidecar_exists(&dir, &norm) {
+                true
+            } else if let Some(pk) = index.aliases.get(&norm) {
+                let safe_pk = sanitize_annotation_project_key(pk);
+                project_sidecar_exists(&dir, &safe_pk)
+            } else {
+                false
+            };
+            if hit {
+                matched.push(raw);
+            }
+        }
+        matched
+    })
+    .await
+    .map_err(|e| format!("批量查询图层工程状态线程异常: {e}"))
+}
+
+#[tauri::command]
+pub async fn open_annotation_project_in_annotator(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lookup_key: String,
+) -> Result<LoadedAnnotationProjectSidecar, String> {
+    let mut candidate_keys = vec![lookup_key.clone()];
+    if let Ok(qa_list) = state.quick_access_items.lock() {
+        if let Some(qa) = qa_list
+            .iter()
+            .find(|it| it.id == lookup_key.trim() || it.frame_id == lookup_key.trim())
+        {
+            if !qa.frame_id.is_empty() {
+                candidate_keys.push(qa.frame_id.clone());
+            }
+            if !qa.history_id.is_empty() {
+                candidate_keys.push(qa.history_id.clone());
+            }
+            if !qa.saved_path.is_empty() {
+                candidate_keys.push(qa.saved_path.clone());
+            }
+        }
+    }
+    if let Ok(hist_list) = state.history.lock() {
+        if let Some(h) = hist_list
+            .iter()
+            .find(|it| it.id == lookup_key.trim() || it.frame_id == lookup_key.trim())
+        {
+            if !h.id.is_empty() {
+                candidate_keys.push(h.id.clone());
+            }
+            if !h.file_path.is_empty() {
+                candidate_keys.push(h.file_path.clone());
+            }
+        }
+    }
+
+    let app_data_dir = state.app_data_dir.clone();
+    let frames_store = Arc::clone(&state.frames);
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        for cand in &candidate_keys {
+            if let Some(found) =
+                load_project_sidecar_into_store_sync(&app_data_dir, &frames_store, cand)?
+            {
+                return Ok(found);
+            }
+        }
+        Err("未找到该截图对应的可编辑矢量图层工程".to_string())
+    })
+    .await
+    .map_err(|e| format!("打开图层工程线程异常: {e}"))??;
+
+    if let Ok(mut pending) = pending_annotator_key_slot().lock() {
+        *pending = Some(loaded.project_key.clone());
+    }
+
+    windows::hide_quick_access_window(&app);
+    windows::hide_overlay_window(&app);
+    windows::open_annotator_window(&app)?;
+    let _ = app.emit_to(
+        windows::WINDOW_ANNOTATOR,
+        "annotation-project-opened",
+        &loaded,
+    );
+    Ok(loaded)
+}
+
+#[tauri::command]
+pub async fn take_pending_annotator_project(
+    state: State<'_, AppState>,
+) -> Result<Option<LoadedAnnotationProjectSidecar>, String> {
+    let key_opt = pending_annotator_key_slot()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let Some(key) = key_opt else {
+        return Ok(None);
+    };
+    let app_data_dir = state.app_data_dir.clone();
+    let frames_store = Arc::clone(&state.frames);
+    tauri::async_runtime::spawn_blocking(move || {
+        load_project_sidecar_into_store_sync(&app_data_dir, &frames_store, &key)
+    })
+    .await
+    .map_err(|e| format!("读取待恢复图层工程线程异常: {e}"))?
+}
+
+// ============================================================================
+// Item 7: All-in-One Floating Capture Dock, Timed Capture & Repeat Region
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedCaptureRequest {
+    pub delay_secs: u32,
+    #[serde(default)]
+    pub region: Option<RectArea>,
+    #[serde(default)]
+    pub display_id: Option<u32>,
+    #[serde(default)]
+    pub mode: Option<CaptureMode>,
+    #[serde(default)]
+    pub auto_copy: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedCaptureResult {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<CaptureSessionData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_response: Option<CaptureActionResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_region: Option<RectArea>,
+}
+
+#[tauri::command]
+pub fn set_active_capture_mode(
+    state: State<'_, AppState>,
+    mode: CaptureMode,
+) -> Result<Option<CaptureSessionData>, String> {
+    let mut guard = state
+        .active_capture
+        .lock()
+        .map_err(|_| "active_capture lock poisoned".to_string())?;
+    if let Some(ref mut sess) = *guard {
+        sess.mode = mode;
+    }
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub async fn start_timed_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: TimedCaptureRequest,
+) -> Result<TimedCaptureResult, String> {
+    let my_gen = DELAYED_CAPTURE_GEN
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    let secs = match request.delay_secs {
+        3 | 5 | 10 => request.delay_secs,
+        other => other.clamp(1, 30),
+    };
+
+    let fallback_display = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.display_id));
+    let target_display = request.display_id.or(fallback_display);
+
+    if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+        *preserved = false;
+    }
+    let prev_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take().map(|s| s.frame_id));
+    if let Some(old_fid) = prev_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
+    }
+    let _ = app.emit("capture-session-cleared", true);
+    windows::hide_main_window(&app);
+    windows::hide_overlay_window(&app);
+    windows::hide_clipboard_popup_window(&app);
+
+    for remaining in (1..=secs).rev() {
+        if DELAYED_CAPTURE_GEN.load(Ordering::SeqCst) != my_gen {
+            return Err("延时捕捉已取消或被新任务替换".to_string());
+        }
+        let payload = CornerToastPayload {
+            title: format!("延时捕捉倒计时 · {remaining} 秒"),
+            subtitle: "现在可展开悬停菜单、下拉列表或右键弹窗".to_string(),
+            kind: "info".to_string(),
+        };
+        let _ = windows::show_corner_toast(&app, Arc::clone(&state.toast_generation), &payload);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    if DELAYED_CAPTURE_GEN.load(Ordering::SeqCst) != my_gen {
+        return Err("延时捕捉已取消或被新任务替换".to_string());
+    }
+
+    if let Some(toast_win) = app.get_webview_window(windows::WINDOW_TOAST) {
+        windows::disable_dwm_transitions(&toast_win);
+        let toast_vis = toast_win.is_visible().unwrap_or(false);
+        let _ = toast_win.hide();
+        windows::wait_for_compositor_after_hide(toast_vis).await;
+    }
+
+    if let Some(reg) = request.region.filter(|r| r.width >= 8 && r.height >= 8) {
+        if request.auto_copy.unwrap_or(false) {
+            if let Ok(mut guard) = state.settings.lock() {
+                guard.last_capture_region = Some(LastCaptureRegion {
+                    display_id: target_display.unwrap_or(0),
+                    region: reg,
+                });
+            }
+            let resp = repeat_last_capture(app, state, Some(true)).await?;
+            return Ok(TimedCaptureResult {
+                kind: "direct_region".to_string(),
+                session: None,
+                action_response: Some(resp),
+                restored_region: Some(reg),
+            });
+        }
+    }
+
+    let sess = start_capture(app.clone(), state, request.mode, target_display).await?;
+    if let Some(reg) = request.region.filter(|r| r.width >= 8 && r.height >= 8) {
+        let _ = app.emit_to(windows::WINDOW_OVERLAY, "capture-restore-selection", &reg);
+    }
+    Ok(TimedCaptureResult {
+        kind: "overlay".to_string(),
+        session: Some(sess),
+        action_response: None,
+        restored_region: request.region,
+    })
+}
+
+#[tauri::command]
+pub fn get_previous_capture_region(
+    state: State<'_, AppState>,
+) -> Result<Option<LastCaptureRegion>, String> {
+    state
+        .settings
+        .lock()
+        .map(|s| s.last_capture_region)
+        .map_err(|_| "settings lock poisoned".to_string())
+}
+
+#[tauri::command]
+pub async fn capture_previous_region(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    auto_copy: Option<bool>,
+) -> Result<CaptureActionResponse, String> {
+    if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+        *preserved = false;
+    }
+    let prev_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take().map(|s| s.frame_id));
+    if let Some(old_fid) = prev_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
+    }
+    let _ = app.emit("capture-session-cleared", true);
+    windows::hide_overlay_window(&app);
+    repeat_last_capture(app, state, auto_copy).await
+}
+
+// ============================================================================
+// Item 8: Automatic Wheel-Driven Scrolling & Horizontal Wide-Table Stitching
+// ============================================================================
+
+/// Transposes an RGBA8888 frame 90° counter-clockwise: `(x, y) -> (y, width - 1 - x)`.
+pub fn transpose_rgba_90_ccw(frame: &RgbaFrame) -> Result<RgbaFrame, String> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if w == 0 || h == 0 || frame.rgba.len() < expected {
+        return Err("无效的 RGBA 帧尺寸，无法执行 90° 逆时针转置".to_string());
+    }
+    let out_w = h;
+    let out_h = w;
+    let mut out = vec![0u8; expected];
+    for y in 0..h {
+        let src_row = y * w * 4;
+        for x in 0..w {
+            let src_idx = src_row + x * 4;
+            let dst_x = y;
+            let dst_y = w - 1 - x;
+            let dst_idx = (dst_y * out_w + dst_x) * 4;
+            out[dst_idx..dst_idx + 4].copy_from_slice(&frame.rgba[src_idx..src_idx + 4]);
+        }
+    }
+    RgbaFrame::new(out_w as u32, out_h as u32, out).map_err(|e| e.to_string())
+}
+
+/// Transposes an RGBA8888 frame 90° clockwise: `(x, y) -> (height - 1 - y, x)`.
+pub fn transpose_rgba_90_cw(frame: &RgbaFrame) -> Result<RgbaFrame, String> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if w == 0 || h == 0 || frame.rgba.len() < expected {
+        return Err("无效的 RGBA 帧尺寸，无法执行 90° 顺时针转置".to_string());
+    }
+    let out_w = h;
+    let out_h = w;
+    let mut out = vec![0u8; expected];
+    for y in 0..h {
+        let src_row = y * w * 4;
+        let dst_x = h - 1 - y;
+        for x in 0..w {
+            let src_idx = src_row + x * 4;
+            let dst_y = x;
+            let dst_idx = (dst_y * out_w + dst_x) * 4;
+            out[dst_idx..dst_idx + 4].copy_from_slice(&frame.rgba[src_idx..src_idx + 4]);
+        }
+    }
+    RgbaFrame::new(out_w as u32, out_h as u32, out).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollSpeedPreset {
+    Slow,
+    Normal,
+    Fast,
+}
+
+impl ScrollSpeedPreset {
+    pub fn from_label(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("normal").trim().to_ascii_lowercase().as_str() {
+            "slow" | "慢" => Self::Slow,
+            "fast" | "快" => Self::Fast,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slow => "slow",
+            Self::Normal => "normal",
+            Self::Fast => "fast",
+        }
+    }
+
+    pub fn wheel_notches_and_interval_ms(self) -> (i32, u64) {
+        match self {
+            Self::Slow => (2, 290),
+            Self::Normal => (4, 210),
+            Self::Fast => (7, 155),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollDriverStatus {
+    pub active: bool,
+    pub speed_preset: String,
+    pub direction: String,
+    pub auto_completed: bool,
+    pub status_message: String,
+}
+
+struct ExternalAutoScrollWheelDriver {
+    stop_flag: Arc<AtomicBool>,
+    speed_preset: ScrollSpeedPreset,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ExternalAutoScrollWheelDriver {
+    fn stop_and_join(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HorizontalTransposePolarity {
+    RightwardLtr,
+    LeftwardRtl,
+}
+
+pub(crate) struct PanoramicHorizontalScrollSession {
+    stop_flag: Arc<AtomicBool>,
+    auto_scroll_flag: Arc<AtomicBool>,
+    speed_code: Arc<std::sync::atomic::AtomicU8>,
+    progress: Arc<Mutex<ScrollStitchProgress>>,
+    captured_ccw_frames: Arc<Mutex<Vec<(RgbaFrame, u32)>>>,
+    polarity: Arc<Mutex<HorizontalTransposePolarity>>,
+    frames_store: Arc<Mutex<crate::state::PixelFrameStore>>,
+    target_center: (i32, i32),
+    scale_factor: f64,
+    display_id: Option<u32>,
+    display_origin_x: i32,
+    display_origin_y: i32,
+    max_span_px: u32,
+    handle: Option<JoinHandle<()>>,
+}
+
+pub fn compose_horizontal_ccw_frames(
+    ccw_frames: &[(RgbaFrame, u32)],
+    polarity: HorizontalTransposePolarity,
+    sticky_a_px: u32,
+    sticky_b_px: u32,
+    max_span_px: u32,
+) -> Result<RgbaFrame, String> {
+    if ccw_frames.is_empty() {
+        return Err("没有可拼接的横向宽表帧".to_string());
+    }
+    let tw = ccw_frames[0].0.width;
+    let th = ccw_frames[0].0.height;
+
+    let ordered_refs: Vec<(&[u8], u32)> = match polarity {
+        HorizontalTransposePolarity::LeftwardRtl => ccw_frames
+            .iter()
+            .enumerate()
+            .map(|(idx, (f, step))| (f.rgba.as_slice(), if idx == 0 { 0 } else { *step }))
+            .collect(),
+        HorizontalTransposePolarity::RightwardLtr => {
+            let mut refs = Vec::with_capacity(ccw_frames.len());
+            let n = ccw_frames.len();
+            for rev_i in 0..n {
+                let src_idx = n - 1 - rev_i;
+                let delta = if rev_i == 0 {
+                    0
+                } else {
+                    ccw_frames[src_idx + 1].1
+                };
+                refs.push((ccw_frames[src_idx].0.rgba.as_slice(), delta));
+            }
+            refs
+        }
+    };
+
+    let (stitched_ccw_rgba, out_tw, out_th) = compose_scroll_rgba(
+        &ordered_refs,
+        tw,
+        th,
+        sticky_a_px,
+        sticky_b_px,
+        max_span_px,
+    )?;
+    let stitched_ccw =
+        RgbaFrame::new(out_tw, out_th, stitched_ccw_rgba).map_err(|e| e.to_string())?;
+    transpose_rgba_90_cw(&stitched_ccw)
+}
+
+impl PanoramicHorizontalScrollSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        app: AppHandle,
+        display_id: Option<u32>,
+        display_origin_x: i32,
+        display_origin_y: i32,
+        scale_factor: f64,
+        region: RectArea,
+        max_span_px: u32,
+        enable_auto_scroll: bool,
+        speed: ScrollSpeedPreset,
+        frames_store: Arc<Mutex<crate::state::PixelFrameStore>>,
+    ) -> Result<Self, String> {
+        if region.width < 48 || region.height < 32 {
+            return Err("横向宽表选区过小（至少 48×32 像素）".to_string());
+        }
+        let target_bounds =
+            compute_global_region_bounds(display_origin_x, display_origin_y, region);
+        let target_center =
+            compute_global_region_center(display_origin_x, display_origin_y, region);
+        let first_raw = capture_display_region(display_id, region)
+            .map_err(|e| format!("初始化横向宽表首帧失败: {e}"))?;
+        let first_ccw = transpose_rgba_90_ccw(&first_raw)?;
+        let cap_span = if max_span_px == 0 {
+            DEFAULT_MAX_SCROLL_HEIGHT_PX
+        } else {
+            max_span_px
+        };
+
+        if enable_auto_scroll {
+            let _ = move_cursor_physical(target_center.0, target_center.1, scale_factor);
+        }
+
+        let initial_preview_id = frames_store
+            .lock()
+            .map(|mut store| store.insert(first_raw.clone(), "scroll_prev"))
+            .unwrap_or_default();
+
+        let init_progress = ScrollStitchProgress {
+            session_id: format!("hscroll_{}", uuid::Uuid::new_v4().simple()),
+            status: ScrollStitchStatus::Capturing,
+            region,
+            frame_count: 1,
+            merged_frames: 1,
+            output_width: first_raw.width,
+            output_height: first_raw.height,
+            max_height_px: cap_span,
+            preview_frame_id: initial_preview_id.clone(),
+            result_frame_id: String::new(),
+            status_message:
+                "横向宽表拼接中：请横向滚动表格（支持 Shift+滚轮 / 触控板横向滑动 / 自动驱动）"
+                    .to_string(),
+            sticky_header_px: 0,
+            sticky_footer_px: 0,
+            auto_scroll_active: enable_auto_scroll,
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let auto_scroll_flag = Arc::new(AtomicBool::new(enable_auto_scroll));
+        let speed_u8 = match speed {
+            ScrollSpeedPreset::Slow => 0,
+            ScrollSpeedPreset::Normal => 1,
+            ScrollSpeedPreset::Fast => 2,
+        };
+        let speed_code = Arc::new(std::sync::atomic::AtomicU8::new(speed_u8));
+        let progress = Arc::new(Mutex::new(init_progress));
+        let captured_ccw_frames = Arc::new(Mutex::new(vec![(first_ccw.clone(), 0u32)]));
+        let polarity = Arc::new(Mutex::new(HorizontalTransposePolarity::RightwardLtr));
+
+        let stop_c = Arc::clone(&stop_flag);
+        let auto_c = Arc::clone(&auto_scroll_flag);
+        let speed_c = Arc::clone(&speed_code);
+        let prog_c = Arc::clone(&progress);
+        let frames_c = Arc::clone(&captured_ccw_frames);
+        let pol_c = Arc::clone(&polarity);
+        let store_c = Arc::clone(&frames_store);
+
+        let handle = thread::spawn(move || {
+            let mut prev_ccw = first_ccw;
+            let mut accumulated_w = first_raw.width;
+            let mut max_sticky_a: u32 = 0;
+            let mut max_sticky_b: u32 = 0;
+            let mut consecutive_static: u32 = 0;
+            let mut polarity_locked = false;
+            let mut last_preview_id = initial_preview_id;
+            let mut buffered_bytes: usize = prev_ccw.rgba.len();
+
+            while !stop_c.load(Ordering::SeqCst) {
+                let preset = match speed_c.load(Ordering::SeqCst) {
+                    0 => ScrollSpeedPreset::Slow,
+                    2 => ScrollSpeedPreset::Fast,
+                    _ => ScrollSpeedPreset::Normal,
+                };
+                let (notches, sleep_ms) = preset.wheel_notches_and_interval_ms();
+
+                if auto_c.load(Ordering::SeqCst) {
+                    let cursor_outside = get_cursor_position_physical()
+                        .is_some_and(|xy| !is_cursor_inside_global_rect(xy, target_bounds));
+                    if cursor_outside {
+                        auto_c.store(false, Ordering::SeqCst);
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.auto_scroll_active = false;
+                            p.status_message =
+                                "鼠标已移出选区，自动匀速滚动已暂停（点击可恢复或完成保存）"
+                                    .to_string();
+                        }
+                    } else if scroll_wheel_down(notches).is_err() {
+                        auto_c.store(false, Ordering::SeqCst);
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.auto_scroll_active = false;
+                            p.status_message =
+                                "已切换为手动横向滚动引导模式（按住 Shift+滚轮或拖动横向滚动条）"
+                                    .to_string();
+                        }
+                    }
+                }
+
+                thread::sleep(Duration::from_millis(sleep_ms));
+                if stop_c.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                let Ok(curr_raw) = capture_display_region(display_id, region) else {
+                    continue;
+                };
+                let Ok(curr_ccw) = transpose_rgba_90_ccw(&curr_raw) else {
+                    continue;
+                };
+                if curr_ccw.width != prev_ccw.width || curr_ccw.height != prev_ccw.height {
+                    continue;
+                }
+
+                if let Ok(mut p) = prog_c.lock() {
+                    p.frame_count = p.frame_count.saturating_add(1);
+                }
+
+                let ltr_res = analyze_scroll_frame(
+                    &curr_ccw.rgba,
+                    &prev_ccw.rgba,
+                    curr_ccw.width,
+                    curr_ccw.height,
+                    8,
+                );
+                let active_pol = *pol_c.lock().unwrap_or_else(|e| e.into_inner());
+                let (matched_res, chosen_pol) = if !polarity_locked {
+                    if ltr_res.status_code == SCROLL_STATUS_MATCHED && ltr_res.delta_y > 0 {
+                        (ltr_res, HorizontalTransposePolarity::RightwardLtr)
+                    } else {
+                        let rtl_res = analyze_scroll_frame(
+                            &prev_ccw.rgba,
+                            &curr_ccw.rgba,
+                            curr_ccw.width,
+                            curr_ccw.height,
+                            8,
+                        );
+                        if rtl_res.status_code == SCROLL_STATUS_MATCHED && rtl_res.delta_y > 0 {
+                            (rtl_res, HorizontalTransposePolarity::LeftwardRtl)
+                        } else {
+                            (ltr_res, active_pol)
+                        }
+                    }
+                } else if active_pol == HorizontalTransposePolarity::RightwardLtr {
+                    (ltr_res, HorizontalTransposePolarity::RightwardLtr)
+                } else {
+                    let rtl_res = analyze_scroll_frame(
+                        &prev_ccw.rgba,
+                        &curr_ccw.rgba,
+                        curr_ccw.width,
+                        curr_ccw.height,
+                        8,
+                    );
+                    (rtl_res, HorizontalTransposePolarity::LeftwardRtl)
+                };
+
+                match matched_res.status_code {
+                    SCROLL_STATUS_MATCHED if matched_res.delta_y > 0 => {
+                        if !polarity_locked {
+                            polarity_locked = true;
+                            if let Ok(mut pg) = pol_c.lock() {
+                                *pg = chosen_pol;
+                            }
+                        }
+                        consecutive_static = 0;
+                        let dx = matched_res.delta_y as u32;
+                        max_sticky_a = max_sticky_a.max(matched_res.sticky_header_px);
+                        max_sticky_b = max_sticky_b.max(matched_res.sticky_footer_px);
+                        accumulated_w = accumulated_w.saturating_add(dx).min(cap_span);
+                        buffered_bytes = buffered_bytes.saturating_add(curr_ccw.rgba.len());
+
+                        let preview_opt = if let Ok(mut list) = frames_c.lock() {
+                            list.push((curr_ccw.clone(), dx));
+                            let tail_start = list.len().saturating_sub(10);
+                            compose_horizontal_ccw_frames(
+                                &list[tail_start..],
+                                chosen_pol,
+                                max_sticky_a,
+                                max_sticky_b,
+                                2600,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+
+                        let next_preview_id = if let Some(prev_img) = preview_opt {
+                            if let Ok(mut store) = store_c.lock() {
+                                if !last_preview_id.is_empty() {
+                                    store.remove(&last_preview_id);
+                                }
+                                let nid = store.insert(prev_img, "scroll_prev");
+                                last_preview_id = nid.clone();
+                                Some(nid)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.merged_frames = p.merged_frames.saturating_add(1);
+                            p.output_width = accumulated_w;
+                            p.sticky_header_px = max_sticky_a;
+                            p.sticky_footer_px = max_sticky_b;
+                            if let Some(nid) = next_preview_id {
+                                p.preview_frame_id = nid;
+                            }
+                            p.status_message = format!(
+                                "横向宽表已拼接 {} 帧 · 总宽度 {} px",
+                                p.merged_frames, p.output_width
+                            );
+                        }
+                        prev_ccw = curr_ccw;
+                        if accumulated_w >= cap_span || buffered_bytes >= 1024 * 1024 * 1024 {
+                            auto_c.store(false, Ordering::SeqCst);
+                            let _ = app.emit("scroll-auto-reached-bottom", true);
+                            break;
+                        }
+                    }
+                    SCROLL_STATUS_ROLLED_BACK => {
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.status_message = "检测到反向回滚，已自动忽略该帧".to_string();
+                        }
+                    }
+                    SCROLL_STATUS_STATIC => {
+                        consecutive_static = consecutive_static.saturating_add(1);
+                        let merged_now = prog_c.lock().map(|p| p.merged_frames).unwrap_or(1);
+                        if auto_c.load(Ordering::SeqCst)
+                            && ((merged_now >= 2 && consecutive_static >= 4)
+                                || consecutive_static >= 7)
+                        {
+                            auto_c.store(false, Ordering::SeqCst);
+                            if let Ok(mut p) = prog_c.lock() {
+                                p.auto_scroll_active = false;
+                                p.status_message = if merged_now >= 2 {
+                                    "已滚动至宽表尽头，正在自动收尾拼接…".to_string()
+                                } else {
+                                    "已到达边界或需按住 Shift 横向滚动宽表".to_string()
+                                };
+                            }
+                            if merged_now >= 2 {
+                                let _ = app.emit("scroll-auto-reached-bottom", true);
+                            }
+                        }
+                    }
+                    SCROLL_STATUS_BLANK => {
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.status_message = "当前宽表区域内容单一，请继续横向滚动".to_string();
+                        }
+                    }
+                    _ => {
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.status_message =
+                                "横向滚动跨度较大，请稍微放慢以便精准对齐列边界".to_string();
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            stop_flag,
+            auto_scroll_flag,
+            speed_code,
+            progress,
+            captured_ccw_frames,
+            polarity,
+            frames_store,
+            target_center,
+            scale_factor,
+            display_id,
+            display_origin_x,
+            display_origin_y,
+            max_span_px: cap_span,
+            handle: Some(handle),
+        })
+    }
+
+    pub(crate) fn progress_snapshot(&self) -> ScrollStitchProgress {
+        self.progress.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn set_auto_driver(
+        &self,
+        enabled: bool,
+        speed: ScrollSpeedPreset,
+    ) -> ScrollStitchProgress {
+        let code = match speed {
+            ScrollSpeedPreset::Slow => 0,
+            ScrollSpeedPreset::Normal => 1,
+            ScrollSpeedPreset::Fast => 2,
+        };
+        self.speed_code.store(code, Ordering::SeqCst);
+        if enabled {
+            let _ = move_cursor_physical(
+                self.target_center.0,
+                self.target_center.1,
+                self.scale_factor,
+            );
+        }
+        self.auto_scroll_flag.store(enabled, Ordering::SeqCst);
+        if let Ok(mut p) = self.progress.lock() {
+            p.auto_scroll_active = enabled;
+            p.status_message = if enabled {
+                "横向宽表自动匀速驱动已开启".to_string()
+            } else {
+                "已暂停自动驱动，可手动横向滚动或点击保存".to_string()
+            };
+            p.clone()
+        } else {
+            ScrollStitchProgress::default()
+        }
+    }
+
+    pub(crate) fn geometry_meta(&self) -> (Option<u32>, i32, i32, f64, RectArea, u32) {
+        let reg = self.progress_snapshot().region;
+        (
+            self.display_id,
+            self.display_origin_x,
+            self.display_origin_y,
+            self.scale_factor,
+            reg,
+            self.max_span_px,
+        )
+    }
+
+    pub(crate) fn finish_and_compose(
+        mut self,
+    ) -> Result<(RgbaFrame, ScrollStitchProgress), String> {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let mut prog = self.progress_snapshot();
+        let pol = *self.polarity.lock().unwrap_or_else(|e| e.into_inner());
+        let list = self
+            .captured_ccw_frames
+            .lock()
+            .map_err(|_| "horizontal scroll frame lock poisoned".to_string())?;
+        let composed = compose_horizontal_ccw_frames(
+            &list,
+            pol,
+            prog.sticky_header_px,
+            prog.sticky_footer_px,
+            prog.max_height_px,
+        )?;
+        if !prog.preview_frame_id.is_empty() {
+            if let Ok(mut store) = self.frames_store.lock() {
+                store.remove(&prog.preview_frame_id);
+            }
+        }
+        prog.status = ScrollStitchStatus::Completed;
+        prog.output_width = composed.width;
+        prog.output_height = composed.height;
+        prog.status_message =
+            format!("横向宽表拼接完成 ({}×{})", composed.width, composed.height);
+        Ok((composed, prog))
+    }
+
+    pub(crate) fn cancel(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let prev_id = self.progress_snapshot().preview_frame_id;
+        if !prev_id.is_empty() {
+            if let Ok(mut store) = self.frames_store.lock() {
+                store.remove(&prev_id);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ScrollSessionCoordinator {
+    pub(crate) direction: String,
+    pub(crate) last_display_id: Option<u32>,
+    pub(crate) last_origin: (i32, i32),
+    pub(crate) last_scale: f64,
+    pub(crate) last_region: RectArea,
+    pub(crate) last_max_span: u32,
+    external_driver: Option<ExternalAutoScrollWheelDriver>,
+    pub(crate) horizontal_session: Option<PanoramicHorizontalScrollSession>,
+}
+
+impl ScrollSessionCoordinator {
+    pub(crate) fn session_driver_idle(&self) -> bool {
+        self.external_driver.is_none()
+    }
+}
+
+static SCROLL_COORDINATOR: OnceLock<Mutex<ScrollSessionCoordinator>> = OnceLock::new();
+
+pub(crate) fn scroll_coordinator_slot() -> &'static Mutex<ScrollSessionCoordinator> {
+    SCROLL_COORDINATOR.get_or_init(|| {
+        Mutex::new(ScrollSessionCoordinator {
+            direction: "vertical".to_string(),
+            last_scale: 1.0,
+            last_max_span: DEFAULT_MAX_SCROLL_HEIGHT_PX,
+            ..Default::default()
+        })
+    })
+}
+
+pub(crate) fn stop_external_scroll_driver_internal() {
+    if let Ok(mut coord) = scroll_coordinator_slot().lock() {
+        if let Some(mut drv) = coord.external_driver.take() {
+            drv.stop_and_join();
+        }
+    }
+}
+
+#[tauri::command]
+pub fn start_auto_scroll_driver(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    speed_preset: Option<String>,
+    direction: Option<String>,
+) -> Result<ScrollDriverStatus, String> {
+    let preset = ScrollSpeedPreset::from_label(speed_preset.as_deref());
+    stop_external_scroll_driver_internal();
+
+    {
+        let mut coord = scroll_coordinator_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref dir) = direction {
+            if !dir.trim().is_empty() {
+                coord.direction = dir.trim().to_ascii_lowercase();
+            }
+        }
+        if let Some(ref h_sess) = coord.horizontal_session {
+            let prog = h_sess.set_auto_driver(true, preset);
+            return Ok(ScrollDriverStatus {
+                active: prog.auto_scroll_active,
+                speed_preset: preset.as_str().to_string(),
+                direction: "horizontal".to_string(),
+                auto_completed: false,
+                status_message: prog.status_message,
+            });
+        }
+    }
+
+    let target_bounds = {
+        let guard = state
+            .scroll_session
+            .lock()
+            .map_err(|_| "scroll_session lock poisoned".to_string())?;
+        let sess = guard
+            .as_ref()
+            .ok_or_else(|| "当前没有正在进行的长截图会话".to_string())?;
+        let _ = sess.set_auto_scroll(false);
+        sess.target_bounds()
+    };
+
+    let (origin_x, origin_y, scale, region) = {
+        let coord = scroll_coordinator_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            coord.last_origin.0,
+            coord.last_origin.1,
+            coord.last_scale.max(0.5),
+            coord.last_region,
+        )
+    };
+    if region.width > 0 && region.height > 0 {
+        let center = compute_global_region_center(origin_x, origin_y, region);
+        let _ = move_cursor_physical(center.0, center.1, scale);
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop_flag);
+    let app_c = app.clone();
+    let (notches, interval_ms) = preset.wheel_notches_and_interval_ms();
+
+    let handle = thread::spawn(move || {
+        let mut last_merged = 0u32;
+        let mut plateau_ticks = 0u32;
+
+        while !stop_c.load(Ordering::SeqCst) {
+            let cursor_outside = get_cursor_position_physical()
+                .is_some_and(|xy| !is_cursor_inside_global_rect(xy, target_bounds));
+            if cursor_outside {
+                break;
+            }
+            if scroll_wheel_down(notches).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(interval_ms));
+            if stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+
+            let Some(st) = app_c.try_state::<AppState>() else {
+                break;
+            };
+            let snap_opt = st
+                .scroll_session
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.progress_snapshot()));
+            let Some(snap) = snap_opt else {
+                break;
+            };
+            if snap.merged_frames > last_merged {
+                last_merged = snap.merged_frames;
+                plateau_ticks = 0;
+            } else {
+                plateau_ticks = plateau_ticks.saturating_add(1);
+                if last_merged >= 2 && plateau_ticks >= 5 {
+                    let _ = app_c.emit("scroll-auto-reached-bottom", true);
+                    break;
+                }
+            }
+        }
+    });
+
+    if let Ok(mut coord) = scroll_coordinator_slot().lock() {
+        coord.direction = "vertical".to_string();
+        coord.external_driver = Some(ExternalAutoScrollWheelDriver {
+            stop_flag,
+            speed_preset: preset,
+            handle: Some(handle),
+        });
+    }
+
+    Ok(ScrollDriverStatus {
+        active: true,
+        speed_preset: preset.as_str().to_string(),
+        direction: "vertical".to_string(),
+        auto_completed: false,
+        status_message: format!(
+            "自动匀速滚动已开启（速度：{}）",
+            match preset {
+                ScrollSpeedPreset::Slow => "慢",
+                ScrollSpeedPreset::Normal => "标准",
+                ScrollSpeedPreset::Fast => "快",
+            }
+        ),
+    })
+}
+
+#[tauri::command]
+pub fn stop_auto_scroll_driver(state: State<'_, AppState>) -> Result<ScrollDriverStatus, String> {
+    let (dir, speed) = {
+        let coord = scroll_coordinator_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let d = coord.direction.clone();
+        let s = coord
+            .external_driver
+            .as_ref()
+            .map(|drv| drv.speed_preset.as_str().to_string())
+            .unwrap_or_else(|| "normal".to_string());
+        (d, s)
+    };
+    stop_external_scroll_driver_internal();
+    {
+        let coord = scroll_coordinator_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref h_sess) = coord.horizontal_session {
+            let prog = h_sess.set_auto_driver(false, ScrollSpeedPreset::Normal);
+            return Ok(ScrollDriverStatus {
+                active: false,
+                speed_preset: speed,
+                direction: "horizontal".to_string(),
+                auto_completed: false,
+                status_message: prog.status_message,
+            });
+        }
+    }
+    if let Ok(guard) = state.scroll_session.lock() {
+        if let Some(ref sess) = *guard {
+            let _ = sess.set_auto_scroll(false);
+        }
+    }
+    Ok(ScrollDriverStatus {
+        active: false,
+        speed_preset: speed,
+        direction: dir,
+        auto_completed: false,
+        status_message: "自动匀速滚动已暂停".to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn set_scroll_capture_direction(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    direction: String,
+    speed_preset: Option<String>,
+) -> Result<ScrollStitchProgress, String> {
+    let want_horizontal = direction.trim().eq_ignore_ascii_case("horizontal");
+    let preset = ScrollSpeedPreset::from_label(speed_preset.as_deref());
+    stop_external_scroll_driver_internal();
+
+    let (disp_id, ox, oy, scale, region, max_span) = {
+        let mut coord = scroll_coordinator_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(h_prev) = coord.horizontal_session.take() {
+            let meta = h_prev.geometry_meta();
+            tauri::async_runtime::spawn_blocking(move || h_prev.cancel());
+            meta
+        } else {
+            (
+                coord.last_display_id,
+                coord.last_origin.0,
+                coord.last_origin.1,
+                coord.last_scale.max(0.5),
+                coord.last_region,
+                coord.last_max_span.max(2400),
+            )
+        }
+    };
+
+    if let Some(v_prev) = state
+        .scroll_session
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+    {
+        let _ = tauri::async_runtime::spawn_blocking(move || v_prev.cancel()).await;
+    }
+
+    if region.width < 32 || region.height < 32 {
+        return Err("当前没有活动的长截图选区，请重新发起滚动长截图".to_string());
+    }
+
+    let frames_store = Arc::clone(&state.frames);
+    if want_horizontal {
+        let app_h = app.clone();
+        let h_sess = tauri::async_runtime::spawn_blocking(move || {
+            PanoramicHorizontalScrollSession::start(
+                app_h,
+                disp_id,
+                ox,
+                oy,
+                scale,
+                region,
+                max_span,
+                false,
+                preset,
+                frames_store,
+            )
+        })
+        .await
+        .map_err(|e| format!("切换横向宽表模式线程异常: {e}"))??;
+        let snap = h_sess.progress_snapshot();
+        if let Ok(mut coord) = scroll_coordinator_slot().lock() {
+            coord.direction = "horizontal".to_string();
+            coord.horizontal_session = Some(h_sess);
+        }
+        let _ = app.emit("scroll-hud-updated", true);
+        Ok(snap)
+    } else {
+        let v_sess = tauri::async_runtime::spawn_blocking(move || {
+            crate::state::ActiveScrollSession::start(
+                disp_id,
+                ox,
+                oy,
+                scale,
+                region,
+                max_span,
+                false,
+                frames_store,
+            )
+        })
+        .await
+        .map_err(|e| format!("切换纵向长图模式线程异常: {e}"))??;
+        let snap = v_sess.progress_snapshot();
+        if let Ok(mut guard) = state.scroll_session.lock() {
+            *guard = Some(v_sess);
+        }
+        if let Ok(mut coord) = scroll_coordinator_slot().lock() {
+            coord.direction = "vertical".to_string();
+        }
+        let _ = app.emit("scroll-hud-updated", true);
+        Ok(snap)
+    }
+}
+
+// ============================================================================
+// Item 9: Isolated Transparent Alpha Window Drop-Shadow & Native File Drag-Out
+// ============================================================================
+
+fn box_blur_alpha_1d_horizontal(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let r = radius.min(w.saturating_sub(1));
+    let inv = 1.0_f32 / ((2 * r + 1) as f32);
+    for y in 0..h {
+        let row_off = y * w;
+        let row = &src[row_off..row_off + w];
+        let out_row = &mut dst[row_off..row_off + w];
+        let mut acc = row[0] * ((r + 1) as f32);
+        for x in 1..=r {
+            acc += row[x.min(w - 1)];
+        }
+        for x in 0..w {
+            out_row[x] = acc * inv;
+            let leave_idx = x.saturating_sub(r);
+            let enter_idx = (x + r + 1).min(w - 1);
+            acc += row[enter_idx] - row[leave_idx];
+        }
+    }
+}
+
+fn box_blur_alpha_1d_vertical(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let r = radius.min(h.saturating_sub(1));
+    let inv = 1.0_f32 / ((2 * r + 1) as f32);
+    for x in 0..w {
+        let mut acc = src[x] * ((r + 1) as f32);
+        for y in 1..=r {
+            acc += src[y.min(h - 1) * w + x];
+        }
+        for y in 0..h {
+            dst[y * w + x] = acc * inv;
+            let leave_y = y.saturating_sub(r);
+            let enter_y = (y + r + 1).min(h - 1);
+            acc += src[enter_y * w + x] - src[leave_y * w + x];
+        }
+    }
+}
+
+fn gaussian_blur_alpha_3pass(buf: &mut [f32], scratch: &mut [f32], w: usize, h: usize, sigma: f32) {
+    let box_w = ((12.0 * sigma * sigma / 3.0 + 1.0).sqrt().floor() as usize).max(1);
+    let r = (box_w.saturating_sub(1) / 2).max(1);
+    for _ in 0..3 {
+        box_blur_alpha_1d_horizontal(buf, scratch, w, h, r);
+        box_blur_alpha_1d_vertical(scratch, buf, w, h, r);
+    }
+}
+
+fn rounded_rect_signed_distance(
+    px: f32,
+    py: f32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5 - radius).max(0.0);
+    let hy = ((y1 - y0) * 0.5 - radius).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let out_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let in_d = qx.max(qy).min(0.0);
+    out_d + in_d - radius
+}
+
+/// Rounds captured window corners cleanly (stripping any wallpaper bleed in the 4 corners to
+/// `rgba(0,0,0,0)`) and synthesizes a dual-layer multi-pass Gaussian alpha elevation drop-shadow.
+pub fn render_isolated_window_alpha_shadow(
+    src: &RgbaFrame,
+    corner_radius_px: u32,
+    padding_px: u32,
+    shadow_sigma_px: f32,
+) -> Result<RgbaFrame, String> {
+    if src.width == 0 || src.height == 0 {
+        return Err("无效的窗口截图尺寸".to_string());
+    }
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let pad = (padding_px.clamp(16, 120)) as usize;
+    let cw = sw.saturating_add(pad * 2);
+    let ch = sh.saturating_add(pad * 2);
+    if (cw as u64) * (ch as u64) > 36_000_000 {
+        return Err("窗口图像尺寸超出透明阴影合成安全上限".to_string());
+    }
+
+    let max_radius = (sw.min(sh) as f32) * 0.25;
+    let eff_radius = (corner_radius_px as f32).clamp(0.0, max_radius);
+    let sigma = shadow_sigma_px.clamp(4.0, (pad as f32) * 0.55);
+    let y_offset = ((sigma * 0.55).round() as usize).min(pad / 2);
+
+    let mut shadow_alpha = vec![0.0_f32; cw * ch];
+    let mut scratch = vec![0.0_f32; cw * ch];
+    let wx0 = pad as f32;
+    let wy0 = pad as f32;
+    let wx1 = (pad + sw) as f32;
+    let wy1 = (pad + sh) as f32;
+
+    for ly in 0..sh {
+        for lx in 0..sw {
+            let px = wx0 + (lx as f32) + 0.5;
+            let py = wy0 + (ly as f32) + 0.5;
+            let sdf = rounded_rect_signed_distance(px, py, wx0, wy0, wx1, wy1, eff_radius);
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let amb_idx = (pad + ly) * cw + (pad + lx);
+                shadow_alpha[amb_idx] = shadow_alpha[amb_idx].max(cov * 0.20);
+                let key_y = (pad + ly + y_offset).min(ch - 1);
+                let key_idx = key_y * cw + (pad + lx);
+                shadow_alpha[key_idx] = shadow_alpha[key_idx].max(cov * 0.44);
+            }
+        }
+    }
+
+    gaussian_blur_alpha_3pass(&mut shadow_alpha, &mut scratch, cw, ch, sigma);
+
+    let mut out = vec![0u8; cw * ch * 4];
+    let fade_band = 4.0_f32;
+    for y in 0..ch {
+        let edge_y = (y.min(ch - 1 - y)) as f32;
+        let fy = ((edge_y - 1.0) / fade_band).clamp(0.0, 1.0);
+        if fy <= 0.0 {
+            continue;
+        }
+        for x in 0..cw {
+            let edge_x = (x.min(cw - 1 - x)) as f32;
+            let fx = ((edge_x - 1.0) / fade_band).clamp(0.0, 1.0);
+            let a_f = (shadow_alpha[y * cw + x] * fx * fy).clamp(0.0, 0.75);
+            let a_u8 = (a_f * 255.0).round() as u8;
+            if a_u8 > 0 {
+                let idx = (y * cw + x) * 4;
+                out[idx] = 9;
+                out[idx + 1] = 14;
+                out[idx + 2] = 26;
+                out[idx + 3] = a_u8;
+            }
+        }
+    }
+
+    for ly in 0..sh {
+        let dst_y = pad + ly;
+        for lx in 0..sw {
+            let dst_x = pad + lx;
+            let px = wx0 + (lx as f32) + 0.5;
+            let py = wy0 + (ly as f32) + 0.5;
+            let sdf = rounded_rect_signed_distance(px, py, wx0, wy0, wx1, wy1, eff_radius);
+            if sdf >= 0.75 {
+                continue;
+            }
+            let mask_cov = (0.5 - sdf).clamp(0.0, 1.0);
+            let src_idx = (ly * sw + lx) * 4;
+            let mut sr = f32::from(src.rgba[src_idx]);
+            let mut sg = f32::from(src.rgba[src_idx + 1]);
+            let mut sb = f32::from(src.rgba[src_idx + 2]);
+            let sa = (f32::from(src.rgba[src_idx + 3]) / 255.0) * mask_cov;
+            if sa <= 0.001 {
+                continue;
+            }
+
+            if sdf > -1.25 {
+                let rim_w = ((sdf + 1.25) / 1.25).clamp(0.0, 1.0) * 0.14;
+                sr = sr * (1.0 - rim_w) + 15.0 * rim_w;
+                sg = sg * (1.0 - rim_w) + 23.0 * rim_w;
+                sb = sb * (1.0 - rim_w) + 42.0 * rim_w;
+            }
+
+            let dst_idx = (dst_y * cw + dst_x) * 4;
+            let da = f32::from(out[dst_idx + 3]) / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a > 0.001 {
+                let dr = f32::from(out[dst_idx]);
+                let dg = f32::from(out[dst_idx + 1]);
+                let db = f32::from(out[dst_idx + 2]);
+                out[dst_idx] = ((sr * sa + dr * da * (1.0 - sa)) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out[dst_idx + 1] = ((sg * sa + dg * da * (1.0 - sa)) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out[dst_idx + 2] = ((sb * sa + db * da * (1.0 - sa)) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out[dst_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    RgbaFrame::new(cw as u32, ch as u32, out).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedWindowCaptureRequest {
+    #[serde(default)]
+    pub window_id: Option<u32>,
+    #[serde(default)]
+    pub frame_id: Option<String>,
+    #[serde(default)]
+    pub crop_rect: Option<RectArea>,
+    pub action: String,
+    #[serde(default)]
+    pub isolated_shadow: Option<bool>,
+    #[serde(default)]
+    pub corner_radius_px: Option<u32>,
+    #[serde(default)]
+    pub target_path: Option<String>,
+}
+
+#[tauri::command]
+pub async fn capture_isolated_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: IsolatedWindowCaptureRequest,
+) -> Result<CaptureActionResponse, String> {
+    let want_shadow = request.isolated_shadow.unwrap_or_else(|| {
+        state
+            .settings
+            .lock()
+            .map(|s| s.window_capture_shadow_padding)
+            .unwrap_or(true)
+    });
+    let radius = request.corner_radius_px.unwrap_or(12).min(36);
+    let fallback_source = request
+        .frame_id
+        .as_deref()
+        .and_then(|fid| state.frames.lock().ok().and_then(|s| s.get(fid)));
+
+    if request.window_id.is_some() && fallback_source.is_none() {
+        let any_hidden = windows::hide_windows_for_screen_capture(&app);
+        windows::wait_for_compositor_after_hide(any_hidden).await;
+    }
+
+    let wid_opt = request.window_id.filter(|&id| id > 0);
+    let crop_opt = request.crop_rect;
+    let final_frame = tauri::async_runtime::spawn_blocking(move || -> Result<RgbaFrame, String> {
+        let raw_win = if let Some(wid) = wid_opt {
+            match capture_window_by_id(wid) {
+                Ok(f) if f.width >= 16 && f.height >= 16 => Ok(f),
+                Err(err) => {
+                    if let (Some(src), Some(rect)) = (fallback_source.as_ref(), crop_opt) {
+                        let safe = clamp_rect_to_bounds(rect, src.width, src.height)
+                            .ok_or_else(|| "窗口选区超出屏幕范围".to_string())?;
+                        crop_rgba(src, safe).map_err(|e| format!("裁剪窗口区域失败: {e}"))
+                    } else {
+                        Err(format!("捕获目标窗口失败: {err}"))
+                    }
+                }
+                _ => {
+                    if let (Some(src), Some(rect)) = (fallback_source.as_ref(), crop_opt) {
+                        let safe = clamp_rect_to_bounds(rect, src.width, src.height)
+                            .ok_or_else(|| "窗口选区超出屏幕范围".to_string())?;
+                        crop_rgba(src, safe).map_err(|e| format!("裁剪窗口区域失败: {e}"))
+                    } else {
+                        Err("目标窗口尺寸无效".to_string())
+                    }
+                }
+            }
+        } else if let (Some(src), Some(rect)) = (fallback_source.as_ref(), crop_opt) {
+            let safe = clamp_rect_to_bounds(rect, src.width, src.height)
+                .ok_or_else(|| "窗口选区超出屏幕范围".to_string())?;
+            crop_rgba(src, safe).map_err(|e| format!("裁剪窗口区域失败: {e}"))
+        } else {
+            Err("缺少目标窗口编号或窗口选区信息".to_string())
+        }?;
+
+        if want_shadow {
+            render_isolated_window_alpha_shadow(&raw_win, radius, 44, 18.0)
+        } else {
+            Ok(raw_win)
+        }
+    })
+    .await
+    .map_err(|e| format!("单窗口透明阴影捕捉线程异常: {e}"))??;
+
+    let act = request.action.trim().to_ascii_lowercase();
+    if act == "annotate" {
+        let sess =
+            open_frame_in_reannotate_overlay_async(&app, &state, final_frame, "winshadow", None)
+                .await?;
+        return Ok(CaptureActionResponse {
+            action: "annotate".to_string(),
+            success: true,
+            saved_path: String::new(),
+            frame_id: sess.frame_id,
+            message: "已在标注画布中打开透明阴影窗口截图".to_string(),
+            pin_meta: None,
+        });
+    }
+
+    let no_extra_beautify = Some(BeautifyConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    if let Ok(mut active) = state.active_capture.lock() {
+        if let Some(ref mut s) = *active {
+            if s.mode == CaptureMode::WindowPick && want_shadow {
+                s.mode = CaptureMode::Standard;
+            }
+        }
+    }
+    execute_capture_action(
+        app,
+        &state,
+        final_frame,
+        request.action,
+        request.crop_rect,
+        no_extra_beautify,
+        request.target_path,
+    )
+    .await
+}
+
+fn is_drag_allowed_media_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "svg"
+            | "ico"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "mkv"
+            | "mp3"
+            | "wav"
+            | "pdf"
+            | "html"
+            | "md"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+    )
+}
+
+#[tauri::command]
+pub async fn drag_out_existing_file(
+    state: State<'_, AppState>,
+    file_path: String,
+    history_id: Option<String>,
+) -> Result<(), String> {
+    let mut resolved_opt: Option<PathBuf> = None;
+
+    if let Some(ref hid) = history_id.as_ref().filter(|s| !s.trim().is_empty()) {
+        let hist_entry = state
+            .history
+            .lock()
+            .ok()
+            .and_then(|g| g.iter().find(|it| it.id == hid.trim()).cloned());
+        if let Some(item) = hist_entry {
+            if let Some(p) = state.resolve_existing_media_path(&item.file_path, item.kind) {
+                resolved_opt = Some(p);
+            }
+        }
+    }
+
+    if resolved_opt.is_none() && !file_path.trim().is_empty() {
+        let norm = normalize_local_image_path(&file_path);
+        let direct = PathBuf::from(&norm);
+        if direct.is_file()
+            && (state.is_path_inside_managed_storage(&direct)
+                || state.is_path_in_photo_viewer_session(&direct)
+                || is_drag_allowed_media_extension(&direct))
+        {
+            resolved_opt = Some(direct);
+        } else {
+            for kind in [
+                CaptureHistoryKind::Screenshot,
+                CaptureHistoryKind::LongScreenshot,
+                CaptureHistoryKind::Gif,
+                CaptureHistoryKind::Recording,
+            ] {
+                if let Some(p) = state.resolve_existing_media_path(&norm, kind) {
+                    resolved_opt = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+
+    let target_file = if let Some(p) = resolved_opt {
+        p
+    } else if let Some(ref hid) = history_id.as_ref().filter(|s| !s.trim().is_empty()) {
+        let frame = state
+            .load_frame_or_history(hid.trim())
+            .ok_or_else(|| "目标文件已被移动或清理，无法直拖发送".to_string())?;
+        let drag_dir = state.app_data_dir.join("cache").join("drag_out");
+        let _ = fs::create_dir_all(&drag_dir);
+        let safe_id: String = hid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(48)
+            .collect();
+        let out_file = drag_dir.join(format!("PinShot_{safe_id}.png"));
+        let out_clone = out_file.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let png = encode_rgba_image(&frame, ImageExportFormat::Png, 95)
+                .map_err(|e| format!("生成待拖出图片失败: {e}"))?;
+            fs::write(&out_clone, png).map_err(|e| format!("写入待拖出文件失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("准备拖出文件线程异常: {e}"))??;
+        out_file
+    } else {
+        return Err("目标文件不存在或尚未保存，无法发起直拖发送".to_string());
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        start_native_file_drag(&target_file).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("直拖发送文件线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn drag_out_capture_file(
+    state: State<'_, AppState>,
+    item_id: Option<String>,
+    frame_id: Option<String>,
+    file_path: Option<String>,
+) -> Result<(), String> {
+    if let Some(ref qa_id) = item_id.as_ref().filter(|s| !s.trim().is_empty()) {
+        return start_quick_access_file_drag(state, qa_id.trim().to_string()).await;
+    }
+    if let Some(ref fp) = file_path.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(()) = drag_out_existing_file(state.clone(), fp.clone(), frame_id.clone()).await {
+            return Ok(());
+        }
+    }
+    let fid = frame_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少待拖出截图标识".to_string())?
+        .to_string();
+    let frame = state
+        .load_frame_or_history(&fid)
+        .ok_or_else(|| "截图缓存已释放，无法拖出文件".to_string())?;
+    let drag_dir = state.app_data_dir.join("cache").join("drag_out");
+    let _ = fs::create_dir_all(&drag_dir);
+    let safe_id: String = fid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    let target_file = drag_dir.join(format!("PinShot_{safe_id}.png"));
+    let out_copy = target_file.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let png = encode_rgba_image(&frame, ImageExportFormat::Png, 95)
+            .map_err(|e| format!("生成待拖出图片失败: {e}"))?;
+        fs::write(&out_copy, png).map_err(|e| format!("写入待拖出文件失败: {e}"))?;
+        start_native_file_drag(&out_copy).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("拖出截图文件线程异常: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2760,5 +5020,103 @@ mod tests {
             normalize_local_image_path("file:///tmp/bad%ZZname%2.png"),
             "/tmp/bad%ZZname%2.png"
         );
+    }
+
+    #[test]
+    fn transpose_90_ccw_and_cw_roundtrip_and_stitch_horizontal_wide_table() {
+        let w = 120u32;
+        let h = 48u32;
+        let total_w = 200u32;
+        let mut full_table = vec![0u8; (total_w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..total_w {
+                let off = ((y * total_w + x) * 4) as usize;
+                full_table[off] = ((x * 7 + y * 3) & 0xFF) as u8;
+                full_table[off + 1] = ((x * 13 + y * 11) & 0xFF) as u8;
+                full_table[off + 2] = ((x * 5 + y * 17) & 0xFF) as u8;
+                full_table[off + 3] = 255;
+            }
+        }
+
+        let slice_cols = |x0: u32| -> RgbaFrame {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let src_off = ((y * total_w + (x0 + x)) * 4) as usize;
+                    let dst_off = ((y * w + x) * 4) as usize;
+                    buf[dst_off..dst_off + 4].copy_from_slice(&full_table[src_off..src_off + 4]);
+                }
+            }
+            RgbaFrame::new(w, h, buf).expect("valid table slice")
+        };
+
+        let f0 = slice_cols(0);
+        let ccw0 = transpose_rgba_90_ccw(&f0).expect("90 ccw");
+        assert_eq!((ccw0.width, ccw0.height), (h, w));
+        let back0 = transpose_rgba_90_cw(&ccw0).expect("90 cw");
+        assert_eq!((back0.width, back0.height), (w, h));
+        assert_eq!(back0.rgba, f0.rgba);
+
+        let f1 = slice_cols(40);
+        let f2 = slice_cols(80);
+        let ccw1 = transpose_rgba_90_ccw(&f1).expect("ccw1");
+        let ccw2 = transpose_rgba_90_ccw(&f2).expect("ccw2");
+
+        let m1 = analyze_scroll_frame(&ccw1.rgba, &ccw0.rgba, ccw1.width, ccw1.height, 8);
+        assert_eq!(m1.status_code, SCROLL_STATUS_MATCHED);
+        assert_eq!(m1.delta_y, 40);
+
+        let m2 = analyze_scroll_frame(&ccw2.rgba, &ccw1.rgba, ccw2.width, ccw2.height, 8);
+        assert_eq!(m2.status_code, SCROLL_STATUS_MATCHED);
+        assert_eq!(m2.delta_y, 40);
+
+        let list = vec![
+            (ccw0, 0),
+            (ccw1, m1.delta_y as u32),
+            (ccw2, m2.delta_y as u32),
+        ];
+        let stitched = compose_horizontal_ccw_frames(
+            &list,
+            HorizontalTransposePolarity::RightwardLtr,
+            0,
+            0,
+            4000,
+        )
+        .expect("panoramic wide table");
+        assert_eq!((stitched.width, stitched.height), (total_w, h));
+        assert_eq!(stitched.rgba, full_table);
+    }
+
+    #[test]
+    fn isolated_window_alpha_shadow_keeps_outer_corners_transparent_and_adds_gaussian_halo() {
+        let mut src_rgba = vec![0u8; 64 * 48 * 4];
+        for px in src_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[240, 245, 250, 255]);
+        }
+        let src = RgbaFrame::new(64, 48, src_rgba).expect("window frame");
+        let out = render_isolated_window_alpha_shadow(&src, 10, 32, 12.0).expect("shadowed window");
+        assert_eq!((out.width, out.height), (128, 112));
+        // Outer perimeter pixel is 100% transparent rgba(0, 0, 0, 0)
+        assert_eq!(&out.rgba[0..4], &[0, 0, 0, 0]);
+        // Pixel right below the bottom edge of the window carries smooth translucent shadow alpha
+        let shadow_y = 32 + 48 + 6;
+        let shadow_x = 32 + 32;
+        let shadow_alpha = out.rgba[((shadow_y * 128 + shadow_x) * 4 + 3) as usize];
+        assert!(
+            shadow_alpha > 15 && shadow_alpha < 210,
+            "expected smooth translucent Gaussian shadow alpha, got {shadow_alpha}"
+        );
+        // Center of window remains crisp opaque
+        let center_idx = (((32 + 24) * 128 + (32 + 32)) * 4) as usize;
+        assert_eq!(&out.rgba[center_idx..center_idx + 4], &[240, 245, 250, 255]);
+    }
+
+    #[test]
+    fn sanitize_annotation_project_key_blocks_traversal_and_normalizes_paths() {
+        let k1 = sanitize_annotation_project_key("../../etc/passwd");
+        assert!(k1.starts_with("prj_"));
+        assert!(!k1.contains('.'));
+        assert!(!k1.contains('/'));
+        assert_eq!(sanitize_annotation_project_key("hist_abc_123"), "hist_abc_123");
     }
 }

@@ -51,6 +51,35 @@
     saveMediaSource,
     testMediaSourceConnection,
   } from '../lib/api';
+  import {
+    createInitialPageTurnShutterState,
+    docComposeMistakeExamPdf,
+    docDeleteMistakeItem,
+    docEvaluatePageTurnShutter,
+    docExtractExamQuestions,
+    docListMistakeBank,
+    docMergeAntiGlareShots,
+    docSaveMistakeItem,
+    docTranslatePdfDocument,
+    docVaultDownloadFile,
+    docVaultGetQuota,
+    docVaultList,
+    docVaultMkdir,
+    docVaultSyncLocalFolder,
+    docVaultTrashAction,
+    docVaultUploadFile,
+    type AntiGlareMergeResponse,
+    type CapturedAutoShutterPage,
+    type DocTranslatePdfResponse,
+    type ExamAnswerSpacingKind,
+    type ExtractedExamQuestionCard,
+    type MistakeBankItem,
+    type PageTurnShutterState,
+    type PdfTranslationExportMode,
+    type PersonalVaultItem,
+    type PersonalVaultQuotaResponse,
+    type PersonalVaultSyncReport,
+  } from '../lib/apiScannerVaultUltimate';
 
   export interface DocPoint {
     x: number;
@@ -72,7 +101,8 @@
     | 'grayscale'
     | 'inkSaver'
     | 'eraseHandwriting'
-    | 'eraseBlueRedInk';
+    | 'eraseBlueRedInk'
+    | 'removeScreenMoire';
 
   export type IdCardLayoutKind =
     | 'idCard'
@@ -284,7 +314,7 @@
   }
 
   type SubTab = 'scan' | 'ocr' | 'pdf' | 'protools' | 'idcloud';
-  type ProToolSub = 'invoice' | 'contract' | 'counter' | 'vcard';
+  type ProToolSub = 'mistake' | 'invoice' | 'contract' | 'counter' | 'vcard';
   type CornerKey = 'tl' | 'tr' | 'br' | 'bl';
 
   interface Props {
@@ -310,6 +340,7 @@
     { id: 'inkSaver', label: '省墨', hint: '纯白纸底与柔和字迹，大幅节省打印耗材' },
     { id: 'eraseHandwriting', label: '试卷去手写', hint: '擦除彩笔与铅笔手写笔迹，还原空白打印题面' },
     { id: 'eraseBlueRedInk', label: '仅去蓝红笔迹', hint: '精准去除蓝红批改笔迹，保留黑色印刷文字' },
+    { id: 'removeScreenMoire', label: '屏幕去摩尔纹', hint: '消除拍摄显示器屏幕的彩虹干涉纹与网格噪点，锐化还原字迹' },
   ];
 
   const PPTX_MODES: ReadonlyArray<{ id: PptxLayoutMode; label: string; hint: string }> = [
@@ -385,6 +416,62 @@
   let bookEraseFingers = $state(true);
   let bookScanResult = $state<DocBookScanResponse | null>(null);
 
+  // Item 15: Hands-Free Page-Turn Stillness Auto-Shutter Camera State
+  let showAutoShutterPanel = $state(false);
+  let cameraActive = $state(false);
+  let cameraAutoArmed = $state(true);
+  let cameraAutoEnhance = $state(true);
+  let cameraVideoEl = $state<HTMLVideoElement | null>(null);
+  let cameraStream: MediaStream | null = null;
+  let cameraPollTimer: ReturnType<typeof setInterval> | null = null;
+  let cameraEvalBusy = false;
+  let autoShutterPrevLuma: number[] = [];
+  let autoShutterState = $state<PageTurnShutterState>(createInitialPageTurnShutterState(600, 10.5));
+  let autoShutterHint = $state('开启摄像头后翻动书页并停稳 0.6 秒，即可免手触自动抓拍成片');
+  let autoShutterMotion = $state(0);
+  let autoShutterSharpness = $state(0);
+  let autoCapturedPages = $state<CapturedAutoShutterPage[]>([]);
+
+  // Item 15: Built-In Sentence-Highlighted TTS Proofreading Reader State
+  let ttsPlaying = $state(false);
+  let ttsPaused = $state(false);
+  let ttsRate = $state(1.0);
+  let ttsActiveIdx = $state(-1);
+
+  // Item 13: Full-Document PDF / Batch Scan Layout & Bilingual Translation State
+  let pdfTranslateSourceKind = $state<'pdf' | 'batch'>('pdf');
+  let pdfTranslateTargetLang = $state('zh-CN');
+  let pdfTranslateMode = $state<PdfTranslationExportMode>('bilingualSideBySide');
+  let pdfTranslateResult = $state<DocTranslatePdfResponse | null>(null);
+
+  // Item 11: Exam Question Auto-Segmentation, Mistake Bank & Practice A4 PDF State
+  let examSourcePath = $state('');
+  let examEraseHandwriting = $state(true);
+  let extractedQuestions = $state<ExtractedExamQuestionCard[]>([]);
+  let mistakeBankItems = $state<MistakeBankItem[]>([]);
+  let mistakeSubjectFilter = $state('全部');
+  let selectedMistakeIds = $state<string[]>([]);
+  let practicePaperTitle = $state('错题巩固专项练习卷');
+  let practiceSubjectHeader = $state('科目：综合   姓名：____________   日期：____________   得分：________');
+  let practiceAnswerSpacing = $state<ExamAnswerSpacingKind>('standard');
+  let practiceIncludeAnswerKey = $state(true);
+
+  // Item 12: Plastic ID Dual-Shot Anti-Glare Fusion State
+  let antiGlareShotAPath = $state('');
+  let antiGlareShotBPath = $state('');
+  let antiGlareResult = $state<AntiGlareMergeResponse | null>(null);
+
+  // Item 16: Zero-Config Official OneID Personal Cloud Document Vault State
+  let personalVaultQuota = $state<PersonalVaultQuotaResponse | null>(null);
+  let personalVaultFolder = $state('/');
+  let personalVaultFolders = $state<string[]>(['/']);
+  let personalVaultItems = $state<PersonalVaultItem[]>([]);
+  let personalVaultShowTrash = $state(false);
+  let personalVaultNewFolder = $state('');
+  let personalVaultShowMkdir = $state(false);
+  let personalVaultLocalSyncDir = $state('');
+  let personalVaultSyncReport = $state<PersonalVaultSyncReport | null>(null);
+
   // =========================================================================
   // Sub-tab 2: OCR, Math/Chem Formula & 2D Table Extraction
   // =========================================================================
@@ -415,9 +502,9 @@
   let officeToPdfSourcePath = $state('');
 
   // =========================================================================
-  // Sub-tab 5 (专项工具): 4 Vertical Pro Tools State
+  // Sub-tab 5 (专项工具): 5 Vertical Pro Tools State
   // =========================================================================
-  let activeProTool = $state<ProToolSub>('invoice');
+  let activeProTool = $state<ProToolSub>('mistake');
 
   // 1. Batch Invoice Reimbursement .xlsx
   let invoicePaths = $state<string[]>([]);
@@ -559,6 +646,54 @@
     });
   });
 
+  const ttsSentences = $derived.by(() => {
+    const raw = editableOcrText.trim();
+    if (!raw) return [] as string[];
+    const parts = raw
+      .split(/(?<=[。！？；.!?\n])/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    return parts.length > 0 ? parts : [raw];
+  });
+
+  const personalVaultBreadcrumbs = $derived.by(() => {
+    const clean = personalVaultFolder.trim() || '/';
+    if (clean === '/') return [{ label: '云空间根目录', path: '/' }];
+    const segs = clean.split('/').filter(Boolean);
+    const out = [{ label: '云空间根目录', path: '/' }];
+    let acc = '';
+    for (const seg of segs) {
+      acc += `/${seg}`;
+      out.push({ label: seg, path: acc });
+    }
+    return out;
+  });
+
+  const personalVaultSubfolders = $derived.by(() => {
+    const cur = personalVaultFolder === '/' ? '' : personalVaultFolder;
+    const prefix = `${cur}/`;
+    const children = new Set<string>();
+    for (const f of personalVaultFolders) {
+      if (f === '/' || f === personalVaultFolder) continue;
+      if (f.startsWith(prefix)) {
+        const rest = f.slice(prefix.length);
+        const firstSeg = rest.split('/')[0];
+        if (firstSeg) {
+          children.add(`${cur}/${firstSeg}`);
+        }
+      }
+    }
+    return Array.from(children).sort();
+  });
+
+  const personalVaultUsedPct = $derived.by(() => {
+    if (!personalVaultQuota || personalVaultQuota.quotaBytes <= 0) return 0;
+    return Math.min(
+      100,
+      Math.round((personalVaultQuota.usedBytes / personalVaultQuota.quotaBytes) * 1000) / 10
+    );
+  });
+
   let unlistenDragDrop: (() => void) | null = null;
   let disposed = false;
 
@@ -688,6 +823,8 @@
     const onResize = () => updateQuadImageBounds();
     window.addEventListener('resize', onResize);
     void refreshCloudSources();
+    void refreshPersonalVault();
+    void loadMistakeBankList();
 
     if (isTauriRuntime()) {
       void getCurrentWindow()
@@ -724,6 +861,8 @@
 
   onDestroy(() => {
     disposed = true;
+    stopAutoShutterCamera();
+    stopTtsProofread();
     unlistenDragDrop?.();
     unlistenDragDrop = null;
   });
@@ -753,7 +892,7 @@
       const enhanced = await docScanEnhanceFile(
         path,
         scanQuad,
-        scanFilter,
+        scanFilter as Parameters<typeof docScanEnhanceFile>[2],
         scanSignatureStrokes.length > 0 ? scanSignatureStrokes : null,
         scanWatermarkText.trim() || null
       );
@@ -804,7 +943,7 @@
       const enhanced = await docScanEnhanceFile(
         scanSourcePath,
         scanQuad,
-        scanFilter,
+        scanFilter as Parameters<typeof docScanEnhanceFile>[2],
         scanSignatureStrokes.length > 0 ? scanSignatureStrokes : null,
         scanWatermarkText.trim() || null
       );
@@ -1047,10 +1186,25 @@
 
   async function uploadScanResultToCloud(): Promise<void> {
     if (!scanSourcePath) return;
+    busyMessage = '正在上传扫描件至官方个人云空间…';
+    try {
+      const quota = await docVaultGetQuota();
+      if (quota.accountLoggedIn) {
+        const item = await docVaultUploadFile(scanSourcePath, personalVaultFolder || '/');
+        await refreshPersonalVault();
+        notify(`已免配置归档至官方个人云空间：${item.folderPath === '/' ? '' : item.folderPath}/${item.name}`);
+        return;
+      }
+    } catch {
+      // Fall through to configured cloud drive if OneID is not signed in
+    } finally {
+      busyMessage = '';
+    }
+
     if (docCloudSources.length === 0) {
       subTab = 'idcloud';
-      showQuickAddCloud = true;
-      notify('请先在「证件与网盘」中接入一个网盘或局域网共享目录', true);
+      await refreshPersonalVault();
+      notify('登录顶部官方通行证即可免配置上传个人云空间，或在下方接入自定义网盘', true);
       return;
     }
     const targetSourceId = activeCloudSourceId || docCloudSources[0].id;
@@ -1697,7 +1851,7 @@
         rightToLeft: bookRightToLeft,
         decurveSpine: bookDecurveSpine,
         eraseFingers: bookEraseFingers,
-        filter: scanFilter,
+        filter: scanFilter as Parameters<typeof docBookScanProcess>[0]['filter'],
       });
       bookScanResult = res;
       const fingerTip =
@@ -2065,6 +2219,633 @@
       busyMessage = '';
     }
   }
+
+  // =========================================================================
+  // Items 11-16 Handlers: Vault / Mistake Bank / Anti-Glare / Translate / Auto-Shutter / TTS
+  // =========================================================================
+
+  // Item 16: Official Zero-Config OneID Personal Cloud Vault
+  async function refreshPersonalVault(targetFolder?: string): Promise<void> {
+    try {
+      const quota = await docVaultGetQuota();
+      personalVaultQuota = quota;
+      if (!quota.accountLoggedIn) {
+        personalVaultItems = [];
+        return;
+      }
+      const folder = targetFolder ?? personalVaultFolder;
+      const list = await docVaultList(folder, personalVaultShowTrash);
+      personalVaultFolder = list.folder || folder;
+      personalVaultFolders = list.folders?.length ? list.folders : ['/'];
+      personalVaultItems = list.items ?? [];
+      personalVaultQuota = {
+        ...quota,
+        usedBytes: list.usedBytes,
+        quotaBytes: list.quotaBytes,
+        itemCount: list.itemCount,
+        trashCount: list.trashCount,
+      };
+    } catch (e) {
+      notify(`刷新个人云空间失败：${String(e)}`, true);
+    }
+  }
+
+  async function createPersonalVaultFolder(): Promise<void> {
+    const raw = personalVaultNewFolder.trim();
+    if (!raw) {
+      notify('请输入要新建的云空间文件夹名称', true);
+      return;
+    }
+    const fullPath = raw.startsWith('/')
+      ? raw
+      : personalVaultFolder === '/'
+        ? `/${raw}`
+        : `${personalVaultFolder}/${raw}`;
+    busyMessage = '正在创建个人云空间文件夹…';
+    try {
+      const res = await docVaultMkdir(fullPath);
+      personalVaultNewFolder = '';
+      personalVaultShowMkdir = false;
+      personalVaultFolders = res.folders;
+      await refreshPersonalVault(res.folderPath);
+      notify(`已创建并进入文件夹：${res.folderPath}`);
+    } catch (e) {
+      notify(`创建文件夹失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function uploadToPersonalVault(): Promise<void> {
+    const picked = await pickLocalDocumentPath('选择要上传至官方个人云空间的文档或扫描件');
+    if (!picked) return;
+    busyMessage = `正在加密上传「${fileBaseName(picked)}」至官方个人云空间…`;
+    try {
+      const item = await docVaultUploadFile(picked, personalVaultFolder);
+      personalVaultShowTrash = false;
+      await refreshPersonalVault(personalVaultFolder);
+      notify(`已上传至个人云空间：${item.name}（${formatBytes(item.sizeBytes)}）`);
+    } catch (e) {
+      notify(`上传至个人云空间失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function handlePersonalVaultItemOpen(
+    item: PersonalVaultItem,
+    action: 'scan' | 'ocr' | 'pdf' | 'saveAs'
+  ): Promise<void> {
+    let targetPath: string | null = null;
+    if (action === 'saveAs') {
+      const ext = (item.ext || 'pdf').replace(/^\./, '');
+      targetPath = await pickSaveFilePath(item.name, `文档 (.${ext})`, [ext]);
+      if (!targetPath) return;
+    }
+    busyMessage = `正在从个人云空间获取「${item.name}」…`;
+    try {
+      const localPath = await docVaultDownloadFile(item.id, item.name, targetPath);
+      if (action === 'scan') {
+        subTab = 'scan';
+        await loadScanSourceImage(localPath);
+      } else if (action === 'ocr') {
+        subTab = 'ocr';
+        if (!ocrPaths.includes(localPath)) {
+          ocrPaths = [...ocrPaths, localPath];
+        }
+        await runOcrTableExtract();
+      } else if (action === 'pdf') {
+        subTab = 'pdf';
+        await loadPdfFile(localPath);
+      } else {
+        notify(`已保存到本地：${localPath}`);
+      }
+    } catch (e) {
+      notify(`下载个人云空间文档失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function handlePersonalVaultTrash(
+    item: PersonalVaultItem,
+    action: 'trash' | 'restore' | 'purge'
+  ): Promise<void> {
+    const labelMap = {
+      trash: '移入云空间回收站',
+      restore: '从回收站恢复',
+      purge: '从云空间彻底永久删除',
+    };
+    busyMessage = `正在执行${labelMap[action]}…`;
+    try {
+      await docVaultTrashAction(item.id, action);
+      await refreshPersonalVault(personalVaultFolder);
+      notify(`已完成${labelMap[action]}：${item.name}`);
+    } catch (e) {
+      notify(`${labelMap[action]}失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function choosePersonalVaultLocalSyncDir(): Promise<void> {
+    const picked = await pickDirectoryPath(
+      '选择与官方个人云空间双向同步的本地文件夹',
+      personalVaultLocalSyncDir || undefined
+    );
+    if (picked) {
+      personalVaultLocalSyncDir = picked;
+    }
+  }
+
+  async function runPersonalVaultLocalSync(): Promise<void> {
+    busyMessage = '正在执行本地目录与官方个人云空间增量同步…';
+    try {
+      const targetRemote = personalVaultFolder === '/' ? '/扫描归档' : personalVaultFolder;
+      const rep = await docVaultSyncLocalFolder(
+        personalVaultLocalSyncDir.trim() || null,
+        targetRemote
+      );
+      personalVaultSyncReport = rep;
+      await refreshPersonalVault(targetRemote);
+      notify(
+        `官方云空间同步完成：上传 ${rep.uploadedCount} 份 · 下载 ${rep.downloadedCount} 份 · 已一致 ${rep.skippedCount} 份`
+      );
+    } catch (e) {
+      notify(`官方个人云空间同步失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Item 11: Exam Paper Segmentation, Mistake Bank & Practice Exam A4 PDF
+  async function loadMistakeBankList(): Promise<void> {
+    try {
+      const subj = mistakeSubjectFilter === '全部' ? null : mistakeSubjectFilter;
+      const list = await docListMistakeBank(subj);
+      mistakeBankItems = list;
+      const validIds = new Set(list.map((it) => it.id));
+      selectedMistakeIds = selectedMistakeIds.filter((id) => validIds.has(id));
+    } catch {
+      // Non-fatal in headless preview
+    }
+  }
+
+  async function pickExamPaperAndExtract(): Promise<void> {
+    const picked = await pickLocalImagePath('选择试卷或练习册拍照图片进行自动切题与去手写');
+    if (!picked) return;
+    examSourcePath = picked;
+    await runExamQuestionSegmentation();
+  }
+
+  async function runExamQuestionSegmentation(): Promise<void> {
+    if (!examSourcePath) {
+      notify('请先选择一张试卷照片', true);
+      return;
+    }
+    busyMessage = examEraseHandwriting
+      ? '正在定位试卷各题边界并自动擦除手写与红蓝批改笔迹…'
+      : '正在识别题号锚点并自动切分题目…';
+    try {
+      const cards = await docExtractExamQuestions(examSourcePath, examEraseHandwriting);
+      extractedQuestions = cards;
+      notify(`自动切题完成：共提取出 ${cards.length} 道独立题目切片`);
+    } catch (e) {
+      notify(`试卷自动切题失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function saveExtractedQuestionToBank(card: ExtractedExamQuestionCard): Promise<void> {
+    busyMessage = `正在将第 ${card.questionNumber} 题存入本地错题本…`;
+    try {
+      const saved = await docSaveMistakeItem({
+        frameId: card.frameId,
+        sourceFilePath: examSourcePath || null,
+        bounds: [card.left, card.top, card.right, card.bottom],
+        eraseHandwriting: examEraseHandwriting,
+        title: card.previewText.slice(0, 32),
+        subject: card.subjectGuess || '综合',
+        questionNumber: card.questionNumber,
+        ocrText: card.fullText,
+        noteOrAnswer: '',
+        mastery: 'unmastered',
+      });
+      await loadMistakeBankList();
+      if (!selectedMistakeIds.includes(saved.id)) {
+        selectedMistakeIds = [saved.id, ...selectedMistakeIds];
+      }
+      notify(`已存入错题本：[${saved.subject}] ${saved.title}`);
+    } catch (e) {
+      notify(`存入错题本失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function saveAllExtractedQuestionsToBank(): Promise<void> {
+    if (extractedQuestions.length === 0) return;
+    busyMessage = `正在批量归档 ${extractedQuestions.length} 道题目至错题本…`;
+    try {
+      const addedIds: string[] = [];
+      for (const card of extractedQuestions) {
+        const saved = await docSaveMistakeItem({
+          frameId: card.frameId,
+          sourceFilePath: examSourcePath || null,
+          bounds: [card.left, card.top, card.right, card.bottom],
+          eraseHandwriting: examEraseHandwriting,
+          title: card.previewText.slice(0, 32),
+          subject: card.subjectGuess || '综合',
+          questionNumber: card.questionNumber,
+          ocrText: card.fullText,
+          noteOrAnswer: '',
+          mastery: 'unmastered',
+        });
+        addedIds.push(saved.id);
+      }
+      await loadMistakeBankList();
+      selectedMistakeIds = Array.from(new Set([...addedIds, ...selectedMistakeIds]));
+      notify(`已将 ${addedIds.length} 道洁净题目全部加入错题本并默认勾选组卷`);
+    } catch (e) {
+      notify(`批量存入错题本失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  function toggleMistakeSelection(id: string): void {
+    if (selectedMistakeIds.includes(id)) {
+      selectedMistakeIds = selectedMistakeIds.filter((x) => x !== id);
+    } else {
+      selectedMistakeIds = [...selectedMistakeIds, id];
+    }
+  }
+
+  async function updateMistakeItemNoteOrMastery(
+    item: MistakeBankItem,
+    nextNote: string,
+    nextMastery: string
+  ): Promise<void> {
+    try {
+      await docSaveMistakeItem({
+        id: item.id,
+        title: item.title,
+        subject: item.subject,
+        questionNumber: item.questionNumber,
+        ocrText: item.ocrText,
+        noteOrAnswer: nextNote,
+        mastery: nextMastery,
+      });
+      await loadMistakeBankList();
+    } catch (e) {
+      notify(`更新错题笔记失败：${String(e)}`, true);
+    }
+  }
+
+  async function removeMistakeItem(id: string): Promise<void> {
+    try {
+      await docDeleteMistakeItem(id);
+      selectedMistakeIds = selectedMistakeIds.filter((x) => x !== id);
+      await loadMistakeBankList();
+      notify('已从错题本移除该题');
+    } catch (e) {
+      notify(`删除错题失败：${String(e)}`, true);
+    }
+  }
+
+  async function exportMistakePracticeExamPdf(): Promise<void> {
+    const ids =
+      selectedMistakeIds.length > 0
+        ? selectedMistakeIds
+        : mistakeBankItems.map((it) => it.id);
+    if (ids.length === 0) {
+      notify('错题本暂无题目，请先从上方试卷切题存入错题本', true);
+      return;
+    }
+    const cleanTitle = practicePaperTitle.trim() || '错题巩固专项练习卷';
+    const target = await pickSaveFilePath(
+      `${cleanTitle}_${timestampTag()}.pdf`,
+      'A4 练习卷 PDF (.pdf)',
+      ['pdf']
+    );
+    if (!target) return;
+    busyMessage = `正在将 ${ids.length} 道错题自动排版为标准 A4 打印练习卷…`;
+    try {
+      const saved = await docComposeMistakeExamPdf({
+        itemIds: ids,
+        paperTitle: cleanTitle,
+        subjectHeader: practiceSubjectHeader,
+        answerSpacing: practiceAnswerSpacing,
+        includeAnswerKey: practiceIncludeAnswerKey,
+        targetPath: target,
+      });
+      notify(`已生成 A4 错题重练卷（共 ${ids.length} 题）：${saved}`);
+    } catch (e) {
+      notify(`导出错题练习卷失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Item 12: Plastic ID Dual-Shot Anti-Glare Fusion
+  async function pickAntiGlareShot(which: 'a' | 'b'): Promise<void> {
+    const label =
+      which === 'a'
+        ? '选择第 1 张塑封证件照片（含反光主图）'
+        : '选择第 2 张微调角度补拍照片（错开反光位置）';
+    const picked = await pickLocalImagePath(label);
+    if (!picked) return;
+    if (which === 'a') antiGlareShotAPath = picked;
+    else antiGlareShotBPath = picked;
+    if (antiGlareShotAPath && antiGlareShotBPath) {
+      await runAntiGlareFusion(false);
+    }
+  }
+
+  async function runAntiGlareFusion(exportToFile: boolean): Promise<void> {
+    if (!antiGlareShotAPath || !antiGlareShotBPath) {
+      notify('请先选择两张稍微变换角度拍摄的塑封证件照片', true);
+      return;
+    }
+    let target: string | null = null;
+    if (exportToFile) {
+      target = await pickSaveFilePath(
+        `去反光证件成片_${timestampTag()}.png`,
+        'PNG 高清无反光图像 (.png)',
+        ['png']
+      );
+      if (!target) return;
+    }
+    busyMessage = '正在执行双拍亚像素配准与高光镜面反射消除合成…';
+    try {
+      const res = await docMergeAntiGlareShots(antiGlareShotAPath, antiGlareShotBPath, target);
+      antiGlareResult = res;
+      if (res.savedPath) {
+        idFrontPath = res.savedPath;
+        notify(
+          `已导出无反光证件图（消除反光区域 ${res.stats.glareRatioPct}%）并同步填入下方 A4 拼版正面：${res.savedPath}`
+        );
+      } else {
+        notify(
+          `双拍去反光合成完成：自动配准偏移 (${res.stats.shiftX}, ${res.stats.shiftY}) px，修复镜面反光 ${res.stats.glareRatioPct}%`
+        );
+      }
+    } catch (e) {
+      notify(`双拍去反光合成失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Item 13: Full-Document PDF / Batch Scan Layout Translation & Bilingual PDF
+  async function runFullDocumentPdfTranslate(): Promise<void> {
+    const usePdf = pdfTranslateSourceKind === 'pdf';
+    if (usePdf && !pdfSourcePath) {
+      notify('请先选择一份待翻译的 PDF 文档，或切换为翻译下方多图队列', true);
+      return;
+    }
+    if (!usePdf && batchPaths.length === 0) {
+      notify('请先在下方多图队列中添加扫描件图片', true);
+      return;
+    }
+    const baseStem = usePdf
+      ? fileBaseName(pdfSourcePath).replace(/\.pdf$/i, '')
+      : batchTitle.trim() || '扫描文档';
+    const modeTag = pdfTranslateMode === 'bilingualSideBySide' ? '双语左右对照' : '原版式译文';
+    const target = await pickSaveFilePath(
+      `${baseStem}_${modeTag}_${pdfTranslateTargetLang}_${timestampTag()}.pdf`,
+      '双语/译文 PDF (.pdf)',
+      ['pdf']
+    );
+    if (!target) return;
+
+    busyMessage = '正在提取全页版式段落、批量翻译并排版生成矢量译文 PDF…';
+    try {
+      const res = await docTranslatePdfDocument({
+        pdfPath: usePdf ? pdfSourcePath : null,
+        imagePaths: usePdf ? null : batchPaths,
+        password: pdfUnlockPwd.trim() || null,
+        targetLang: pdfTranslateTargetLang,
+        exportMode: pdfTranslateMode,
+        targetPath: target,
+      });
+      pdfTranslateResult = res;
+      notify(
+        `已完成 ${res.pageCount} 页全文版式翻译（共 ${res.translatedBlockCount} 段 · ${res.providerLabel}）：${res.savedPath}`
+      );
+    } catch (e) {
+      notify(`全文版式翻译导出失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Item 15A: Live WebRTC Page-Turn Stillness Auto-Shutter Camera
+  async function startAutoShutterCamera(): Promise<void> {
+    if (cameraActive) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      notify('当前系统环境未开启摄像头访问权限', true);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 1600 },
+          height: { ideal: 1200 },
+          facingMode: 'environment',
+        },
+        audio: false,
+      });
+      cameraStream = stream;
+      cameraActive = true;
+      autoShutterPrevLuma = [];
+      autoShutterState = createInitialPageTurnShutterState(600, 10.5);
+      autoShutterHint = '摄像头已就绪：翻动书页并停稳 0.6 秒将自动触发快门';
+
+      requestAnimationFrame(() => {
+        if (cameraVideoEl && cameraStream) {
+          cameraVideoEl.srcObject = cameraStream;
+          void cameraVideoEl.play().catch(() => {});
+        }
+      });
+
+      cameraPollTimer = setInterval(() => {
+        if (cameraActive && cameraAutoArmed && !cameraEvalBusy) {
+          void pollCameraFrameForAutoShutter(false);
+        }
+      }, 260);
+    } catch (e) {
+      notify(`开启摄像头失败：${String(e)}`, true);
+    }
+  }
+
+  function stopAutoShutterCamera(): void {
+    if (cameraPollTimer) {
+      clearInterval(cameraPollTimer);
+      cameraPollTimer = null;
+    }
+    if (cameraStream) {
+      for (const tr of cameraStream.getTracks()) {
+        tr.stop();
+      }
+      cameraStream = null;
+    }
+    if (cameraVideoEl) {
+      cameraVideoEl.srcObject = null;
+    }
+    cameraActive = false;
+    cameraEvalBusy = false;
+  }
+
+  async function pollCameraFrameForAutoShutter(manualTrigger: boolean): Promise<void> {
+    if (!cameraVideoEl || cameraVideoEl.videoWidth < 32 || cameraVideoEl.videoHeight < 32) {
+      return;
+    }
+    cameraEvalBusy = true;
+    try {
+      const vw = cameraVideoEl.videoWidth;
+      const vh = cameraVideoEl.videoHeight;
+      const scale = Math.min(1, 1440 / Math.max(vw, vh));
+      const cw = Math.max(64, Math.round(vw * scale));
+      const ch = Math.max(64, Math.round(vh * scale));
+      const off = document.createElement('canvas');
+      off.width = cw;
+      off.height = ch;
+      const ctx = off.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(cameraVideoEl, 0, 0, cw, ch);
+      const dataUrl = off.toDataURL('image/jpeg', 0.88);
+
+      const reqState: PageTurnShutterState = manualTrigger
+        ? {
+            ...autoShutterState,
+            phase: 'stabilizing',
+            stillSinceMs: 1,
+            stillnessThresholdMs: 1,
+            minSharpness: 0.5,
+          }
+        : autoShutterState;
+
+      const res = await docEvaluatePageTurnShutter({
+        imageBase64: dataUrl,
+        prevLuma: manualTrigger ? [] : autoShutterPrevLuma,
+        state: reqState,
+        autoEnhance: cameraAutoEnhance,
+        filter: scanFilter,
+      });
+
+      autoShutterState = {
+        ...res.verdict.state,
+        stillnessThresholdMs: 600,
+        minSharpness: 10.5,
+      };
+      autoShutterPrevLuma = res.verdict.downsampledLuma;
+      autoShutterMotion = Math.round(res.verdict.motionScore * 10) / 10;
+      autoShutterSharpness = Math.round(res.verdict.sharpnessScore * 10) / 10;
+      autoShutterHint = res.verdict.hintText;
+
+      if (res.capturedPage) {
+        autoCapturedPages = [...autoCapturedPages, res.capturedPage];
+        if (!batchPaths.includes(res.capturedPage.filePath)) {
+          batchPaths = [...batchPaths, res.capturedPage.filePath];
+        }
+        notify(`自动连拍已捕获第 ${autoCapturedPages.length} 页并同步加入批量导出队列`);
+      }
+    } catch {
+      // Ignore transient frame decode hiccup during camera startup
+    } finally {
+      cameraEvalBusy = false;
+    }
+  }
+
+  async function exportAutoCapturedPagesPdf(): Promise<void> {
+    if (autoCapturedPages.length === 0) return;
+    const target = await pickSaveFilePath(
+      `翻页连拍书籍_${autoCapturedPages.length}页_${timestampTag()}.pdf`,
+      'PDF 文档 (.pdf)',
+      ['pdf']
+    );
+    if (!target) return;
+    busyMessage = `正在将连拍的 ${autoCapturedPages.length} 页合并导出为 PDF…`;
+    try {
+      const paths = autoCapturedPages.map((p) => p.filePath);
+      const saved = await docExportEncryptedPdf(paths, '', target);
+      notify(`已导出连拍多页 PDF：${saved}`);
+    } catch (e) {
+      notify(`导出连拍 PDF 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Item 15B: Sentence-Highlighted SpeechSynthesis TTS Proofreading Reader
+  function speakTtsSentenceAt(idx: number): void {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      notify('当前系统环境暂未启用语音朗读引擎', true);
+      return;
+    }
+    const list = ttsSentences;
+    if (idx < 0 || idx >= list.length) {
+      stopTtsProofread();
+      return;
+    }
+    window.speechSynthesis.cancel();
+    ttsActiveIdx = idx;
+    ttsPlaying = true;
+    ttsPaused = false;
+
+    const utter = new SpeechSynthesisUtterance(list[idx]);
+    utter.rate = ttsRate;
+    const cjkCount = Array.from(list[idx]).filter((c) => c >= '\u4e00' && c <= '\u9fff').length;
+    utter.lang = cjkCount >= 2 ? 'zh-CN' : 'en-US';
+    utter.onend = () => {
+      if (!ttsPlaying || disposed) return;
+      if (idx + 1 < ttsSentences.length) {
+        speakTtsSentenceAt(idx + 1);
+      } else {
+        ttsPlaying = false;
+        ttsPaused = false;
+        ttsActiveIdx = -1;
+      }
+    };
+    utter.onerror = () => {
+      ttsPlaying = false;
+      ttsPaused = false;
+    };
+    window.speechSynthesis.speak(utter);
+  }
+
+  function startOrResumeTtsProofread(): void {
+    if (ttsSentences.length === 0) {
+      notify('请先识别或输入正文内容后再启动语音朗读校对', true);
+      return;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window && ttsPaused) {
+      window.speechSynthesis.resume();
+      ttsPaused = false;
+      ttsPlaying = true;
+      return;
+    }
+    const startIdx = ttsActiveIdx >= 0 && ttsActiveIdx < ttsSentences.length ? ttsActiveIdx : 0;
+    speakTtsSentenceAt(startIdx);
+  }
+
+  function pauseTtsProofread(): void {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window && ttsPlaying) {
+      window.speechSynthesis.pause();
+      ttsPaused = true;
+    }
+  }
+
+  function stopTtsProofread(): void {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    ttsPlaying = false;
+    ttsPaused = false;
+    ttsActiveIdx = -1;
+  }
 </script>
 
 <div class="doc-studio-root" class:drag-over={dragOver}>
@@ -2132,6 +2913,7 @@
         class={`btn btn-sm ${subTab === 'idcloud' ? 'btn-primary' : 'btn-secondary'}`}
         onclick={() => {
           subTab = 'idcloud';
+          void refreshPersonalVault();
           void refreshCloudSources();
         }}
       >
@@ -2189,6 +2971,21 @@
           >
             <Icon name="folder" size={15} />
             <span>{scanSourcePath ? '更换照片' : '选择文档 / 试卷照片'}</span>
+          </button>
+
+          <button
+            type="button"
+            class={`btn btn-sm ${showAutoShutterPanel ? 'btn-soft' : 'btn-secondary'}`}
+            aria-label="切换免手触翻页静止自动连拍面板"
+            onclick={() => {
+              showAutoShutterPanel = !showAutoShutterPanel;
+              if (!showAutoShutterPanel && cameraActive) {
+                stopAutoShutterCamera();
+              }
+            }}
+          >
+            <Icon name="camera" size={13} />
+            <span>免手触翻页连拍{autoCapturedPages.length > 0 ? ` (${autoCapturedPages.length})` : ''}</span>
           </button>
 
           {#if scanSourcePath}
@@ -2282,7 +3079,7 @@
           <div class="filter-label-row">
             <span class="filter-heading">
               <Icon name="sliders" size={14} />
-              <span>8 种文档增强与试卷去手写滤镜</span>
+              <span>9 种文档增强、屏幕去摩尔纹与试卷去手写滤镜</span>
             </span>
             <span class="filter-hint">{activeFilterMeta.hint}</span>
           </div>
@@ -2302,26 +3099,164 @@
           </div>
         </div>
 
+        {#if showAutoShutterPanel}
+          <div class="auto-shutter-panel">
+            <div class="studio-section-head">
+              <h3 class="studio-section-title">
+                <span class="sec-icon"><Icon name="camera" size={15} /></span>
+                <span>免手触翻页静止自动连拍（运动峰值监测 + 600ms 稳像合焦快门）</span>
+                {#if autoCapturedPages.length > 0}
+                  <span class="studio-count-pill">已连拍 {autoCapturedPages.length} 页</span>
+                {/if}
+              </h3>
+              <div class="batch-head-actions">
+                <label class="checkbox-row">
+                  <input
+                    type="checkbox"
+                    aria-label="开启翻页静止自动触发快门"
+                    bind:checked={cameraAutoArmed}
+                  />
+                  <span>自动翻页快门</span>
+                </label>
+                <label class="checkbox-row">
+                  <input
+                    type="checkbox"
+                    aria-label="连拍后自动执行寻边拉直与当前增强滤镜"
+                    bind:checked={cameraAutoEnhance}
+                  />
+                  <span>自动寻边与滤镜增强</span>
+                </label>
+                {#if !cameraActive}
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    aria-label="启动摄像头开始翻页自动连拍"
+                    onclick={startAutoShutterCamera}
+                  >
+                    <Icon name="video" size={13} />
+                    <span>开启摄像头连拍</span>
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="btn btn-soft btn-sm"
+                    aria-label="立即手动抓拍当前书页"
+                    onclick={() => pollCameraFrameForAutoShutter(true)}
+                  >
+                    <Icon name="camera" size={13} />
+                    <span>手动抓拍一页</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-sm"
+                    aria-label="停止摄像头连拍"
+                    onclick={stopAutoShutterCamera}
+                  >
+                    <Icon name="square" size={12} />
+                    <span>关闭摄像头</span>
+                  </button>
+                {/if}
+                {#if autoCapturedPages.length > 0}
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    aria-label="将已连拍书页一键导出为多页 PDF"
+                    onclick={exportAutoCapturedPagesPdf}
+                  >
+                    <Icon name="download" size={13} />
+                    <span>合成 PDF ({autoCapturedPages.length} 页)</span>
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            <div class="pdf-meta-strip">
+              <span class="meta-pill">{autoShutterHint}</span>
+              <span class="meta-pill mono">帧间运动度：{autoShutterMotion}</span>
+              <span class="meta-pill mono">对焦清晰度：{autoShutterSharpness}</span>
+            </div>
+
+            {#if cameraActive}
+              <div class="camera-live-stage">
+                <video
+                  bind:this={cameraVideoEl}
+                  class="camera-video-el"
+                  autoplay
+                  playsinline
+                  muted
+                ></video>
+              </div>
+            {/if}
+
+            {#if autoCapturedPages.length > 0}
+              <div class="auto-captures-strip">
+                {#each autoCapturedPages as cap, cIdx (cap.frameId)}
+                  <div class="auto-cap-thumb">
+                    <img src={frameUrl(cap.frameId)} alt={`连拍第 ${cIdx + 1} 页`} draggable="false" />
+                    <div class="auto-cap-foot">
+                      <span class="mono">P{cIdx + 1}</span>
+                      <button
+                        type="button"
+                        class="btn-icon"
+                        aria-label={`载入连拍第 ${cIdx + 1} 页到精修台`}
+                        onclick={() => loadScanSourceImage(cap.filePath)}
+                      >
+                        <Icon name="edit" size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-icon"
+                        aria-label={`移除连拍第 ${cIdx + 1} 页`}
+                        onclick={() => {
+                          autoCapturedPages = autoCapturedPages.filter((_, i) => i !== cIdx);
+                        }}
+                      >
+                        <Icon name="trash" size={11} />
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         {#if scanSourcePath && showBookModePanel}
           <div class="inline-wm-bar book-mode-bar">
             <Icon name="book-open" size={14} />
             <strong>拍书模式：</strong>
             <label class="checkbox-row">
-              <input type="checkbox" bind:checked={bookSplitSpread} />
+              <input
+                type="checkbox"
+                aria-label="启用双页中缝自动拆页"
+                bind:checked={bookSplitSpread}
+              />
               <span>双页中缝自动拆页</span>
             </label>
             {#if bookSplitSpread}
               <label class="checkbox-row">
-                <input type="checkbox" bind:checked={bookRightToLeft} />
+                <input
+                  type="checkbox"
+                  aria-label="启用古籍竖排右翻页序"
+                  bind:checked={bookRightToLeft}
+                />
                 <span>古籍竖排右翻页序</span>
               </label>
             {/if}
             <label class="checkbox-row">
-              <input type="checkbox" bind:checked={bookDecurveSpine} />
+              <input
+                type="checkbox"
+                aria-label="启用书脊曲面拉直与去阴影"
+                bind:checked={bookDecurveSpine}
+              />
               <span>书脊曲面拉直与去阴影</span>
             </label>
             <label class="checkbox-row">
-              <input type="checkbox" bind:checked={bookEraseFingers} />
+              <input
+                type="checkbox"
+                aria-label="启用边缘按压手指智能擦除"
+                bind:checked={bookEraseFingers}
+              />
               <span>边缘按压手指智能擦除</span>
             </label>
             <button
@@ -2348,6 +3283,7 @@
                     <button
                       type="button"
                       class="btn btn-secondary btn-sm"
+                      aria-label={`复制 ${bp.label} 到剪贴板`}
                       onclick={() => copyFrameResult({ frameId: bp.frameId, width: bp.width, height: bp.height })}
                     >
                       复制
@@ -2355,6 +3291,7 @@
                     <button
                       type="button"
                       class="btn btn-primary btn-sm"
+                      aria-label={`保存 ${bp.label} 为 PNG`}
                       onclick={() => saveFrameAs({ frameId: bp.frameId, width: bp.width, height: bp.height }, 'png', 'PinShot_Book')}
                     >
                       保存 PNG
@@ -2362,6 +3299,7 @@
                     <button
                       type="button"
                       class="btn btn-soft btn-sm"
+                      aria-label={`保存 ${bp.label} 为 PDF`}
                       onclick={() => saveFrameAs({ frameId: bp.frameId, width: bp.width, height: bp.height }, 'pdf', 'PinShot_Book')}
                     >
                       保存 PDF
@@ -2384,6 +3322,7 @@
               type="text"
               class="studio-input studio-input-sm"
               placeholder="留空不加水印，例如：内部核验专用"
+              aria-label="扫描成片斜向防盗水印文字"
               bind:value={scanWatermarkText}
             />
             <button
@@ -2716,6 +3655,7 @@
             <button
               type="button"
               class="btn btn-soft btn-sm"
+              aria-label="解析并转换输入的数学或化学公式"
               onclick={runManualOrImageFormulaParse}
             >
               转换公式
@@ -2751,6 +3691,7 @@
               <button
                 type="button"
                 class="btn btn-soft btn-sm"
+                aria-label="识别并转换当前公式"
                 onclick={runManualOrImageFormulaParse}
               >
                 识别转换公式
@@ -2771,6 +3712,7 @@
                       <button
                         type="button"
                         class="btn btn-primary btn-sm"
+                        aria-label="复制 LaTeX 公式代码"
                         onclick={() => copyPlainText(fm.latex, 'LaTeX 公式')}
                       >
                         复制 LaTeX
@@ -2778,6 +3720,7 @@
                       <button
                         type="button"
                         class="btn btn-secondary btn-sm"
+                        aria-label="复制标准 MathML 公式代码"
                         onclick={() => copyPlainText(fm.mathml, '标准 MathML 公式')}
                       >
                         复制 MathML
@@ -2785,6 +3728,7 @@
                       <button
                         type="button"
                         class="btn btn-soft btn-sm"
+                        aria-label="复制 Word 原生公式代码"
                         onclick={() => copyPlainText(fm.omml, 'Word 原生公式代码')}
                       >
                         复制 Word 公式
@@ -2944,26 +3888,87 @@
             <div class="studio-section-head">
               <h3 class="studio-section-title">
                 <span class="sec-icon"><Icon name="book-open" size={15} /></span>
-                <span>识别正文段落</span>
+                <span>识别正文段落 &amp; 语音朗读校对</span>
                 {#if ocrResult}
                   <span class="studio-count-pill">{ocrResult.charCount} 字</span>
                 {/if}
               </h3>
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm"
-                aria-label="复制全部识别正文"
-                onclick={() => copyPlainText(editableOcrText, '识别正文')}
-              >
-                <Icon name="copy" size={13} />
-                <span>复制全文</span>
-              </button>
+              <div class="batch-head-actions">
+                <select
+                  class="studio-select studio-select-xs"
+                  aria-label="语音朗读校对倍速"
+                  bind:value={ttsRate}
+                >
+                  <option value={0.8}>0.8x 慢速校对</option>
+                  <option value={1.0}>1.0x 标准语速</option>
+                  <option value={1.25}>1.25x 轻快</option>
+                  <option value={1.5}>1.5x 倍速</option>
+                </select>
+                {#if !ttsPlaying || ttsPaused}
+                  <button
+                    type="button"
+                    class="btn btn-soft btn-sm"
+                    aria-label={ttsPaused ? '继续语音朗读校对' : '开始逐句语音朗读校对'}
+                    disabled={!editableOcrText.trim()}
+                    onclick={startOrResumeTtsProofread}
+                  >
+                    <Icon name="volume-2" size={13} />
+                    <span>{ttsPaused ? '继续朗读' : '语音朗读校对'}</span>
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    aria-label="暂停语音朗读"
+                    onclick={pauseTtsProofread}
+                  >
+                    <Icon name="pause" size={12} />
+                    <span>暂停</span>
+                  </button>
+                {/if}
+                {#if ttsPlaying || ttsPaused}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    aria-label="停止语音朗读"
+                    onclick={stopTtsProofread}
+                  >
+                    <Icon name="square" size={12} />
+                    <span>停止</span>
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="复制全部识别正文"
+                  onclick={() => copyPlainText(editableOcrText, '识别正文')}
+                >
+                  <Icon name="copy" size={13} />
+                  <span>复制全文</span>
+                </button>
+              </div>
             </div>
+
+            {#if ttsSentences.length > 0 && (ttsPlaying || ttsPaused)}
+              <div class="tts-sentence-strip" role="region" aria-label="逐句高亮跟读校对区">
+                {#each ttsSentences as sent, sIdx (sIdx)}
+                  <button
+                    type="button"
+                    class={`tts-sent-chip ${sIdx === ttsActiveIdx ? 'speaking' : ''}`}
+                    aria-label={`点击从第 ${sIdx + 1} 句开始朗读`}
+                    onclick={() => speakTtsSentenceAt(sIdx)}
+                  >
+                    {sent}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
             <textarea
               class="ocr-textarea"
               rows={14}
               aria-label="可编辑识别正文结果"
-              placeholder="识别后的智能分段正文将显示在这里，支持直接修改与复制…"
+              placeholder="识别后的智能分段正文将显示在这里，支持直接修改与逐句语音跟读校对…"
               bind:value={editableOcrText}
             ></textarea>
           </div>
@@ -3000,11 +4005,11 @@
               <button
                 type="button"
                 class="btn btn-soft btn-sm"
-                aria-label="打开 PDF 可视化页面编排与涂改签章编辑器"
+                aria-label="打开 PDF 可视化页面编排、多页骑缝章与表单填写编辑器"
                 onclick={() => (showPdfVisualEditor = true)}
               >
                 <Icon name="edit" size={13} />
-                <span>可视化页面编辑 / 涂改改字 / 盖红章</span>
+                <span>可视化编辑 / 涂改改字 / 骑缝红章 / 表单填写</span>
               </button>
             {/if}
           </div>
@@ -3159,11 +4164,11 @@
             </div>
           </div>
 
-          <!-- 5. PDF Multi-Format Convert -->
+          <!-- 5. PDF Multi-Format High-Fidelity Convert -->
           <div class="tool-tile tool-tile-wide">
             <div class="tool-tile-head">
               <Icon name="sparkles" size={15} />
-              <strong>PDF 全格式互转（图片 / 可编辑 Word / Excel 表格 / 可编辑 PPT / Markdown）</strong>
+              <strong>PDF 高保真全格式互转（电子版保留原字号色彩、矢量框线表格与可点击链接 / 扫描版自动识字）</strong>
             </div>
             <div class="tool-inline-row wrap-row">
               <select
@@ -3235,6 +4240,97 @@
                 <span>立即导出标准 PDF</span>
               </button>
             </div>
+          </div>
+
+          <!-- 5c. Item 13: Multi-Page PDF / Batch Scan Full-Document Layout & Bilingual Translation -->
+          <div class="tool-tile tool-tile-wide">
+            <div class="tool-tile-head">
+              <Icon name="globe" size={15} />
+              <strong>多页 PDF / 扫描件全文版式翻译与左右双语对照导出</strong>
+            </div>
+            <p class="tool-tile-desc">
+              自动提取多页文档版式段落并批量翻译，支持「原版式译文回填 PDF」或「左原文 · 右译文双栏对照双语 PDF」。
+            </p>
+            <div class="tool-inline-row wrap-row">
+              <select
+                class="studio-select"
+                aria-label="选择全文翻译文档来源"
+                bind:value={pdfTranslateSourceKind}
+              >
+                <option value="pdf">翻译上方已选 PDF 文档</option>
+                <option value="batch">翻译下方多图批量队列（{batchPaths.length} 页）</option>
+              </select>
+
+              <select
+                class="studio-select"
+                aria-label="选择翻译目标语言"
+                bind:value={pdfTranslateTargetLang}
+              >
+                <option value="zh-CN">目标语言：简体中文</option>
+                <option value="zh-TW">目标语言：繁体中文</option>
+                <option value="en">目标语言：英语 (English)</option>
+                <option value="ja">目标语言：日语 (日本語)</option>
+                <option value="ko">目标语言：韩语 (한국어)</option>
+                <option value="de">目标语言：德语 (Deutsch)</option>
+                <option value="fr">目标语言：法语 (Français)</option>
+                <option value="es">目标语言：西班牙语 (Español)</option>
+              </select>
+
+              <select
+                class="studio-select"
+                aria-label="选择译文 PDF 排版导出模式"
+                bind:value={pdfTranslateMode}
+              >
+                <option value="bilingualSideBySide">左右双栏：原文-译文双语对照 PDF</option>
+                <option value="inPlace">原版式覆盖：原位译文回填 PDF</option>
+              </select>
+
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="执行全文版式翻译并导出 PDF"
+                disabled={
+                  (pdfTranslateSourceKind === 'pdf' && !pdfSourcePath) ||
+                  (pdfTranslateSourceKind === 'batch' && batchPaths.length === 0) ||
+                  Boolean(busyMessage)
+                }
+                onclick={runFullDocumentPdfTranslate}
+              >
+                <Icon name="globe" size={13} />
+                <span>翻译并导出 PDF</span>
+              </button>
+            </div>
+
+            {#if pdfTranslateResult && pdfTranslateResult.previewPairs.length > 0}
+              <div class="bilingual-preview-box">
+                <div class="pdf-meta-strip">
+                  <span class="meta-pill pill-ok">
+                    已导出 {pdfTranslateResult.pageCount} 页 · 共 {pdfTranslateResult.translatedBlockCount} 段（{pdfTranslateResult.providerLabel}）
+                  </span>
+                  <span class="meta-pill mono">{fileBaseName(pdfTranslateResult.savedPath)}</span>
+                </div>
+                <div class="table-scroll bilingual-table-scroll">
+                  <table class="editable-table">
+                    <thead>
+                      <tr class="header-row">
+                        <td class="row-num-cell">页码</td>
+                        <td>原文段落</td>
+                        <td>对应译文</td>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {#each pdfTranslateResult.previewPairs.slice(0, 12) as pair, pIdx (pIdx)}
+                        <tr>
+                          <td class="row-num-cell mono">P{pair.pageNumber}</td>
+                          <td>{pair.sourceText}</td>
+                          <td>{pair.translatedText}</td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            {/if}
           </div>
 
           <!-- 6. Multi-PDF Merge -->
@@ -3410,17 +4506,26 @@
               type="text"
               class="studio-input"
               placeholder="输入文档标题"
+              aria-label="批量导出文档标题"
               bind:value={batchTitle}
             />
           </div>
 
           <label class="checkbox-row">
-            <input type="checkbox" bind:checked={batchRunOcr} />
+            <input
+              type="checkbox"
+              aria-label="批量导出时启用离线识字提取正文与表格"
+              bind:checked={batchRunOcr}
+            />
             <span>启用离线识字（Word 写入正文与原生表格 · PPT 生成定位文本框）</span>
           </label>
 
           <label class="checkbox-row">
-            <input type="checkbox" bind:checked={batchDocxIncludeImages} />
+            <input
+              type="checkbox"
+              aria-label="导出 Word 时同时嵌入原始扫描页图片"
+              bind:checked={batchDocxIncludeImages}
+            />
             <span>导出 Word 时同时嵌入原始扫描页图片（取消则仅导出纯文本与表格）</span>
           </label>
 
@@ -3429,6 +4534,7 @@
             <select
               id="doc-batch-pptx-mode"
               class="studio-select"
+              aria-label="批量导出 PPT 演示文稿排版模式"
               bind:value={batchPptxMode}
             >
               {#each PPTX_MODES as pm (pm.id)}
@@ -3445,6 +4551,7 @@
                 type={showBatchPwd ? 'text' : 'password'}
                 class="studio-input"
                 placeholder="可选：设置 128 位 PDF 打开密码"
+                aria-label="批量导出 PDF 打开密码"
                 bind:value={batchPdfPassword}
               />
               <button
@@ -3501,9 +4608,22 @@
   {#if subTab === 'protools'}
     <section class="doc-panel-stack">
       <div class="card toolbar-card">
-        <div class="toolbar-row" role="tablist" aria-label="四大行业专项工具">
+        <div class="toolbar-row" role="tablist" aria-label="五大行业与教育专项工具">
           <button
             type="button"
+            aria-label="切换到试卷自动切题、错题本与一键重排 A4 练习卷"
+            class={`btn btn-sm ${activeProTool === 'mistake' ? 'btn-primary' : 'btn-secondary'}`}
+            onclick={() => {
+              activeProTool = 'mistake';
+              void loadMistakeBankList();
+            }}
+          >
+            <Icon name="book-open" size={14} />
+            <span>试卷切题与错题本组卷 (.pdf)</span>
+          </button>
+          <button
+            type="button"
+            aria-label="切换到批量发票报销汇总表"
             class={`btn btn-sm ${activeProTool === 'invoice' ? 'btn-primary' : 'btn-secondary'}`}
             onclick={() => (activeProTool = 'invoice')}
           >
@@ -3512,6 +4632,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到合同防篡改逐字比对"
             class={`btn btn-sm ${activeProTool === 'contract' ? 'btn-primary' : 'btn-secondary'}`}
             onclick={() => (activeProTool = 'contract')}
           >
@@ -3520,6 +4641,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到拍照自动计数工具"
             class={`btn btn-sm ${activeProTool === 'counter' ? 'btn-primary' : 'btn-secondary'}`}
             onclick={() => (activeProTool = 'counter')}
           >
@@ -3528,6 +4650,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到名片提取转通讯录"
             class={`btn btn-sm ${activeProTool === 'vcard' ? 'btn-primary' : 'btn-secondary'}`}
             onclick={() => (activeProTool = 'vcard')}
           >
@@ -3537,7 +4660,255 @@
         </div>
       </div>
 
-      {#if activeProTool === 'invoice'}
+      {#if activeProTool === 'mistake'}
+        <div class="card sub-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="scissors" size={15} /></span>
+              <span>试卷单题自动切分 &amp; 手写红蓝批改笔迹自动擦除</span>
+              {#if extractedQuestions.length > 0}
+                <span class="studio-count-pill">切出 {extractedQuestions.length} 题</span>
+              {/if}
+            </h3>
+            <div class="batch-head-actions">
+              <label class="checkbox-row">
+                <input
+                  type="checkbox"
+                  aria-label="切题时自动擦除手写与红蓝批改笔迹"
+                  bind:checked={examEraseHandwriting}
+                />
+                <span>自动擦除手写与红蓝笔迹</span>
+              </label>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="选择试卷照片并自动切题"
+                disabled={Boolean(busyMessage)}
+                onclick={pickExamPaperAndExtract}
+              >
+                <Icon name="folder" size={13} />
+                <span>{examSourcePath ? '更换试卷照片' : '选择试卷照片自动切题'}</span>
+              </button>
+              {#if examSourcePath}
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="重新执行试卷切题"
+                  disabled={Boolean(busyMessage)}
+                  onclick={runExamQuestionSegmentation}
+                >
+                  <Icon name="refresh" size={13} />
+                  <span>重新切题</span>
+                </button>
+              {/if}
+              {#if extractedQuestions.length > 0}
+                <button
+                  type="button"
+                  class="btn btn-soft btn-sm"
+                  aria-label="将切出的全部题目一键存入错题本"
+                  disabled={Boolean(busyMessage)}
+                  onclick={saveAllExtractedQuestionsToBank}
+                >
+                  <Icon name="plus" size={13} />
+                  <span>全部存入错题本 ({extractedQuestions.length})</span>
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          {#if extractedQuestions.length === 0}
+            <div class="batch-empty">
+              <Icon name="book-open" size={26} />
+              <p>导入整页试卷或作业照片，自动识别 `1.`、`2、`、`(1)`、`一、` 等题号与空白分界线拆分为独立题目卡片，自动擦除作答与批改笔迹并归档至下方错题本。</p>
+            </div>
+          {:else}
+            <div class="mistake-crops-grid">
+              {#each extractedQuestions as q (q.frameId)}
+                <div class="mistake-crop-card">
+                  <div class="mistake-crop-head">
+                    <span class="batch-index mono">题 {q.questionNumber}</span>
+                    <span class="field-cat-tag">{q.subjectGuess}</span>
+                    <span class="mistake-snip">{q.previewText}</span>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      aria-label={`将第 ${q.questionNumber} 题加入错题本`}
+                      onclick={() => saveExtractedQuestionToBank(q)}
+                    >
+                      <Icon name="plus" size={12} />
+                      <span>收进错题本</span>
+                    </button>
+                  </div>
+                  <div class="mistake-crop-img-wrap">
+                    <img src={frameUrl(q.frameId)} alt={`第 ${q.questionNumber} 题洁净题面`} draggable="false" />
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <div class="card sub-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="star" size={15} /></span>
+              <span>本地错题本（{mistakeBankItems.length} 题）&amp; 一键重排 A4 打印练习卷</span>
+              {#if selectedMistakeIds.length > 0}
+                <span class="studio-count-pill">已选 {selectedMistakeIds.length} 题</span>
+              {/if}
+            </h3>
+            <div class="batch-head-actions">
+              <select
+                class="studio-select studio-select-xs"
+                aria-label="按学科筛选错题本"
+                bind:value={mistakeSubjectFilter}
+                onchange={() => void loadMistakeBankList()}
+              >
+                <option value="全部">全部学科</option>
+                <option value="数学">数学</option>
+                <option value="物理">物理</option>
+                <option value="化学">化学</option>
+                <option value="英语">英语</option>
+                <option value="语文">语文</option>
+                <option value="综合">综合</option>
+              </select>
+              {#if mistakeBankItems.length > 0}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  aria-label="全选或取消全选当前错题"
+                  onclick={() => {
+                    if (selectedMistakeIds.length === mistakeBankItems.length) {
+                      selectedMistakeIds = [];
+                    } else {
+                      selectedMistakeIds = mistakeBankItems.map((it) => it.id);
+                    }
+                  }}
+                >
+                  {selectedMistakeIds.length === mistakeBankItems.length ? '取消全选' : '全选本页'}
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          <div class="tool-inline-row wrap-row">
+            <input
+              type="text"
+              class="studio-input studio-input-sm"
+              placeholder="练习卷主标题"
+              aria-label="A4 错题练习卷标题"
+              bind:value={practicePaperTitle}
+            />
+            <input
+              type="text"
+              class="studio-input studio-input-wide"
+              placeholder="卷头科目与考生栏"
+              aria-label="练习卷科目与姓名栏"
+              bind:value={practiceSubjectHeader}
+            />
+            <select
+              class="studio-select studio-select-xs"
+              aria-label="每题下方预留空白作答区间距"
+              bind:value={practiceAnswerSpacing}
+            >
+              <option value="compact">作答留白：紧凑</option>
+              <option value="standard">作答留白：标准</option>
+              <option value="spacious">作答留白：宽裕</option>
+            </select>
+            <label class="checkbox-row">
+              <input
+                type="checkbox"
+                aria-label="卷尾附加参考答案与错因解析页"
+                bind:checked={practiceIncludeAnswerKey}
+              />
+              <span>附卷尾答案解析页</span>
+            </label>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              aria-label="一键排版导出标准 A4 错题练习卷 PDF"
+              disabled={mistakeBankItems.length === 0 || Boolean(busyMessage)}
+              onclick={exportMistakePracticeExamPdf}
+            >
+              <Icon name="download" size={13} />
+              <span>
+                导出 A4 练习卷 PDF ({selectedMistakeIds.length > 0 ? selectedMistakeIds.length : mistakeBankItems.length} 题)
+              </span>
+            </button>
+          </div>
+
+          {#if mistakeBankItems.length === 0}
+            <div class="batch-empty">
+              <Icon name="star" size={24} />
+              <p>错题本目前为空。在上方导入试卷切题后点击「收进错题本」，即可随时勾选多道错题一键排版打印干净的 A4 专项练习卷。</p>
+            </div>
+          {:else}
+            <div class="mistake-bank-list">
+              {#each mistakeBankItems as mk (mk.id)}
+                <div class={`mistake-bank-row ${selectedMistakeIds.includes(mk.id) ? 'selected' : ''}`}>
+                  <div class="mistake-bank-left">
+                    <input
+                      type="checkbox"
+                      aria-label={`勾选错题 ${mk.title} 加入组卷`}
+                      checked={selectedMistakeIds.includes(mk.id)}
+                      onchange={() => toggleMistakeSelection(mk.id)}
+                    />
+                    {#if mk.previewFrameId}
+                      <img
+                        src={frameUrl(mk.previewFrameId)}
+                        alt={mk.title}
+                        class="mistake-bank-thumb"
+                        draggable="false"
+                      />
+                    {/if}
+                  </div>
+                  <div class="mistake-bank-body">
+                    <div class="mistake-crop-head">
+                      <span class="field-cat-tag">{mk.subject}</span>
+                      <strong>{mk.title}</strong>
+                      <button
+                        type="button"
+                        class={`preset-chip ${mk.mastery === 'mastered' ? 'chip-mastered' : ''}`}
+                        aria-label={`切换错题 ${mk.title} 掌握状态`}
+                        onclick={() =>
+                          updateMistakeItemNoteOrMastery(
+                            mk,
+                            mk.noteOrAnswer,
+                            mk.mastery === 'mastered' ? 'unmastered' : 'mastered'
+                          )}
+                      >
+                        {mk.mastery === 'mastered' ? '✓ 已掌握' : '待巩固'}
+                      </button>
+                      <div class="toolbar-spacer"></div>
+                      <button
+                        type="button"
+                        class="btn-icon"
+                        aria-label={`从错题本删除 ${mk.title}`}
+                        onclick={() => removeMistakeItem(mk.id)}
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      class="studio-input studio-input-full-sm"
+                      placeholder="补充错因归纳或标准答案解析（开启卷尾答案页时将自动排版附后）…"
+                      aria-label={`编辑错题 ${mk.title} 的解析笔记`}
+                      value={mk.noteOrAnswer}
+                      onchange={(e) =>
+                        updateMistakeItemNoteOrMastery(
+                          mk,
+                          (e.currentTarget as HTMLInputElement).value,
+                          mk.mastery
+                        )}
+                    />
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else if activeProTool === 'invoice'}
         <div class="card sub-card">
           <div class="studio-section-head">
             <h3 class="studio-section-title">
@@ -3546,7 +4917,12 @@
               <span class="studio-count-pill">{invoicePaths.length} 张</span>
             </h3>
             <div class="batch-head-actions">
-              <button type="button" class="btn btn-secondary btn-sm" onclick={addInvoiceFiles}>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="添加待解析的电子发票文件"
+                onclick={addInvoiceFiles}
+              >
                 <Icon name="plus" size={13} />
                 <span>添加发票文件</span>
               </button>
@@ -3554,6 +4930,7 @@
                 <button
                   type="button"
                   class="btn btn-ghost btn-sm"
+                  aria-label="清空已选发票列表"
                   onclick={() => {
                     invoicePaths = [];
                     invoiceReport = null;
@@ -3565,6 +4942,7 @@
               <button
                 type="button"
                 class="btn btn-soft btn-sm"
+                aria-label="开始批量发票税额核验与查重"
                 disabled={invoicePaths.length === 0 || Boolean(busyMessage)}
                 onclick={() => runBatchInvoiceParse(false)}
               >
@@ -3573,6 +4951,7 @@
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
+                aria-label="导出财务电子发票报销汇总表"
                 disabled={invoicePaths.length === 0 || Boolean(busyMessage)}
                 onclick={() => runBatchInvoiceParse(true)}
               >
@@ -3669,7 +5048,11 @@
             </h3>
             <div class="batch-head-actions">
               <label class="checkbox-row">
-                <input type="checkbox" bind:checked={contractOnlyDiffs} />
+                <input
+                  type="checkbox"
+                  aria-label="仅显示存在差异的合同条款"
+                  bind:checked={contractOnlyDiffs}
+                />
                 <span>仅看差异条款</span>
               </label>
               <select
@@ -3684,6 +5067,7 @@
               <button
                 type="button"
                 class="btn btn-soft btn-sm"
+                aria-label="立即执行双版本合同逐字比对"
                 disabled={!contractLeftPath || !contractRightPath || Boolean(busyMessage)}
                 onclick={() => runContractComparison(false)}
               >
@@ -3692,6 +5076,7 @@
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
+                aria-label="导出合同防篡改比对报告"
                 disabled={!contractLeftPath || !contractRightPath || Boolean(busyMessage)}
                 onclick={() => runContractComparison(true)}
               >
@@ -3708,6 +5093,7 @@
                 <button
                   type="button"
                   class="btn btn-secondary btn-sm"
+                  aria-label="选择基准底稿合同文件"
                   onclick={() => pickContractSide('left')}
                 >
                   <Icon name="folder" size={13} />
@@ -3726,6 +5112,7 @@
                 <button
                   type="button"
                   class="btn btn-secondary btn-sm"
+                  aria-label="选择待核验签署版合同文件"
                   onclick={() => pickContractSide('right')}
                 >
                   <Icon name="folder" size={13} />
@@ -3788,11 +5175,20 @@
               {/if}
             </h3>
             <div class="batch-head-actions">
-              <button type="button" class="btn btn-secondary btn-sm" onclick={pickCountObjectImage}>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="选择需要自动计数的物品照片"
+                onclick={pickCountObjectImage}
+              >
                 <Icon name="folder" size={13} />
                 <span>{countImagePath ? '更换照片' : '选择物品照片'}</span>
               </button>
-              <select class="studio-select studio-select-sm" bind:value={countPreset}>
+              <select
+                class="studio-select studio-select-sm"
+                aria-label="选择自动计数目标类别预设"
+                bind:value={countPreset}
+              >
                 <option value="steel_pipe">钢管端面</option>
                 <option value="timber_log">原木木材</option>
                 <option value="pill_capsule">药片胶囊</option>
@@ -3806,12 +5202,14 @@
                   min="0.20"
                   max="0.90"
                   step="0.05"
+                  aria-label="调整目标检测灵敏度"
                   bind:value={countSensitivity}
                 />
               </label>
               <button
                 type="button"
                 class="btn btn-soft btn-sm"
+                aria-label="重新执行自动计数"
                 disabled={!countImagePath || Boolean(busyMessage)}
                 onclick={runObjectAutoCount}
               >
@@ -3820,6 +5218,7 @@
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
+                aria-label="保存带编号圈注的计数凭证图"
                 disabled={!countImagePath || countMarkers.length === 0 || Boolean(busyMessage)}
                 onclick={exportCountedProof}
               >
@@ -3863,7 +5262,12 @@
                 <span class="sec-icon"><Icon name="user-check" size={15} /></span>
                 <span>纸质名片识别与联系人核对</span>
               </h3>
-              <button type="button" class="btn btn-primary btn-sm" onclick={pickBusinessCardPhoto}>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="选择纸质名片照片进行识别"
+                onclick={pickBusinessCardPhoto}
+              >
                 <Icon name="folder" size={13} />
                 <span>{bcardImagePath ? '更换名片照片' : '选择名片照片'}</span>
               </button>
@@ -3872,56 +5276,111 @@
             <div class="quick-cloud-row">
               <div class="option-group">
                 <label class="field-label" for="bc-name">姓名</label>
-                <input id="bc-name" type="text" class="studio-input" bind:value={bcardFields.fullName} />
+                <input
+                  id="bc-name"
+                  type="text"
+                  class="studio-input"
+                  aria-label="名片联系人姓名"
+                  bind:value={bcardFields.fullName}
+                />
               </div>
               <div class="option-group">
                 <label class="field-label" for="bc-title">职务 / 头衔</label>
-                <input id="bc-title" type="text" class="studio-input" bind:value={bcardFields.title} />
+                <input
+                  id="bc-title"
+                  type="text"
+                  class="studio-input"
+                  aria-label="名片联系人职务或头衔"
+                  bind:value={bcardFields.title}
+                />
               </div>
             </div>
 
             <div class="quick-cloud-row">
               <div class="option-group">
                 <label class="field-label" for="bc-comp">公司 / 机构</label>
-                <input id="bc-comp" type="text" class="studio-input" bind:value={bcardFields.company} />
+                <input
+                  id="bc-comp"
+                  type="text"
+                  class="studio-input"
+                  aria-label="名片联系人公司或机构"
+                  bind:value={bcardFields.company}
+                />
               </div>
               <div class="option-group">
                 <label class="field-label" for="bc-dept">部门</label>
-                <input id="bc-dept" type="text" class="studio-input" bind:value={bcardFields.department} />
+                <input
+                  id="bc-dept"
+                  type="text"
+                  class="studio-input"
+                  aria-label="名片联系人所属部门"
+                  bind:value={bcardFields.department}
+                />
               </div>
             </div>
 
             <div class="quick-cloud-row">
               <div class="option-group">
                 <label class="field-label" for="bc-mob">手机号码</label>
-                <input id="bc-mob" type="text" class="studio-input mono" bind:value={bcardFields.mobile} />
+                <input
+                  id="bc-mob"
+                  type="text"
+                  class="studio-input mono"
+                  aria-label="名片联系人手机号码"
+                  bind:value={bcardFields.mobile}
+                />
               </div>
               <div class="option-group">
                 <label class="field-label" for="bc-tel">办公固话</label>
-                <input id="bc-tel" type="text" class="studio-input mono" bind:value={bcardFields.phone} />
+                <input
+                  id="bc-tel"
+                  type="text"
+                  class="studio-input mono"
+                  aria-label="名片联系人办公固话"
+                  bind:value={bcardFields.phone}
+                />
               </div>
             </div>
 
             <div class="quick-cloud-row">
               <div class="option-group">
                 <label class="field-label" for="bc-mail">电子邮箱</label>
-                <input id="bc-mail" type="text" class="studio-input mono" bind:value={bcardFields.email} />
+                <input
+                  id="bc-mail"
+                  type="text"
+                  class="studio-input mono"
+                  aria-label="名片联系人电子邮箱"
+                  bind:value={bcardFields.email}
+                />
               </div>
               <div class="option-group">
                 <label class="field-label" for="bc-web">网址</label>
-                <input id="bc-web" type="text" class="studio-input mono" bind:value={bcardFields.website} />
+                <input
+                  id="bc-web"
+                  type="text"
+                  class="studio-input mono"
+                  aria-label="名片联系人公司网址"
+                  bind:value={bcardFields.website}
+                />
               </div>
             </div>
 
             <div class="option-group">
               <label class="field-label" for="bc-addr">联系地址</label>
-              <input id="bc-addr" type="text" class="studio-input" bind:value={bcardFields.address} />
+              <input
+                id="bc-addr"
+                type="text"
+                class="studio-input"
+                aria-label="名片联系人详细地址"
+                bind:value={bcardFields.address}
+              />
             </div>
 
             <div class="toolbar-row">
               <button
                 type="button"
                 class="btn btn-primary"
+                aria-label="导出标准通讯录名片文件"
                 disabled={Boolean(busyMessage)}
                 onclick={exportBusinessCardVcf}
               >
@@ -3932,6 +5391,7 @@
                 <button
                   type="button"
                   class="btn btn-secondary"
+                  aria-label="复制通讯录名片编码内容"
                   onclick={() => copyPlainText(bcardVcfPreview, '通讯录名片内容')}
                 >
                   <Icon name="copy" size={14} />
@@ -3952,6 +5412,7 @@
               class="ocr-textarea mono"
               rows={14}
               readonly
+              aria-label="生成的标准通讯录名片文本预览"
               placeholder="选择名片照片或填写左侧字段后，自动生成手机与电脑通讯录通用的 .vcf 标准名片内容…"
               value={bcardVcfPreview}
             ></textarea>
@@ -3966,12 +5427,374 @@
   <!-- ======================================================================= -->
   {#if subTab === 'idcloud'}
     <section class="doc-panel-stack">
-      <!-- Cloud Document Library Panel -->
+      <!-- PRIMARY: Item 16 — Official Zero-Config OneID Personal Cloud Document Vault -->
+      <div class="card sub-card official-vault-card">
+        <div class="studio-section-head">
+          <h3 class="studio-section-title">
+            <span class="sec-icon"><Icon name="shield-check" size={16} /></span>
+            <span>官方个人云空间（登录即用·免配置）</span>
+            {#if personalVaultQuota?.accountLoggedIn}
+              <span class="studio-count-pill">
+                {personalVaultQuota.isPro ? '专业版 5 GB 空间' : '免费版 500 MB 空间'}
+              </span>
+            {/if}
+          </h3>
+          <div class="batch-head-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              aria-label="刷新官方个人云空间状态与文档列表"
+              disabled={Boolean(busyMessage)}
+              onclick={() => refreshPersonalVault()}
+            >
+              <Icon name="refresh" size={13} />
+              <span>刷新云空间</span>
+            </button>
+            {#if personalVaultQuota?.accountLoggedIn}
+              <button
+                type="button"
+                class={`btn btn-sm ${personalVaultShowTrash ? 'btn-soft' : 'btn-secondary'}`}
+                aria-label="切换查看个人云空间回收站"
+                onclick={() => {
+                  personalVaultShowTrash = !personalVaultShowTrash;
+                  void refreshPersonalVault(personalVaultFolder);
+                }}
+              >
+                <Icon name="trash" size={13} />
+                <span>
+                  {personalVaultShowTrash
+                    ? '返回云文档列表'
+                    : `回收站 (${personalVaultQuota.trashCount})`}
+                </span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="在官方个人云空间新建文件夹"
+                onclick={() => (personalVaultShowMkdir = !personalVaultShowMkdir)}
+              >
+                <Icon name="folder" size={13} />
+                <span>新建文件夹</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                aria-label="与本地扫描归档目录双向增量同步"
+                disabled={Boolean(busyMessage)}
+                onclick={runPersonalVaultLocalSync}
+              >
+                <Icon name="repeat" size={13} />
+                <span>本地目录同步</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="上传本地文档或扫描件至官方个人云空间"
+                disabled={Boolean(busyMessage)}
+                onclick={uploadToPersonalVault}
+              >
+                <Icon name="upload" size={13} />
+                <span>上传至云空间</span>
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if !personalVaultQuota?.accountLoggedIn}
+          <div class="vault-login-callout">
+            <Icon name="cloud" size={22} />
+            <div class="vault-callout-text">
+              <strong>无需申请任何第三方开发密钥，登录官方通行证即刻启用专属加密云文档库</strong>
+              <p>
+                在窗口右上角登录官方通行证账号后，即享免费 500 MB / 专业版 5 GB 多端个人云空间：支持多级目录归档、扫描件与合同发票自动同步、防误删回收站恢复，跨电脑随时调取。
+              </p>
+            </div>
+          </div>
+        {:else}
+          <div class="vault-quota-bar-row">
+            <div class="vault-quota-info">
+              <span>
+                账号：<strong>{personalVaultQuota.accountName || personalVaultQuota.accountEmail || '已登录用户'}</strong>
+              </span>
+              <span class="mono">
+                已用 {formatBytes(personalVaultQuota.usedBytes)} / {formatBytes(personalVaultQuota.quotaBytes)}（{personalVaultUsedPct}% · 共 {personalVaultQuota.itemCount} 份文档）
+              </span>
+            </div>
+            <div class="vault-progress-track" aria-hidden="true">
+              <div class="vault-progress-fill" style={`width:${personalVaultUsedPct}%`}></div>
+            </div>
+          </div>
+
+          {#if personalVaultShowMkdir}
+            <div class="tool-inline-row wrap-row">
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="输入新文件夹名（如：2026合同 或 /扫描归档/发票）"
+                aria-label="输入新建云空间文件夹名称"
+                bind:value={personalVaultNewFolder}
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="确认创建云空间文件夹"
+                disabled={Boolean(busyMessage)}
+                onclick={createPersonalVaultFolder}
+              >
+                创建并进入
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                aria-label="取消新建文件夹"
+                onclick={() => (personalVaultShowMkdir = false)}
+              >
+                取消
+              </button>
+            </div>
+          {/if}
+
+          <div class="vault-sync-strip">
+            <Icon name="folder" size={14} />
+            <div class="breadcrumb-row">
+              {#each personalVaultBreadcrumbs as crumb, idx (crumb.path)}
+                {#if idx > 0}
+                  <Icon name="chevron-right" size={12} />
+                {/if}
+                <button
+                  type="button"
+                  class="crumb-btn"
+                  aria-label={`进入个人云空间目录 ${crumb.label}`}
+                  onclick={() => {
+                    personalVaultShowTrash = false;
+                    void refreshPersonalVault(crumb.path);
+                  }}
+                >
+                  {crumb.label}
+                </button>
+              {/each}
+            </div>
+            <div class="toolbar-spacer"></div>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              aria-label="选择本地关联同步目录"
+              onclick={choosePersonalVaultLocalSyncDir}
+            >
+              {personalVaultLocalSyncDir
+                ? `同步夹：${fileBaseName(personalVaultLocalSyncDir)}`
+                : '选择本地同步夹'}
+            </button>
+            {#if personalVaultSyncReport}
+              <span class="meta-pill pill-ok">
+                ↑ {personalVaultSyncReport.uploadedCount} · ↓ {personalVaultSyncReport.downloadedCount} · 一致 {personalVaultSyncReport.skippedCount}
+              </span>
+            {/if}
+          </div>
+
+          {#if !personalVaultShowTrash && personalVaultSubfolders.length > 0}
+            <div class="chip-list">
+              {#each personalVaultSubfolders as sub (sub)}
+                <button
+                  type="button"
+                  class="preset-chip"
+                  aria-label={`进入子文件夹 ${fileBaseName(sub)}`}
+                  onclick={() => refreshPersonalVault(sub)}
+                >
+                  <Icon name="folder" size={12} />
+                  <span> {fileBaseName(sub)}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+
+          {#if personalVaultItems.length === 0}
+            <div class="batch-empty">
+              <Icon name={personalVaultShowTrash ? 'trash' : 'cloud'} size={24} />
+              <p>
+                {personalVaultShowTrash
+                  ? '云空间回收站为空。'
+                  : '当前云空间目录暂无文档，点击右上角「上传至云空间」或在扫描成片栏一键上传即可跨设备安全留存。'}
+              </p>
+            </div>
+          {:else}
+            <ul class="cloud-entry-list">
+              {#each personalVaultItems as vItem (vItem.id)}
+                {@const isImg = /\.(png|jpe?g|webp)$/i.test(vItem.name)}
+                {@const isPdf = /\.pdf$/i.test(vItem.name)}
+                <li class="cloud-entry-row">
+                  <div class="cloud-entry-main">
+                    <Icon name={isImg ? 'image' : 'file-text'} size={15} />
+                    <span class="cloud-entry-name">{vItem.name}</span>
+                    {#if personalVaultShowTrash}
+                      <span class="field-cat-tag">{vItem.folderPath}</span>
+                    {/if}
+                    <span class="cloud-entry-meta mono">{formatBytes(vItem.sizeBytes)}</span>
+                  </div>
+                  <div class="cloud-entry-actions">
+                    {#if vItem.trashedAt > 0 || personalVaultShowTrash}
+                      <button
+                        type="button"
+                        class="btn btn-soft btn-sm"
+                        aria-label={`从回收站恢复 ${vItem.name}`}
+                        onclick={() => handlePersonalVaultTrash(vItem, 'restore')}
+                      >
+                        恢复
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        aria-label={`彻底永久删除 ${vItem.name}`}
+                        onclick={() => handlePersonalVaultTrash(vItem, 'purge')}
+                      >
+                        彻底删除
+                      </button>
+                    {:else}
+                      {#if isImg}
+                        <button
+                          type="button"
+                          class="btn btn-soft btn-sm"
+                          aria-label={`下载 ${vItem.name} 到扫描工作台`}
+                          onclick={() => handlePersonalVaultItemOpen(vItem, 'scan')}
+                        >
+                          扫描
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          aria-label={`下载 ${vItem.name} 提取文字表格`}
+                          onclick={() => handlePersonalVaultItemOpen(vItem, 'ocr')}
+                        >
+                          识字
+                        </button>
+                      {:else if isPdf}
+                        <button
+                          type="button"
+                          class="btn btn-soft btn-sm"
+                          aria-label={`下载 ${vItem.name} 到 PDF 工具箱`}
+                          onclick={() => handlePersonalVaultItemOpen(vItem, 'pdf')}
+                        >
+                          PDF 工具箱
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        aria-label={`将 ${vItem.name} 另存到本地`}
+                        onclick={() => handlePersonalVaultItemOpen(vItem, 'saveAs')}
+                      >
+                        <Icon name="download" size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        aria-label={`将 ${vItem.name} 移入云空间回收站`}
+                        onclick={() => handlePersonalVaultTrash(vItem, 'trash')}
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    {/if}
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      </div>
+
+      <!-- Item 12: Plastic ID Dual-Shot Anti-Glare Fusion Card -->
+      <div class="card sub-card">
+        <div class="studio-section-head">
+          <h3 class="studio-section-title">
+            <span class="sec-icon"><Icon name="sparkles" size={15} /></span>
+            <span>塑封证件 / 营业执照双拍去反光无损合成</span>
+          </h3>
+          <div class="batch-head-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              aria-label="选择第 1 张塑封证件照片"
+              onclick={() => pickAntiGlareShot('a')}
+            >
+              <Icon name="image" size={13} />
+              <span>{antiGlareShotAPath ? `主图：${fileBaseName(antiGlareShotAPath)}` : '1. 选择正面主拍图'}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              aria-label="选择第 2 张微倾补拍证件照片"
+              onclick={() => pickAntiGlareShot('b')}
+            >
+              <Icon name="camera" size={13} />
+              <span>{antiGlareShotBPath ? `补拍：${fileBaseName(antiGlareShotBPath)}` : '2. 选择微倾角度补拍图'}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-soft btn-sm"
+              aria-label="执行双拍自动配准去反光合成"
+              disabled={!antiGlareShotAPath || !antiGlareShotBPath || Boolean(busyMessage)}
+              onclick={() => runAntiGlareFusion(false)}
+            >
+              立即去反光合成
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              aria-label="导出无反光证件图并填入下方 A4 拼版"
+              disabled={!antiGlareShotAPath || !antiGlareShotBPath || Boolean(busyMessage)}
+              onclick={() => runAntiGlareFusion(true)}
+            >
+              <Icon name="save" size={13} />
+              <span>导出并送入 A4 拼版</span>
+            </button>
+          </div>
+        </div>
+        {#if antiGlareResult}
+          <div class="anti-glare-result-row">
+            <img
+              src={frameUrl(antiGlareResult.frameId)}
+              alt="塑封证件双拍去反光合成预览"
+              class="anti-glare-preview-img"
+              draggable="false"
+            />
+            <div class="anti-glare-stats">
+              <span class="meta-pill pill-ok">
+                已消除镜面反光高光区域 {antiGlareResult.stats.glareRatioPct}%（共修复 {antiGlareResult.stats.replacedGlarePixels} 像素）
+              </span>
+              <span class="meta-pill mono">
+                亚像素配准位移：ΔX={antiGlareResult.stats.shiftX} px · ΔY={antiGlareResult.stats.shiftY} px
+              </span>
+              <div class="toolbar-row">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  aria-label="复制去反光证件成片到剪贴板"
+                  onclick={() =>
+                    copyFrameResult({
+                      frameId: antiGlareResult!.frameId,
+                      width: antiGlareResult!.width,
+                      height: antiGlareResult!.height,
+                    })}
+                >
+                  <Icon name="copy" size={13} />
+                  <span>复制无反光成片</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        {:else}
+          <p class="field-hint">
+            针对身份证、驾驶证、护照塑封膜在灯光下的刺眼白斑：只需稍微变换手机角度连拍 2 张（使反光斑落在不同位置），系统即可自动对齐边缘并用漫反射清晰像素无痕替换高光白斑。
+          </p>
+        {/if}
+      </div>
+
+      <!-- Extended Third-Party Cloud Document Library Panel -->
       <div class="card sub-card">
         <div class="studio-section-head">
           <h3 class="studio-section-title">
             <span class="sec-icon"><Icon name="cloud" size={15} /></span>
-            <span>云盘与局域网文档库（阿里云盘 / 百度网盘 / OneDrive / WebDAV / SMB）</span>
+            <span>扩展第三方网盘与局域网文档库（阿里云盘 / 百度网盘 / OneDrive / WebDAV / SMB）</span>
           </h3>
           <div class="batch-head-actions">
             <button
@@ -4014,6 +5837,7 @@
                 <select
                   id="doc-cloud-preset"
                   class="studio-select"
+                  aria-label="选择第三方网盘或局域网协议预设"
                   value={newCloudPresetId}
                   onchange={(e) => {
                     const id = (e.currentTarget as HTMLSelectElement).value;
@@ -4033,6 +5857,7 @@
                   type="text"
                   class="studio-input"
                   placeholder="如：我的阿里云盘 / 公司 NAS"
+                  aria-label="自定义网盘连接名称"
                   bind:value={newCloudName}
                 />
               </div>
@@ -4050,6 +5875,7 @@
                   type="text"
                   class="studio-input"
                   placeholder={selectedQuickPreset?.endpointPlaceholder || 'https://...'}
+                  aria-label="网盘服务地址或本地共享路径"
                   bind:value={newCloudEndpoint}
                 />
               </div>
@@ -4060,6 +5886,7 @@
                   type="text"
                   class="studio-input"
                   placeholder={selectedQuickPreset?.rootPathDefault || '/'}
+                  aria-label="网盘默认文档根目录"
                   bind:value={newCloudRoot}
                 />
               </div>
@@ -4075,6 +5902,7 @@
                   type="text"
                   class="studio-input"
                   placeholder="选填"
+                  aria-label="网盘账号或标识"
                   bind:value={newCloudUser}
                 />
               </div>
@@ -4087,6 +5915,7 @@
                   type="password"
                   class="studio-input"
                   placeholder="凭据将加密保存于本机系统安全钥匙串"
+                  aria-label="网盘访问令牌或密码"
                   bind:value={newCloudSecret}
                 />
               </div>
@@ -4134,6 +5963,7 @@
                   <button
                     type="button"
                     class="btn btn-soft btn-sm"
+                    aria-label="在系统浏览器打开网盘一键安全授权"
                     disabled={!oauthClientId.trim() || Boolean(busyMessage)}
                     onclick={() => runCloudOauthBrowserLogin(activeCloudSourceId, selectedQuickPreset?.kind)}
                   >
@@ -4153,7 +5983,12 @@
             <span class="field-hint">
               {vaultLocalDir ? `本地目录：${vaultLocalDir}` : '默认关联本机扫描归档保险箱目录'}
             </span>
-            <button type="button" class="btn btn-ghost btn-sm" onclick={chooseLocalVaultDir}>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              aria-label="选择第三方网盘本地同步文件夹"
+              onclick={chooseLocalVaultDir}
+            >
               选择本地同步夹
             </button>
             {#if vaultSyncReport}
@@ -4399,6 +6234,7 @@
                 type="text"
                 class="studio-input"
                 placeholder="例如：仅供办理业务使用，他用无效"
+                aria-label="证件 A4 拼版防盗水印文字"
                 bind:value={idWatermark}
               />
               <button
@@ -4565,7 +6401,12 @@
       <div class="sign-modal-footer">
         <div class="sign-placement-row">
           <label class="field-label" for="doc-sign-pos">落款位置：</label>
-          <select id="doc-sign-pos" class="studio-select studio-select-sm" bind:value={signPlacement}>
+          <select
+            id="doc-sign-pos"
+            class="studio-select studio-select-sm"
+            aria-label="选择电子手写签名落款位置"
+            bind:value={signPlacement}
+          >
             <option value="bottomRight">右下角（推荐合同签字）</option>
             <option value="bottomLeft">左下角</option>
             <option value="center">页面居中</option>
@@ -5876,5 +7717,323 @@
     gap: 6px;
     font-size: 12px;
     color: var(--text-secondary);
+  }
+
+  .studio-select-xs {
+    width: 142px;
+    height: var(--control-h-sm);
+    font-size: 12px;
+  }
+
+  .studio-input-wide {
+    width: 280px;
+    height: var(--control-h-sm);
+    font-size: 12px;
+  }
+
+  .studio-input-full-sm {
+    width: 100%;
+    height: 30px;
+    font-size: 12px;
+  }
+
+  /* Item 16: Official Zero-Config OneID Personal Cloud Vault */
+  .official-vault-card {
+    border: 1.5px solid var(--brand-ring);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .vault-login-callout {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .vault-callout-text {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12.5px;
+  }
+
+  .vault-callout-text p {
+    margin: 0;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .vault-quota-bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .vault-quota-info {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .vault-progress-track {
+    width: 100%;
+    height: 7px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .vault-progress-fill {
+    height: 100%;
+    border-radius: var(--radius-pill);
+    background: var(--brand-primary);
+    transition: width 180ms ease;
+  }
+
+  /* Item 15: Auto-Shutter Camera & TTS Sentence Reader */
+  .auto-shutter-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .camera-live-stage {
+    width: 100%;
+    max-height: 340px;
+    border-radius: var(--radius-md);
+    background: #0f172a;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .camera-video-el {
+    max-width: 100%;
+    max-height: 340px;
+    object-fit: contain;
+  }
+
+  .auto-captures-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 4px 2px;
+  }
+
+  .auto-cap-thumb {
+    width: 108px;
+    flex-shrink: 0;
+    padding: 5px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .auto-cap-thumb img {
+    width: 100%;
+    height: 82px;
+    object-fit: contain;
+    background: #fff;
+    border-radius: 3px;
+  }
+
+  .auto-cap-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .tts-sentence-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-height: 132px;
+    overflow-y: auto;
+    padding: 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .tts-sent-chip {
+    text-align: left;
+    padding: 3px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .tts-sent-chip.speaking {
+    background: var(--brand-soft);
+    border-color: var(--brand-primary);
+    color: var(--brand-text);
+    font-weight: 700;
+  }
+
+  /* Item 13: Bilingual Translation Preview */
+  .bilingual-preview-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 6px;
+  }
+
+  .bilingual-table-scroll {
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  /* Item 11: Exam Mistake Bank & Segmentation */
+  .mistake-crops-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 10px;
+  }
+
+  .mistake-crop-card {
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .mistake-crop-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  .mistake-snip {
+    flex: 1;
+    min-width: 80px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mistake-crop-img-wrap {
+    width: 100%;
+    height: 120px;
+    background: #ffffff;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .mistake-crop-img-wrap img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+
+  .mistake-bank-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 360px;
+    overflow-y: auto;
+  }
+
+  .mistake-bank-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .mistake-bank-row.selected {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .mistake-bank-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .mistake-bank-thumb {
+    width: 96px;
+    height: 62px;
+    object-fit: contain;
+    background: #ffffff;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .mistake-bank-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .chip-mastered {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    border-color: transparent;
+    font-weight: 700;
+  }
+
+  /* Item 12: Anti-Glare Fusion Preview */
+  .anti-glare-result-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+  }
+
+  .anti-glare-preview-img {
+    width: 220px;
+    height: 140px;
+    object-fit: contain;
+    background: var(--bg-stage);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .anti-glare-stats {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
   }
 </style>

@@ -4,24 +4,35 @@ use crate::state::{validate_export_target_path, AppState};
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use pinshot_core::doc_scanner::{
     apply_doc_scan_filter_rgba, apply_pdf_visual_edits_to_frames,
-    apply_signature_and_watermark_rgba, build_contract_diff_report_bytes, build_docx_from_pages,
-    build_docx_from_pages_pro, build_invoice_reimbursement_xlsx,
-    build_pdf_from_jpegs, build_pptx_from_jpegs, build_pptx_from_pages, build_vcard_30,
+    apply_signature_and_watermark_rgba, apply_straddle_seal_across_pages_rgba,
+    apply_visual_annotations_to_page_rgba, build_contract_diff_report_bytes,
+    build_docx_from_pages, build_docx_from_pages_pro, build_filled_acroform_pdf,
+    build_invoice_reimbursement_xlsx, build_pdf_from_jpegs, build_pptx_from_jpegs,
+    build_pptx_from_pages, build_styled_docx_from_native_pdf, build_styled_pptx_from_native_pdf,
+    build_styled_xlsx_from_native_pdf, build_translated_pdf_document, build_vcard_30,
     build_xlsx_from_table, clean_and_format_ocr_text, compose_id_card_a4_rgba,
-    compress_and_watermark_pdf_bytes, compute_myers_contract_diff, convert_office_to_pdf_bytes,
-    decrypt_pdf_14_bytes, decurve_book_page_rgba, detect_countable_objects_rgba,
-    detect_document_quad_rgba, encode_rgba_to_jpeg,
-    encrypt_existing_pdf_bytes, erase_edge_fingers_rgba, extract_business_card_fields,
-    extract_docx_plain_text, extract_inline_figure_jpegs, extract_structured_fields,
-    inspect_pdf_security, md5_hex_bytes, merge_pdfs_bytes, order_boxes_multi_column,
+    compose_mistake_practice_exam_pdf, compress_and_watermark_pdf_bytes,
+    compute_document_sha256_hex, compute_myers_contract_diff, convert_office_to_pdf_bytes,
+    crop_and_clean_exam_question_rgba, decrypt_pdf_14_bytes, decurve_book_page_rgba,
+    detect_countable_objects_rgba, detect_document_quad_rgba, encode_rgba_to_jpeg,
+    encrypt_existing_pdf_bytes, erase_edge_fingers_rgba, evaluate_page_turn_auto_shutter,
+    extract_business_card_fields, extract_docx_plain_text, extract_inline_figure_jpegs,
+    extract_native_pdf_rich_pages, extract_structured_fields,
+    extract_translatable_blocks_from_ocr_boxes, extract_translatable_blocks_from_rich_page,
+    inspect_pdf_acroform_fields, inspect_pdf_security, md5_hex_bytes,
+    merge_anti_glare_dual_shots_rgba, merge_pdfs_bytes, order_boxes_multi_column,
     parse_formula_text_to_item, parse_invoice_from_text, perspective_warp_rgba,
     recognize_math_chem_formulas, reconstruct_paragraphs, reconstruct_table_from_boxes,
-    render_counted_objects_proof_rgba, sha1_hex_bytes, split_book_spread_rgba,
+    render_counted_objects_proof_rgba, rotate_rgba_90_multiples,
+    segment_exam_questions_from_boxes, sha1_hex_bytes, split_book_spread_rgba,
     split_pdf_by_range_bytes, table_to_csv_bytes, table_to_markdown,
-    validate_and_summarize_invoices, BatchInvoiceReport, BookPageFrame, BusinessCardExtractResult,
-    BusinessCardFields, ContractDiffReport, CountedObjectMarker, DocOcrLineBox, DocPoint, DocQuad,
-    DocRecognizedTable, DocScanFilter, DocStructuredField, FormulaRecognitionResult,
-    IdCardLayoutKind, ObjectCountPreset, ObjectCountResult, ParsedInvoiceItem, PdfSecuritySummary,
+    validate_and_summarize_invoices, AntiGlareMergeStats, BatchInvoiceReport, BookPageFrame,
+    BusinessCardExtractResult, BusinessCardFields, ContractDiffReport, CountedObjectMarker,
+    DocLayoutTranslationBlock, DocOcrLineBox, DocPoint, DocQuad, DocRecognizedTable, DocScanFilter,
+    DocStructuredField, DocTranslatedBlockPair, ExamAnswerSpacing, FormulaRecognitionResult,
+    IdCardLayoutKind, MistakeBankIndex, MistakeBankItem, ObjectCountPreset, ObjectCountResult,
+    PageTurnShutterState, PageTurnShutterVerdict, ParsedInvoiceItem, PdfAcroFormField,
+    PdfFormFillItem, PdfSecuritySummary, PdfStraddleSealSpec, PdfTranslationExportMode,
     PdfVisualPageEdit, PdfVisualPagePreview, PptxLayoutMode, RecognizedFormulaItem,
     MAX_DOC_EXPORT_PAGES,
 };
@@ -43,7 +54,10 @@ use pinshot_core::media_sources::{
     MediaSourceConfig, MediaSourceKind, ALIYUN_OPENAPI_BASE, BAIDU_XPAN_BASE,
     DOC_VAULT_FOLDER_NAME, DOC_VAULT_MANIFEST_NAME, DOC_VAULT_REMOTE_DIR,
 };
-use pinshot_core::{clean_cjk_ocr_spaces, lowercase_extension, ImageExportFormat, APP_VERSION};
+use pinshot_core::{
+    clean_cjk_ocr_spaces, is_safe_http_url, lowercase_extension, ImageExportFormat, APP_VERSION,
+    DEFAULT_FWPT_AUTH_ISSUER, DEFAULT_FWPT_CLIENT_ID,
+};
 use pinshot_platform::doc_reader::{extract_pdf_page_jpegs_or_render, extract_pdf_text_pages};
 use pinshot_platform::{
     copy_rgba_to_clipboard, decode_image_bytes_pure_rust, decode_image_file,
@@ -56,7 +70,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1342,9 +1356,82 @@ pub async fn doc_pdf_convert(
                     .and_then(|s| s.to_str())
                     .unwrap_or("PDF转换文档")
                     .to_string();
-                let pages = extract_pdf_page_jpegs_or_render(&bytes)
-                    .map_err(|e| format!("读取 PDF 页面失败：{e}"))?;
+                let rich_pages = extract_native_pdf_rich_pages(&bytes).unwrap_or_default();
+                let has_any_native = rich_pages.iter().any(|rp| rp.has_native_glyphs);
+                let pages = match extract_pdf_page_jpegs_or_render(&bytes) {
+                    Ok(p) => p,
+                    Err(e) if !has_any_native => return Err(format!("读取 PDF 页面失败：{e}")),
+                    Err(_) => Vec::new(),
+                };
                 let pdf_texts = extract_pdf_text_pages(&bytes);
+
+                if has_any_native {
+                    let mut fallback_ocr_paragraphs: HashMap<usize, Vec<String>> = HashMap::new();
+                    let mut fallback_ocr_tables: HashMap<usize, DocRecognizedTable> = HashMap::new();
+                    let page_total = rich_pages.len().max(pages.len());
+
+                    for idx in 0..page_total {
+                        if rich_pages.get(idx).is_some_and(|rp| rp.has_native_glyphs) {
+                            continue;
+                        }
+                        let mut page_text = String::new();
+                        if let Some((jpg, _, _)) = pages.get(idx) {
+                            if let Ok(decoded) = decode_image_bytes_pure_rust(
+                                jpg,
+                                Some("jpg"),
+                                MAX_PHOTO_DECODE_DIMENSION,
+                            ) {
+                                let fid = format!("pdf_docx_fb_{}", idx + 1);
+                                let (raw, boxes) = ocr_frame_to_line_boxes(
+                                    &app_data_dir,
+                                    &decoded.frame,
+                                    &fid,
+                                    &ocr_opts,
+                                );
+                                if let Some(tbl) = reconstruct_table_from_boxes(&boxes) {
+                                    fallback_ocr_tables.insert(idx, tbl);
+                                }
+                                let (ordered, _) = order_boxes_multi_column(&boxes);
+                                page_text = if ordered.is_empty() {
+                                    raw
+                                } else {
+                                    reconstruct_paragraphs(&ordered)
+                                };
+                            }
+                        }
+                        if page_text.trim().is_empty() {
+                            if let Some(t) = pdf_texts.get(idx) {
+                                page_text = t.clone();
+                            }
+                        }
+                        let cleaned = clean_and_format_ocr_text(&page_text);
+                        if !cleaned.is_empty() {
+                            let lines: Vec<String> = cleaned
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                            if !lines.is_empty() {
+                                fallback_ocr_paragraphs.insert(idx, lines);
+                            }
+                        }
+                    }
+
+                    let refs: Vec<(&[u8], u32, u32)> = pages
+                        .iter()
+                        .map(|(b, w, h)| (b.as_slice(), *w, *h))
+                        .collect();
+                    let docx = build_styled_docx_from_native_pdf(
+                        &stem,
+                        &rich_pages,
+                        &fallback_ocr_paragraphs,
+                        &fallback_ocr_tables,
+                        &refs,
+                        include_images,
+                    )?;
+                    return write_export_bytes(&safe_target, &docx);
+                }
 
                 let mut paragraphs = Vec::new();
                 let mut tables = Vec::new();
@@ -1438,6 +1525,13 @@ pub async fn doc_pdf_convert(
                     .and_then(|s| s.to_str())
                     .unwrap_or("PDF表格")
                     .to_string();
+                let rich_pages = extract_native_pdf_rich_pages(&bytes).unwrap_or_default();
+                if let Some(native_xlsx_res) = build_styled_xlsx_from_native_pdf(&stem, &rich_pages)
+                {
+                    let xlsx = native_xlsx_res?;
+                    return write_export_bytes(&safe_target, &xlsx);
+                }
+
                 let pages = extract_pdf_page_jpegs_or_render(&bytes)
                     .map_err(|e| format!("读取 PDF 页面失败：{e}"))?;
                 let pdf_texts = extract_pdf_text_pages(&bytes);
@@ -1487,24 +1581,40 @@ pub async fn doc_pdf_convert(
                     .and_then(|s| s.to_str())
                     .unwrap_or("PDF演示文稿")
                     .to_string();
-                let pages = extract_pdf_page_jpegs_or_render(&bytes)
-                    .map_err(|e| format!("读取 PDF 页面失败：{e}"))?;
+                let rich_pages = extract_native_pdf_rich_pages(&bytes).unwrap_or_default();
+                let has_any_native = rich_pages.iter().any(|rp| rp.has_native_glyphs);
+                let pages = match extract_pdf_page_jpegs_or_render(&bytes) {
+                    Ok(p) => p,
+                    Err(e) if !has_any_native => return Err(format!("读取 PDF 页面失败：{e}")),
+                    Err(_) => Vec::new(),
+                };
                 let pdf_texts = extract_pdf_text_pages(&bytes);
 
-                let mut page_boxes: Vec<Vec<DocOcrLineBox>> = Vec::with_capacity(pages.len());
-                for (idx, (jpg, _, _)) in pages.iter().enumerate() {
-                    if mode == PptxLayoutMode::ImageOnly {
+                let slide_total = pages.len().max(rich_pages.len());
+                let mut page_boxes: Vec<Vec<DocOcrLineBox>> = Vec::with_capacity(slide_total);
+                for idx in 0..slide_total {
+                    if mode == PptxLayoutMode::ImageOnly
+                        || rich_pages.get(idx).is_some_and(|rp| rp.has_native_glyphs)
+                    {
                         page_boxes.push(Vec::new());
                         continue;
                     }
                     let mut boxes = Vec::new();
-                    if let Ok(decoded) =
-                        decode_image_bytes_pure_rust(jpg, Some("jpg"), MAX_PHOTO_DECODE_DIMENSION)
-                    {
-                        let fid = format!("pdf_pptx_{}", idx + 1);
-                        let (_, ocr_b) =
-                            ocr_frame_to_line_boxes(&app_data_dir, &decoded.frame, &fid, &ocr_opts);
-                        boxes = ocr_b;
+                    if let Some((jpg, _, _)) = pages.get(idx) {
+                        if let Ok(decoded) = decode_image_bytes_pure_rust(
+                            jpg,
+                            Some("jpg"),
+                            MAX_PHOTO_DECODE_DIMENSION,
+                        ) {
+                            let fid = format!("pdf_pptx_{}", idx + 1);
+                            let (_, ocr_b) = ocr_frame_to_line_boxes(
+                                &app_data_dir,
+                                &decoded.frame,
+                                &fid,
+                                &ocr_opts,
+                            );
+                            boxes = ocr_b;
+                        }
                     }
                     if boxes.is_empty() {
                         if let Some(t) = pdf_texts.get(idx) {
@@ -1518,7 +1628,11 @@ pub async fn doc_pdf_convert(
                     .iter()
                     .map(|(b, w, h)| (b.as_slice(), *w, *h))
                     .collect();
-                let pptx = build_pptx_from_pages(&stem, &refs, &page_boxes, mode)?;
+                let pptx = if has_any_native {
+                    build_styled_pptx_from_native_pdf(&stem, &rich_pages, &refs, &page_boxes, mode)?
+                } else {
+                    build_pptx_from_pages(&stem, &refs, &page_boxes, mode)?
+                };
                 write_export_bytes(&safe_target, &pptx)
             })
             .await
@@ -1534,28 +1648,75 @@ pub async fn doc_pdf_convert(
                     .and_then(|s| s.to_str())
                     .unwrap_or("PDF文档")
                     .to_string();
-                let pages = extract_pdf_page_jpegs_or_render(&bytes)
-                    .map_err(|e| format!("读取 PDF 页面失败：{e}"))?;
+                let rich_pages = extract_native_pdf_rich_pages(&bytes).unwrap_or_default();
+                let has_any_native = rich_pages.iter().any(|rp| rp.has_native_glyphs);
+                let pages = match extract_pdf_page_jpegs_or_render(&bytes) {
+                    Ok(p) => p,
+                    Err(e) if !has_any_native => return Err(format!("读取 PDF 页面失败：{e}")),
+                    Err(_) => Vec::new(),
+                };
                 let pdf_texts = extract_pdf_text_pages(&bytes);
 
                 let mut md = format!("# {stem}\n\n");
-                for (idx, (jpg, _, _)) in pages.iter().enumerate() {
+                let page_total = pages.len().max(rich_pages.len());
+                for idx in 0..page_total {
+                    if page_total > 1 {
+                        md.push_str(&format!("## 第 {} 页\n\n", idx + 1));
+                    }
+                    if let Some(rp) = rich_pages.get(idx).filter(|p| p.has_native_glyphs) {
+                        for para in &rp.paragraphs {
+                            let prefix = match para.heading_level {
+                                1 => "## ",
+                                2 => "### ",
+                                _ => "",
+                            };
+                            let mut line = String::from(prefix);
+                            for run in &para.runs {
+                                if let Some(ref uri) = run.uri {
+                                    line.push_str(&format!("[{}]({uri})", run.text));
+                                } else {
+                                    line.push_str(&run.text);
+                                }
+                            }
+                            if !line.trim().is_empty() {
+                                md.push_str(line.trim());
+                                md.push_str("\n\n");
+                            }
+                        }
+                        for tbl in &rp.vector_tables {
+                            let tbl_md = table_to_markdown(tbl);
+                            if !tbl_md.is_empty() {
+                                md.push_str(&tbl_md);
+                                md.push_str("\n\n");
+                            }
+                        }
+                        continue;
+                    }
+
                     let mut page_text = String::new();
                     let mut page_tbl_md = String::new();
-                    if let Ok(decoded) =
-                        decode_image_bytes_pure_rust(jpg, Some("jpg"), MAX_PHOTO_DECODE_DIMENSION)
-                    {
-                        let fid = format!("pdf_md_{}", idx + 1);
-                        let (raw, boxes) =
-                            ocr_frame_to_line_boxes(&app_data_dir, &decoded.frame, &fid, &ocr_opts);
-                        if let Some(tbl) = reconstruct_table_from_boxes(&boxes) {
-                            page_tbl_md = table_to_markdown(&tbl);
+                    if let Some((jpg, _, _)) = pages.get(idx) {
+                        if let Ok(decoded) = decode_image_bytes_pure_rust(
+                            jpg,
+                            Some("jpg"),
+                            MAX_PHOTO_DECODE_DIMENSION,
+                        ) {
+                            let fid = format!("pdf_md_{}", idx + 1);
+                            let (raw, boxes) = ocr_frame_to_line_boxes(
+                                &app_data_dir,
+                                &decoded.frame,
+                                &fid,
+                                &ocr_opts,
+                            );
+                            if let Some(tbl) = reconstruct_table_from_boxes(&boxes) {
+                                page_tbl_md = table_to_markdown(&tbl);
+                            }
+                            page_text = if boxes.is_empty() {
+                                raw
+                            } else {
+                                reconstruct_paragraphs(&boxes)
+                            };
                         }
-                        page_text = if boxes.is_empty() {
-                            raw
-                        } else {
-                            reconstruct_paragraphs(&boxes)
-                        };
                     }
                     if page_text.trim().is_empty() {
                         if let Some(t) = pdf_texts.get(idx) {
@@ -1563,9 +1724,6 @@ pub async fn doc_pdf_convert(
                         }
                     }
                     let cleaned = clean_and_format_ocr_text(&page_text);
-                    if pages.len() > 1 {
-                        md.push_str(&format!("## 第 {} 页\n\n", idx + 1));
-                    }
                     if !cleaned.is_empty() {
                         md.push_str(&cleaned);
                         md.push_str("\n\n");
@@ -3442,4 +3600,1758 @@ pub async fn doc_cloud_sync_vault(
     }
 
     Ok(report)
+}
+
+// =============================================================================
+// Items 11–17 Ultimate Deep Parity & Official OneID Personal Cloud Vault
+// =============================================================================
+
+const MAX_ONEID_VAULT_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const VAULT_SUPPORTED_SYNC_EXTS: &[&str] = &[
+    "pdf", "docx", "xlsx", "pptx", "png", "jpg", "jpeg", "webp", "txt", "vcf",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersonalVaultQuotaResponse {
+    pub ok: bool,
+    pub account_logged_in: bool,
+    pub account_name: String,
+    pub account_email: String,
+    pub is_pro: bool,
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub max_upload_bytes: u64,
+    pub item_count: usize,
+    pub trash_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersonalVaultItem {
+    pub id: String,
+    pub name: String,
+    pub folder_path: String,
+    pub mime_type: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub trashed_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersonalVaultListResponse {
+    pub ok: bool,
+    pub folder: String,
+    pub folders: Vec<String>,
+    pub items: Vec<PersonalVaultItem>,
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub item_count: usize,
+    pub trash_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersonalVaultMkdirResponse {
+    pub ok: bool,
+    pub folder_path: String,
+    pub folders: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PersonalVaultUploadApiEnvelope {
+    ok: bool,
+    item: Option<PersonalVaultItem>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct OneIdVaultTokenRefreshResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+fn shared_oneid_vault_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(90))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+                .build()
+                .map_err(|e| format!("初始化个人云空间连接失败: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn parse_vault_json_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    action_label: &str,
+) -> Result<T, String> {
+    let status = resp.status();
+    let raw = read_bounded_bytes(resp, max_bytes).await?;
+    if !status.is_success() {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if let Some(err_msg) = val
+                .get("error")
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Err(err_msg.to_string());
+            }
+        }
+        let snippet: String = String::from_utf8_lossy(&raw)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        if snippet.trim().is_empty() {
+            return Err(format!("{action_label}失败（HTTP {status}）"));
+        }
+        return Err(format!("{action_label}失败（HTTP {status}）：{}", snippet.trim()));
+    }
+    serde_json::from_slice::<T>(&raw)
+        .map_err(|e| format!("解析{action_label}响应数据失败: {e}"))
+}
+
+async fn resolve_oneid_vault_context(
+    app: &tauri::AppHandle,
+) -> Result<(String, crate::state::StoredFwptAccountSession, bool), String> {
+    let app_bg = app.clone();
+    let (server_url, session_opt, is_pro) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let url = st.effective_license_server_url();
+        let sess = st.load_fwpt_account_session();
+        let pro = st.resolve_entitlement_status().is_pro;
+        (url, sess, pro)
+    })
+    .await
+    .map_err(|e| format!("读取通行证状态异常: {e}"))?;
+
+    if !is_safe_http_url(&server_url) {
+        return Err("个人云空间服务地址必须使用安全的 http:// 或 https:// 协议".to_string());
+    }
+    let mut session = session_opt
+        .filter(|s| !s.access_token.trim().is_empty())
+        .ok_or_else(|| "请先登录官方通行证账号，登录即用免配置个人云空间".to_string())?;
+
+    let now_ms = now_epoch_ms();
+    if session.expires_at > 0
+        && now_ms.saturating_add(60_000) >= session.expires_at
+        && !session.refresh_token.trim().is_empty()
+    {
+        let client = shared_oneid_vault_http_client()?;
+        let token_ep = format!("{}/token", DEFAULT_FWPT_AUTH_ISSUER.trim_end_matches('/'));
+        let payload = serde_json::json!({
+            "grant_type": "refresh_token",
+            "client_id": DEFAULT_FWPT_CLIENT_ID,
+            "refresh_token": session.refresh_token,
+        });
+        if let Ok(resp) = client.post(token_ep).json(&payload).send().await {
+            if resp.status().is_success() {
+                if let Ok(raw) = read_bounded_bytes(resp, 512 * 1024).await {
+                    if let Ok(parsed) =
+                        serde_json::from_slice::<OneIdVaultTokenRefreshResponse>(&raw)
+                    {
+                        if let Some(new_acc) = parsed
+                            .access_token
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            session.access_token = new_acc;
+                            if let Some(new_ref) = parsed
+                                .refresh_token
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                            {
+                                session.refresh_token = new_ref;
+                            }
+                            session.expires_at = now_epoch_ms()
+                                .saturating_add(parsed.expires_in.unwrap_or(3600) * 1000);
+                            let saved_copy = session.clone();
+                            let app_save = app.clone();
+                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                                let _ = app_save
+                                    .state::<AppState>()
+                                    .save_fwpt_account_session(&saved_copy);
+                            })
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((server_url.trim_end_matches('/').to_string(), session, is_pro))
+}
+
+#[tauri::command]
+pub async fn doc_vault_get_quota(
+    app: tauri::AppHandle,
+) -> Result<PersonalVaultQuotaResponse, String> {
+    let (base_url, session, local_is_pro) = match resolve_oneid_vault_context(&app).await {
+        Ok(ctx) => ctx,
+        Err(_) => {
+            return Ok(PersonalVaultQuotaResponse {
+                ok: true,
+                account_logged_in: false,
+                quota_bytes: 500 * 1024 * 1024,
+                max_upload_bytes: MAX_ONEID_VAULT_FILE_BYTES,
+                ..Default::default()
+            });
+        }
+    };
+
+    let client = shared_oneid_vault_http_client()?;
+    let resp = client
+        .get(format!("{base_url}/api/v1/vault/quota"))
+        .bearer_auth(&session.access_token)
+        .send()
+        .await
+        .map_err(|e| format!("查询个人云空间配额失败: {e}"))?;
+
+    let mut quota: PersonalVaultQuotaResponse =
+        parse_vault_json_response(resp, 512 * 1024, "查询个人云空间配额").await?;
+    quota.account_logged_in = true;
+    quota.account_name = session.name;
+    quota.account_email = session.email;
+    if local_is_pro {
+        quota.is_pro = true;
+    }
+    if quota.max_upload_bytes == 0 {
+        quota.max_upload_bytes = MAX_ONEID_VAULT_FILE_BYTES;
+    }
+    Ok(quota)
+}
+
+#[tauri::command]
+pub async fn doc_vault_list(
+    app: tauri::AppHandle,
+    folder: Option<String>,
+    include_trash: Option<bool>,
+) -> Result<PersonalVaultListResponse, String> {
+    let (base_url, session, _) = resolve_oneid_vault_context(&app).await?;
+    let clean_folder = folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let trash_flag = if include_trash.unwrap_or(false) {
+        "1"
+    } else {
+        "0"
+    };
+    let url = format!(
+        "{base_url}/api/v1/vault/list?folder={}&includeTrash={trash_flag}",
+        percent_encode_query_component(clean_folder)
+    );
+    let client = shared_oneid_vault_http_client()?;
+    let resp = client
+        .get(url)
+        .bearer_auth(&session.access_token)
+        .send()
+        .await
+        .map_err(|e| format!("获取个人云空间文件列表失败: {e}"))?;
+    parse_vault_json_response(resp, MAX_CLOUD_JSON_BYTES, "获取个人云空间列表").await
+}
+
+#[tauri::command]
+pub async fn doc_vault_mkdir(
+    app: tauri::AppHandle,
+    folder_path: String,
+) -> Result<PersonalVaultMkdirResponse, String> {
+    let trimmed = folder_path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return Err("请输入有效的云空间文件夹名称".to_string());
+    }
+    let (base_url, session, _) = resolve_oneid_vault_context(&app).await?;
+    let client = shared_oneid_vault_http_client()?;
+    let resp = client
+        .post(format!("{base_url}/api/v1/vault/mkdir"))
+        .bearer_auth(&session.access_token)
+        .json(&serde_json::json!({ "folderPath": trimmed }))
+        .send()
+        .await
+        .map_err(|e| format!("创建云空间文件夹失败: {e}"))?;
+    parse_vault_json_response(resp, 512 * 1024, "创建云空间文件夹").await
+}
+
+async fn upload_bytes_to_oneid_vault(
+    base_url: &str,
+    access_token: &str,
+    folder_path: &str,
+    file_name: &str,
+    file_bytes: &[u8],
+) -> Result<PersonalVaultItem, String> {
+    let client = shared_oneid_vault_http_client()?;
+    let payload = serde_json::json!({
+        "fileName": file_name,
+        "folderPath": folder_path,
+        "dataBase64": BASE64_STD.encode(file_bytes),
+    });
+    let resp = client
+        .post(format!("{base_url}/api/v1/vault/upload"))
+        .bearer_auth(access_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("上传文档至个人云空间失败: {e}"))?;
+    let env: PersonalVaultUploadApiEnvelope =
+        parse_vault_json_response(resp, 1024 * 1024, "上传个人云空间文档").await?;
+    if !env.ok {
+        return Err(env
+            .error
+            .unwrap_or_else(|| "个人云空间未确认上传成功".to_string()));
+    }
+    env.item
+        .ok_or_else(|| "个人云空间未返回上传文档信息".to_string())
+}
+
+async fn download_bytes_from_oneid_vault(
+    base_url: &str,
+    access_token: &str,
+    item_id: &str,
+) -> Result<Vec<u8>, String> {
+    let clean_id: String = item_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(80)
+        .collect();
+    if clean_id.is_empty() {
+        return Err("无效的云空间文档标识".to_string());
+    }
+    let client = shared_oneid_vault_http_client()?;
+    let resp = client
+        .get(format!("{base_url}/api/v1/vault/download/{clean_id}"))
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("从个人云空间下载文档失败: {e}"))?;
+    let status = resp.status();
+    let bytes = read_bounded_bytes(resp, (MAX_ONEID_VAULT_FILE_BYTES as usize) + 1024).await?;
+    if !status.is_success() {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
+                return Err(msg.to_string());
+            }
+        }
+        return Err(format!("下载云空间文档失败（HTTP {status}）"));
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub async fn doc_vault_upload_file(
+    app: tauri::AppHandle,
+    local_path: String,
+    folder_path: Option<String>,
+) -> Result<PersonalVaultItem, String> {
+    let (base_url, session, _) = resolve_oneid_vault_context(&app).await?;
+    let target_folder = folder_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string();
+
+    let (file_name, file_bytes) = tauri::async_runtime::spawn_blocking(move || {
+        let pb = PathBuf::from(local_path.trim());
+        let meta =
+            fs::metadata(&pb).map_err(|_| format!("待上传文件不存在：{}", pb.display()))?;
+        if !meta.is_file() {
+            return Err("所选上传路径不是有效文件".to_string());
+        }
+        if meta.len() == 0 {
+            return Err("不能上传空白文件".to_string());
+        }
+        if meta.len() > MAX_ONEID_VAULT_FILE_BYTES {
+            return Err("单个云空间文档最大支持 25 MB".to_string());
+        }
+        let fname = pb
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(sanitize_cache_file_name)
+            .unwrap_or_else(|| "document.pdf".to_string());
+        let ext = lowercase_extension(&fname);
+        if !VAULT_SUPPORTED_SYNC_EXTS.contains(&ext.as_str()) {
+            return Err(format!(
+                "个人云空间支持上传 PDF、Word、Excel、PPT、常见图片、TXT 与 VCF 名片（当前 `.{ext}`）"
+            ));
+        }
+        let bytes = fs::read(&pb).map_err(|e| format!("读取本地文件失败: {e}"))?;
+        Ok::<(String, Vec<u8>), String>((fname, bytes))
+    })
+    .await
+    .map_err(|e| format!("读取上传文件线程异常: {e}"))??;
+
+    upload_bytes_to_oneid_vault(
+        &base_url,
+        &session.access_token,
+        &target_folder,
+        &file_name,
+        &file_bytes,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn doc_vault_download_file(
+    app: tauri::AppHandle,
+    item_id: String,
+    file_name: String,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    let (base_url, session, _) = resolve_oneid_vault_context(&app).await?;
+    let safe_name = sanitize_cache_file_name(&file_name);
+    let ext = lowercase_extension(&safe_name);
+
+    let dest_path = if let Some(tp) = target_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        if !ext.is_empty() && VAULT_SUPPORTED_SYNC_EXTS.contains(&ext.as_str()) {
+            validate_standalone_export_path(tp, VAULT_SUPPORTED_SYNC_EXTS)?
+        } else {
+            validate_standalone_export_path(tp, &["pdf", "docx", "xlsx", "pptx", "png", "jpg", "jpeg", "webp", "txt", "vcf"])?
+        }
+    } else {
+        let app_dir = app.state::<AppState>().app_data_dir.clone();
+        app_dir.join("doc_cloud_cache").join(format!(
+            "{}_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8],
+            safe_name
+        ))
+    };
+
+    let bytes = download_bytes_from_oneid_vault(&base_url, &session.access_token, &item_id).await?;
+    tauri::async_runtime::spawn_blocking(move || write_export_bytes(&dest_path, &bytes))
+        .await
+        .map_err(|e| format!("写入云空间下载文件线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn doc_vault_trash_action(
+    app: tauri::AppHandle,
+    item_id: String,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    let clean_id: String = item_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(80)
+        .collect();
+    if clean_id.is_empty() {
+        return Err("无效的云空间文档标识".to_string());
+    }
+    let (base_url, session, _) = resolve_oneid_vault_context(&app).await?;
+    let client = shared_oneid_vault_http_client()?;
+    let act = action.trim().to_ascii_lowercase();
+    let req = match act.as_str() {
+        "trash" => client.post(format!("{base_url}/api/v1/vault/trash/{clean_id}")),
+        "restore" => client.post(format!("{base_url}/api/v1/vault/restore/{clean_id}")),
+        "purge" | "delete" => client.delete(format!("{base_url}/api/v1/vault/purge/{clean_id}")),
+        _ => return Err(format!("不支持的云空间回收站操作：{action}")),
+    };
+    let resp = req
+        .bearer_auth(&session.access_token)
+        .send()
+        .await
+        .map_err(|e| format!("执行云空间文件操作失败: {e}"))?;
+    parse_vault_json_response(resp, 512 * 1024, "云空间回收站操作").await
+}
+
+#[tauri::command]
+pub async fn doc_vault_sync_local_folder(
+    app: tauri::AppHandle,
+    local_dir: Option<String>,
+    remote_folder: Option<String>,
+) -> Result<DocVaultSyncReport, String> {
+    let (base_url, session, _) = resolve_oneid_vault_context(&app).await?;
+    let default_vault_dir = app
+        .state::<AppState>()
+        .app_data_dir
+        .join(DOC_VAULT_FOLDER_NAME);
+    let local_vault = match local_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => validate_export_directory_path(custom)?,
+        None => default_vault_dir,
+    };
+    if !local_vault.exists() {
+        fs::create_dir_all(&local_vault)
+            .map_err(|e| format!("创建本地云同步目录失败: {e}"))?;
+    }
+
+    let remote_dir = remote_folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/扫描归档")
+        .to_string();
+
+    if remote_dir != "/" {
+        let client = shared_oneid_vault_http_client()?;
+        let _ = client
+            .post(format!("{base_url}/api/v1/vault/mkdir"))
+            .bearer_auth(&session.access_token)
+            .json(&serde_json::json!({ "folderPath": &remote_dir }))
+            .send()
+            .await;
+    }
+
+    let list_res = doc_vault_list(app.clone(), Some(remote_dir.clone()), Some(false)).await?;
+    let mut remote_by_name: HashMap<String, PersonalVaultItem> = HashMap::new();
+    for item in list_res.items {
+        if item.trashed_at > 0 {
+            continue;
+        }
+        remote_by_name
+            .entry(item.name.clone())
+            .and_modify(|existing| {
+                if item.updated_at > existing.updated_at {
+                    *existing = item.clone();
+                }
+            })
+            .or_insert(item);
+    }
+
+    let local_scan_dir = local_vault.clone();
+    let local_files = tauri::async_runtime::spawn_blocking(move || {
+        let mut found: Vec<(String, PathBuf, u64, String)> = Vec::new();
+        let rd =
+            fs::read_dir(&local_scan_dir).map_err(|e| format!("扫描本地同步目录失败: {e}"))?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let raw_name = entry.file_name().to_string_lossy().into_owned();
+            if raw_name.starts_with('.') || raw_name == DOC_VAULT_MANIFEST_NAME {
+                continue;
+            }
+            let ext = lowercase_extension(&raw_name);
+            if !VAULT_SUPPORTED_SYNC_EXTS.contains(&ext.as_str()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_ONEID_VAULT_FILE_BYTES {
+                continue;
+            }
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if let Ok(bytes) = fs::read(&p) {
+                let sha = compute_document_sha256_hex(&bytes);
+                found.push((sanitize_cache_file_name(&raw_name), p, mtime_ms, sha));
+            }
+        }
+        Ok::<Vec<(String, PathBuf, u64, String)>, String>(found)
+    })
+    .await
+    .map_err(|e| format!("扫描本地同步目录线程异常: {e}"))??;
+
+    let mut report = DocVaultSyncReport {
+        local_vault_dir: local_vault.to_string_lossy().into_owned(),
+        remote_vault_dir: remote_dir.clone(),
+        synced_at_epoch_sec: now_epoch_ms() / 1000,
+        ..Default::default()
+    };
+
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, path, local_mtime_ms, local_sha) in &local_files {
+        seen_names.insert(name.clone());
+        if let Some(rem) = remote_by_name.get(name) {
+            if rem.sha256.eq_ignore_ascii_case(local_sha) {
+                report.skipped_count += 1;
+                continue;
+            }
+            if *local_mtime_ms >= rem.updated_at {
+                let bytes = fs::read(path).map_err(|e| format!("读取本地文件失败: {e}"))?;
+                upload_bytes_to_oneid_vault(
+                    &base_url,
+                    &session.access_token,
+                    &remote_dir,
+                    name,
+                    &bytes,
+                )
+                .await?;
+                let _ = doc_vault_trash_action(app.clone(), rem.id.clone(), "trash".to_string()).await;
+                report.uploaded_count += 1;
+                report.conflict_resolved_count += 1;
+                report.details.push(format!("↑ 更新云端：{name}"));
+            } else {
+                let bytes =
+                    download_bytes_from_oneid_vault(&base_url, &session.access_token, &rem.id)
+                        .await?;
+                let dest = local_vault.join(name);
+                write_export_bytes(&dest, &bytes)?;
+                report.downloaded_count += 1;
+                report.conflict_resolved_count += 1;
+                report.details.push(format!("↓ 拉取较新云端版本：{name}"));
+            }
+        } else {
+            let bytes = fs::read(path).map_err(|e| format!("读取本地文件失败: {e}"))?;
+            upload_bytes_to_oneid_vault(
+                &base_url,
+                &session.access_token,
+                &remote_dir,
+                name,
+                &bytes,
+            )
+            .await?;
+            report.uploaded_count += 1;
+            report.details.push(format!("↑ 已上传：{name}"));
+        }
+    }
+
+    for (name, rem) in &remote_by_name {
+        if seen_names.contains(name) {
+            continue;
+        }
+        let bytes =
+            download_bytes_from_oneid_vault(&base_url, &session.access_token, &rem.id).await?;
+        let safe_name = sanitize_cache_file_name(name);
+        let dest = local_vault.join(&safe_name);
+        write_export_bytes(&dest, &bytes)?;
+        report.downloaded_count += 1;
+        report.details.push(format!("↓ 已下载：{safe_name}"));
+    }
+
+    Ok(report)
+}
+
+// -----------------------------------------------------------------------------
+// Item 11 — Exam Paper Auto-Segmentation, Mistake Bank & Practice A4 PDF
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedExamQuestionCard {
+    pub index: usize,
+    pub question_number: String,
+    pub subject_guess: String,
+    pub preview_text: String,
+    pub full_text: String,
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub frame_id: String,
+    pub crop_width: u32,
+    pub crop_height: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveMistakeItemRequest {
+    pub id: Option<String>,
+    pub source_file_path: Option<String>,
+    pub frame_id: Option<String>,
+    pub bounds: Option<[f32; 4]>,
+    pub erase_handwriting: Option<bool>,
+    pub title: String,
+    pub subject: String,
+    pub question_number: String,
+    pub ocr_text: String,
+    pub note_or_answer: String,
+    pub mastery: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeMistakeExamRequest {
+    pub item_ids: Vec<String>,
+    pub paper_title: String,
+    pub subject_header: String,
+    pub answer_spacing: String,
+    pub include_answer_key: bool,
+    pub target_path: String,
+}
+
+fn mistake_bank_root_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("mistake_bank")
+}
+
+fn clean_mistake_item_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(48)
+        .collect()
+}
+
+fn load_mistake_bank_index(app_data_dir: &Path) -> MistakeBankIndex {
+    let idx_path = mistake_bank_root_dir(app_data_dir).join("index.json");
+    fs::read_to_string(&idx_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<MistakeBankIndex>(&s).ok())
+        .unwrap_or(MistakeBankIndex {
+            version: 1,
+            items: Vec::new(),
+        })
+}
+
+fn save_mistake_bank_index(app_data_dir: &Path, index: &MistakeBankIndex) -> Result<(), String> {
+    let root = mistake_bank_root_dir(app_data_dir);
+    fs::create_dir_all(&root).map_err(|e| format!("创建错题本目录失败: {e}"))?;
+    let idx_path = root.join("index.json");
+    let tmp_path = root.join("index.json.tmp");
+    let bytes =
+        serde_json::to_vec_pretty(index).map_err(|e| format!("序列化错题本索引失败: {e}"))?;
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入错题本索引临时文件失败: {e}"))?;
+    if fs::rename(&tmp_path, &idx_path).is_err() {
+        fs::write(&idx_path, &bytes).map_err(|e| format!("更新错题本索引失败: {e}"))?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn doc_extract_exam_questions(
+    state: State<'_, AppState>,
+    file_path: String,
+    erase_handwriting: Option<bool>,
+) -> Result<Vec<ExtractedExamQuestionCard>, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    let ocr_opts = state.default_ocr_options();
+    let do_erase = erase_handwriting.unwrap_or(true);
+
+    let segmented_crops = tauri::async_runtime::spawn_blocking(move || {
+        let src = decode_doc_source_frame(&file_path)?;
+        let (raw, mut boxes) =
+            ocr_frame_to_line_boxes(&app_data_dir, &src, "exam_seg", &ocr_opts);
+        if boxes.is_empty() && !raw.trim().is_empty() {
+            boxes = synthetic_line_boxes_from_text(&raw);
+        }
+        let mut questions = segment_exam_questions_from_boxes(&boxes);
+        if questions.is_empty() {
+            questions.push(SegmentedExamQuestion {
+                index: 1,
+                question_number: "1".to_string(),
+                subject_guess: "综合".to_string(),
+                preview_text: if raw.trim().is_empty() {
+                    "整页题目图像".to_string()
+                } else {
+                    raw.chars().take(80).collect()
+                },
+                full_text: raw,
+                left: 0.03,
+                top: 0.03,
+                right: 0.97,
+                bottom: 0.97,
+            });
+        }
+
+        let mut out = Vec::with_capacity(questions.len());
+        for q in questions.into_iter().take(40) {
+            let (rgba, cw, ch) = crop_and_clean_exam_question_rgba(
+                &src.rgba,
+                src.width,
+                src.height,
+                (q.left, q.top, q.right, q.bottom),
+                do_erase,
+            )?;
+            let rf = RgbaFrame::new(cw, ch, rgba).map_err(|e| e.to_string())?;
+            out.push((q, rf));
+        }
+        Ok::<Vec<(SegmentedExamQuestion, RgbaFrame)>, String>(out)
+    })
+    .await
+    .map_err(|e| format!("试卷自动切题线程异常: {e}"))??;
+
+    let mut cards = Vec::with_capacity(segmented_crops.len());
+    for (q, rf) in segmented_crops {
+        let (frame_id, crop_width, crop_height) =
+            insert_frame_and_prewarm(&state, rf, "examcrop")?;
+        cards.push(ExtractedExamQuestionCard {
+            index: q.index,
+            question_number: q.question_number,
+            subject_guess: q.subject_guess,
+            preview_text: q.preview_text,
+            full_text: q.full_text,
+            left: q.left,
+            top: q.top,
+            right: q.right,
+            bottom: q.bottom,
+            frame_id,
+            crop_width,
+            crop_height,
+        });
+    }
+    Ok(cards)
+}
+
+#[tauri::command]
+pub async fn doc_list_mistake_bank(
+    state: State<'_, AppState>,
+    subject: Option<String>,
+) -> Result<Vec<MistakeBankItem>, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    let subj_filter = subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all" && *s != "全部")
+        .map(str::to_string);
+
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        let root = mistake_bank_root_dir(&app_data_dir);
+        let idx = load_mistake_bank_index(&app_data_dir);
+        let mut pairs: Vec<(MistakeBankItem, Option<RgbaFrame>)> = Vec::new();
+        for item in idx.items {
+            if let Some(ref sf) = subj_filter {
+                if !item.subject.eq_ignore_ascii_case(sf) {
+                    continue;
+                }
+            }
+            let crop_path = root.join(&item.image_rel_path);
+            let decoded = fs::read(&crop_path)
+                .ok()
+                .and_then(|jpg| {
+                    decode_image_bytes_pure_rust(&jpg, Some("jpg"), MAX_PHOTO_DECODE_DIMENSION).ok()
+                })
+                .map(|d| d.frame);
+            pairs.push((item, decoded));
+        }
+        pairs
+    })
+    .await
+    .map_err(|e| format!("读取错题本列表线程异常: {e}"))?;
+
+    let mut out = Vec::with_capacity(loaded.len());
+    for (mut item, frame_opt) in loaded {
+        let already_in_mem = !item.preview_frame_id.is_empty()
+            && state
+                .frames
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&item.preview_frame_id))
+                .is_some();
+        if !already_in_mem {
+            if let Some(rf) = frame_opt {
+                if let Ok((fid, w, h)) = insert_frame_and_prewarm(&state, rf, "mistake") {
+                    item.preview_frame_id = fid;
+                    item.image_width = w;
+                    item.image_height = h;
+                }
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn doc_save_mistake_item(
+    state: State<'_, AppState>,
+    request: SaveMistakeItemRequest,
+) -> Result<MistakeBankItem, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    let frame_from_store = request
+        .frame_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|fid| state.load_frame_or_history(fid));
+
+    let (saved_item, new_preview_frame) = tauri::async_runtime::spawn_blocking(move || {
+        let root = mistake_bank_root_dir(&app_data_dir);
+        let crops_dir = root.join("crops");
+        fs::create_dir_all(&crops_dir).map_err(|e| format!("创建错题切片目录失败: {e}"))?;
+
+        let mut index = load_mistake_bank_index(&app_data_dir);
+        let now_ms = now_epoch_ms();
+        let requested_id = request
+            .id
+            .as_deref()
+            .map(clean_mistake_item_id)
+            .filter(|s| !s.is_empty());
+
+        // Metadata-only update on an existing mistake item
+        if frame_from_store.is_none()
+            && request
+                .source_file_path
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            if let Some(ref target_id) = requested_id {
+                if let Some(existing) = index.items.iter_mut().find(|it| it.id == *target_id) {
+                    existing.title = request.title.trim().to_string();
+                    if !request.subject.trim().is_empty() {
+                        existing.subject = request.subject.trim().to_string();
+                    }
+                    if !request.question_number.trim().is_empty() {
+                        existing.question_number = request.question_number.trim().to_string();
+                    }
+                    existing.ocr_text = request.ocr_text.trim().to_string();
+                    existing.note_or_answer = request.note_or_answer.trim().to_string();
+                    if let Some(ref m) = request.mastery {
+                        if !m.trim().is_empty() {
+                            existing.mastery = m.trim().to_string();
+                        }
+                    }
+                    existing.updated_at = now_ms;
+                    let cloned = existing.clone();
+                    save_mistake_bank_index(&app_data_dir, &index)?;
+                    return Ok::<(MistakeBankItem, Option<RgbaFrame>), String>((cloned, None));
+                }
+            }
+        }
+
+        let target_frame: RgbaFrame = if let Some(rf) = frame_from_store {
+            rf
+        } else if let Some(ref src_path) = request
+            .source_file_path
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let src = decode_doc_source_frame(src_path)?;
+            let bounds = request.bounds.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let (rgba, cw, ch) = crop_and_clean_exam_question_rgba(
+                &src.rgba,
+                src.width,
+                src.height,
+                (bounds[0], bounds[1], bounds[2], bounds[3]),
+                request.erase_handwriting.unwrap_or(true),
+            )?;
+            RgbaFrame::new(cw, ch, rgba).map_err(|e| e.to_string())?
+        } else {
+            return Err("请先切题或选择错题图像后再存入错题本".to_string());
+        };
+
+        let item_id = requested_id.unwrap_or_else(|| {
+            format!("mk_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+        });
+        let rel_path = format!("crops/{item_id}.jpg");
+        let jpg_bytes = encode_rgba_to_jpeg(
+            &target_frame.rgba,
+            target_frame.width,
+            target_frame.height,
+            90,
+        )?;
+        fs::write(root.join(&rel_path), &jpg_bytes)
+            .map_err(|e| format!("保存错题高清题面失败: {e}"))?;
+
+        let clean_subj = if request.subject.trim().is_empty() {
+            "综合".to_string()
+        } else {
+            request.subject.trim().to_string()
+        };
+        let clean_title = if request.title.trim().is_empty() {
+            let snip: String = request
+                .ocr_text
+                .trim()
+                .replace('\n', " ")
+                .chars()
+                .take(28)
+                .collect();
+            if snip.is_empty() {
+                format!("{clean_subj}错题 {}", request.question_number.trim())
+            } else {
+                snip
+            }
+        } else {
+            request.title.trim().to_string()
+        };
+
+        let created_at = index
+            .items
+            .iter()
+            .find(|it| it.id == item_id)
+            .map(|it| it.created_at)
+            .unwrap_or(now_ms);
+        index.items.retain(|it| it.id != item_id);
+
+        let new_item = MistakeBankItem {
+            id: item_id,
+            title: clean_title,
+            subject: clean_subj,
+            question_number: if request.question_number.trim().is_empty() {
+                "1".to_string()
+            } else {
+                request.question_number.trim().to_string()
+            },
+            ocr_text: request.ocr_text.trim().to_string(),
+            note_or_answer: request.note_or_answer.trim().to_string(),
+            mastery: request
+                .mastery
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unmastered")
+                .to_string(),
+            image_rel_path: rel_path,
+            image_width: target_frame.width,
+            image_height: target_frame.height,
+            created_at,
+            updated_at: now_ms,
+            preview_frame_id: String::new(),
+        };
+        index.items.insert(0, new_item.clone());
+        save_mistake_bank_index(&app_data_dir, &index)?;
+        Ok::<(MistakeBankItem, Option<RgbaFrame>), String>((new_item, Some(target_frame)))
+    })
+    .await
+    .map_err(|e| format!("保存错题记录线程异常: {e}"))??;
+
+    let mut out = saved_item;
+    if let Some(rf) = new_preview_frame {
+        let (fid, _, _) = insert_frame_and_prewarm(&state, rf, "mistake")?;
+        out.preview_frame_id = fid;
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn doc_delete_mistake_item(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<bool, String> {
+    let clean_id = clean_mistake_item_id(&item_id);
+    if clean_id.is_empty() {
+        return Err("无效的错题标识".to_string());
+    }
+    let app_data_dir = state.app_data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = mistake_bank_root_dir(&app_data_dir);
+        let mut index = load_mistake_bank_index(&app_data_dir);
+        let prev_len = index.items.len();
+        let mut removed_rel = Vec::new();
+        index.items.retain(|it| {
+            if it.id == clean_id {
+                removed_rel.push(it.image_rel_path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if index.items.len() != prev_len {
+            save_mistake_bank_index(&app_data_dir, &index)?;
+            for rel in removed_rel {
+                if rel.starts_with("crops/") && !rel.contains("..") {
+                    let _ = fs::remove_file(root.join(rel));
+                }
+            }
+            Ok::<bool, String>(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(|e| format!("删除错题记录线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn doc_compose_mistake_exam_pdf(
+    state: State<'_, AppState>,
+    request: ComposeMistakeExamRequest,
+) -> Result<String, String> {
+    if request.item_ids.is_empty() {
+        return Err("请至少勾选 1 道错题后再排版导出练习卷".to_string());
+    }
+    let safe_target = validate_standalone_export_path(&request.target_path, &["pdf"])?;
+    let app_data_dir = state.app_data_dir.clone();
+    let spacing = ExamAnswerSpacing::from_str_lossy(&request.answer_spacing);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = mistake_bank_root_dir(&app_data_dir);
+        let index = load_mistake_bank_index(&app_data_dir);
+        let by_id: HashMap<&str, &MistakeBankItem> =
+            index.items.iter().map(|it| (it.id.as_str(), it)).collect();
+
+        let mut selected: Vec<(MistakeBankItem, Vec<u8>, u32, u32)> = Vec::new();
+        for raw_id in request.item_ids.iter().take(MAX_DOC_EXPORT_PAGES) {
+            let cid = clean_mistake_item_id(raw_id);
+            if let Some(&item) = by_id.get(cid.as_str()) {
+                let jpg = if item.image_rel_path.starts_with("crops/")
+                    && !item.image_rel_path.contains("..")
+                {
+                    fs::read(root.join(&item.image_rel_path)).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                selected.push((
+                    item.clone(),
+                    jpg,
+                    item.image_width.max(100),
+                    item.image_height.max(60),
+                ));
+            }
+        }
+        if selected.is_empty() {
+            return Err("未在错题本中找到所选错题，请刷新列表后重试".to_string());
+        }
+        let pdf_bytes = compose_mistake_practice_exam_pdf(
+            &request.paper_title,
+            &request.subject_header,
+            &selected,
+            spacing,
+            request.include_answer_key,
+        )?;
+        write_export_bytes(&safe_target, &pdf_bytes)
+    })
+    .await
+    .map_err(|e| format!("排版导出错题练习卷线程异常: {e}"))?
+}
+
+// -----------------------------------------------------------------------------
+// Item 12 — Plastic ID Dual-Shot Anti-Glare Fusion Command
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntiGlareMergeResponse {
+    pub frame_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub stats: AntiGlareMergeStats,
+    pub saved_path: String,
+}
+
+#[tauri::command]
+pub async fn doc_merge_anti_glare_shots(
+    state: State<'_, AppState>,
+    shot_a_path: String,
+    shot_b_path: String,
+    target_path: Option<String>,
+) -> Result<AntiGlareMergeResponse, String> {
+    let safe_target = match target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tp) => Some(validate_standalone_export_path(tp, &["png", "jpg", "jpeg"])?),
+        None => None,
+    };
+
+    let (merged_frame, stats, saved_path) = tauri::async_runtime::spawn_blocking(move || {
+        let frame_a = decode_doc_source_frame(&shot_a_path)?;
+        let frame_b = decode_doc_source_frame(&shot_b_path)?;
+        let (rgba, mw, mh, merge_stats) = merge_anti_glare_dual_shots_rgba(
+            &frame_a.rgba,
+            frame_a.width,
+            frame_a.height,
+            &frame_b.rgba,
+            frame_b.width,
+            frame_b.height,
+        )?;
+        let rf = RgbaFrame::new(mw, mh, rgba).map_err(|e| e.to_string())?;
+        let saved = if let Some(dest) = safe_target {
+            let ext = lowercase_extension(&dest.to_string_lossy());
+            let fmt = if ext == "jpg" || ext == "jpeg" {
+                ImageExportFormat::Jpeg
+            } else {
+                ImageExportFormat::Png
+            };
+            let encoded = encode_rgba_image(&rf, fmt, 94)
+                .map_err(|e| format!("编码去反光证件图失败: {e}"))?;
+            write_export_bytes(&dest, &encoded)?
+        } else {
+            String::new()
+        };
+        Ok::<(RgbaFrame, AntiGlareMergeStats, String), String>((rf, merge_stats, saved))
+    })
+    .await
+    .map_err(|e| format!("塑封证件双拍去反光合成线程异常: {e}"))??;
+
+    let (frame_id, width, height) = insert_frame_and_prewarm(&state, merged_frame, "antiglare")?;
+    Ok(AntiGlareMergeResponse {
+        frame_id,
+        width,
+        height,
+        stats,
+        saved_path,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Item 13 — Full-Document PDF / Batch Scan Layout & Bilingual Translation
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocTranslatePdfRequest {
+    pub pdf_path: Option<String>,
+    pub image_paths: Option<Vec<String>>,
+    pub password: Option<String>,
+    pub target_lang: String,
+    pub export_mode: String,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocTranslatePdfResponse {
+    pub saved_path: String,
+    pub page_count: usize,
+    pub translated_block_count: usize,
+    pub provider_label: String,
+    pub export_mode: String,
+    pub preview_pairs: Vec<DocTranslatedBlockPair>,
+}
+
+#[tauri::command]
+pub async fn doc_translate_pdf_document(
+    app: tauri::AppHandle,
+    request: DocTranslatePdfRequest,
+) -> Result<DocTranslatePdfResponse, String> {
+    let safe_target = validate_standalone_export_path(&request.target_path, &["pdf"])?;
+    let mode = PdfTranslationExportMode::from_str_lossy(&request.export_mode);
+    let target_lang = if request.target_lang.trim().is_empty() {
+        "zh-CN".to_string()
+    } else {
+        request.target_lang.trim().to_string()
+    };
+
+    let app_ctx = app.clone();
+    let (app_data_dir, ocr_opts, trans_cfg, trans_secret) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = app_ctx.state::<AppState>();
+            let dir = st.app_data_dir.clone();
+            let opts = st.default_ocr_options();
+            let cfg = st
+                .settings
+                .lock()
+                .map(|s| s.translation_config.clone())
+                .unwrap_or_default();
+            let sec = st.load_translation_secret().unwrap_or_default();
+            (dir, opts, cfg, sec)
+        })
+        .await
+        .map_err(|e| format!("读取文档翻译配置异常: {e}"))?;
+
+    let pdf_opt = request
+        .pdf_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let img_list = request.image_paths.unwrap_or_default();
+    let pwd_opt = request.password.clone();
+
+    let (page_jpegs, page_dims_pt, mut layout_blocks) =
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(ref p_path) = pdf_opt {
+                let bytes = load_unlocked_pdf_bytes(p_path, pwd_opt.as_deref())?;
+                let rich_pages = extract_native_pdf_rich_pages(&bytes).unwrap_or_default();
+                let rendered = extract_pdf_page_jpegs_or_render(&bytes)
+                    .map_err(|e| format!("渲染待翻译 PDF 页面失败：{e}"))?;
+                let pdf_texts = extract_pdf_text_pages(&bytes);
+
+                let mut jpegs = Vec::with_capacity(rendered.len());
+                let mut dims = Vec::with_capacity(rendered.len());
+                let mut blocks = Vec::new();
+
+                for (idx, (jpg, iw, ih)) in rendered.into_iter().take(40).enumerate() {
+                    let (pw, ph) = rich_pages
+                        .get(idx)
+                        .map(|rp| (rp.width_pt, rp.height_pt))
+                        .unwrap_or_else(|| {
+                            let aspect = (ih.max(1) as f32) / (iw.max(1) as f32);
+                            (595.28, (595.28 * aspect).clamp(320.0, 1400.0))
+                        });
+                    dims.push((pw, ph));
+
+                    let mut page_blks = rich_pages
+                        .get(idx)
+                        .filter(|rp| rp.has_native_glyphs)
+                        .map(extract_translatable_blocks_from_rich_page)
+                        .unwrap_or_default();
+
+                    if page_blks.is_empty() {
+                        if let Ok(dec) = decode_image_bytes_pure_rust(
+                            &jpg,
+                            Some("jpg"),
+                            MAX_PHOTO_DECODE_DIMENSION,
+                        ) {
+                            let fid = format!("pdf_tr_{}", idx + 1);
+                            let (_, ocr_b) = ocr_frame_to_line_boxes(
+                                &app_data_dir,
+                                &dec.frame,
+                                &fid,
+                                &ocr_opts,
+                            );
+                            page_blks = extract_translatable_blocks_from_ocr_boxes(idx, &ocr_b);
+                        }
+                    }
+                    if page_blks.is_empty() {
+                        if let Some(txt) = pdf_texts.get(idx).filter(|s| !s.trim().is_empty()) {
+                            let syn = synthetic_line_boxes_from_text(txt);
+                            page_blks = extract_translatable_blocks_from_ocr_boxes(idx, &syn);
+                        }
+                    }
+                    blocks.extend(page_blks);
+                    jpegs.push((jpg, iw, ih));
+                }
+                Ok::<
+                    (
+                        Vec<(Vec<u8>, u32, u32)>,
+                        Vec<(f32, f32)>,
+                        Vec<DocLayoutTranslationBlock>,
+                    ),
+                    String,
+                >((jpegs, dims, blocks))
+            } else if !img_list.is_empty() {
+                let mut jpegs = Vec::with_capacity(img_list.len());
+                let mut dims = Vec::with_capacity(img_list.len());
+                let mut blocks = Vec::new();
+                for (idx, img_p) in img_list.iter().take(40).enumerate() {
+                    let frame = decode_doc_source_frame(img_p)?;
+                    let fid = format!("img_tr_{}", idx + 1);
+                    let (raw, mut ocr_b) =
+                        ocr_frame_to_line_boxes(&app_data_dir, &frame, &fid, &ocr_opts);
+                    if ocr_b.is_empty() && !raw.trim().is_empty() {
+                        ocr_b = synthetic_line_boxes_from_text(&raw);
+                    }
+                    blocks.extend(extract_translatable_blocks_from_ocr_boxes(idx, &ocr_b));
+                    let aspect = (frame.height.max(1) as f32) / (frame.width.max(1) as f32);
+                    dims.push((595.28, (595.28 * aspect).clamp(320.0, 1400.0)));
+                    let jpg = encode_rgba_to_jpeg(&frame.rgba, frame.width, frame.height, 88)?;
+                    jpegs.push((jpg, frame.width, frame.height));
+                }
+                Ok((jpegs, dims, blocks))
+            } else {
+                Err("请先选择一份 PDF 文档或多张扫描件图片进行全文版式翻译".to_string())
+            }
+        })
+        .await
+        .map_err(|e| format!("解析待翻译文档版式线程异常: {e}"))??;
+
+    if layout_blocks.is_empty() {
+        return Err("未在文档页面中提取到可翻译的文本段落".to_string());
+    }
+
+    let mut provider_label = String::from("双语版式翻译");
+    let mut tr_map: HashMap<String, String> = HashMap::with_capacity(layout_blocks.len());
+
+    for chunk in layout_blocks.chunks(24) {
+        let inputs: Vec<(String, String)> = chunk
+            .iter()
+            .map(|b| {
+                let clipped: String = b.source_text.trim().chars().take(1200).collect();
+                (b.id.clone(), clipped)
+            })
+            .filter(|(_, s)| !s.is_empty())
+            .collect();
+        if inputs.is_empty() {
+            continue;
+        }
+        let (translated_items, label) =
+            crate::commands::translate::translate_cues_with_zero_config_fallback(
+                &trans_cfg,
+                &trans_secret,
+                &inputs,
+                &target_lang,
+            )
+            .await?;
+        provider_label = label;
+        for item in translated_items {
+            tr_map.insert(item.id, item.translated_text);
+        }
+    }
+
+    let mut translated_block_count = 0usize;
+    let mut preview_pairs = Vec::new();
+    for blk in &mut layout_blocks {
+        let tr = tr_map
+            .remove(&blk.id)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| blk.source_text.clone());
+        blk.translated_text = tr.clone();
+        translated_block_count += 1;
+        if preview_pairs.len() < 60 {
+            preview_pairs.push(DocTranslatedBlockPair {
+                page_number: blk.page_index + 1,
+                source_text: blk.source_text.clone(),
+                translated_text: tr,
+            });
+        }
+    }
+
+    let page_count = page_jpegs.len();
+    let target_lang_clone = target_lang.clone();
+    let saved_path = tauri::async_runtime::spawn_blocking(move || {
+        let refs: Vec<(&[u8], u32, u32)> = page_jpegs
+            .iter()
+            .map(|(b, w, h)| (b.as_slice(), *w, *h))
+            .collect();
+        let pdf_out = build_translated_pdf_document(
+            &refs,
+            &page_dims_pt,
+            &layout_blocks,
+            mode,
+            &target_lang_clone,
+        )?;
+        write_export_bytes(&safe_target, &pdf_out)
+    })
+    .await
+    .map_err(|e| format!("合成双语对照 PDF 线程异常: {e}"))??;
+
+    Ok(DocTranslatePdfResponse {
+        saved_path,
+        page_count,
+        translated_block_count,
+        provider_label,
+        export_mode: match mode {
+            PdfTranslationExportMode::InPlace => "inPlace".to_string(),
+            PdfTranslationExportMode::BilingualSideBySide => "bilingualSideBySide".to_string(),
+        },
+        preview_pairs,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Item 14 — Multi-Page Contract Straddle Seal & AcroForm Inspector / Filler
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfStraddleVisualEditRequest {
+    pub pdf_path: String,
+    pub password: Option<String>,
+    pub edits: Option<Vec<PdfVisualPageEdit>>,
+    pub straddle_seal: Option<PdfStraddleSealSpec>,
+    pub watermark_text: Option<String>,
+    pub add_tamper_seal: Option<bool>,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfStraddleVisualEditResponse {
+    pub saved_path: String,
+    pub page_count: usize,
+    pub straddle_applied: bool,
+    pub sha256_digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfFillFormsRequest {
+    pub pdf_path: String,
+    pub password: Option<String>,
+    pub updates: Vec<PdfFormFillItem>,
+    pub add_tamper_seal: bool,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfFillFormsResponse {
+    pub saved_path: String,
+    pub filled_count: usize,
+    pub sha256_digest: String,
+}
+
+#[tauri::command]
+pub async fn doc_pdf_stamp_straddle_seal(
+    request: PdfStraddleVisualEditRequest,
+) -> Result<PdfStraddleVisualEditResponse, String> {
+    let safe_target = validate_standalone_export_path(&request.target_path, &["pdf"])?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = load_unlocked_pdf_bytes(&request.pdf_path, request.password.as_deref())?;
+        let page_jpegs = extract_pdf_page_jpegs_or_render(&bytes)
+            .map_err(|e| format!("读取 PDF 源页面失败：{e}"))?;
+        let mut source_frames: Vec<BookPageFrame> = Vec::with_capacity(page_jpegs.len());
+        for (idx, (jpg, _, _)) in page_jpegs.iter().take(MAX_DOC_EXPORT_PAGES).enumerate() {
+            let dec = decode_image_bytes_pure_rust(jpg, Some("jpg"), MAX_PHOTO_DECODE_DIMENSION)
+                .map_err(|e| format!("解码原 PDF 第 {} 页失败：{e}", idx + 1))?;
+            source_frames.push((dec.frame.rgba, dec.frame.width, dec.frame.height));
+        }
+
+        let wm = request
+            .watermark_text
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let mut composed_pages: Vec<BookPageFrame> = if let Some(ref edits) = request.edits {
+            if edits.is_empty() {
+                return Err("请至少保留 1 页后再导出 PDF".to_string());
+            }
+            let mut inserted_map: HashMap<String, BookPageFrame> = HashMap::new();
+            for ed in edits {
+                if let Some(p) = ed.insert_image_path.as_ref().filter(|s| !s.trim().is_empty()) {
+                    if !inserted_map.contains_key(p.as_str()) {
+                        let frame = decode_doc_source_frame(p)?;
+                        inserted_map.insert(p.clone(), (frame.rgba, frame.width, frame.height));
+                    }
+                }
+            }
+            let mut built = Vec::with_capacity(edits.len());
+            for (idx, edit) in edits.iter().take(MAX_DOC_EXPORT_PAGES).enumerate() {
+                let base_frame: &BookPageFrame = if let Some(img_path) = edit
+                    .insert_image_path
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    inserted_map
+                        .get(img_path.as_str())
+                        .ok_or_else(|| format!("未找到第 {} 页插入的图片数据", idx + 1))?
+                } else if let Some(src_idx) = edit.source_page_index {
+                    source_frames
+                        .get(src_idx)
+                        .ok_or_else(|| format!("原 PDF 不存在第 {} 页", src_idx + 1))?
+                } else {
+                    return Err(format!("第 {} 页缺少有效的数据来源", idx + 1));
+                };
+                let (mut rgba, pw, ph) = rotate_rgba_90_multiples(
+                    &base_frame.0,
+                    base_frame.1,
+                    base_frame.2,
+                    edit.rotation_deg,
+                );
+                apply_visual_annotations_to_page_rgba(
+                    &mut rgba,
+                    pw,
+                    ph,
+                    &edit.annotations,
+                    edit.overlay_png_base64.as_deref(),
+                );
+                if !wm.is_empty() {
+                    apply_signature_and_watermark_rgba(&mut rgba, pw, ph, &[], wm);
+                }
+                built.push((rgba, pw, ph));
+            }
+            built
+        } else {
+            if !wm.is_empty() {
+                for (rgba, pw, ph) in &mut source_frames {
+                    apply_signature_and_watermark_rgba(rgba, *pw, *ph, &[], wm);
+                }
+            }
+            source_frames
+        };
+
+        let straddle_applied = if let Some(ref seal) = request.straddle_seal {
+            apply_straddle_seal_across_pages_rgba(&mut composed_pages, seal);
+            true
+        } else {
+            false
+        };
+
+        let page_count = composed_pages.len();
+        let mut encoded_jpegs = Vec::with_capacity(page_count);
+        let mut dims_pt = Vec::with_capacity(page_count);
+        for (rgba, pw, ph) in &composed_pages {
+            let jpg = encode_rgba_to_jpeg(rgba, *pw, *ph, 90)?;
+            let aspect = (*ph).max(1) as f32 / (*pw).max(1) as f32;
+            dims_pt.push((595.28, (595.28 * aspect).clamp(300.0, 1400.0)));
+            encoded_jpegs.push((jpg, *pw, *ph));
+        }
+
+        let refs: Vec<(&[u8], u32, u32)> = encoded_jpegs
+            .iter()
+            .map(|(b, w, h)| (b.as_slice(), *w, *h))
+            .collect();
+
+        let (out_pdf, sha256_digest) = if request.add_tamper_seal.unwrap_or(false) {
+            let (sealed_pdf, _, digest) =
+                build_filled_acroform_pdf(&bytes, &refs, &dims_pt, &[], &[], true)?;
+            (sealed_pdf, digest)
+        } else {
+            let pdf = build_pdf_from_jpegs(&refs, None)?;
+            let digest = compute_document_sha256_hex(&pdf);
+            (pdf, digest)
+        };
+
+        let saved_path = write_export_bytes(&safe_target, &out_pdf)?;
+        Ok::<PdfStraddleVisualEditResponse, String>(PdfStraddleVisualEditResponse {
+            saved_path,
+            page_count,
+            straddle_applied,
+            sha256_digest,
+        })
+    })
+    .await
+    .map_err(|e| format!("合成骑缝章与防伪签封 PDF 线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn doc_pdf_inspect_forms(
+    pdf_path: String,
+    password: Option<String>,
+) -> Result<Vec<PdfAcroFormField>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = load_unlocked_pdf_bytes(&pdf_path, password.as_deref())?;
+        inspect_pdf_acroform_fields(&bytes)
+    })
+    .await
+    .map_err(|e| format!("识别 PDF 表单字段线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn doc_pdf_fill_forms(
+    request: PdfFillFormsRequest,
+) -> Result<PdfFillFormsResponse, String> {
+    let safe_target = validate_standalone_export_path(&request.target_path, &["pdf"])?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = load_unlocked_pdf_bytes(&request.pdf_path, request.password.as_deref())?;
+        let fields = inspect_pdf_acroform_fields(&bytes)?;
+        if fields.is_empty() && !request.add_tamper_seal {
+            return Err("该 PDF 文档未包含可填写的交互式表单字段".to_string());
+        }
+        let rich_pages = extract_native_pdf_rich_pages(&bytes).unwrap_or_default();
+        let page_jpegs = extract_pdf_page_jpegs_or_render(&bytes)
+            .map_err(|e| format!("渲染 PDF 表单底图失败：{e}"))?;
+        let dims_pt: Vec<(f32, f32)> = page_jpegs
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, iw, ih))| {
+                rich_pages
+                    .get(idx)
+                    .map(|rp| (rp.width_pt, rp.height_pt))
+                    .unwrap_or_else(|| {
+                        let aspect = (*ih).max(1) as f32 / (*iw).max(1) as f32;
+                        (595.28, (595.28 * aspect).clamp(300.0, 1400.0))
+                    })
+            })
+            .collect();
+        let refs: Vec<(&[u8], u32, u32)> = page_jpegs
+            .iter()
+            .map(|(b, w, h)| (b.as_slice(), *w, *h))
+            .collect();
+
+        let (filled_pdf, filled_count, sha256_digest) = build_filled_acroform_pdf(
+            &bytes,
+            &refs,
+            &dims_pt,
+            &fields,
+            &request.updates,
+            request.add_tamper_seal,
+        )?;
+        let saved_path = write_export_bytes(&safe_target, &filled_pdf)?;
+        Ok::<PdfFillFormsResponse, String>(PdfFillFormsResponse {
+            saved_path,
+            filled_count,
+            sha256_digest,
+        })
+    })
+    .await
+    .map_err(|e| format!("填写并导出 PDF 表单线程异常: {e}"))?
+}
+
+// -----------------------------------------------------------------------------
+// Item 15 — Page-Turn Stillness Auto-Shutter Engine Command
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvaluatePageTurnRequest {
+    pub image_base64: String,
+    pub prev_luma: Vec<u8>,
+    pub state: PageTurnShutterState,
+    pub auto_enhance: Option<bool>,
+    pub filter: Option<DocScanFilter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedAutoShutterPage {
+    pub file_path: String,
+    pub frame_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub page_number: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvaluatePageTurnResponse {
+    pub verdict: PageTurnShutterVerdict,
+    pub captured_page: Option<CapturedAutoShutterPage>,
+}
+
+#[tauri::command]
+pub async fn doc_evaluate_page_turn_shutter(
+    state: State<'_, AppState>,
+    request: EvaluatePageTurnRequest,
+) -> Result<EvaluatePageTurnResponse, String> {
+    let app_data_dir = state.app_data_dir.clone();
+    let (verdict, captured_opt) = tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = request.image_base64.trim();
+        let raw_b64 = trimmed
+            .find(";base64,")
+            .map(|pos| &trimmed[pos + 8..])
+            .unwrap_or(trimmed);
+        let img_bytes = BASE64_STD
+            .decode(raw_b64)
+            .map_err(|e| format!("解码摄像头预览帧失败: {e}"))?;
+        let decoded =
+            decode_image_bytes_pure_rust(&img_bytes, None, MAX_PHOTO_DECODE_DIMENSION)
+                .map_err(|e| format!("解析摄像头画面失败: {e}"))?;
+        let src = decoded.frame;
+        let now_ms = now_epoch_ms();
+        let verdict = evaluate_page_turn_auto_shutter(
+            &request.prev_luma,
+            &src.rgba,
+            src.width,
+            src.height,
+            now_ms,
+            request.state,
+        );
+
+        if !verdict.should_fire {
+            return Ok::<(PageTurnShutterVerdict, Option<(PathBuf, RgbaFrame, u32)>), String>((
+                verdict, None,
+            ));
+        }
+
+        let final_frame = if request.auto_enhance.unwrap_or(true) {
+            let quad = detect_document_quad_rgba(&src.rgba, src.width, src.height);
+            let (mut warped, ow, oh) =
+                perspective_warp_rgba(&src.rgba, src.width, src.height, &quad)
+                    .unwrap_or_else(|_| (src.rgba.clone(), src.width, src.height));
+            let filt = request.filter.unwrap_or(DocScanFilter::ShadowRemove);
+            apply_doc_scan_filter_rgba(&mut warped, ow, oh, filt);
+            RgbaFrame::new(ow, oh, warped).map_err(|e| e.to_string())?
+        } else {
+            src
+        };
+
+        let out_dir = app_data_dir.join("book_auto_captures");
+        fs::create_dir_all(&out_dir).map_err(|e| format!("创建自动连拍缓存目录失败: {e}"))?;
+        let page_no = verdict.state.capture_count.max(1);
+        let out_file = out_dir.join(format!("auto_page_{now_ms}_{page_no:03}.jpg"));
+        let jpg = encode_rgba_to_jpeg(
+            &final_frame.rgba,
+            final_frame.width,
+            final_frame.height,
+            91,
+        )?;
+        fs::write(&out_file, &jpg).map_err(|e| format!("保存自动连拍书页失败: {e}"))?;
+        Ok((verdict, Some((out_file, final_frame, page_no))))
+    })
+    .await
+    .map_err(|e| format!("翻页静止自动快门检测线程异常: {e}"))??;
+
+    let captured_page = if let Some((file_pb, rf, page_number)) = captured_opt {
+        let (frame_id, width, height) = insert_frame_and_prewarm(&state, rf, "autoshut")?;
+        Some(CapturedAutoShutterPage {
+            file_path: file_pb.to_string_lossy().into_owned(),
+            frame_id,
+            width,
+            height,
+            page_number,
+        })
+    } else {
+        None
+    };
+
+    Ok(EvaluatePageTurnResponse {
+        verdict,
+        captured_page,
+    })
 }

@@ -81,6 +81,12 @@
     type CaptureSessionData,
     type EntitlementStatus,
   } from '../lib/types';
+  import {
+    loadAnnotationProjectSidecar,
+    saveAnnotationProjectSidecar,
+    takePendingAnnotatorProject,
+    type LoadedAnnotationProjectSidecar,
+  } from '../lib/apiCaptureUltimate';
 
   type BackdropMode = 'dark' | 'light' | 'checker';
   type CropDragMode = 'none' | 'move' | 'nw' | 'ne' | 'sw' | 'se';
@@ -199,6 +205,13 @@
   let pixelPatchCache = new Map<string, ImageData>();
   let disposed = false;
   let itemSeq = 0;
+  let activeProjectKey = $state<string | null>(null);
+  let activeProjectHistoryId = $state<string | null>(null);
+  let activeProjectSavedPath = $state<string | null>(null);
+  let baseBitmapModified = $state(false);
+  let restoredLayerCount = $state(0);
+  let savingVectorProject = $state(false);
+  let hydrateSeq = 0;
 
   const isPro = $derived(entitlement.isPro);
   const canUndo = $derived.by(() => {
@@ -281,6 +294,7 @@
       workCanvas = cloneCanvasBitmap(prev.canvasSnapshot) ?? workCanvas;
       canvasWidth = prev.canvasWidth;
       canvasHeight = prev.canvasHeight;
+      baseBitmapModified = true;
       pixelPatchCache.clear();
     }
     annotations = cloneAnnotationList(prev.annotations);
@@ -299,6 +313,7 @@
       workCanvas = cloneCanvasBitmap(next.canvasSnapshot) ?? workCanvas;
       canvasWidth = next.canvasWidth;
       canvasHeight = next.canvasHeight;
+      baseBitmapModified = true;
       pixelPatchCache.clear();
     }
     annotations = cloneAnnotationList(next.annotations);
@@ -352,22 +367,81 @@
     });
   }
 
-  function loadSession(next: CaptureSessionData): void {
-    session = next;
+  function hydrateFromProjectSidecar(proj: LoadedAnnotationProjectSidecar): void {
+    const token = ++hydrateSeq;
     loadingFrame = true;
     frameLoaded = false;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
-      if (disposed || session?.sessionId !== next.sessionId) return;
+      if (disposed || token !== hydrateSeq) return;
       loadImageIntoWorkCanvas(img);
+      activeProjectKey = proj.projectKey || null;
+      activeProjectHistoryId = proj.historyId || null;
+      activeProjectSavedPath = proj.savedPath || null;
+      baseBitmapModified = false;
+      annotations = cloneAnnotationList(proj.annotations ?? []);
+      restoredLayerCount = annotations.length;
+      if (proj.beautify) {
+        beautifyConfig = { ...beautifyConfig, ...proj.beautify };
+      }
+      showBeautifyPanel = Boolean(proj.showBeautifyPanel);
+      if (proj.mockup) {
+        mockupConfig = { ...createDefaultMockupFrameConfig(), ...proj.mockup };
+      } else {
+        mockupConfig = createDefaultMockupFrameConfig();
+      }
+      for (const it of annotations) {
+        if (it.tool === 'imageOverlay' && it.imageDataUrl) {
+          getCachedOverlayImage(it.imageDataUrl, () => redrawStage());
+        }
+      }
+      requestAnimationFrame(() => {
+        fitCanvasToViewport();
+        redrawStage();
+      });
+      showNotice(
+        `已还原非破坏矢量图层工程（${annotations.length} 个图层可自由移动、改字、删打码或切换外壳）`
+      );
     };
     img.onerror = () => {
-      if (disposed) return;
+      if (disposed || token !== hydrateSeq) return;
       loadingFrame = false;
-      showNotice('载入截图画面失败，请尝试重新打开图片');
+      showNotice('载入矢量标注工程底图失败，请重试');
     };
-    img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
+    img.src = `${frameUrl(proj.baseFrameId)}?t=${proj.updatedAt || Date.now()}`;
+  }
+
+  function loadSession(next: CaptureSessionData): void {
+    const token = ++hydrateSeq;
+    session = next;
+    loadingFrame = true;
+    frameLoaded = false;
+    void (async () => {
+      const existingProj = await loadAnnotationProjectSidecar(next.sessionId).catch(() => null);
+      if (disposed || token !== hydrateSeq) return;
+      if (existingProj && existingProj.baseFrameId) {
+        hydrateFromProjectSidecar(existingProj);
+        return;
+      }
+      activeProjectKey = null;
+      activeProjectHistoryId = null;
+      activeProjectSavedPath = null;
+      baseBitmapModified = false;
+      restoredLayerCount = 0;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (disposed || token !== hydrateSeq || session?.sessionId !== next.sessionId) return;
+        loadImageIntoWorkCanvas(img);
+      };
+      img.onerror = () => {
+        if (disposed || token !== hydrateSeq) return;
+        loadingFrame = false;
+        showNotice('载入截图画面失败，请尝试重新打开图片');
+      };
+      img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
+    })();
   }
 
   function renderAnnotatedContentCanvas(includeSelectionHandles: boolean): HTMLCanvasElement {
@@ -588,6 +662,11 @@
     try {
       const picked = await pickLocalImagePath('选择要标注的图片文件');
       if (!picked) return;
+      const sidecar = await loadAnnotationProjectSidecar(picked).catch(() => null);
+      if (sidecar && sidecar.baseFrameId) {
+        hydrateFromProjectSidecar(sidecar);
+        return;
+      }
       const next = await openLocalImageForAnnotation(picked);
       loadSession(next);
     } catch (err) {
@@ -610,6 +689,7 @@
     });
     canvasWidth = workCanvas.width;
     canvasHeight = workCanvas.height;
+    baseBitmapModified = true;
     annotations = translateAnnotationsForExtend(annotations, padPx, padPx);
     pixelPatchCache.clear();
     showNotice(`画布四周已外扩 +${padPx}px 留白`);
@@ -650,6 +730,7 @@
     workCanvas = createCroppedCanvas(workCanvas, safe);
     canvasWidth = workCanvas.width;
     canvasHeight = workCanvas.height;
+    baseBitmapModified = true;
     annotations = translateAnnotationsForCrop(annotations, safe.x, safe.y);
     pixelPatchCache.clear();
     cropMode = false;
@@ -1232,6 +1313,62 @@
     };
   }
 
+  async function persistVectorProjectSidecar(opts?: {
+    savedPath?: string | null;
+    quickAccessFrameId?: string | null;
+    manual?: boolean;
+  }): Promise<void> {
+    if (!workCanvas || !frameLoaded || canvasWidth <= 0 || canvasHeight <= 0) return;
+    const hasRichLayers =
+      annotations.length > 0 ||
+      Boolean(activeProjectKey) ||
+      mockupConfig.frameId !== 'none' ||
+      (showBeautifyPanel && beautifyConfig.enabled);
+    if (!opts?.manual && !hasRichLayers) return;
+
+    if (opts?.manual) {
+      savingVectorProject = true;
+    }
+    try {
+      const canReuseRamBase =
+        !baseBitmapModified && !activeProjectKey && Boolean(session?.frameId);
+      const basePngBase64 = canReuseRamBase ? null : workCanvas.toDataURL('image/png');
+      const summary = await saveAnnotationProjectSidecar({
+        projectKey: activeProjectKey,
+        historyId: activeProjectHistoryId,
+        savedPath: opts?.savedPath ?? activeProjectSavedPath,
+        quickAccessFrameId: opts?.quickAccessFrameId ?? null,
+        sourceSessionId: session?.sessionId ?? null,
+        baseFrameId: canReuseRamBase ? (session?.frameId ?? null) : null,
+        basePngBase64,
+        canvasWidth,
+        canvasHeight,
+        annotations: cloneAnnotationList(annotations),
+        beautify: beautifyConfig,
+        showBeautifyPanel,
+        mockup: mockupConfig,
+      });
+      if (summary) {
+        activeProjectKey = summary.projectKey;
+        restoredLayerCount = summary.annotationCount;
+        if (opts?.savedPath) {
+          activeProjectSavedPath = opts.savedPath;
+        }
+        if (opts?.manual) {
+          showNotice(`矢量图层工程已保存（${summary.annotationCount} 个图层随时可二次修改）`);
+        }
+      }
+    } catch (err) {
+      if (opts?.manual) {
+        showNotice(`保存矢量图层工程失败：${String(err)}`);
+      }
+    } finally {
+      if (opts?.manual) {
+        savingVectorProject = false;
+      }
+    }
+  }
+
   async function handleExportAction(action: 'copy' | 'save' | 'pin'): Promise<void> {
     if (!workCanvas || !frameLoaded || busy) return;
     if (textDraft) commitTextDraft();
@@ -1273,8 +1410,12 @@
       });
 
       if (res.success) {
-        if (action === 'copy') showNotice('已复制高清标注图到剪贴板');
-        else if (action === 'save') showNotice(`已保存：${res.savedPath || '目标目录'}`);
+        void persistVectorProjectSidecar({
+          savedPath: res.savedPath || targetPath || null,
+          quickAccessFrameId: res.frameId || null,
+        });
+        if (action === 'copy') showNotice('已复制高清标注图到剪贴板（矢量图层已自动归档可改）');
+        else if (action === 'save') showNotice(`已保存并同步矢量工程：${res.savedPath || '目标目录'}`);
         else if (action === 'pin') showNotice('已创建桌面置顶贴图');
       } else if (res.message) {
         showNotice(res.message);
@@ -1304,6 +1445,7 @@
         height: flat.height,
         beautify: useBeautify ? beautifyConfig : undefined,
       });
+      void persistVectorProjectSidecar();
       await copyTextToClipboard(res.formattedLink || res.url).catch(() => {});
       showNotice('已上传图床并复制链接');
     } catch (err) {
@@ -1363,6 +1505,8 @@
       commentWebhookUrl: spec.commentWebhookUrl,
     });
 
+    void persistVectorProjectSidecar();
+
     return {
       shareUrl: shareRes.url,
       mediaUrl: uploadedImage.url,
@@ -1384,9 +1528,11 @@
     let unlistenSession: (() => void) | null = null;
     let unlistenSettings: (() => void) | null = null;
     let unlistenEntitlement: (() => void) | null = null;
+    let unlistenProjectOpened: (() => void) | null = null;
 
     void (async () => {
-      const [sess, appSet, ent] = await Promise.all([
+      const [pendingProj, sess, appSet, ent] = await Promise.all([
+        takePendingAnnotatorProject().catch(() => null),
         getActiveCaptureSession().catch(() => null),
         getAppSettings().catch(() => createDefaultAppSettings()),
         getEntitlementStatus().catch(() => createDefaultEntitlementStatus()),
@@ -1395,14 +1541,34 @@
       settings = appSet;
       beautifyConfig = appSet.beautifyConfig ?? createDefaultBeautifyConfig();
       entitlement = ent;
-      if (sess) {
+      if (pendingProj && pendingProj.baseFrameId) {
+        hydrateFromProjectSidecar(pendingProj);
+      } else if (sess) {
         loadSession(sess);
       }
 
+      unlistenProjectOpened = await subscribeEvent<LoadedAnnotationProjectSidecar>(
+        'annotation-project-opened',
+        async (payload) => {
+          if (disposed) return;
+          const fresh = await takePendingAnnotatorProject().catch(() => null);
+          const proj = fresh ?? payload;
+          if (!disposed && proj && proj.baseFrameId) {
+            hydrateFromProjectSidecar(proj);
+          }
+        }
+      );
       unlistenSession = await subscribeEvent<CaptureSessionData>(
         'capture-session-updated',
-        (nextSess) => {
-          if (!disposed && nextSess) loadSession(nextSess);
+        async (nextSess) => {
+          if (disposed || !nextSess) return;
+          const freshProj = await takePendingAnnotatorProject().catch(() => null);
+          if (disposed) return;
+          if (freshProj && freshProj.baseFrameId) {
+            hydrateFromProjectSidecar(freshProj);
+          } else {
+            loadSession(nextSess);
+          }
         }
       );
       unlistenSettings = await subscribeEvent<AppSettings>('settings-updated', (nextSet) => {
@@ -1419,6 +1585,7 @@
     })();
 
     return () => {
+      if (unlistenProjectOpened) unlistenProjectOpened();
       if (unlistenSession) unlistenSession();
       if (unlistenSettings) unlistenSettings();
       if (unlistenEntitlement) unlistenEntitlement();
@@ -1637,6 +1804,21 @@
       >
         <Icon name="cloud" size={14} />
         <span>云闪传短链</span>
+      </button>
+
+      <button
+        type="button"
+        class="top-btn"
+        disabled={!frameLoaded || busy || savingVectorProject}
+        title="保存纯净原图与非破坏矢量标注图层工程，后续从历史记录或快速访问可随时二次移箭头、改文字、删打码"
+        aria-label="保存非破坏矢量图层工程"
+        onclick={() => {
+          if (textDraft) commitTextDraft();
+          void persistVectorProjectSidecar({ manual: true });
+        }}
+      >
+        <Icon name="layers" size={14} />
+        <span>{savingVectorProject ? '保存图层…' : activeProjectKey ? '图层可改 · 已存' : '保存图层'}</span>
       </button>
 
       <div class="sep"></div>
@@ -2102,7 +2284,7 @@
   <footer class="status-bar">
     <span class="mono">
       {frameLoaded
-        ? `${mockupLayout.totalWidth} × ${mockupLayout.totalHeight} px${mockupConfig.frameId !== 'none' ? `（含${activeMockupPreset.name}）` : ''} · ${annotations.length} 项标注`
+        ? `${mockupLayout.totalWidth} × ${mockupLayout.totalHeight} px${mockupConfig.frameId !== 'none' ? `（含${activeMockupPreset.name}）` : ''} · ${annotations.length} 项标注${activeProjectKey ? ` · 图层可改（已关联非破坏矢量工程${restoredLayerCount > 0 ? ` ${restoredLayerCount} 层` : ''}）` : ''}`
         : '等待载入画面'}
     </span>
     <span class="status-tip">

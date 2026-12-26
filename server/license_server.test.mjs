@@ -12,10 +12,13 @@ import {
   COMMERCIAL_PLANS,
   DEFAULT_MAX_DEVICES,
   DEFAULT_OFFLINE_LEASE_DAYS,
+  DEFAULT_VAULT_FREE_QUOTA_BYTES,
+  DEFAULT_VAULT_PRO_QUOTA_BYTES,
   LEASE_DURATION_MS,
   LICENSE_PREFIX,
   LIFETIME_PRICE_YUAN,
   MAX_BATCH_ISSUE_QUANTITY,
+  MAX_VAULT_UPLOAD_BYTES,
   MS_PER_DAY,
   ORDER_EXPIRY_MS,
   PRODUCT_ID_ALL_LIFETIME,
@@ -27,6 +30,7 @@ import {
   YEARLY_PRICE_YUAN,
   YEAR_DURATION_DAYS,
   LicenseLedgerStore,
+  PersonalVaultStore,
   computeEffectiveStatus,
   createLicenseServer,
   ed25519KeysFromSeed,
@@ -35,7 +39,9 @@ import {
   inferDevicePlatform,
   looksLikeUnexpiredJwt,
   maskSensitiveId,
+  normalizeVaultFolderPath,
   resolveCommercialPlan,
+  sanitizeVaultFileName,
   signLicenseToken,
   verifyLicenseToken,
 } from './license_server.mjs';
@@ -92,6 +98,10 @@ async function startTestServer(options = {}) {
     sharesDir: options.sharesDir,
     maxShareUploadBytes: options.maxShareUploadBytes,
     maxShareTotalBytes: options.maxShareTotalBytes,
+    vaultDir: options.vaultDir,
+    maxVaultUploadBytes: options.maxVaultUploadBytes,
+    vaultFreeQuotaBytes: options.vaultFreeQuotaBytes,
+    vaultProQuotaBytes: options.vaultProQuotaBytes,
     publicShareBaseUrl: options.publicShareBaseUrl,
     now: options.now,
     authIssuer: options.authIssuer ?? TEST_ISSUER,
@@ -244,7 +254,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.15.0');
+    assert.equal(health.json.version, '1.16.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -1288,7 +1298,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.15.0');
+    assert.equal(okOneId.json.serverVersion, '1.16.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -3381,6 +3391,239 @@ test('Official Hosted Cloud Share Hub: PBKDF2 password gate, expiry sweep, path 
     // Path traversal IDs rejected cleanly
     const travRes = await fetch(`${srv.baseUrl}/s/..%2Flicenses`);
     assert.equal(travRes.status, 400);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Official Zero-Config OneID Personal Cloud Vault (/api/v1/vault/* & /pinshot-api/api/v1/vault/*): Free/Pro quota, mkdir, upload (JSON & binary), download CSP/nosniff, account isolation, trash/restore/purge', async () => {
+  const baseTime = 1_766_000_000_000;
+  let clockMs = baseTime;
+  const rsaKey = createTestRsaKey('fwpt-vault-k1');
+
+  assert.equal(MAX_VAULT_UPLOAD_BYTES, 25 * 1024 * 1024);
+  assert.equal(DEFAULT_VAULT_FREE_QUOTA_BYTES, 500 * 1024 * 1024);
+  assert.equal(DEFAULT_VAULT_PRO_QUOTA_BYTES, 5 * 1024 * 1024 * 1024);
+  assert.equal(normalizeVaultFolderPath('  /扫描归档//2026合同/ '), '/扫描归档/2026合同');
+  assert.throws(() => normalizeVaultFolderPath('/扫描归档/../etc'), /上级跳转/);
+  assert.throws(() => sanitizeVaultFileName('../secret.pdf'), /非法字符/);
+  assert.throws(() => sanitizeVaultFileName('payload.exe'), /不支持/);
+  assert.ok(PersonalVaultStore);
+
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+    vaultFreeQuotaBytes: 4096,
+    vaultProQuotaBytes: 32768,
+  });
+
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const aliceJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_vault_alice', name: 'Alice', email: 'alice@fwpt.cn', _nowMs: clockMs });
+  const bobJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_vault_bob', name: 'Bob', email: 'bob@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // 1. Unauthenticated requests are rejected with 401
+    const unauthQuota = await srv.requestJson('GET', '/api/v1/vault/quota');
+    assert.equal(unauthQuota.status, 401);
+
+    // 2. Free user starts with Free quota (4096 B configured in test; 500 MB default in prod)
+    const freeQuota = await srv.requestJson('GET', '/api/v1/vault/quota', undefined, {
+      Authorization: `Bearer ${aliceJwt()}`,
+    });
+    assert.equal(freeQuota.status, 200);
+    assert.equal(freeQuota.json.ok, true);
+    assert.equal(freeQuota.json.isPro, false);
+    assert.equal(freeQuota.json.usedBytes, 0);
+    assert.equal(freeQuota.json.quotaBytes, 4096);
+    assert.equal(freeQuota.json.itemCount, 0);
+    assert.equal(freeQuota.json.trashCount, 0);
+
+    // 3. Create nested Chinese folder via /pinshot-api/api/v1/vault/mkdir & reject traversal
+    const badMkdir = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/mkdir',
+      { folderPath: '/扫描归档/../越权目录' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(badMkdir.status, 400);
+
+    const mkdirRes = await srv.requestJson(
+      'POST',
+      '/pinshot-api/api/v1/vault/mkdir',
+      { folderPath: '/扫描归档/2026合同' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(mkdirRes.status, 201);
+    assert.equal(mkdirRes.json.folderPath, '/扫描归档/2026合同');
+    assert.deepEqual(mkdirRes.json.allFolders, ['/', '/扫描归档', '/扫描归档/2026合同']);
+
+    // 4. Upload PDF via JSON dataBase64 + VCF via raw binary body
+    const pdfBytes = Buffer.from('%PDF-1.4\n% PinShot Official Cloud Vault Contract Test\n%%EOF\n', 'utf8');
+    const pdfSha = crypto.createHash('sha256').update(pdfBytes).digest('hex');
+
+    const upPdf = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      {
+        name: '采购主合同_2026.pdf',
+        folderPath: '/扫描归档/2026合同',
+        dataBase64: pdfBytes.toString('base64'),
+      },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(upPdf.status, 201);
+    assert.equal(upPdf.json.item.name, '采购主合同_2026.pdf');
+    assert.equal(upPdf.json.item.folderPath, '/扫描归档/2026合同');
+    assert.equal(upPdf.json.item.mimeType, 'application/pdf');
+    assert.equal(upPdf.json.item.sizeBytes, pdfBytes.length);
+    assert.equal(upPdf.json.item.sha256, pdfSha);
+    assert.equal(upPdf.json.item.trashedAt, null);
+    const pdfItemId = upPdf.json.item.id;
+
+    // Verify atomic persistence under <shareDir>/../vault/<sha256(accountId)>/
+    const aliceHash = crypto.createHash('sha256').update('usr_vault_alice', 'utf8').digest('hex');
+    const expectedDiskBlob = path.join(srv.tmpDir, 'vault', aliceHash, `${pdfItemId}.bin`);
+    assert.equal(fs.existsSync(expectedDiskBlob), true);
+
+    // Binary body upload via /pinshot-api/api/v1/vault/upload
+    const vcfBytes = Buffer.from('BEGIN:VCARD\r\nVERSION:3.0\r\nFN:张三\r\nEND:VCARD\r\n', 'utf8');
+    const binRes = await fetch(`${srv.baseUrl}/pinshot-api/api/v1/vault/upload?folderPath=%2F%E6%89%AB%E6%8F%8F%E5%BD%92%E6%A1%A3`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${aliceJwt()}`,
+        'Content-Type': 'application/octet-stream',
+        'X-Vault-Filename': encodeURIComponent('客户名片.vcf'),
+      },
+      body: vcfBytes,
+    });
+    assert.equal(binRes.status, 201);
+    const binJson = await binRes.json();
+    assert.equal(binJson.item.name, '客户名片.vcf');
+    assert.equal(binJson.item.folderPath, '/扫描归档');
+    const vcfItemId = binJson.item.id;
+
+    // Unsupported extension rejected (415)
+    const badExt = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      { name: 'malware.bat', folderPath: '/', dataBase64: Buffer.from('echo hi').toString('base64') },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(badExt.status, 415);
+
+    // 5. Exceeding Free quota (4096 B) returns 507; upgrading Alice to Pro expands quota to 32768 B!
+    const largeDocx = Buffer.alloc(4200, 0x50);
+    const overFree = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      { name: '大型报告.docx', folderPath: '/', dataBase64: largeDocx.toString('base64') },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(overFree.status, 507);
+    assert.equal(overFree.json.errorCode, 'VAULT_QUOTA_EXCEEDED');
+
+    // Mint & claim Pro license to Alice -> quota immediately upgrades to Pro quota!
+    const issued = await srv.requestJson('POST', '/api/v1/license/issue', { planId: 'pro_lifetime' }, adminHeaders);
+    assert.equal(issued.status, 201);
+    const claimed = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: issued.json.licenseCode },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(claimed.status, 200);
+
+    const proQuota = await srv.requestJson('GET', '/pinshot-api/api/v1/vault/quota', undefined, {
+      Authorization: `Bearer ${aliceJwt()}`,
+    });
+    assert.equal(proQuota.status, 200);
+    assert.equal(proQuota.json.isPro, true);
+    assert.equal(proQuota.json.quotaBytes, 32768);
+
+    const okAfterPro = await srv.requestJson(
+      'POST',
+      '/api/v1/vault/upload',
+      { name: '大型报告.docx', folderPath: '/', dataBase64: largeDocx.toString('base64') },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(okAfterPro.status, 201);
+
+    // 6. List folder tree & verify cross-account isolation (Bob sees empty vault and 404 on Alice's item)
+    const listSub = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/list?folder=${encodeURIComponent('/扫描归档/2026合同')}`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(listSub.status, 200);
+    assert.equal(listSub.json.items.length, 1);
+    assert.equal(listSub.json.items[0].id, pdfItemId);
+
+    const bobDownloadAttempt = await fetch(`${srv.baseUrl}/api/v1/vault/download/${pdfItemId}`, {
+      headers: { Authorization: `Bearer ${bobJwt()}` },
+    });
+    assert.equal(bobDownloadAttempt.status, 404);
+
+    // 7. Alice downloads binary with nosniff + sandbox CSP
+    const dlRes = await fetch(`${srv.baseUrl}/pinshot-api/api/v1/vault/download/${pdfItemId}`, {
+      headers: { Authorization: `Bearer ${aliceJwt()}` },
+    });
+    assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(dlRes.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(dlRes.headers.get('x-vault-sha256'), pdfSha);
+    assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), pdfBytes);
+
+    // 8. Soft-delete trash -> hidden when includeTrash=0, visible when includeTrash=1 -> restore -> permanent purge
+    const trashRes = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/trash/${vcfItemId}`,
+      {},
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(trashRes.status, 200);
+    assert.equal(trashRes.json.trashed, true);
+    assert.ok(Number(trashRes.json.item.trashedAt) > 0);
+    assert.equal(trashRes.json.trashCount, 1);
+
+    const listWithoutTrash = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/list?folder=${encodeURIComponent('/扫描归档')}&includeTrash=0`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(listWithoutTrash.json.items.length, 0);
+
+    const listWithTrash = await srv.requestJson(
+      'GET',
+      `/api/v1/vault/list?folder=${encodeURIComponent('/扫描归档')}&includeTrash=1`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(listWithTrash.json.items.length, 1);
+    assert.equal(listWithTrash.json.items[0].id, vcfItemId);
+
+    const restoreRes = await srv.requestJson(
+      'POST',
+      `/api/v1/vault/restore/${vcfItemId}`,
+      {},
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.json.item.trashedAt, null);
+    assert.equal(restoreRes.json.trashCount, 0);
+
+    const purgeRes = await srv.requestJson(
+      'DELETE',
+      `/pinshot-api/api/v1/vault/purge/${pdfItemId}`,
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(purgeRes.status, 200);
+    assert.equal(purgeRes.json.purged, true);
+    assert.equal(fs.existsSync(expectedDiskBlob), false);
   } finally {
     await srv.close();
   }

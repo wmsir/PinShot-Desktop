@@ -49,6 +49,7 @@
     type StudioExportFormat,
     type StudioExportProgress,
     type StudioExportResolution,
+    type StudioOverlayStamp,
     type StudioVoiceEqPreset,
     type StudioZoomSegment,
     type VideoExportSession,
@@ -58,6 +59,7 @@
   import {
     STUDIO_BACKGROUND_PRESETS,
     StudioTimelineMapper,
+    computeStudioCanvasLayout,
     createDefaultStudioAnnotation,
     createDefaultStudioZoom,
     formatMsPrecise,
@@ -66,9 +68,17 @@
     splitClipSegmentsAtMs,
     type StudioCanvasLayout,
   } from '../lib/videoStudio';
+  import {
+    loadCameraPipSidecar,
+    saveCameraPipSidecar,
+    updateCameraPipTrack,
+    type CameraPipCorner,
+    type CameraPipTrackInfo,
+    type CameraPipVisualShape,
+  } from '../lib/apiCaptureUltimate';
   import { clampVideoSegment, formatSecondsPrecise } from '../lib/videoSegment';
 
-  type InspectorTab = 'canvas' | 'camera' | 'annotate' | 'audio' | 'export';
+  type InspectorTab = 'canvas' | 'camera' | 'pip' | 'annotate' | 'audio' | 'export';
 
   interface AudioKeepRangeResp {
     startMs: number;
@@ -141,9 +151,15 @@
 
   // Media & 60fps Canvas preview refs
   let videoEl = $state<HTMLVideoElement | null>(null);
+  let pipVideoEl = $state<HTMLVideoElement | null>(null);
+  let pipFileInputEl = $state<HTMLInputElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let coverImgEl: HTMLImageElement | null = null;
   let lastCanvasLayout: StudioCanvasLayout | null = null;
+  let pipTrack = $state<CameraPipTrackInfo | null>(null);
+  let pipVideoReady = $state(false);
+  let importingPipClip = $state(false);
+  let pipPersistTimer: ReturnType<typeof setTimeout> | null = null;
   let videoFallbackToCover = $state(false);
   let isPlaying = $state(false);
   let isPlayerFullscreen = $state(false);
@@ -179,6 +195,7 @@
   const isPro = $derived(entitlement.isPro);
   const ffmpegReady = $derived(ffmpegStatus.installed && ffmpegStatus.verified);
   const videoStreamSrc = $derived(session?.mediaId ? mediaUrl(session.mediaId) : '');
+  const pipStreamSrc = $derived(pipTrack?.pipMediaId ? mediaUrl(pipTrack.pipMediaId) : '');
   const totalSrcMs = $derived(Math.max(500, project?.durationMs ?? detectedDurationMs));
 
   const timelineMapper = $derived.by(() => {
@@ -267,6 +284,379 @@
     ctx.restore();
   }
 
+  const PIP_CORNER_OPTIONS: Array<{ id: CameraPipCorner; label: string }> = [
+    { id: 'bottom_left', label: '左下' },
+    { id: 'bottom_right', label: '右下' },
+    { id: 'top_left', label: '左上' },
+    { id: 'top_right', label: '右上' },
+  ];
+
+  const PIP_SHAPE_OPTIONS: Array<{ id: CameraPipVisualShape; label: string }> = [
+    { id: 'circle', label: '圆形' },
+    { id: 'superellipse', label: '超椭圆圆角' },
+    { id: 'portrait', label: '竖屏半身' },
+  ];
+
+  function pipCornerShortLabel(c: CameraPipCorner): string {
+    return PIP_CORNER_OPTIONS.find((o) => o.id === c)?.label ?? '左下';
+  }
+
+  function isPipVisibleAtSrcMs(
+    track: CameraPipTrackInfo | null,
+    proj: VideoStudioProject | null,
+    srcMs: number
+  ): boolean {
+    if (!track || !track.enabled) return false;
+    if (proj) {
+      const seg = proj.segments.find((s) => srcMs >= s.startMs && srcMs <= s.endMs);
+      if (seg && (seg.deleted || track.hiddenSegmentIds.includes(seg.id))) {
+        return false;
+      }
+    }
+    if (track.hiddenRanges.some((r) => srcMs >= r.startMs && srcMs <= r.endMs)) {
+      return false;
+    }
+    return true;
+  }
+
+  function computePipOverlayRect(
+    canvasW: number,
+    canvasH: number,
+    track: CameraPipTrackInfo
+  ): { x: number; y: number; width: number; height: number } {
+    const safeScale = Math.max(0.7, Math.min(1.6, track.scale || 1));
+    const minSide = Math.min(canvasW, canvasH);
+    const base = Math.max(48, Math.round(minSide * 0.215 * safeScale));
+    let width = base;
+    let height = base;
+    if (track.shape === 'superellipse') {
+      width = Math.round(base * 1.06);
+      height = Math.round(base * 1.06);
+    } else if (track.shape === 'portrait') {
+      width = Math.round(base * 0.86);
+      height = Math.round(base * 1.12);
+    }
+    const margin = Math.max(14, Math.round(minSide * 0.032));
+    const x =
+      track.corner === 'bottom_right' || track.corner === 'top_right'
+        ? Math.max(4, canvasW - width - margin)
+        : margin;
+    const y =
+      track.corner === 'top_left' || track.corner === 'top_right'
+        ? margin
+        : Math.max(4, canvasH - height - margin);
+    return { x, y, width, height };
+  }
+
+  function tracePipShapePath(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    shape: CameraPipVisualShape
+  ): void {
+    ctx.beginPath();
+    if (shape === 'circle') {
+      const r = Math.min(w, h) * 0.5;
+      ctx.arc(x + w * 0.5, y + h * 0.5, r, 0, Math.PI * 2);
+      ctx.closePath();
+      return;
+    }
+    const radius =
+      shape === 'superellipse'
+        ? Math.min(w, h) * 0.31
+        : Math.max(10, Math.min(w, h) * 0.16);
+    const r = Math.min(radius, w * 0.5, h * 0.5);
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function drawShapedPipOnContext(
+    ctx: CanvasRenderingContext2D,
+    vid: HTMLVideoElement,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    track: CameraPipTrackInfo
+  ): void {
+    const vw = vid.videoWidth;
+    const vh = vid.videoHeight;
+    if (vw <= 0 || vh <= 0) return;
+
+    // Outer elevation shadow
+    ctx.save();
+    ctx.shadowColor = 'rgba(2, 6, 23, 0.52)';
+    ctx.shadowBlur = Math.max(8, Math.round(Math.min(w, h) * 0.11));
+    ctx.shadowOffsetY = Math.max(3, Math.round(Math.min(w, h) * 0.04));
+    ctx.fillStyle = '#0f172a';
+    tracePipShapePath(ctx, x, y, w, h, track.shape);
+    ctx.fill();
+    ctx.restore();
+
+    // Clipped camera video frame
+    ctx.save();
+    tracePipShapePath(ctx, x, y, w, h, track.shape);
+    ctx.clip();
+    const fit = Math.max(w / vw, h / vh);
+    const sw = w / fit;
+    const sh = h / fit;
+    const sx = (vw - sw) * 0.5;
+    const sy = (vh - sh) * 0.5;
+    if (track.mirrored) {
+      ctx.translate(x + w, y);
+      ctx.scale(-1, 1);
+      ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, w, h);
+    } else {
+      ctx.drawImage(vid, sx, sy, sw, sh, x, y, w, h);
+    }
+    ctx.restore();
+
+    // Subtle specular rim border
+    ctx.save();
+    tracePipShapePath(ctx, x, y, w, h, track.shape);
+    ctx.lineWidth = Math.max(1.5, Math.min(w, h) * 0.016);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function syncPipToMs(ms: number): void {
+    if (!pipVideoEl || !pipTrack || !pipVideoReady) return;
+    const pipDurMs =
+      pipVideoEl.duration && Number.isFinite(pipVideoEl.duration) && pipVideoEl.duration > 0
+        ? pipVideoEl.duration * 1000
+        : pipTrack.durationMs || totalSrcMs;
+    const targetSec = Math.max(0, Math.min(pipDurMs, ms)) / 1000;
+    if (Math.abs(pipVideoEl.currentTime - targetSec) > 0.08) {
+      try {
+        pipVideoEl.currentTime = targetSec;
+      } catch {
+        // ignore seek before ready
+      }
+    }
+  }
+
+  function patchPipTrack(partial: Partial<CameraPipTrackInfo>): void {
+    if (!pipTrack) return;
+    const next: CameraPipTrackInfo = {
+      ...pipTrack,
+      ...partial,
+    };
+    pipTrack = next;
+    scheduleMutateRender();
+
+    if (pipPersistTimer) clearTimeout(pipPersistTimer);
+    pipPersistTimer = setTimeout(() => {
+      pipPersistTimer = null;
+      if (viewDisposed || !pipTrack) return;
+      void updateCameraPipTrack({
+        videoPath: session?.videoPath ?? pipTrack.videoPath,
+        enabled: pipTrack.enabled,
+        corner: pipTrack.corner,
+        scale: pipTrack.scale,
+        shape: pipTrack.shape,
+        mirrored: pipTrack.mirrored,
+        hiddenSegmentIds: pipTrack.hiddenSegmentIds,
+        hiddenRanges: pipTrack.hiddenRanges,
+      }).catch(() => {});
+    }, 220);
+  }
+
+  function togglePipHiddenForSegment(segId: string): void {
+    if (!pipTrack) return;
+    const exists = pipTrack.hiddenSegmentIds.includes(segId);
+    const nextIds = exists
+      ? pipTrack.hiddenSegmentIds.filter((id) => id !== segId)
+      : [...pipTrack.hiddenSegmentIds, segId];
+    patchPipTrack({ hiddenSegmentIds: nextIds });
+    statusMsg = exists ? '已在该片段恢复显示摄像头画中画' : '已在该片段隐藏摄像头画中画';
+  }
+
+  async function handleImportPipVideoFile(e: Event): Promise<void> {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !session) return;
+    importingPipClip = true;
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') resolve(reader.result);
+          else reject(new Error('读取画中画视频文件失败'));
+        };
+        reader.onerror = () => reject(reader.error ?? new Error('读取文件出错'));
+        reader.readAsDataURL(file);
+      });
+      const saved = await saveCameraPipSidecar({
+        videoPath: session.videoPath,
+        webmBase64: dataUrl,
+        corner: pipTrack?.corner ?? 'bottom_left',
+        scale: pipTrack?.scale ?? 1.0,
+        shape: pipTrack?.shape ?? 'circle',
+        mirrored: pipTrack?.mirrored ?? false,
+        durationMs: totalSrcMs,
+      });
+      pipVideoReady = false;
+      pipTrack = saved;
+      inspectorTab = 'pip';
+      statusMsg = '已载入摄像头画中画轨道，可自由调节四角位置、缩放比例与分段隐藏';
+      scheduleMutateRender();
+    } catch (err) {
+      statusMsg = `导入摄像头画中画视频失败：${errText(err)}`;
+    } finally {
+      importingPipClip = false;
+    }
+  }
+
+  async function buildCameraPipExportStamps(
+    proj: VideoStudioProject,
+    resPreset: StudioExportResolution
+  ): Promise<StudioOverlayStamp[]> {
+    if (
+      !pipTrack ||
+      !pipTrack.enabled ||
+      !pipVideoEl ||
+      !pipVideoReady ||
+      pipVideoEl.videoWidth <= 0
+    ) {
+      return [];
+    }
+    const hasMainFrame =
+      videoEl && !videoFallbackToCover && videoEl.readyState >= 2 && videoEl.videoWidth > 0;
+    const sw = hasMainFrame ? videoEl!.videoWidth : proj.sourceWidth || session?.width || 1920;
+    const sh = hasMainFrame ? videoEl!.videoHeight : proj.sourceHeight || session?.height || 1080;
+    const exportLayout = computeStudioCanvasLayout(sw, sh, proj.background, resPreset);
+    const rect = computePipOverlayRect(
+      exportLayout.canvasWidth,
+      exportLayout.canvasHeight,
+      pipTrack
+    );
+    const pad = Math.max(8, Math.round(Math.min(rect.width, rect.height) * 0.14));
+    const boxX = Math.max(0, rect.x - pad);
+    const boxY = Math.max(0, rect.y - pad);
+    const boxW = Math.min(exportLayout.canvasWidth - boxX, rect.width + pad * 2);
+    const boxH = Math.min(exportLayout.canvasHeight - boxY, rect.height + pad * 2);
+
+    const visibleSegs = proj.segments.filter(
+      (s) => !s.deleted && !pipTrack!.hiddenSegmentIds.includes(s.id) && s.endMs > s.startMs
+    );
+    if (visibleSegs.length === 0) return [];
+
+    const totalVisibleSpanMs = visibleSegs.reduce((acc, s) => acc + (s.endMs - s.startMs), 0);
+    const stepMs = Math.max(250, Math.ceil(totalVisibleSpanMs / 72));
+    const stampCanvas = document.createElement('canvas');
+    stampCanvas.width = Math.max(4, boxW);
+    stampCanvas.height = Math.max(4, boxH);
+    const sctx = stampCanvas.getContext('2d');
+    if (!sctx) return [];
+
+    const wasPlaying = isPlaying;
+    if (wasPlaying && videoEl) {
+      videoEl.pause();
+    }
+    pipVideoEl.pause();
+    const prevTime = pipVideoEl.currentTime;
+    const pipDurSec =
+      pipVideoEl.duration && Number.isFinite(pipVideoEl.duration) && pipVideoEl.duration > 0
+        ? pipVideoEl.duration
+        : totalSrcMs / 1000;
+
+    const outStamps: StudioOverlayStamp[] = [];
+    const seekPip = (sec: number): Promise<void> =>
+      new Promise((resolve) => {
+        if (!pipVideoEl) {
+          resolve();
+          return;
+        }
+        const clamped = Math.max(0, Math.min(Math.max(0, pipDurSec - 0.02), sec));
+        if (Math.abs(pipVideoEl.currentTime - clamped) < 0.03) {
+          resolve();
+          return;
+        }
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          pipVideoEl?.removeEventListener('seeked', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, 180);
+        pipVideoEl.addEventListener(
+          'seeked',
+          () => {
+            clearTimeout(timer);
+            finish();
+          },
+          { once: true }
+        );
+        try {
+          pipVideoEl.currentTime = clamped;
+        } catch {
+          clearTimeout(timer);
+          finish();
+        }
+      });
+
+    try {
+      let idx = 0;
+      for (const seg of visibleSegs) {
+        let t = seg.startMs;
+        while (t < seg.endMs) {
+          const nextT = Math.min(seg.endMs, t + stepMs);
+          const midMs = (t + nextT) * 0.5;
+          if (!pipTrack.hiddenRanges.some((r) => midMs >= r.startMs && midMs <= r.endMs)) {
+            await seekPip(midMs / 1000);
+            sctx.clearRect(0, 0, stampCanvas.width, stampCanvas.height);
+            drawShapedPipOnContext(
+              sctx,
+              pipVideoEl,
+              rect.x - boxX,
+              rect.y - boxY,
+              rect.width,
+              rect.height,
+              pipTrack
+            );
+            const b64 = stampCanvas.toDataURL('image/png').split(',')[1] || '';
+            if (b64) {
+              outStamps.push({
+                id: `pip_${idx}`,
+                startMs: Math.round(t),
+                endMs: Math.round(nextT),
+                x: boxX,
+                y: boxY,
+                width: stampCanvas.width,
+                height: stampCanvas.height,
+                pngBase64: b64,
+              });
+              idx += 1;
+            }
+          }
+          t = nextT;
+        }
+      }
+    } finally {
+      stampCanvas.width = 0;
+      stampCanvas.height = 0;
+      try {
+        pipVideoEl.currentTime = prevTime;
+      } catch {
+        // ignore
+      }
+    }
+    return outStamps;
+  }
+
   function renderOnce(): void {
     if (!canvasEl || !project || !previewStudioMode) return;
     const ctx = canvasEl.getContext('2d');
@@ -289,6 +679,28 @@
     );
     if (lastCanvasLayout) {
       drawDirectionalCursorMotionBlur(ctx, lastCanvasLayout, project, currentSrcMs);
+      if (
+        pipTrack &&
+        pipVideoReady &&
+        pipVideoEl &&
+        pipVideoEl.readyState >= 2 &&
+        isPipVisibleAtSrcMs(pipTrack, project, currentSrcMs)
+      ) {
+        const pipRect = computePipOverlayRect(
+          lastCanvasLayout.canvasWidth,
+          lastCanvasLayout.canvasHeight,
+          pipTrack
+        );
+        drawShapedPipOnContext(
+          ctx,
+          pipVideoEl,
+          pipRect.x,
+          pipRect.y,
+          pipRect.width,
+          pipRect.height,
+          pipTrack
+        );
+      }
     }
   }
 
@@ -306,6 +718,8 @@
     selectedZoomId = null;
     selectedAnnId = null;
     selectedCueId = null;
+    pipTrack = null;
+    pipVideoReady = false;
     if (!next) {
       project = null;
       return;
@@ -327,9 +741,13 @@
       img.src = frameUrl(next.coverFrameId);
     }
     try {
-      const loaded = await loadVideoStudioProject(next.videoPath);
+      const [loaded, loadedPip] = await Promise.all([
+        loadVideoStudioProject(next.videoPath),
+        loadCameraPipSidecar(next.videoPath).catch(() => null),
+      ]);
       if (seq !== projectLoadSeq || viewDisposed) return;
       project = loaded;
+      pipTrack = loadedPip;
       detectedDurationMs = Math.max(500, loaded.durationMs || next.durationMs || 1000);
       selectedSegId = loaded.segments[0]?.id ?? null;
       selectedZoomId = loaded.zoomSegments[0]?.id ?? null;
@@ -365,8 +783,10 @@
         if (nextActive && nextActive.srcMs < totalSrcMs - 40) {
           videoEl.currentTime = nextActive.srcMs / 1000;
           currentSrcMs = nextActive.srcMs;
+          syncPipToMs(nextActive.srcMs);
         } else {
           videoEl.pause();
+          pipVideoEl?.pause();
           isPlaying = false;
           renderOnce();
           return;
@@ -376,6 +796,15 @@
         const targetRate = Math.min(8, Math.max(0.25, active.speed));
         if (Math.abs(videoEl.playbackRate - targetRate) > 0.02) {
           videoEl.playbackRate = targetRate;
+        }
+        if (pipVideoEl && pipTrack && pipVideoReady) {
+          if (Math.abs(pipVideoEl.playbackRate - targetRate) > 0.02) {
+            pipVideoEl.playbackRate = targetRate;
+          }
+          if (pipVideoEl.paused) {
+            void pipVideoEl.play().catch(() => {});
+          }
+          syncPipToMs(ms);
         }
         const shouldMute = project.audio.muted || active.muted || project.audio.gain <= 0.01;
         if (videoEl.muted !== shouldMute) {
@@ -454,6 +883,21 @@
             exportProgress = prog;
           }
         }),
+        subscribeEvent<CameraPipTrackInfo>('camera-pip-sidecar-updated', async (updatedPip) => {
+          if (disposed || !session) return;
+          if (updatedPip && (!updatedPip.videoPath || updatedPip.videoPath === session.videoPath)) {
+            pipVideoReady = false;
+            pipTrack = updatedPip;
+            scheduleMutateRender();
+          } else {
+            const reloaded = await loadCameraPipSidecar(session.videoPath).catch(() => null);
+            if (!disposed && reloaded) {
+              pipVideoReady = false;
+              pipTrack = reloaded;
+              scheduleMutateRender();
+            }
+          }
+        }),
       ]);
       for (const fn of subs) {
         if (disposed) fn();
@@ -472,6 +916,15 @@
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
+      }
+      if (pipPersistTimer) {
+        clearTimeout(pipPersistTimer);
+        pipPersistTimer = null;
+      }
+      if (pipVideoEl) {
+        pipVideoEl.pause();
+        pipVideoEl.removeAttribute('src');
+        pipVideoEl.load();
       }
       if (videoEl) {
         videoEl.pause();
@@ -493,6 +946,7 @@
     if (videoEl) {
       videoEl.currentTime = clamped / 1000;
     }
+    syncPipToMs(clamped);
     renderOnce();
   }
 
@@ -808,10 +1262,19 @@
         exportProgress = null;
         return;
       }
-      const stamps = renderStudioOverlayStampsForExport(
-        project,
-        exportFormat === 'gif' ? '720p' : exportResolution
-      );
+      const resTarget = exportFormat === 'gif' ? '720p' : exportResolution;
+      const baseStamps = renderStudioOverlayStampsForExport(project, resTarget);
+      let pipStamps: StudioOverlayStamp[] = [];
+      if (pipTrack && pipTrack.enabled && pipVideoReady) {
+        exportProgress = {
+          percent: 4,
+          stage: '正在合成摄像头画中画轨道…',
+          currentFrame: 0,
+          totalFrames: 1,
+        };
+        pipStamps = await buildCameraPipExportStamps(project, resTarget);
+      }
+      const stamps = pipStamps.length > 0 ? [...baseStamps, ...pipStamps] : baseStamps;
       const res = await exportStudioVideo({
         project,
         format: exportFormat,
@@ -1325,24 +1788,62 @@
             }}
             onplay={() => {
               isPlaying = true;
+              if (pipVideoEl && pipTrack && pipVideoReady) {
+                syncPipToMs(currentSrcMs);
+                void pipVideoEl.play().catch(() => {});
+              }
               startPlaybackLoop();
             }}
             onpause={() => {
               isPlaying = false;
+              pipVideoEl?.pause();
               stopPlaybackLoop();
               renderOnce();
             }}
             onended={() => {
               isPlaying = false;
+              pipVideoEl?.pause();
               stopPlaybackLoop();
               renderOnce();
             }}
-            onseeked={() => renderOnce()}
+            onseeked={() => {
+              syncPipToMs(currentSrcMs);
+              renderOnce();
+            }}
             onerror={() => {
               videoFallbackToCover = true;
               renderOnce();
             }}
           ></video>
+
+          {#if pipStreamSrc}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video
+              bind:this={pipVideoEl}
+              class="hidden-src"
+              src={pipStreamSrc}
+              muted
+              playsinline
+              preload="auto"
+              onloadeddata={() => {
+                pipVideoReady = true;
+                syncPipToMs(currentSrcMs);
+                renderOnce();
+              }}
+              onerror={() => {
+                pipVideoReady = false;
+              }}
+            ></video>
+          {/if}
+
+          <input
+            bind:this={pipFileInputEl}
+            type="file"
+            accept="video/webm,video/mp4"
+            class="hidden-src"
+            aria-label="选择本地摄像头画中画视频文件"
+            onchange={(e) => void handleImportPipVideoFile(e)}
+          />
 
           {#if previewStudioMode}
             <canvas
@@ -1704,6 +2205,51 @@
                 <div class="playhead-hair" style:left={pct(currentSrcMs)}></div>
               </div>
             </div>
+
+            <!-- Track 4: Post-Production Camera PiP Track -->
+            {#if pipTrack}
+              <div class="track-row">
+                <div class="track-label">画中画轨</div>
+                <div class="track-lane">
+                  {#each project.segments as seg, idx (seg.id)}
+                    {@const segHidden =
+                      !pipTrack.enabled ||
+                      seg.deleted ||
+                      pipTrack.hiddenSegmentIds.includes(seg.id)}
+                    <button
+                      type="button"
+                      class="pip-block"
+                      class:hidden-pip={segHidden}
+                      class:selected={inspectorTab === 'pip' && selectedSegId === seg.id}
+                      style:left={pct(seg.startMs)}
+                      style:width={widthPct(seg.startMs, seg.endMs)}
+                      title={seg.deleted
+                        ? '该主视频片段已删减'
+                        : segHidden
+                          ? '点击在该片段恢复显示摄像头画中画'
+                          : '点击在该片段隐藏摄像头画中画（避免遮挡关键操作）'}
+                      aria-label={`片段 ${idx + 1} 摄像头画中画${segHidden ? '已隐藏，点击恢复' : '显示中，点击隐藏'}`}
+                      onclick={() => {
+                        selectedSegId = seg.id;
+                        inspectorTab = 'pip';
+                        if (!seg.deleted) {
+                          togglePipHiddenForSegment(seg.id);
+                        }
+                      }}
+                    >
+                      <span class="block-text">
+                        {seg.deleted
+                          ? '片段已裁'
+                          : segHidden
+                            ? `#${idx + 1} 已隐藏`
+                            : `📷 ${pipCornerShortLabel(pipTrack.corner)} ${pipTrack.scale.toFixed(2)}×`}
+                      </span>
+                    </button>
+                  {/each}
+                  <div class="playhead-hair" style:left={pct(currentSrcMs)}></div>
+                </div>
+              </div>
+            {/if}
           </section>
         {/if}
       </main>
@@ -1714,9 +2260,10 @@
           <div class="insp-tabs" role="tablist" aria-label="切换演播室编辑分类">
             {#each [
               ['canvas', '画布'],
-              ['camera', '运镜/光标'],
-              ['annotate', '标注/字幕'],
-              ['audio', '静音/音频'],
+              ['camera', '运镜'],
+              ['pip', '画中画'],
+              ['annotate', '标注'],
+              ['audio', '音频'],
               ['export', '导出'],
             ] as [id, label]}
               <button
@@ -2222,6 +2769,133 @@
                   </label>
                 {/if}
               </div>
+
+            <!-- TAB 2.5: Post-Production Camera PiP Track -->
+            {:else if inspectorTab === 'pip'}
+              <div class="ctrl-group feature-highlight">
+                <div class="row-between">
+                  <span class="ctrl-title">摄像头画中画轨道（后期非破坏调整）</span>
+                  <button
+                    type="button"
+                    class="mini-chip"
+                    disabled={importingPipClip}
+                    aria-label="导入或替换摄像头画中画视频文件"
+                    onclick={() => pipFileInputEl?.click()}
+                  >
+                    {importingPipClip ? '导入中…' : pipTrack ? '替换视频' : '+ 导入画中画'}
+                  </button>
+                </div>
+
+                {#if !pipTrack}
+                  <p class="hint-sm">
+                    开启「摄像头画中画悬浮窗」进行录屏时，会自动同步保存独立摄像头轨道，支持在此自由切换四角位置、缩放比例（0.7×–1.6×）或按片段隐藏。您也可点击右上角「+ 导入画中画」载入任意讲解视频。
+                  </p>
+                {:else}
+                  <label class="chk-row">
+                    <input
+                      type="checkbox"
+                      checked={pipTrack.enabled}
+                      aria-label="启用摄像头画中画轨道合成"
+                      onchange={(e) => patchPipTrack({ enabled: e.currentTarget.checked })}
+                    />
+                    <span>在成片与预览中合成摄像头画中画</span>
+                  </label>
+
+                  <span class="ctrl-title">停靠角落位置</span>
+                  <div class="ratio-grid" role="group" aria-label="选择摄像头画中画停靠角落">
+                    {#each PIP_CORNER_OPTIONS as opt (opt.id)}
+                      <button
+                        type="button"
+                        class="mini-chip"
+                        class:active={pipTrack.corner === opt.id}
+                        aria-pressed={pipTrack.corner === opt.id}
+                        aria-label={`摄像头画中画停靠在${opt.label}`}
+                        onclick={() => patchPipTrack({ corner: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+
+                  <label class="slider-row">
+                    <span>画中画缩放比例（{pipTrack.scale.toFixed(2)}×）</span>
+                    <input
+                      type="range"
+                      min="0.7"
+                      max="1.6"
+                      step="0.05"
+                      value={pipTrack.scale}
+                      aria-label="调整摄像头画中画缩放倍数（0.7 倍至 1.6 倍）"
+                      oninput={(e) => patchPipTrack({ scale: Number(e.currentTarget.value) })}
+                    />
+                  </label>
+
+                  <span class="ctrl-title">画面裁切形状</span>
+                  <div class="ratio-grid" role="group" aria-label="选择摄像头画中画形状">
+                    {#each PIP_SHAPE_OPTIONS as sh (sh.id)}
+                      <button
+                        type="button"
+                        class="mini-chip"
+                        class:active={pipTrack.shape === sh.id}
+                        aria-pressed={pipTrack.shape === sh.id}
+                        aria-label={`摄像头画中画形状设为${sh.label}`}
+                        onclick={() => patchPipTrack({ shape: sh.id })}
+                      >
+                        {sh.label}
+                      </button>
+                    {/each}
+                  </div>
+
+                  <label class="chk-row">
+                    <input
+                      type="checkbox"
+                      checked={pipTrack.mirrored}
+                      aria-label="水平镜像翻转摄像头画中画画面"
+                      onchange={(e) => patchPipTrack({ mirrored: e.currentTarget.checked })}
+                    />
+                    <span>水平镜像翻转人像画面</span>
+                  </label>
+                {/if}
+              </div>
+
+              {#if pipTrack}
+                <div class="ctrl-group">
+                  <div class="row-between">
+                    <span class="ctrl-title">按时间轴片段显隐（遮挡关键界面时一键隐藏）</span>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label="在当前播放头分割片段以便单独隐藏画中画"
+                      onclick={handleSplitAtPlayhead}
+                    >
+                      ✂ 分割当前处
+                    </button>
+                  </div>
+
+                  <div class="pip-seg-list" role="list" aria-label="各视频片段摄像头画中画显隐列表">
+                    {#each project.segments as seg, idx (seg.id)}
+                      {@const hiddenHere = pipTrack.hiddenSegmentIds.includes(seg.id)}
+                      <div class="pip-seg-item" role="listitem">
+                        <span class="mono pip-seg-time">
+                          #{idx + 1} · {formatMsPrecise(seg.startMs)}–{formatMsPrecise(seg.endMs)}
+                          {#if seg.deleted}（已裁）{/if}
+                        </span>
+                        <button
+                          type="button"
+                          class="mini-chip"
+                          class:active={!hiddenHere && !seg.deleted}
+                          class:danger={hiddenHere}
+                          disabled={seg.deleted}
+                          aria-label={`片段 ${idx + 1} ${hiddenHere ? '恢复显示摄像头画中画' : '隐藏摄像头画中画'}`}
+                          onclick={() => togglePipHiddenForSegment(seg.id)}
+                        >
+                          {seg.deleted ? '已删减' : hiddenHere ? '该段已隐藏' : '显示中'}
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
 
             <!-- TAB 3: Timed Annotations & Captions -->
             {:else if inspectorTab === 'annotate'}
@@ -3448,7 +4122,8 @@
   .clip-block,
   .zoom-block,
   .ann-block,
-  .cap-block {
+  .cap-block,
+  .pip-block {
     position: absolute;
     top: 2px;
     bottom: 2px;
@@ -3462,6 +4137,21 @@
     color: #fff;
     font-size: 10.5px;
     font-weight: 700;
+  }
+
+  .pip-block {
+    background: linear-gradient(90deg, rgba(14, 165, 233, 0.84), rgba(20, 184, 166, 0.84));
+  }
+
+  .pip-block.hidden-pip {
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(100, 116, 139, 0.25),
+      rgba(100, 116, 139, 0.25) 6px,
+      rgba(15, 23, 42, 0.55) 6px,
+      rgba(15, 23, 42, 0.55) 12px
+    );
+    color: #94a3b8;
   }
 
   .clip-block {
@@ -3496,7 +4186,8 @@
   .clip-block.selected,
   .zoom-block.selected,
   .ann-block.selected,
-  .cap-block.selected {
+  .cap-block.selected,
+  .pip-block.selected {
     border-color: #ffffff;
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45);
   }
@@ -3543,11 +4234,33 @@
 
   .insp-tabs {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 2px;
     padding: 6px;
     background: #0f172a;
     border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  .pip-seg-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .pip-seg-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  .pip-seg-time {
+    font-size: 11px;
+    color: #cbd5e1;
   }
 
   .insp-tab {

@@ -113,6 +113,7 @@ import cn.fwpt.pinshot.mobile.core.PhotoExifInfo
 import cn.fwpt.pinshot.mobile.core.PhotoHistogram
 import cn.fwpt.pinshot.mobile.core.PhotoViewerAlbumItem
 import cn.fwpt.pinshot.mobile.core.PhotoViewerAlgorithms
+import cn.fwpt.pinshot.mobile.core.SlideshowTransitionStyle
 import cn.fwpt.pinshot.mobile.core.StudioBitmapEngine
 import cn.fwpt.pinshot.mobile.core.StudioRepository
 import cn.fwpt.pinshot.mobile.core.ViewerBackdropMode
@@ -139,7 +140,12 @@ private enum class MobileViewerSheet {
     BATCH_TOOLKIT,
     DUPLICATES,
     PRINT_SHEET,
-    RATING_TAG
+    RATING_TAG,
+    ARCHIVE_READER,
+    GIF_GRID_COLLAGE,
+    MULTI_COMPARE,
+    SLIDESHOW_SETTINGS,
+    CAD_PSD_RAW
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -198,6 +204,13 @@ fun PhotoViewerScreen(
     var fullscreenChromeHidden by remember { mutableStateOf(false) }
     var slideshowActive by remember { mutableStateOf(false) }
     var slideshowSec by remember { mutableIntStateOf(3) }
+    var slideshowTransition by remember { mutableStateOf(SlideshowTransitionStyle.FADE) }
+    var slideshowBgmUri by remember { mutableStateOf<Uri?>(null) }
+    var slideshowBgmName by remember { mutableStateOf("") }
+    var slideshowBgmVol by remember { mutableFloatStateOf(0.75f) }
+    var pendingSpecialUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingProFormatMode by remember { mutableIntStateOf(0) }
+    var pendingGifStudioTab by remember { mutableIntStateOf(0) }
     var eyedropperMode by remember { mutableStateOf(false) }
     var pickedColorText by remember { mutableStateOf("") }
     var stageSize by remember { mutableStateOf(IntSize(1, 1)) }
@@ -398,18 +411,48 @@ fun PhotoViewerScreen(
             }
             val mime = appContext.contentResolver.getType(uri).orEmpty()
             val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "文件" } ?: "文件"
-            val isPdf = mime.equals("application/pdf", ignoreCase = true) || name.lowercase().endsWith(".pdf")
-            val item = PhotoViewerAlbumItem(
-                id = "doc_${System.currentTimeMillis()}",
-                uriString = uri.toString(),
-                displayName = name,
-                bucketName = "本地文件",
-                formatLabel = if (isPdf) "PDF" else name.substringAfterLast('.', "IMG").uppercase(),
-                isPdf = isPdf
-            )
-            openAlbumItem(item)
+            val lower = name.lowercase()
+            when {
+                lower.endsWith(".zip") || lower.endsWith(".cbz") || mime.contains("zip", ignoreCase = true) -> {
+                    pendingSpecialUri = uri
+                    activeSheet = MobileViewerSheet.ARCHIVE_READER
+                }
+                lower.endsWith(".dwg") || lower.endsWith(".dxf") -> {
+                    pendingSpecialUri = uri
+                    pendingProFormatMode = 0
+                    activeSheet = MobileViewerSheet.CAD_PSD_RAW
+                }
+                lower.endsWith(".psd") -> {
+                    pendingSpecialUri = uri
+                    pendingProFormatMode = 1
+                    activeSheet = MobileViewerSheet.CAD_PSD_RAW
+                }
+                lower.endsWith(".dng") -> {
+                    pendingSpecialUri = uri
+                    pendingProFormatMode = 2
+                    activeSheet = MobileViewerSheet.CAD_PSD_RAW
+                }
+                else -> {
+                    val isPdf = mime.equals("application/pdf", ignoreCase = true) || lower.endsWith(".pdf")
+                    val item = PhotoViewerAlbumItem(
+                        id = "doc_${System.currentTimeMillis()}",
+                        uriString = uri.toString(),
+                        displayName = name,
+                        bucketName = "本地文件",
+                        formatLabel = if (isPdf) "PDF" else name.substringAfterLast('.', "IMG").uppercase(),
+                        isPdf = isPdf
+                    )
+                    openAlbumItem(item)
+                }
+            }
         }
     }
+
+    SlideshowBgmAudioEffect(
+        playing = slideshowActive,
+        bgmUri = slideshowBgmUri,
+        volume = slideshowBgmVol
+    )
 
     // Initial load: check permissions & load incoming image/PDF if launched externally
     LaunchedEffect(initialUri, initialIsPdf) {
@@ -570,7 +613,7 @@ fun PhotoViewerScreen(
                             label = { Text("图库", fontSize = 11.sp) }
                         )
                         Button(
-                            onClick = { openDocPicker.launch(arrayOf("image/*", "application/pdf")) },
+                            onClick = { openDocPicker.launch(arrayOf("image/*", "application/pdf", "application/zip", "*/*")) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(32.dp)
                         ) {
@@ -847,25 +890,29 @@ fun PhotoViewerScreen(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         modifier = Modifier.height(32.dp)
                     ) { Text("批量/拼图/合GIF(${selectedUris.size})", fontSize = 11.sp) }
-                    if (selectedUris.size == 2) {
+                    if (selectedUris.size in 2..4) {
                         OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    val files = withContext(Dispatchers.IO) {
-                                        selectedUris.mapNotNull { u ->
-                                            val b = StudioBitmapEngine.loadBitmapFromUri(appContext, Uri.parse(u), 1600) ?: return@mapNotNull null
-                                            val f = studioRepo.writeBitmapFile(b, "cmp")
-                                            b.recycle()
-                                            f
-                                        }
-                                    }
-                                    if (files.size == 2) onOpenSplitCompare(files)
-                                }
-                            },
+                            onClick = { activeSheet = MobileViewerSheet.MULTI_COMPARE },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier.height(32.dp)
-                        ) { Text("双图对比", fontSize = 11.sp) }
+                        ) { Text("${selectedUris.size}图联动对比", fontSize = 11.sp) }
                     }
+                    OutlinedButton(
+                        onClick = {
+                            pendingSpecialUri = null
+                            activeSheet = MobileViewerSheet.ARCHIVE_READER
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("看图包(.zip/.cbz)", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            pendingGifStudioTab = 2
+                            activeSheet = MobileViewerSheet.GIF_GRID_COLLAGE
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("动图/九宫/画报", fontSize = 11.sp) }
                 }
 
                 if (filteredAlbum.isEmpty()) {
@@ -1102,20 +1149,30 @@ fun PhotoViewerScreen(
                         Text("正在高速解码画面…", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                     displayedBitmap != null -> {
-                        Image(
-                            bitmap = displayedBitmap.asImageBitmap(),
-                            contentDescription = activeItem?.displayName ?: "照片",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer(
-                                    scaleX = zoomScale * if (flipH) -1f else 1f,
-                                    scaleY = zoomScale,
-                                    translationX = offsetX,
-                                    translationY = offsetY,
-                                    rotationZ = rotationDeg.toFloat()
-                                )
-                        )
+                        if (slideshowActive) {
+                            SlideshowTransitionImageStage(
+                                bitmap = displayedBitmap,
+                                itemKey = activeItem?.uriString ?: "slide",
+                                slideshowActive = true,
+                                transitionStyle = slideshowTransition,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Image(
+                                bitmap = displayedBitmap.asImageBitmap(),
+                                contentDescription = activeItem?.displayName ?: "照片",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer(
+                                        scaleX = zoomScale * if (flipH) -1f else 1f,
+                                        scaleY = zoomScale,
+                                        translationX = offsetX,
+                                        translationY = offsetY,
+                                        rotationZ = rotationDeg.toFloat()
+                                    )
+                            )
+                        }
 
                         // Eagle-Eye Minimap when zoomed in
                         val minimap = PhotoViewerAlgorithms.computeMinimapViewport(
@@ -1316,8 +1373,12 @@ fun PhotoViewerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("幻灯片放映中 (${slideshowSec}s)", color = Color(0xFF34D399), fontSize = 11.5.sp)
-                            TextButton(onClick = { slideshowSec = if (slideshowSec >= 5) 2 else slideshowSec + 1 }) { Text("调速", fontSize = 11.sp) }
+                            Text(
+                                "幻灯片 (${slideshowSec}s · ${slideshowTransition.label}${if (slideshowBgmUri != null) " · 配乐" else ""})",
+                                color = Color(0xFF34D399),
+                                fontSize = 11.5.sp
+                            )
+                            TextButton(onClick = { activeSheet = MobileViewerSheet.SLIDESHOW_SETTINGS }) { Text("配乐/转场", fontSize = 11.sp) }
                             TextButton(onClick = { slideshowActive = false }) { Text("停止", color = Color(0xFFF87171), fontSize = 11.sp) }
                         }
                     }
@@ -1425,9 +1486,28 @@ fun PhotoViewerScreen(
                                 dupScanning = false
                             }
                         }
+                        ViewerDockChip("压缩包看漫") {
+                            pendingSpecialUri = null
+                            activeSheet = MobileViewerSheet.ARCHIVE_READER
+                        }
+                        ViewerDockChip("动图/九宫/画报") {
+                            pendingGifStudioTab = 0
+                            activeSheet = MobileViewerSheet.GIF_GRID_COLLAGE
+                        }
+                        ViewerDockChip("多图对比") {
+                            if (selectedUris.size < 2) {
+                                selectedUris = ((activeItem?.let { listOf(it.uriString) } ?: emptyList()) +
+                                    filteredAlbum.filter { !it.isPdf }.take(4).map { it.uriString }).distinct().take(4).toSet()
+                            }
+                            activeSheet = MobileViewerSheet.MULTI_COMPARE
+                        }
+                        ViewerDockChip("CAD/图层/DNG") {
+                            pendingSpecialUri = null
+                            activeSheet = MobileViewerSheet.CAD_PSD_RAW
+                        }
                         ViewerDockChip("属性/EXIF") { activeSheet = MobileViewerSheet.INFO_EXIF }
                         ViewerDockChip("取色", active = eyedropperMode) { eyedropperMode = !eyedropperMode }
-                        ViewerDockChip("幻灯片", active = slideshowActive) { slideshowActive = !slideshowActive }
+                        ViewerDockChip("配乐幻灯片", active = slideshowActive) { activeSheet = MobileViewerSheet.SLIDESHOW_SETTINGS }
                         ViewerDockChip("识字OCR") { onOpenOcrTool(displayedBitmap) }
                         ViewerDockChip("扫码") { onOpenQrTool(displayedBitmap) }
                         ViewerDockChip("设壁纸") {
@@ -1788,6 +1868,96 @@ fun PhotoViewerScreen(
             MobileA4PhotoPrintDialog(
                 activeBitmap = displayedBitmap,
                 selectedAlbumItems = multiItems,
+                onNotify = onNotify,
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
+            )
+        }
+
+        MobileViewerSheet.ARCHIVE_READER -> {
+            MobileArchiveComicReaderDialog(
+                initialArchiveUri = pendingSpecialUri,
+                onSendBitmapToViewer = { bmp, title ->
+                    activeBitmap = bmp
+                    gifSeq = null
+                    pdfPageCount = 0
+                    resetTransform()
+                    activeSheet = MobileViewerSheet.NONE
+                    onNotify("已从压缩包载入画面：$title")
+                },
+                onNotify = onNotify,
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
+            )
+        }
+
+        MobileViewerSheet.GIF_GRID_COLLAGE -> {
+            val selectedItems = remember(selectedUris, filteredAlbum, activeItem) {
+                val chosen = filteredAlbum.filter { it.uriString in selectedUris && !it.isPdf }
+                if (chosen.isNotEmpty()) chosen else listOfNotNull(activeItem)
+            }
+            MobileGifGridCollageStudioDialog(
+                initialTab = pendingGifStudioTab,
+                activeBitmap = displayedBitmap,
+                selectedItems = selectedItems,
+                onApplyToViewer = { updated, tag ->
+                    activeBitmap = updated
+                    gifSeq = null
+                    resetTransform()
+                    activeSheet = MobileViewerSheet.NONE
+                    onNotify("已应用画报：$tag")
+                },
+                onNotify = onNotify,
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
+            )
+        }
+
+        MobileViewerSheet.MULTI_COMPARE -> {
+            val compareItems = remember(selectedUris, filteredAlbum, activeItem) {
+                val chosen = filteredAlbum.filter { it.uriString in selectedUris && !it.isPdf }
+                if (chosen.size >= 2) chosen.take(4)
+                else (listOfNotNull(activeItem) + filteredAlbum.filter { !it.isPdf }).distinctBy { it.uriString }.take(4)
+            }
+            MobileMultiPhotoSyncCompareDialog(
+                candidates = compareItems,
+                starRatings = starRatings,
+                colorTags = colorTags,
+                onSetStarRating = { uriStr, st -> setPhotoStarRating(uriStr, st) },
+                onCycleColorTag = { uriStr -> cyclePhotoColorTag(uriStr) },
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
+            )
+        }
+
+        MobileViewerSheet.SLIDESHOW_SETTINGS -> {
+            MobileSlideshowSettingsDialog(
+                slideshowActive = slideshowActive,
+                intervalSec = slideshowSec,
+                transitionStyle = slideshowTransition,
+                bgmUri = slideshowBgmUri,
+                bgmName = slideshowBgmName,
+                bgmVolume = slideshowBgmVol,
+                onUpdateSettings = { act, sec, tr, bUri, bName, bVol ->
+                    slideshowActive = act
+                    slideshowSec = sec
+                    slideshowTransition = tr
+                    slideshowBgmUri = bUri
+                    slideshowBgmName = bName
+                    slideshowBgmVol = bVol
+                },
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
+            )
+        }
+
+        MobileViewerSheet.CAD_PSD_RAW -> {
+            MobileCadPsdRawProDialog(
+                initialUri = pendingSpecialUri,
+                initialMode = pendingProFormatMode,
+                onSendToViewer = { bmp, label ->
+                    activeBitmap = bmp
+                    gifSeq = null
+                    pdfPageCount = 0
+                    resetTransform()
+                    activeSheet = MobileViewerSheet.NONE
+                    onNotify("已载入画面：$label (${bmp.width}×${bmp.height})")
+                },
                 onNotify = onNotify,
                 onDismiss = { activeSheet = MobileViewerSheet.NONE }
             )

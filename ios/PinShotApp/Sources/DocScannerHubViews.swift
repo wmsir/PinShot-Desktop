@@ -48,6 +48,11 @@ private enum PdfConverterSingleAction: String {
     case encryptPdf
     case unlockPdf
     case visualPageEditor
+    case straddleSealAndForm
+    case fullDocumentTranslation
+    case highFidelityDocx
+    case highFidelityXlsx
+    case highFidelityPptx
 }
 
 private enum MultiImageTargetFormat: String {
@@ -359,6 +364,9 @@ private struct DocScanTabView: View {
     @State private var albumPickerItems: [PhotosPickerItem] = []
     @State private var showIdCardSheet: Bool = false
     @State private var showSignatureSheet: Bool = false
+    @State private var showHandsFreeAutoShutter: Bool = false
+    @State private var showAntiGlareMoireSheet: Bool = false
+    @State private var showMistakeBankSheet: Bool = false
 
     private var currentPage: ActiveScanPage? {
         guard !pages.isEmpty, selectedIndex >= 0, selectedIndex < pages.count else { return nil }
@@ -448,6 +456,38 @@ private struct DocScanTabView: View {
                 onCancel: { showSignatureSheet = false }
             )
         }
+        .fullScreenCover(isPresented: $showHandsFreeAutoShutter) {
+            HandsFreePageTurnCameraSheet { capturedPages in
+                showHandsFreeAutoShutter = false
+                appendScannedImages(capturedPages, autoDetectBorders: true)
+            }
+        }
+        .sheet(isPresented: $showAntiGlareMoireSheet) {
+            AntiGlareAndMoireStudioSheet(
+                initialImage: currentPage?.processedImage
+            ) { resultImg, modeLabel in
+                let item = ActiveScanPage(
+                    id: UUID().uuidString,
+                    originalImage: resultImg,
+                    processedImage: resultImg,
+                    quad: .full,
+                    filter: .original,
+                    rotationDeg: 0,
+                    signatureStrokes: []
+                )
+                pages.append(item)
+                selectedIndex = pages.count - 1
+                isEditingQuad = false
+                onNotify("已完成\(modeLabel)并加入当前扫描文档")
+            }
+        }
+        .sheet(isPresented: $showMistakeBankSheet) {
+            ExamMistakeBankStudioSheet(
+                convertedFiles: $convertedFiles,
+                onShareURL: onShareURL,
+                onNotify: onNotify
+            )
+        }
     }
 
     private var captureToolbarCard: some View {
@@ -502,6 +542,35 @@ private struct DocScanTabView: View {
                     showIdCardSheet = true
                 } label: {
                     Label("证件双面 A4", systemImage: "person.text.rectangle")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    showHandsFreeAutoShutter = true
+                } label: {
+                    Label("翻页自动快门", systemImage: "book.pages.fill")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showAntiGlareMoireSheet = true
+                } label: {
+                    Label("去摩尔纹/反光", systemImage: "sparkles.rectangle.stack")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showMistakeBankSheet = true
+                } label: {
+                    Label("试卷错题本", systemImage: "scissors.badge.ellipsis")
                         .font(.caption.bold())
                         .frame(maxWidth: .infinity)
                 }
@@ -821,6 +890,14 @@ private struct DocScanTabView: View {
                         decurveCurrentBookPage()
                     } label: {
                         Label("曲面展平/去手指", systemImage: "wand.and.rays")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        segmentCurrentPageToMistakeBank()
+                    } label: {
+                        Label("当前页拆错题", systemImage: "scissors.badge.ellipsis")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -1149,6 +1226,28 @@ private struct DocScanTabView: View {
         }
     }
 
+    private func segmentCurrentPageToMistakeBank() {
+        guard selectedIndex >= 0, selectedIndex < pages.count else { return }
+        let src = pages[selectedIndex].processedImage
+        let title = docHubSafeFileStem(docTitle, fallback: "试卷P\(selectedIndex + 1)")
+        busyMessage = "正在按题号自动切分试卷并擦除手写笔迹…"
+        Task {
+            let res = await DocUltimateNativeEngine.segmentAndSaveExamQuestions(
+                pageImage: src,
+                paperTitle: title,
+                eraseHandwriting: true
+            )
+            busyMessage = ""
+            switch res {
+            case .success(let pair):
+                onNotify("已自动切分 \(pair.1.count) 道题目并存入错题本")
+                showMistakeBankSheet = true
+            case .failure(let err):
+                onNotify("拆题失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
     private func autoDetectCurrentQuad() {
         guard selectedIndex < pages.count else { return }
         let src = pages[selectedIndex].originalImage
@@ -1440,6 +1539,7 @@ private struct OcrTableTabView: View {
     @State private var singlePickerItem: PhotosPickerItem?
     @State private var showBatchPicker: Bool = false
     @State private var batchPickerItems: [PhotosPickerItem] = []
+    @State private var showMistakeBankSheet: Bool = false
 
     private var currentTable: RecognizedTable? {
         guard !editableRows.isEmpty else { return nil }
@@ -1483,6 +1583,13 @@ private struct OcrTableTabView: View {
         }
         .photosPicker(isPresented: $showSinglePicker, selection: $singlePickerItem, matching: .images)
         .photosPicker(isPresented: $showBatchPicker, selection: $batchPickerItems, maxSelectionCount: 20, matching: .images)
+        .sheet(isPresented: $showMistakeBankSheet) {
+            ExamMistakeBankStudioSheet(
+                convertedFiles: $convertedFiles,
+                onShareURL: onShareURL,
+                onNotify: onNotify
+            )
+        }
         .onChange(of: singlePickerItem) { item in
             guard let item else { return }
             singlePickerItem = nil
@@ -1572,6 +1679,15 @@ private struct OcrTableTabView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+
+                Button {
+                    showMistakeBankSheet = true
+                } label: {
+                    Label("错题本组卷", systemImage: "scissors.badge.ellipsis")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
 
             Toggle("多页识别结果自动插入分页分隔线", isOn: $pageBreak)
@@ -1631,6 +1747,8 @@ private struct OcrTableTabView: View {
                         .stroke(StudioTheme.border, lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            TtsProofreadingReaderBar(text: editableText)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -2118,6 +2236,8 @@ private struct PdfConverterTabView: View {
     @State private var showMultiPdfImporter: Bool = false
     @State private var showOfficeToPdfImporter: Bool = false
     @State private var visualEditSession: VisualPdfEditSessionTarget? = nil
+    @State private var contractSealFormSession: VisualPdfEditSessionTarget? = nil
+    @State private var fullDocTranslateSession: VisualPdfEditSessionTarget? = nil
     @State private var pendingMultiImageFormat: MultiImageTargetFormat = .pdf
     @State private var showMultiImagePicker: Bool = false
     @State private var multiImageItems: [PhotosPickerItem] = []
@@ -2203,6 +2323,24 @@ private struct PdfConverterTabView: View {
                 onNotify: onNotify
             )
         }
+        .fullScreenCover(item: $contractSealFormSession) { target in
+            ContractStraddleSealAndFormSheet(
+                sourceURL: target.url,
+                documentStem: target.stem,
+                convertedFiles: $convertedFiles,
+                onShareURL: onShareURL,
+                onNotify: onNotify
+            )
+        }
+        .fullScreenCover(item: $fullDocTranslateSession) { target in
+            PdfFullDocumentTranslationSheet(
+                sourceURL: target.url,
+                documentStem: target.stem,
+                convertedFiles: $convertedFiles,
+                onShareURL: onShareURL,
+                onNotify: onNotify
+            )
+        }
         .photosPicker(
             isPresented: $showMultiImagePicker,
             selection: $multiImageItems,
@@ -2239,6 +2377,14 @@ private struct PdfConverterTabView: View {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                 converterTile("PDF 页面精编与红章", "调序旋转·涂改改字·盖公章", "seal.fill") {
                     pendingSingleAction = .visualPageEditor
+                    showSinglePdfImporter = true
+                }
+                converterTile("多页合同骑缝章与填表", "矢量骑缝章·交互表单签填", "checkmark.seal.fill") {
+                    pendingSingleAction = .straddleSealAndForm
+                    showSinglePdfImporter = true
+                }
+                converterTile("PDF 全文双语对照翻译", "跨页排版回填·左右双语对照", "character.book.closed.fill") {
+                    pendingSingleAction = .fullDocumentTranslation
                     showSinglePdfImporter = true
                 }
                 converterTile("Word/Excel/PPT 转 PDF", "离线排版生成高清多页 PDF", "arrow.uturn.backward.square") {
@@ -2295,6 +2441,18 @@ private struct PdfConverterTabView: View {
                 }
                 converterTile("PDF 转纯文本 / MD", "批量抽字导出文档", "doc.plaintext") {
                     pendingSingleAction = .toTextMd
+                    showSinglePdfImporter = true
+                }
+                converterTile("电子 PDF 高保真转 Word", "保留字号配色超链接与线框表", "doc.richtext") {
+                    pendingSingleAction = .highFidelityDocx
+                    showSinglePdfImporter = true
+                }
+                converterTile("电子 PDF 线框表转 Excel", "矢量表格线与合并格精准还原", "tablecells.badge.ellipsis") {
+                    pendingSingleAction = .highFidelityXlsx
+                    showSinglePdfImporter = true
+                }
+                converterTile("电子 PDF 原生流转 PPT", "保留标题配色与矢量表格页", "play.rectangle.on.rectangle") {
+                    pendingSingleAction = .highFidelityPptx
                     showSinglePdfImporter = true
                 }
             }
@@ -2778,6 +2936,46 @@ private struct PdfConverterTabView: View {
 
         case .visualPageEditor:
             visualEditSession = VisualPdfEditSessionTarget(url: localURL, stem: stem)
+
+        case .straddleSealAndForm:
+            contractSealFormSession = VisualPdfEditSessionTarget(url: localURL, stem: stem)
+
+        case .fullDocumentTranslation:
+            fullDocTranslateSession = VisualPdfEditSessionTarget(url: localURL, stem: stem)
+
+        case .highFidelityDocx, .highFidelityXlsx, .highFidelityPptx:
+            let fmt: String
+            let label: String
+            switch action {
+            case .highFidelityXlsx: fmt = "xlsx"; label = "Excel"
+            case .highFidelityPptx: fmt = "pptx"; label = "PPT"
+            default: fmt = "docx"; label = "Word"
+            }
+            busyMessage = "正在提取 PDF 原生样式字流、超链接与矢量线框表生成 \(label)…"
+            Task {
+                let res = await DocUltimateNativeEngine.convertNativePdfHighFidelity(
+                    url: localURL,
+                    title: stem,
+                    targetFormat: fmt
+                )
+                busyMessage = ""
+                switch res {
+                case .success(let out):
+                    let fname = "\(stem)_高保真.\(fmt)"
+                    let rec = DocScannerNativeEngine.saveExportedFile(
+                        studio: studio,
+                        data: out.data,
+                        fileName: fname,
+                        format: fmt,
+                        sourceTag: "高保真转 \(label)"
+                    )
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("高保真转 \(label) 完成：\(out.summary)")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("高保真转 \(label) 失败：\(err.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -3006,6 +3204,12 @@ private struct CloudDocsTabView: View {
     var body: some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(spacing: 12) {
+                OfficialOneIdVaultCardView(
+                    convertedFiles: convertedFiles,
+                    onShareURL: onShareURL,
+                    onNotify: onNotify
+                )
+
                 cloudSourceHeaderCard
 
                 if !busyMessage.isEmpty {
@@ -3084,7 +3288,7 @@ private struct CloudDocsTabView: View {
                     Text("网盘 / NAS 文档库")
                         .font(.subheadline.bold())
                         .foregroundStyle(StudioTheme.textPrimary)
-                    Text("直连阿里云盘、百度网盘、夸克网盘（WebDAV 桥接）与 NAS，在线浏览、互转并直传扫描件")
+                    Text("直连阿里云盘、百度网盘、OneDrive、WebDAV 与 NAS，在线浏览、互转并直传扫描件")
                         .font(.caption2)
                         .foregroundStyle(StudioTheme.textMuted)
                 }
@@ -3124,7 +3328,7 @@ private struct CloudDocsTabView: View {
 
             if sources.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("尚未接入云盘或 NAS。点击上方「阿里云盘 / 百度网盘 / 夸克网盘 / WebDAV」快捷预设即可一键配置，令牌与密码仅保存在系统安全加密存储中。")
+                    Text("尚未接入第三方云盘或 NAS。点击上方「阿里云盘 / 百度网盘 / OneDrive / WebDAV」快捷预设即可一键配置，令牌与密码仅保存在系统安全加密存储中。")
                         .font(.caption)
                         .foregroundStyle(StudioTheme.textMuted)
                     HStack(spacing: 8) {
@@ -4468,7 +4672,7 @@ private struct TextToDocSheet: View {
     }
 }
 
-// MARK: - Quick Cloud Drive Preset Setup Sheet (Aliyun / Baidu / Quark / WebDAV / SMB)
+// MARK: - Quick Cloud Drive Preset Setup Sheet (Aliyun / Baidu / OneDrive / WebDAV / SMB)
 
 private struct QuickCloudSourceSheet: View {
     let initialPreset: MediaSourcePreset
@@ -4842,7 +5046,7 @@ private struct CloudUploadTargetSheet: View {
 
                     if uploadableSources.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("暂未配置支持直传的网盘源。可一键接入阿里云盘、百度网盘、夸克网盘（WebDAV 桥接）或私有 NAS。")
+                            Text("暂未配置支持直传的第三方网盘源。可一键接入阿里云盘、百度网盘、OneDrive、WebDAV 或私有 NAS。")
                                 .font(.caption)
                                 .foregroundStyle(StudioTheme.textMuted)
                             HStack(spacing: 8) {

@@ -1583,6 +1583,15 @@ fn build_pinshot_protocol_response(
 fn is_viewer_openable_path(path: &Path) -> bool {
     pinshot_platform::is_supported_photo_path(path)
         || pinshot_platform::is_supported_viewer_document_path(path)
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "cbz" | "cbr" | "cdr" | "exr" | "tga" | "dds" | "hdr" | "jxl" | "qoi" | "pnm"
+                )
+            })
 }
 
 fn has_standalone_viewer_flag(args: &[String]) -> bool {
@@ -2577,6 +2586,56 @@ pub fn run() {
             commands::settings::exit_application,
             commands::settings::check_for_updates,
             commands::settings::install_app_update,
+            // v1.16.0 Ultimate Commercial Parity Suite (46 commands)
+            // 1. Photo Viewer Deep Parity (Archive Viewer, GIF/Grid/Collage, PSD Layers, Pro Formats)
+            commands::photo_pro::photo_inspect_archive,
+            commands::photo_pro::photo_decode_archive_entry,
+            commands::photo_pro::photo_compose_animated_gif,
+            commands::photo_pro::photo_slice_social_grid,
+            commands::photo_pro::photo_compose_magazine_collage,
+            commands::photo_pro::photo_read_audio_data_url,
+            commands::photo_pro::photo_render_psd_layers,
+            commands::photo_pro::photo_export_psd_layer_png,
+            commands::photo_pro::photo_decode_pro_format_preview,
+            // 2. Capture, Annotation & Recording Deep Parity (Editable Layer Projects, All-in-One Timer/Repeat, Auto-Scroll, Alpha Window Shadow, File Drag, Camera PiP Track)
+            commands::capture::save_annotation_project_sidecar,
+            commands::capture::load_annotation_project_sidecar,
+            commands::capture::has_annotation_project_sidecar,
+            commands::capture::list_annotation_project_keys,
+            commands::capture::open_annotation_project_in_annotator,
+            commands::capture::take_pending_annotator_project,
+            commands::capture::set_active_capture_mode,
+            commands::capture::start_timed_capture,
+            commands::capture::get_previous_capture_region,
+            commands::capture::capture_previous_region,
+            commands::capture::start_auto_scroll_driver,
+            commands::capture::stop_auto_scroll_driver,
+            commands::capture::set_scroll_capture_direction,
+            commands::capture::capture_isolated_window,
+            commands::capture::drag_out_existing_file,
+            commands::capture::drag_out_capture_file,
+            commands::media::save_camera_pip_sidecar,
+            commands::media::load_camera_pip_sidecar,
+            commands::media::update_camera_pip_track,
+            // 3. Scanner / Baimiao / Quark Deep Parity & Official OneID Personal Cloud Vault
+            commands::doc_studio::doc_vault_get_quota,
+            commands::doc_studio::doc_vault_list,
+            commands::doc_studio::doc_vault_mkdir,
+            commands::doc_studio::doc_vault_upload_file,
+            commands::doc_studio::doc_vault_download_file,
+            commands::doc_studio::doc_vault_trash_action,
+            commands::doc_studio::doc_vault_sync_local_folder,
+            commands::doc_studio::doc_extract_exam_questions,
+            commands::doc_studio::doc_list_mistake_bank,
+            commands::doc_studio::doc_save_mistake_item,
+            commands::doc_studio::doc_delete_mistake_item,
+            commands::doc_studio::doc_compose_mistake_exam_pdf,
+            commands::doc_studio::doc_merge_anti_glare_shots,
+            commands::doc_studio::doc_translate_pdf_document,
+            commands::doc_studio::doc_pdf_stamp_straddle_seal,
+            commands::doc_studio::doc_pdf_inspect_forms,
+            commands::doc_studio::doc_pdf_fill_forms,
+            commands::doc_studio::doc_evaluate_page_turn_shutter,
         ])
         .build(tauri::generate_context!())
         .expect("error while building 瞬贴 PinShot Desktop")

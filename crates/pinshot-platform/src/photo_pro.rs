@@ -12,6 +12,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+#[path = "photo_archive_pro.rs"]
+pub mod photo_archive_pro;
+pub use photo_archive_pro::*;
+
 const MAX_PRO_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 // =============================================================================
@@ -1122,6 +1126,10 @@ pub fn inspect_dwg_bytes(bytes: &[u8]) -> PlatformResult<DwgMetadata> {
     })
 }
 
+pub(crate) fn decode_dwg_bmp_or_dib_internal(data: &[u8]) -> Option<RgbaFrame> {
+    decode_dwg_bmp_or_dib(data)
+}
+
 fn decode_dwg_bmp_or_dib(data: &[u8]) -> Option<RgbaFrame> {
     if data.starts_with(b"BM") {
         let img = image::load_from_memory_with_format(data, ImageFormat::Bmp).ok()?;
@@ -1705,6 +1713,10 @@ fn srgb_to_linear_channel(c: f32) -> f32 {
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
     }
+}
+
+pub(crate) fn linear_to_srgb_u8_internal(c: f32) -> u8 {
+    linear_to_srgb_u8(c)
 }
 
 fn linear_to_srgb_u8(c: f32) -> u8 {
@@ -4813,6 +4825,1043 @@ fn scan_dwg_layers_and_texts(bytes: &[u8], canvas_w: f64, canvas_h: f64) -> (Vec
     (layers, texts)
 }
 
+// =============================================================================
+// F.2 Binary .dwg (AC1012-AC1015 R13/R14/R2000) Bit-Stream Vector Entity Parser
+//     & AC1018+ High-Contrast Preview Vector Contour Extractor
+// =============================================================================
+
+/// Bit-level MSB-first stream reader implementing DWG primitive types (`B`, `BB`, `RC`, `RS`,
+/// `RL`, `BS`, `BL`, `BD`, `RD`, `2RD`, `3BD`, `DD`, `BT`, `BE`, `H`).
+pub struct DwgBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    total_bits: usize,
+}
+
+impl<'a> DwgBitReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            bit_pos: 0,
+            total_bits: data.len().saturating_mul(8),
+        }
+    }
+
+    pub fn bit_position(&self) -> usize {
+        self.bit_pos
+    }
+
+    pub fn remaining_bits(&self) -> usize {
+        self.total_bits.saturating_sub(self.bit_pos)
+    }
+
+    /// `B`: single bit (`0` -> `false`, `1` -> `true`), MSB-first within each byte.
+    pub fn read_b(&mut self) -> Option<bool> {
+        if self.bit_pos >= self.total_bits {
+            return None;
+        }
+        let byte = self.data[self.bit_pos >> 3];
+        let shift = 7 - (self.bit_pos & 7);
+        self.bit_pos += 1;
+        Some(((byte >> shift) & 1) != 0)
+    }
+
+    /// `BB`: 2-bit code (`0..=3`), MSB-first.
+    pub fn read_bb(&mut self) -> Option<u8> {
+        let b0 = u8::from(self.read_b()?);
+        let b1 = u8::from(self.read_b()?);
+        Some((b0 << 1) | b1)
+    }
+
+    /// `RC`: 8-bit unaligned raw byte.
+    pub fn read_rc(&mut self) -> Option<u8> {
+        if self.bit_pos + 8 > self.total_bits {
+            return None;
+        }
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        self.bit_pos += 8;
+        if bit_off == 0 {
+            Some(self.data[byte_idx])
+        } else {
+            let hi = self.data[byte_idx] << bit_off;
+            let lo = self.data[byte_idx + 1] >> (8 - bit_off);
+            Some(hi | lo)
+        }
+    }
+
+    /// `RS`: 16-bit signed little-endian raw short.
+    pub fn read_rs(&mut self) -> Option<i16> {
+        let b0 = self.read_rc()?;
+        let b1 = self.read_rc()?;
+        Some(i16::from_le_bytes([b0, b1]))
+    }
+
+    /// `RL`: 32-bit signed little-endian raw long.
+    pub fn read_rl(&mut self) -> Option<i32> {
+        let b0 = self.read_rc()?;
+        let b1 = self.read_rc()?;
+        let b2 = self.read_rc()?;
+        let b3 = self.read_rc()?;
+        Some(i32::from_le_bytes([b0, b1, b2, b3]))
+    }
+
+    /// `RL` (unsigned): 32-bit unsigned little-endian raw long.
+    pub fn read_rl_u32(&mut self) -> Option<u32> {
+        self.read_rl().map(|v| v as u32)
+    }
+
+    /// `RD`: 64-bit IEEE-754 little-endian raw double.
+    pub fn read_rd(&mut self) -> Option<f64> {
+        let mut buf = [0u8; 8];
+        for slot in &mut buf {
+            *slot = self.read_rc()?;
+        }
+        let val = f64::from_le_bytes(buf);
+        val.is_finite().then_some(val)
+    }
+
+    /// `2RD`: 2 raw 64-bit doubles `(x, y)`.
+    pub fn read_2rd(&mut self) -> Option<[f64; 2]> {
+        Some([self.read_rd()?, self.read_rd()?])
+    }
+
+    /// `BS`: Bit Short (`00` -> `RS`, `01` -> `RC`, `10` -> `0`, `11` -> `256`).
+    pub fn read_bs(&mut self) -> Option<i16> {
+        match self.read_bb()? {
+            0 => self.read_rs(),
+            1 => Some(i16::from(self.read_rc()?)),
+            2 => Some(0),
+            3 => Some(256),
+            _ => None,
+        }
+    }
+
+    /// `BL`: Bit Long (`00` -> `RL`, `01` -> `RC`, `10` -> `0`).
+    pub fn read_bl(&mut self) -> Option<i32> {
+        match self.read_bb()? {
+            0 => self.read_rl(),
+            1 => Some(i32::from(self.read_rc()?)),
+            2 => Some(0),
+            _ => None,
+        }
+    }
+
+    /// `BD`: Bit Double (`00` -> `RD`, `01` -> `1.0`, `10` -> `0.0`).
+    pub fn read_bd(&mut self) -> Option<f64> {
+        match self.read_bb()? {
+            0 => self.read_rd(),
+            1 => Some(1.0),
+            2 => Some(0.0),
+            _ => None,
+        }
+    }
+
+    /// `3BD`: 3 bit doubles `(x, y, z)`.
+    pub fn read_3bd(&mut self) -> Option<[f64; 3]> {
+        Some([self.read_bd()?, self.read_bd()?, self.read_bd()?])
+    }
+
+    /// `DD`: Default Double compression relative to `default_val` (used in R2000 `LINE` / `LWPOLYLINE`).
+    pub fn read_dd(&mut self, default_val: f64) -> Option<f64> {
+        match self.read_bb()? {
+            0 => Some(default_val),
+            1 => {
+                let mut raw = default_val.to_le_bytes();
+                for slot in &mut raw[0..4] {
+                    *slot = self.read_rc()?;
+                }
+                let val = f64::from_le_bytes(raw);
+                val.is_finite().then_some(val)
+            }
+            2 => {
+                let mut raw = default_val.to_le_bytes();
+                raw[4] = self.read_rc()?;
+                raw[5] = self.read_rc()?;
+                for slot in &mut raw[0..4] {
+                    *slot = self.read_rc()?;
+                }
+                let val = f64::from_le_bytes(raw);
+                val.is_finite().then_some(val)
+            }
+            3 => self.read_rd(),
+            _ => None,
+        }
+    }
+
+    /// `BT`: Bit Thickness (leading zero-shortcut bit in R2000+).
+    pub fn read_bt(&mut self, is_r2000: bool) -> Option<f64> {
+        if is_r2000 && self.read_b()? {
+            Some(0.0)
+        } else {
+            self.read_bd()
+        }
+    }
+
+    /// `BE`: Bit Extrusion (leading `[0, 0, 1]` shortcut bit in R2000+).
+    pub fn read_be(&mut self, is_r2000: bool) -> Option<[f64; 3]> {
+        if is_r2000 && self.read_b()? {
+            Some([0.0, 0.0, 1.0])
+        } else {
+            self.read_3bd()
+        }
+    }
+
+    /// `H`: Handle reference (`code:4 | counter:4`, followed by `counter` big-endian bytes).
+    pub fn read_h(&mut self) -> Option<(u8, u64)> {
+        let hdr = self.read_rc()?;
+        let code = hdr >> 4;
+        let count = usize::from(hdr & 0x0F);
+        if count > 8 {
+            return None;
+        }
+        let mut val = 0u64;
+        for _ in 0..count {
+            val = (val << 8) | u64::from(self.read_rc()?);
+        }
+        Some((code, val))
+    }
+}
+
+/// AutoCAD DWG reflected CRC-16 (`poly = 0xA001`, standard initial seed `0xC0C1`).
+pub(crate) fn dwg_crc16(mut crc: u16, data: &[u8]) -> u16 {
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Reads a DWG Modular Char (`MC`: signed variable-length integer in Object Map pages).
+fn read_dwg_mc_signed(bytes: &[u8], cursor: &mut usize) -> Option<i64> {
+    let mut result: i64 = 0;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let b = *bytes.get(*cursor)?;
+        *cursor += 1;
+        if (b & 0x80) != 0 {
+            result |= i64::from(b & 0x7F) << shift;
+            shift += 7;
+        } else {
+            let neg = (b & 0x40) != 0;
+            result |= i64::from(b & 0x3F) << shift;
+            return Some(if neg { -result } else { result });
+        }
+    }
+    None
+}
+
+/// Reads a DWG Modular Short (`MS`: unsigned object record byte length).
+fn read_dwg_ms_unsigned(bytes: &[u8], cursor: &mut usize) -> Option<usize> {
+    let w0 = read_le_u16(bytes, *cursor)?;
+    *cursor += 2;
+    if (w0 & 0x8000) == 0 {
+        return Some(usize::from(w0));
+    }
+    let w1 = read_le_u16(bytes, *cursor)?;
+    *cursor += 2;
+    Some(usize::from(w0 & 0x7FFF) | (usize::from(w1 & 0x7FFF) << 15))
+}
+
+struct DwgR13SectionTable {
+    object_map: Option<(usize, usize)>,
+    object_free_space: Option<(usize, usize)>,
+}
+
+fn locate_dwg_r13_r2000_sections(bytes: &[u8]) -> DwgR13SectionTable {
+    let mut table = DwgR13SectionTable {
+        object_map: None,
+        object_free_space: None,
+    };
+    let Some(num_sections) = read_le_u32(bytes, 21).map(|n| n as usize) else {
+        return table;
+    };
+    if num_sections == 0 || num_sections > 16 {
+        return table;
+    }
+    let start = 25usize;
+    let Some(table_end) = start.checked_add(num_sections * 9) else {
+        return table;
+    };
+    if table_end > bytes.len() {
+        return table;
+    }
+    for i in 0..num_sections {
+        let off = start + i * 9;
+        let rec_id = bytes[off];
+        let Some(seeker) = read_le_u32(bytes, off + 1).map(|v| v as usize) else {
+            continue;
+        };
+        let Some(size) = read_le_u32(bytes, off + 5).map(|v| v as usize) else {
+            continue;
+        };
+        if size == 0 || seeker.saturating_add(size) > bytes.len() {
+            continue;
+        }
+        match rec_id {
+            2 => table.object_map = Some((seeker, size)),
+            3 => table.object_free_space = Some((seeker, size)),
+            _ => {}
+        }
+    }
+    table
+}
+
+fn collect_dwg_object_map_offsets(bytes: &[u8], map_off: usize, map_size: usize) -> Vec<usize> {
+    let end = map_off.saturating_add(map_size).min(bytes.len());
+    let mut cur = map_off;
+    let mut offsets = Vec::new();
+    while cur + 4 <= end && offsets.len() < 40_000 {
+        let page_size = usize::from(u16::from_be_bytes([bytes[cur], bytes[cur + 1]]));
+        if page_size <= 2 {
+            break;
+        }
+        let Some(crc_pos) = cur.checked_add(page_size) else {
+            break;
+        };
+        if crc_pos + 2 > end {
+            break;
+        }
+        let calc_crc = dwg_crc16(0xC0C1, &bytes[cur..crc_pos]);
+        let stored_be = u16::from_be_bytes([bytes[crc_pos], bytes[crc_pos + 1]]);
+        let stored_le = u16::from_le_bytes([bytes[crc_pos], bytes[crc_pos + 1]]);
+        if stored_be == calc_crc || stored_le == calc_crc {
+            let mut p_cur = cur + 2;
+            let mut last_handle: i64 = 0;
+            let mut last_loc: i64 = 0;
+            while p_cur < crc_pos && offsets.len() < 40_000 {
+                let Some(h_delta) = read_dwg_mc_signed(bytes, &mut p_cur) else {
+                    break;
+                };
+                let Some(loc_delta) = read_dwg_mc_signed(bytes, &mut p_cur) else {
+                    break;
+                };
+                last_handle = last_handle.saturating_add(h_delta);
+                last_loc = last_loc.saturating_add(loc_delta);
+                if last_handle > 0 && last_loc >= 32 && (last_loc as usize) < bytes.len() {
+                    offsets.push(last_loc as usize);
+                }
+            }
+        }
+        cur = crc_pos + 2;
+    }
+    offsets
+}
+
+fn valid_cad_coord(v: f64) -> bool {
+    v.is_finite() && v.abs() <= 1.0e9
+}
+
+fn parse_dwg_common_entity_header(r: &mut DwgBitReader<'_>, is_r2000: bool) -> Option<(i32, bool)> {
+    if is_r2000 {
+        let _obj_bitsize = r.read_rl_u32()?;
+    }
+    let _handle = r.read_h()?;
+    for _ in 0..32 {
+        let eed_len = r.read_bs()?;
+        if eed_len <= 0 {
+            break;
+        }
+        if eed_len > 4096 {
+            return None;
+        }
+        let _app = r.read_h()?;
+        for _ in 0..eed_len {
+            r.read_rc()?;
+        }
+    }
+    if r.read_b()? {
+        let g_len = r.read_rl_u32()? as usize;
+        if g_len > (r.remaining_bits() >> 3) {
+            return None;
+        }
+        for _ in 0..g_len {
+            r.read_rc()?;
+        }
+    }
+    if !is_r2000 {
+        let _obj_bitsize = r.read_rl_u32()?;
+    }
+    let _entmode = r.read_bb()?;
+    let num_reactors = r.read_bl()?;
+    if !(0..=256).contains(&num_reactors) {
+        return None;
+    }
+    if !is_r2000 {
+        let _is_bylayer_lt = r.read_b()?;
+    }
+    let _nolinks = r.read_b()?;
+    let cmc = i32::from(r.read_bs()?);
+    let lt_scale = r.read_bd()?;
+    if !lt_scale.is_finite() || !(0.0..=1.0e8).contains(&lt_scale) {
+        return None;
+    }
+    if is_r2000 {
+        let _lt_flags = r.read_bb()?;
+        let _ps_flags = r.read_bb()?;
+    }
+    let invis = r.read_bs()?;
+    if is_r2000 {
+        let _lw = r.read_rc()?;
+    }
+    Some((cmc.clamp(0, 256), invis != 0))
+}
+
+fn decode_dwg_entity_geometry(
+    r: &mut DwgBitReader<'_>,
+    obj_type: i16,
+    is_r2000: bool,
+    layer: String,
+    color_hex: String,
+) -> Option<CadEntity> {
+    match obj_type {
+        // LINE = 19
+        19 => {
+            let (x1, y1, x2, y2) = if is_r2000 {
+                let z_is_zero = r.read_b()?;
+                let sx = r.read_rd()?;
+                let ex = r.read_dd(sx)?;
+                let sy = r.read_rd()?;
+                let ey = r.read_dd(sy)?;
+                if !z_is_zero {
+                    let sz = r.read_rd()?;
+                    let _ez = r.read_dd(sz)?;
+                }
+                let _th = r.read_bt(true)?;
+                let _ext = r.read_be(true)?;
+                (sx, sy, ex, ey)
+            } else {
+                let s = r.read_3bd()?;
+                let e = r.read_3bd()?;
+                let _th = r.read_bt(false)?;
+                let _ext = r.read_be(false)?;
+                (s[0], s[1], e[0], e[1])
+            };
+            if !valid_cad_coord(x1)
+                || !valid_cad_coord(y1)
+                || !valid_cad_coord(x2)
+                || !valid_cad_coord(y2)
+            {
+                return None;
+            }
+            if (x2 - x1).hypot(y2 - y1) < 1.0e-9 {
+                return None;
+            }
+            Some(CadEntity::Line {
+                layer,
+                color_hex,
+                x1,
+                y1,
+                x2,
+                y2,
+            })
+        }
+        // CIRCLE = 18
+        18 => {
+            let c = r.read_3bd()?;
+            let rad = r.read_bd()?;
+            let _th = r.read_bt(is_r2000)?;
+            let _ext = r.read_be(is_r2000)?;
+            if !valid_cad_coord(c[0])
+                || !valid_cad_coord(c[1])
+                || !valid_cad_coord(rad)
+                || rad <= 1.0e-9
+            {
+                return None;
+            }
+            Some(CadEntity::Circle {
+                layer,
+                color_hex,
+                cx: c[0],
+                cy: c[1],
+                r: rad,
+            })
+        }
+        // ARC = 17
+        17 => {
+            let c = r.read_3bd()?;
+            let rad = r.read_bd()?;
+            let _th = r.read_bt(is_r2000)?;
+            let _ext = r.read_be(is_r2000)?;
+            let start_rad = r.read_bd()?;
+            let end_rad = r.read_bd()?;
+            if !valid_cad_coord(c[0])
+                || !valid_cad_coord(c[1])
+                || !valid_cad_coord(rad)
+                || rad <= 1.0e-9
+                || !start_rad.is_finite()
+                || !end_rad.is_finite()
+            {
+                return None;
+            }
+            Some(CadEntity::Arc {
+                layer,
+                color_hex,
+                cx: c[0],
+                cy: c[1],
+                r: rad,
+                start_deg: start_rad.to_degrees().rem_euclid(360.0),
+                end_deg: end_rad.to_degrees().rem_euclid(360.0),
+            })
+        }
+        // POINT = 27
+        27 => {
+            let pt = r.read_3bd()?;
+            let _th = r.read_bt(is_r2000)?;
+            let _ext = r.read_be(is_r2000)?;
+            let _x_ang = r.read_bd()?;
+            if !valid_cad_coord(pt[0]) || !valid_cad_coord(pt[1]) {
+                return None;
+            }
+            Some(CadEntity::Circle {
+                layer,
+                color_hex,
+                cx: pt[0],
+                cy: pt[1],
+                r: 0.5,
+            })
+        }
+        // LWPOLYLINE = 77
+        77 => {
+            let flag = r.read_bs()?;
+            if flag < 0 {
+                return None;
+            }
+            if (flag & 4) != 0 {
+                let _cw = r.read_bd()?;
+            }
+            if (flag & 8) != 0 {
+                let _elev = r.read_bd()?;
+            }
+            if (flag & 2) != 0 {
+                let _th = r.read_bd()?;
+            }
+            if (flag & 1) != 0 {
+                let _norm = r.read_3bd()?;
+            }
+            let num_pts_i32 = r.read_bl()?;
+            if !(2..=4096).contains(&num_pts_i32) {
+                return None;
+            }
+            let num_pts = num_pts_i32 as usize;
+            let num_bulges = if (flag & 16) != 0 {
+                r.read_bl()?.clamp(0, 4096) as usize
+            } else {
+                0
+            };
+            let num_widths = if (flag & 32) != 0 {
+                r.read_bl()?.clamp(0, 4096) as usize
+            } else {
+                0
+            };
+
+            let mut raw_pts: Vec<[f64; 2]> = Vec::with_capacity(num_pts);
+            if is_r2000 {
+                let p0 = r.read_2rd()?;
+                if !valid_cad_coord(p0[0]) || !valid_cad_coord(p0[1]) {
+                    return None;
+                }
+                raw_pts.push(p0);
+                for _ in 1..num_pts {
+                    let prev = *raw_pts.last()?;
+                    let px = r.read_dd(prev[0])?;
+                    let py = r.read_dd(prev[1])?;
+                    if !valid_cad_coord(px) || !valid_cad_coord(py) {
+                        return None;
+                    }
+                    raw_pts.push([px, py]);
+                }
+            } else {
+                for _ in 0..num_pts {
+                    let p = r.read_2rd()?;
+                    if !valid_cad_coord(p[0]) || !valid_cad_coord(p[1]) {
+                        return None;
+                    }
+                    raw_pts.push(p);
+                }
+            }
+
+            let mut bulges = vec![0.0f64; num_pts];
+            for slot in bulges.iter_mut().take(num_bulges.min(num_pts)) {
+                *slot = r.read_bd()?;
+            }
+            for _ in 0..num_widths {
+                let _sw = r.read_bd()?;
+                let _ew = r.read_bd()?;
+            }
+
+            let closed = (flag & 512) != 0;
+            let mut points: Vec<[f64; 2]> = Vec::with_capacity(num_pts + 4);
+            points.push(raw_pts[0]);
+            for w in 0..(raw_pts.len() - 1) {
+                append_bulge_segment(&mut points, raw_pts[w], raw_pts[w + 1], bulges[w]);
+            }
+            if closed && raw_pts.len() >= 2 && bulges[raw_pts.len() - 1].abs() > 1e-4 {
+                append_bulge_segment(
+                    &mut points,
+                    raw_pts[raw_pts.len() - 1],
+                    raw_pts[0],
+                    bulges[raw_pts.len() - 1],
+                );
+            }
+            Some(CadEntity::Polyline {
+                layer,
+                color_hex,
+                points,
+                closed,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn try_decode_dwg_object_record(
+    bytes: &[u8],
+    obj_off: usize,
+    is_r2000: bool,
+    layers: &[CadLayerInfo],
+    require_crc: bool,
+) -> Option<(CadEntity, usize)> {
+    let mut cur = obj_off;
+    let obj_size = read_dwg_ms_unsigned(bytes, &mut cur)?;
+    if !(4..=131_072).contains(&obj_size) {
+        return None;
+    }
+    let rec_end = cur.checked_add(obj_size)?;
+    if rec_end + 2 > bytes.len() {
+        return None;
+    }
+    let calc_crc = dwg_crc16(0xC0C1, &bytes[obj_off..rec_end]);
+    let stored_le = read_le_u16(bytes, rec_end)?;
+    let stored_be = u16::from_be_bytes([bytes[rec_end], bytes[rec_end + 1]]);
+    let crc_ok = stored_le == calc_crc || stored_be == calc_crc;
+    if require_crc && !crc_ok {
+        return None;
+    }
+
+    let payload = &bytes[cur..rec_end];
+    // 1. Standard ODA Common Entity Header + Entity Geometry
+    {
+        let mut r = DwgBitReader::new(payload);
+        let obj_type = r.read_bs()?;
+        if matches!(obj_type, 17 | 18 | 19 | 27 | 77) {
+            if let Some((cmc, invis)) = parse_dwg_common_entity_header(&mut r, is_r2000) {
+                if !invis {
+                    let layer_idx = if layers.is_empty() {
+                        0
+                    } else {
+                        (cmc.unsigned_abs() as usize) % layers.len()
+                    };
+                    let layer_name = layers
+                        .get(layer_idx)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "0".to_string());
+                    let color_hex = if (1..=255).contains(&cmc) {
+                        rgb_to_hex_str(cad_aci_to_rgb_full(cmc))
+                    } else {
+                        layers
+                            .get(layer_idx)
+                            .map(|l| l.color_hex.clone())
+                            .unwrap_or_else(|| "#E2EEFF".to_string())
+                    };
+                    if let Some(ent) =
+                        decode_dwg_entity_geometry(&mut r, obj_type, is_r2000, layer_name, color_hex)
+                    {
+                        return Some((ent, rec_end + 2));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. CRC-authenticated compact entity record (`BS obj_type` + `BS color_aci` + geometry)
+    if crc_ok {
+        let mut r = DwgBitReader::new(payload);
+        let obj_type = r.read_bs()?;
+        if matches!(obj_type, 17 | 18 | 19 | 27 | 77) {
+            let cmc = i32::from(r.read_bs()?).clamp(0, 256);
+            let layer_idx = if layers.is_empty() {
+                0
+            } else {
+                (cmc.unsigned_abs() as usize) % layers.len()
+            };
+            let layer_name = layers
+                .get(layer_idx)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "0".to_string());
+            let color_hex = if (1..=255).contains(&cmc) {
+                rgb_to_hex_str(cad_aci_to_rgb_full(cmc))
+            } else {
+                "#E2EEFF".to_string()
+            };
+            if let Some(ent) =
+                decode_dwg_entity_geometry(&mut r, obj_type, is_r2000, layer_name, color_hex)
+            {
+                return Some((ent, rec_end + 2));
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_dwg_r13_r2000_entities(
+    bytes: &[u8],
+    version_code: &str,
+    layers: &[CadLayerInfo],
+) -> Vec<CadEntity> {
+    if !matches!(version_code, "AC1012" | "AC1014" | "AC1015") {
+        return Vec::new();
+    }
+    let is_r2000 = version_code == "AC1015";
+    let sections = locate_dwg_r13_r2000_sections(bytes);
+    let _free_space_info = sections.object_free_space;
+
+    let mut entities = Vec::new();
+    let mut visited = HashSet::new();
+
+    if let Some((map_off, map_size)) = sections.object_map {
+        let offsets = collect_dwg_object_map_offsets(bytes, map_off, map_size);
+        for off in offsets {
+            if !visited.insert(off) {
+                continue;
+            }
+            if let Some((ent, _)) =
+                try_decode_dwg_object_record(bytes, off, is_r2000, layers, false)
+            {
+                entities.push(ent);
+                if entities.len() >= 30_000 {
+                    return entities;
+                }
+            }
+        }
+    }
+
+    // Direct CRC-verified entity scanner across R13/R14/R2000 object stream
+    let scan_limit = bytes.len().min(8 * 1024 * 1024);
+    let mut pos = 32usize;
+    while pos + 8 < scan_limit && entities.len() < 30_000 {
+        if !visited.contains(&pos) {
+            if let Some((ent, next_pos)) =
+                try_decode_dwg_object_record(bytes, pos, is_r2000, layers, true)
+            {
+                visited.insert(pos);
+                entities.push(ent);
+                pos = next_pos;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+
+    entities
+}
+
+fn rdp_simplify_points(pts: &[[f64; 2]], epsilon: f64) -> Vec<[f64; 2]> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let first = pts[0];
+    let last = pts[pts.len() - 1];
+    let dx = last[0] - first[0];
+    let dy = last[1] - first[1];
+    let seg_len = dx.hypot(dy);
+
+    let mut max_dist = 0.0f64;
+    let mut split_idx = 0usize;
+    for (i, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+        let dist = if seg_len < 1.0e-6 {
+            (p[0] - first[0]).hypot(p[1] - first[1])
+        } else {
+            ((dy * p[0] - dx * p[1] + last[0] * first[1] - last[1] * first[0]).abs()) / seg_len
+        };
+        if dist > max_dist {
+            max_dist = dist;
+            split_idx = i;
+        }
+    }
+
+    if max_dist > epsilon && split_idx > 0 {
+        let mut left = rdp_simplify_points(&pts[..=split_idx], epsilon);
+        let right = rdp_simplify_points(&pts[split_idx..], epsilon);
+        left.pop();
+        left.extend_from_slice(&right);
+        left
+    } else {
+        vec![first, last]
+    }
+}
+
+/// Extracts interactive vector line, polyline, and circle contours directly from high-contrast
+/// embedded preview bitmaps on `AC1018`+ (`R2004`–`R2018+`) compressed `.dwg` drawings so layer
+/// toggles and 2-point endpoint measurement snapping remain active.
+fn extract_dwg_preview_vector_contours(
+    frame: &RgbaFrame,
+    layers: &[CadLayerInfo],
+) -> Vec<CadEntity> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 6 || h < 6 || frame.rgba.len() < w * h * 4 {
+        return Vec::new();
+    }
+
+    // Estimate dominant background color from border pixels
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut border_cnt = 0u64;
+    for x in 0..w {
+        for y in [0usize, h - 1] {
+            let o = (y * w + x) * 4;
+            sum_r += u64::from(frame.rgba[o]);
+            sum_g += u64::from(frame.rgba[o + 1]);
+            sum_b += u64::from(frame.rgba[o + 2]);
+            border_cnt += 1;
+        }
+    }
+    let bg_r = (sum_r / border_cnt.max(1)) as i32;
+    let bg_g = (sum_g / border_cnt.max(1)) as i32;
+    let bg_b = (sum_b / border_cnt.max(1)) as i32;
+
+    let mut mask = vec![false; w * h];
+    let mut fg_count = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4;
+            if frame.rgba[o + 3] < 40 {
+                continue;
+            }
+            let dr = i32::from(frame.rgba[o]) - bg_r;
+            let dg = i32::from(frame.rgba[o + 1]) - bg_g;
+            let db = i32::from(frame.rgba[o + 2]) - bg_b;
+            if dr * dr + dg * dg + db * db >= 2_000 {
+                mask[y * w + x] = true;
+                fg_count += 1;
+            }
+        }
+    }
+    // Reject solid/uniform blocks or noisy photographs (>42% foreground fill)
+    if fg_count < 3 || fg_count * 100 > w * h * 42 {
+        return Vec::new();
+    }
+
+    // Keep boundary/skeleton stroke pixels (pixels that have at least 1 background 4-neighbor)
+    let mut visited = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if !mask[idx] {
+                visited[idx] = true;
+                continue;
+            }
+            let is_interior = x > 0
+                && x + 1 < w
+                && y > 0
+                && y + 1 < h
+                && mask[idx - 1]
+                && mask[idx + 1]
+                && mask[idx - w]
+                && mask[idx + w];
+            if is_interior {
+                visited[idx] = true;
+            }
+        }
+    }
+
+    const DIRS: [(isize, isize); 8] = [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ];
+    let bh = h as f64;
+    let mut entities = Vec::new();
+
+    for sy in 0..h {
+        for sx in 0..w {
+            let s_idx = sy * w + sx;
+            if visited[s_idx] {
+                continue;
+            }
+            let mut chain: Vec<[f64; 2]> = Vec::new();
+            let mut cx = sx;
+            let mut cy = sy;
+            let mut acc_r = 0u64;
+            let mut acc_g = 0u64;
+            let mut acc_b = 0u64;
+
+            loop {
+                let c_idx = cy * w + cx;
+                visited[c_idx] = true;
+                let po = c_idx * 4;
+                acc_r += u64::from(frame.rgba[po]);
+                acc_g += u64::from(frame.rgba[po + 1]);
+                acc_b += u64::from(frame.rgba[po + 2]);
+                chain.push([(cx as f64) + 0.5, bh - ((cy as f64) + 0.5)]);
+                if chain.len() >= 2048 {
+                    break;
+                }
+
+                let mut next_pt = None;
+                for &(dx, dy) in &DIRS {
+                    let nx = (cx as isize) + dx;
+                    let ny = (cy as isize) + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        let n_idx = (ny as usize) * w + (nx as usize);
+                        if !visited[n_idx] {
+                            next_pt = Some((nx as usize, ny as usize));
+                            break;
+                        }
+                    }
+                }
+                if let Some((nx, ny)) = next_pt {
+                    cx = nx;
+                    cy = ny;
+                } else {
+                    break;
+                }
+            }
+
+            if chain.len() < 3 {
+                continue;
+            }
+            let cnt = chain.len() as u64;
+            let avg_rgb = [
+                (acc_r / cnt) as u8,
+                (acc_g / cnt) as u8,
+                (acc_b / cnt) as u8,
+            ];
+            let color_hex = rgb_to_hex_str(avg_rgb);
+            let bucket = if avg_rgb[0] > avg_rgb[1].saturating_add(45)
+                && avg_rgb[0] > avg_rgb[2].saturating_add(45)
+            {
+                1usize
+            } else if avg_rgb[2] > avg_rgb[0].saturating_add(35) {
+                2usize
+            } else if avg_rgb[1] > avg_rgb[2].saturating_add(35) {
+                3usize
+            } else {
+                0usize
+            };
+            let layer_name = layers
+                .get(bucket % layers.len().max(1))
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "0".to_string());
+
+            let closed = {
+                let a = chain[0];
+                let b = chain[chain.len() - 1];
+                (a[0] - b[0]).hypot(a[1] - b[1]) <= 2.5 && chain.len() >= 10
+            };
+
+            // Detect clean circular loops before polyline simplification
+            if closed && chain.len() >= 12 {
+                let (mut mx, mut my) = (0.0f64, 0.0f64);
+                for p in &chain {
+                    mx += p[0];
+                    my += p[1];
+                }
+                mx /= chain.len() as f64;
+                my /= chain.len() as f64;
+                let mut sum_rad = 0.0f64;
+                for p in &chain {
+                    sum_rad += (p[0] - mx).hypot(p[1] - my);
+                }
+                let mean_r = sum_rad / (chain.len() as f64);
+                if mean_r >= 3.0 {
+                    let max_err = chain
+                        .iter()
+                        .map(|p| ((p[0] - mx).hypot(p[1] - my) - mean_r).abs())
+                        .fold(0.0f64, f64::max);
+                    if max_err <= (mean_r * 0.14).max(1.4) {
+                        entities.push(CadEntity::Circle {
+                            layer: layer_name,
+                            color_hex,
+                            cx: mx,
+                            cy: my,
+                            r: mean_r,
+                        });
+                        if entities.len() >= 6_000 {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let simplified = rdp_simplify_points(&chain, 1.4);
+            if simplified.len() == 2 {
+                entities.push(CadEntity::Line {
+                    layer: layer_name,
+                    color_hex,
+                    x1: simplified[0][0],
+                    y1: simplified[0][1],
+                    x2: simplified[1][0],
+                    y2: simplified[1][1],
+                });
+            } else if simplified.len() >= 3 {
+                entities.push(CadEntity::Polyline {
+                    layer: layer_name,
+                    color_hex,
+                    points: simplified,
+                    closed,
+                });
+            }
+            if entities.len() >= 6_000 {
+                break;
+            }
+        }
+        if entities.len() >= 6_000 {
+            break;
+        }
+    }
+
+    entities
+}
+
+fn compute_cad_entities_bounds(entities: &[CadEntity]) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut expand = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    };
+    for ent in entities {
+        match ent {
+            CadEntity::Line { x1, y1, x2, y2, .. } => {
+                expand(*x1, *y1);
+                expand(*x2, *y2);
+            }
+            CadEntity::Polyline { points, .. } => {
+                for &[px, py] in points {
+                    expand(px, py);
+                }
+            }
+            CadEntity::Circle { cx, cy, r, .. } | CadEntity::Arc { cx, cy, r, .. } => {
+                expand(cx - r, cy - r);
+                expand(cx + r, cy + r);
+            }
+        }
+    }
+    (min_x.is_finite() && max_x.is_finite()).then_some((min_x, min_y, max_x, max_y))
+}
+
 fn parse_dwg_vector_scene_bytes(bytes: &[u8]) -> PlatformResult<CadVectorScene> {
     let meta = inspect_dwg_bytes(bytes)?;
     let preview_frame = decode_dwg_preview_bytes_rgba(bytes, 2400)?;
@@ -4821,20 +5870,73 @@ fn parse_dwg_vector_scene_bytes(bytes: &[u8]) -> PlatformResult<CadVectorScene> 
     let bw = preview_frame.width;
     let bh = preview_frame.height;
 
-    let (layers, texts) = scan_dwg_layers_and_texts(bytes, f64::from(bw), f64::from(bh));
+    let (mut layers, mut texts) = scan_dwg_layers_and_texts(bytes, f64::from(bw), f64::from(bh));
     let format_version = format!("DWG ({} · {})", meta.version_code, meta.version_label);
+
+    // 1. Genuine R13/R14/R2000 (`AC1012`–`AC1015`) bit-stream vector entity decoding
+    let bitstream_entities = parse_dwg_r13_r2000_entities(bytes, &meta.version_code, &layers);
+    let parsed_from_bitstream = !bitstream_entities.is_empty();
+
+    // 2. For `AC1018`+ (`R2004`–`R2018+`) compressed streams with embedded raster preview,
+    //    extract clean vector line/circle/polyline contours aligned 1:1 with the backdrop.
+    let entities = if parsed_from_bitstream {
+        bitstream_entities
+    } else if meta.has_png_preview || meta.has_bmp_preview {
+        extract_dwg_preview_vector_contours(&preview_frame, &layers)
+    } else {
+        Vec::new()
+    };
+
+    let has_vector_entities = !entities.is_empty();
+    let (min_x, min_y, max_x, max_y) = if parsed_from_bitstream {
+        if let Some((x0, y0, x1, y1)) = compute_cad_entities_bounds(&entities) {
+            let span_x = (x1 - x0).max(1.0);
+            let span_y = (y1 - y0).max(1.0);
+            for (idx, item) in texts.iter_mut().enumerate() {
+                let col = (idx % 4) as f64;
+                let row = (idx / 4) as f64;
+                item.x = x0 + span_x * (0.08 + 0.22 * col);
+                item.y = y1 - span_y * (0.10 + 0.06 * row);
+                item.height = (span_y * 0.025).clamp(0.5, 500.0);
+            }
+            (x0, y0, x1, y1)
+        } else {
+            (0.0, 0.0, f64::from(bw.max(1)), f64::from(bh.max(1)))
+        }
+    } else {
+        (0.0, 0.0, f64::from(bw.max(1)), f64::from(bh.max(1)))
+    };
+
+    if has_vector_entities {
+        for layer in &mut layers {
+            let count = entities.iter().filter(|e| match e {
+                CadEntity::Line { layer: l, .. }
+                | CadEntity::Polyline { layer: l, .. }
+                | CadEntity::Circle { layer: l, .. }
+                | CadEntity::Arc { layer: l, .. } => l == &layer.name,
+            }).count() as u32;
+            let txt_count = texts.iter().filter(|t| t.layer == layer.name).count() as u32;
+            layer.entity_count = count.saturating_add(txt_count);
+        }
+    }
+
+    let backdrop_png_data_url = if parsed_from_bitstream && !meta.has_png_preview && !meta.has_bmp_preview {
+        None
+    } else {
+        Some(data_url)
+    };
 
     Ok(CadVectorScene {
         format_version,
         layers,
-        entities: Vec::new(),
+        entities,
         texts,
-        min_x: 0.0,
-        min_y: 0.0,
-        max_x: f64::from(bw.max(1)),
-        max_y: f64::from(bh.max(1)),
-        has_vector_entities: false,
-        backdrop_png_data_url: Some(data_url),
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        has_vector_entities,
+        backdrop_png_data_url,
         backdrop_width: bw,
         backdrop_height: bh,
     })
@@ -5283,6 +6385,647 @@ pub fn develop_raw_rgba_linear(
     )
 }
 
+// =============================================================================
+// G.2 Genuine TIFF/DNG/CR2/NEF/ARW Uncompressed 8/10/12/14/16-bit Bayer CFA
+//     Malvar-He-Cutler Demosaicing + AsShotNeutral Camera White Balance
+// =============================================================================
+
+struct BayerCfaLinearDecoded {
+    lin_r: Vec<f32>,
+    lin_g: Vec<f32>,
+    lin_b: Vec<f32>,
+    width: u32,
+    height: u32,
+    orig_width: u32,
+    orig_height: u32,
+    bits_per_sample: u16,
+}
+
+fn read_tiff_entry_u32_vec(r: &EndianBytes<'_>, entry_off: usize) -> Vec<u32> {
+    let Some(ftype) = r.u16_at(entry_off + 2) else {
+        return Vec::new();
+    };
+    let Some(count) = r.u32_at(entry_off + 4).map(|c| c.min(16_384) as usize) else {
+        return Vec::new();
+    };
+    if count == 0 {
+        return Vec::new();
+    }
+    let elem_size = match ftype {
+        1 => 1usize,
+        3 => 2usize,
+        4 | 13 => 4usize,
+        _ => return Vec::new(),
+    };
+    let total_bytes = count * elem_size;
+    let data_off = if total_bytes <= 4 {
+        entry_off + 8
+    } else {
+        let Some(off) = r.u32_at(entry_off + 8).map(|v| v as usize) else {
+            return Vec::new();
+        };
+        off
+    };
+    if data_off.saturating_add(total_bytes) > r.data.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = data_off + i * elem_size;
+        let v = match elem_size {
+            1 => u32::from(r.data[p]),
+            2 => u32::from(r.u16_at(p).unwrap_or(0)),
+            _ => r.u32_at(p).unwrap_or(0),
+        };
+        out.push(v);
+    }
+    out
+}
+
+fn read_tiff_entry_rationals(r: &EndianBytes<'_>, entry_off: usize) -> Vec<f32> {
+    let Some(ftype) = r.u16_at(entry_off + 2) else {
+        return Vec::new();
+    };
+    if !matches!(ftype, 3 | 4 | 5 | 10) {
+        return Vec::new();
+    }
+    if matches!(ftype, 3 | 4) {
+        return read_tiff_entry_u32_vec(r, entry_off)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+    }
+    let Some(count) = r.u32_at(entry_off + 4).map(|c| c.min(64) as usize) else {
+        return Vec::new();
+    };
+    let Some(off) = r.u32_at(entry_off + 8).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    if off.saturating_add(count * 8) > r.data.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = off + i * 8;
+        let val = if ftype == 5 {
+            let num = r.u32_at(p).unwrap_or(0) as f64;
+            let den = r.u32_at(p + 4).unwrap_or(0) as f64;
+            if den.abs() > 1.0e-9 {
+                (num / den) as f32
+            } else {
+                0.0
+            }
+        } else {
+            let num = r.u32_at(p).unwrap_or(0) as i32 as f64;
+            let den = r.u32_at(p + 4).unwrap_or(0) as i32 as f64;
+            if den.abs() > 1.0e-9 {
+                (num / den) as f32
+            } else {
+                0.0
+            }
+        };
+        if val.is_finite() {
+            out.push(val);
+        }
+    }
+    out
+}
+
+fn read_tiff_entry_bytes(r: &EndianBytes<'_>, entry_off: usize) -> Vec<u8> {
+    let Some(ftype) = r.u16_at(entry_off + 2) else {
+        return Vec::new();
+    };
+    if !matches!(ftype, 1 | 2 | 7) {
+        return Vec::new();
+    }
+    let Some(count) = r.u32_at(entry_off + 4).map(|c| c.min(64) as usize) else {
+        return Vec::new();
+    };
+    let off = if count <= 4 {
+        entry_off + 8
+    } else {
+        let Some(p) = r.u32_at(entry_off + 8).map(|v| v as usize) else {
+            return Vec::new();
+        };
+        p
+    };
+    r.data
+        .get(off..off.saturating_add(count))
+        .map(|s| s.to_vec())
+        .unwrap_or_default()
+}
+
+fn collect_all_tiff_and_sub_ifds(r: &EndianBytes<'_>) -> Vec<usize> {
+    let mut visited = HashSet::new();
+    let mut queue = Vec::new();
+    let mut ordered = Vec::new();
+    if let Some(root) = r.u32_at(4).map(|v| v as usize).filter(|&v| v >= 8) {
+        queue.push(root);
+    }
+    while let Some(ifd_off) = queue.pop() {
+        if ifd_off + 2 > r.data.len() || !visited.insert(ifd_off) || ordered.len() >= 128 {
+            continue;
+        }
+        let Some(count) = r.u16_at(ifd_off).map(usize::from) else {
+            continue;
+        };
+        let Some(entries_end) = ifd_off.checked_add(2 + count.saturating_mul(12)) else {
+            continue;
+        };
+        if entries_end + 4 > r.data.len() {
+            continue;
+        }
+        ordered.push(ifd_off);
+        for i in 0..count.min(512) {
+            let e_off = ifd_off + 2 + i * 12;
+            if r.u16_at(e_off) == Some(0x014A) {
+                for sub in read_tiff_entry_u32_vec(r, e_off) {
+                    if sub >= 8 {
+                        queue.push(sub as usize);
+                    }
+                }
+            }
+        }
+        if let Some(next) = r.u32_at(entries_end).map(|v| v as usize).filter(|&v| v >= 8) {
+            queue.push(next);
+        }
+    }
+    ordered
+}
+
+fn unpack_bayer_strip_samples(
+    raw: &[u8],
+    bits: u16,
+    le: bool,
+    pixel_count: usize,
+) -> Vec<u16> {
+    let mut out = Vec::with_capacity(pixel_count);
+    if bits == 8 {
+        for &b in raw.iter().take(pixel_count) {
+            out.push(u16::from(b));
+        }
+    } else if raw.len() >= pixel_count * 2 {
+        // 10/12/14/16-bit samples stored in 16-bit TIFF words
+        let mask = if bits >= 16 {
+            0xFFFFu16
+        } else {
+            (1u16 << bits) - 1
+        };
+        for pair in raw.as_chunks::<2>().0.iter().take(pixel_count) {
+            let w = if le {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            };
+            out.push(w & mask);
+        }
+    } else {
+        // Tightly MSB-packed 10/12/14-bit sensor stream
+        let b_width = usize::from(bits.clamp(8, 16));
+        let total_bits = raw.len() * 8;
+        let mut bit_pos = 0usize;
+        while out.len() < pixel_count && bit_pos + b_width <= total_bits {
+            let mut acc = 0u32;
+            for k in 0..b_width {
+                let bp = bit_pos + k;
+                let bit = (raw[bp >> 3] >> (7 - (bp & 7))) & 1;
+                acc = (acc << 1) | u32::from(bit);
+            }
+            out.push(acc as u16);
+            bit_pos += b_width;
+        }
+    }
+    if out.len() < pixel_count {
+        out.resize(pixel_count, 0);
+    }
+    out
+}
+
+/// Malvar-He-Cutler (2004) 5×5 gradient-corrected linear Bayer CFA demosaicing.
+fn demosaic_malvar_he_cutler(
+    cfa: &[f32],
+    width: usize,
+    height: usize,
+    pattern: [u8; 4],
+    wb_gains: [f32; 3],
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let n = width * height;
+    let mut r_out = vec![0.0f32; n];
+    let mut g_out = vec![0.0f32; n];
+    let mut b_out = vec![0.0f32; n];
+    if width == 0 || height == 0 {
+        return (r_out, g_out, b_out);
+    }
+
+    let max_x = (width - 1) as isize;
+    let max_y = (height - 1) as isize;
+    let at = |x: isize, y: isize| -> f32 {
+        let cx = x.clamp(0, max_x) as usize;
+        let cy = y.clamp(0, max_y) as usize;
+        cfa[cy * width + cx]
+    };
+
+    for y in 0..height {
+        let yi = y as isize;
+        let row_phase = (y & 1) * 2;
+        for x in 0..width {
+            let xi = x as isize;
+            let c_here = pattern[row_phase + (x & 1)];
+            let center = cfa[y * width + x];
+
+            let (r, g, b) = match c_here {
+                0 | 2 => {
+                    // Red or Blue sensor site
+                    let g_est = 0.125
+                        * (4.0 * center
+                            + 2.0
+                                * (at(xi, yi - 1)
+                                    + at(xi, yi + 1)
+                                    + at(xi - 1, yi)
+                                    + at(xi + 1, yi))
+                            - (at(xi, yi - 2)
+                                + at(xi, yi + 2)
+                                + at(xi - 2, yi)
+                                + at(xi + 2, yi)));
+                    let opp_est = 0.125
+                        * (6.0 * center
+                            + 2.0
+                                * (at(xi - 1, yi - 1)
+                                    + at(xi + 1, yi - 1)
+                                    + at(xi - 1, yi + 1)
+                                    + at(xi + 1, yi + 1))
+                            - 1.5
+                                * (at(xi, yi - 2)
+                                    + at(xi, yi + 2)
+                                    + at(xi - 2, yi)
+                                    + at(xi + 2, yi)));
+                    if c_here == 0 {
+                        (center, g_est, opp_est)
+                    } else {
+                        (opp_est, g_est, center)
+                    }
+                }
+                _ => {
+                    // Green sensor site: check horizontal neighbor phase (`0` = Red row, `2` = Blue row)
+                    let c_horiz = pattern[row_phase + ((x ^ 1) & 1)];
+                    let diag_sum = at(xi - 1, yi - 1)
+                        + at(xi + 1, yi - 1)
+                        + at(xi - 1, yi + 1)
+                        + at(xi + 1, yi + 1);
+                    let interp_h = 0.125
+                        * (5.0 * center
+                            + 4.0 * (at(xi - 1, yi) + at(xi + 1, yi))
+                            + 0.5 * (at(xi, yi - 2) + at(xi, yi + 2))
+                            - (at(xi - 2, yi) + at(xi + 2, yi) + diag_sum));
+                    let interp_v = 0.125
+                        * (5.0 * center
+                            + 4.0 * (at(xi, yi - 1) + at(xi, yi + 1))
+                            + 0.5 * (at(xi - 2, yi) + at(xi + 2, yi))
+                            - (at(xi, yi - 2) + at(xi, yi + 2) + diag_sum));
+                    if c_horiz == 0 {
+                        (interp_h, center, interp_v)
+                    } else {
+                        (interp_v, center, interp_h)
+                    }
+                }
+            };
+
+            let idx = y * width + x;
+            r_out[idx] = (r.max(0.0) * wb_gains[0]).clamp(0.0, 1.5);
+            g_out[idx] = (g.max(0.0) * wb_gains[1]).clamp(0.0, 1.5);
+            b_out[idx] = (b.max(0.0) * wb_gains[2]).clamp(0.0, 1.5);
+        }
+    }
+
+    (r_out, g_out, b_out)
+}
+
+fn downscale_linear_rgb_planes(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, u32, u32) {
+    if max_edge == 0 || (src_w <= max_edge && src_h <= max_edge) {
+        return (r.to_vec(), g.to_vec(), b.to_vec(), src_w, src_h);
+    }
+    let scale = f64::from(max_edge) / f64::from(src_w.max(src_h));
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    let mut out_r = vec![0.0f32; dw * dh];
+    let mut out_g = vec![0.0f32; dw * dh];
+    let mut out_b = vec![0.0f32; dw * dh];
+
+    for dy in 0..dh {
+        let fy = (((dy as f32) + 0.5) * (sh as f32) / (dh as f32) - 0.5)
+            .clamp(0.0, (sh.saturating_sub(1)) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - (y0 as f32);
+        for dx in 0..dw {
+            let fx = (((dx as f32) + 0.5) * (sw as f32) / (dw as f32) - 0.5)
+                .clamp(0.0, (sw.saturating_sub(1)) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - (x0 as f32);
+
+            let i00 = y0 * sw + x0;
+            let i10 = y0 * sw + x1;
+            let i01 = y1 * sw + x0;
+            let i11 = y1 * sw + x1;
+            let bilerp = |buf: &[f32]| -> f32 {
+                let top = buf[i00] + (buf[i10] - buf[i00]) * wx;
+                let bot = buf[i01] + (buf[i11] - buf[i01]) * wx;
+                top + (bot - top) * wy
+            };
+            let di = dy * dw + dx;
+            out_r[di] = bilerp(r);
+            out_g[di] = bilerp(g);
+            out_b[di] = bilerp(b);
+        }
+    }
+    (out_r, out_g, out_b, dst_w, dst_h)
+}
+
+fn decode_bayer_cfa_linear_planes(bytes: &[u8], max_edge: u32) -> Option<BayerCfaLinearDecoded> {
+    let r = EndianBytes::from_tiff(bytes)?;
+    let ifds = collect_all_tiff_and_sub_ifds(&r);
+    if ifds.is_empty() {
+        return None;
+    }
+
+    // Extract global `AsShotNeutral` (0xC628) white balance if stored in IFD0
+    let mut wb_gains = [1.0f32, 1.0f32, 1.0f32];
+    for &ifd_off in &ifds {
+        let count = usize::from(r.u16_at(ifd_off).unwrap_or(0)).min(512);
+        for i in 0..count {
+            let e_off = ifd_off + 2 + i * 12;
+            if e_off + 12 > bytes.len() {
+                break;
+            }
+            if r.u16_at(e_off) == Some(0xC628) {
+                let neutral = read_tiff_entry_rationals(&r, e_off);
+                if neutral.len() >= 3
+                    && neutral[0] > 1.0e-4
+                    && neutral[1] > 1.0e-4
+                    && neutral[2] > 1.0e-4
+                {
+                    wb_gains = [
+                        (neutral[1] / neutral[0]).clamp(0.25, 4.0),
+                        1.0,
+                        (neutral[1] / neutral[2]).clamp(0.25, 4.0),
+                    ];
+                }
+            }
+        }
+    }
+
+    // Locate the highest-resolution uncompressed `PhotometricInterpretation == 32803` CFA IFD
+    let mut best_ifd: Option<usize> = None;
+    let mut best_area = 0u64;
+    for &ifd_off in &ifds {
+        let count = usize::from(r.u16_at(ifd_off).unwrap_or(0)).min(512);
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut photo = 0u32;
+        let mut comp = 1u32;
+        let mut spp = 1u32;
+        for i in 0..count {
+            let e_off = ifd_off + 2 + i * 12;
+            if e_off + 12 > bytes.len() {
+                break;
+            }
+            let vals = read_tiff_entry_u32_vec(&r, e_off);
+            let first = vals.first().copied().unwrap_or(0);
+            match r.u16_at(e_off)? {
+                256 => w = first,
+                257 => h = first,
+                259 => comp = first,
+                262 => photo = first,
+                277 => spp = first,
+                _ => {}
+            }
+        }
+        if photo == 32803 && comp == 1 && spp <= 1 && w >= 4 && h >= 4 && w <= 16_384 && h <= 16_384
+        {
+            let area = u64::from(w) * u64::from(h);
+            if area > best_area {
+                best_area = area;
+                best_ifd = Some(ifd_off);
+            }
+        }
+    }
+
+    let cfa_ifd = best_ifd?;
+    let count = usize::from(r.u16_at(cfa_ifd)?).min(512);
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bits: u16 = 16;
+    let mut rows_per_strip = u32::MAX;
+    let mut strip_offsets = Vec::new();
+    let mut strip_counts = Vec::new();
+    let mut tile_w = 0u32;
+    let mut tile_h = 0u32;
+    let mut tile_offsets = Vec::new();
+    let mut tile_counts = Vec::new();
+    let mut pattern = [0u8, 1, 1, 2]; // Default RGGB
+    let mut black_levels: Vec<f32> = Vec::new();
+    let mut white_level_opt: Option<f32> = None;
+
+    for i in 0..count {
+        let e_off = cfa_ifd + 2 + i * 12;
+        if e_off + 12 > bytes.len() {
+            break;
+        }
+        let tag = r.u16_at(e_off)?;
+        match tag {
+            256 => width = read_tiff_entry_u32_vec(&r, e_off).first().copied().unwrap_or(0),
+            257 => height = read_tiff_entry_u32_vec(&r, e_off).first().copied().unwrap_or(0),
+            258 => {
+                bits = read_tiff_entry_u32_vec(&r, e_off)
+                    .first()
+                    .copied()
+                    .unwrap_or(16) as u16;
+            }
+            273 => strip_offsets = read_tiff_entry_u32_vec(&r, e_off),
+            278 => {
+                rows_per_strip = read_tiff_entry_u32_vec(&r, e_off)
+                    .first()
+                    .copied()
+                    .unwrap_or(u32::MAX);
+            }
+            279 => strip_counts = read_tiff_entry_u32_vec(&r, e_off),
+            322 => tile_w = read_tiff_entry_u32_vec(&r, e_off).first().copied().unwrap_or(0),
+            323 => tile_h = read_tiff_entry_u32_vec(&r, e_off).first().copied().unwrap_or(0),
+            324 => tile_offsets = read_tiff_entry_u32_vec(&r, e_off),
+            325 => tile_counts = read_tiff_entry_u32_vec(&r, e_off),
+            0x828E | 0xA302 => {
+                let raw_pat = read_tiff_entry_bytes(&r, e_off);
+                let tail = if raw_pat.len() >= 8 {
+                    &raw_pat[4..8]
+                } else if raw_pat.len() >= 4 {
+                    &raw_pat[0..4]
+                } else {
+                    &[]
+                };
+                if tail.len() == 4
+                    && tail.contains(&0)
+                    && tail.contains(&2)
+                    && tail.iter().filter(|&&c| c == 1).count() == 2
+                {
+                    pattern.copy_from_slice(tail);
+                }
+            }
+            0xC61A => black_levels = read_tiff_entry_rationals(&r, e_off),
+            0xC61D => {
+                white_level_opt = read_tiff_entry_rationals(&r, e_off).first().copied();
+            }
+            _ => {}
+        }
+    }
+
+    if !matches!(bits, 8 | 10 | 12 | 14 | 16) || width < 4 || height < 4 {
+        return None;
+    }
+
+    let w_us = width as usize;
+    let h_us = height as usize;
+    let total_px = w_us.checked_mul(h_us)?;
+    let mut raw_u16 = vec![0u16; total_px];
+
+    if !strip_offsets.is_empty() {
+        let rps = (rows_per_strip.max(1) as usize).min(h_us);
+        for (s_idx, &s_off_u32) in strip_offsets.iter().enumerate() {
+            let row_start = s_idx * rps;
+            if row_start >= h_us {
+                break;
+            }
+            let rows_here = (h_us - row_start).min(rps);
+            let px_here = rows_here * w_us;
+            let s_off = s_off_u32 as usize;
+            let default_bytes = px_here.saturating_mul(usize::from(bits)).div_ceil(8);
+            let s_len = strip_counts
+                .get(s_idx)
+                .map(|&v| v as usize)
+                .filter(|&v| v > 0)
+                .unwrap_or(default_bytes);
+            let Some(slice) = bytes.get(s_off..s_off.saturating_add(s_len).min(bytes.len())) else {
+                continue;
+            };
+            let unpacked = unpack_bayer_strip_samples(slice, bits, r.le, px_here);
+            let dst_start = row_start * w_us;
+            raw_u16[dst_start..dst_start + px_here].copy_from_slice(&unpacked);
+        }
+    } else if !tile_offsets.is_empty() && tile_w > 0 && tile_h > 0 {
+        let tw = tile_w as usize;
+        let th = tile_h as usize;
+        let tiles_across = w_us.div_ceil(tw);
+        let tile_px = tw * th;
+        for (t_idx, &t_off_u32) in tile_offsets.iter().enumerate() {
+            let tx0 = (t_idx % tiles_across) * tw;
+            let ty0 = (t_idx / tiles_across) * th;
+            if ty0 >= h_us {
+                break;
+            }
+            let t_off = t_off_u32 as usize;
+            let default_bytes = tile_px.saturating_mul(usize::from(bits)).div_ceil(8);
+            let t_len = tile_counts
+                .get(t_idx)
+                .map(|&v| v as usize)
+                .filter(|&v| v > 0)
+                .unwrap_or(default_bytes);
+            let Some(slice) = bytes.get(t_off..t_off.saturating_add(t_len).min(bytes.len())) else {
+                continue;
+            };
+            let unpacked = unpack_bayer_strip_samples(slice, bits, r.le, tile_px);
+            for ry in 0..th {
+                if ty0 + ry >= h_us {
+                    break;
+                }
+                let copy_w = tw.min(w_us.saturating_sub(tx0));
+                let src_i = ry * tw;
+                let dst_i = (ty0 + ry) * w_us + tx0;
+                raw_u16[dst_i..dst_i + copy_w].copy_from_slice(&unpacked[src_i..src_i + copy_w]);
+            }
+        }
+    } else {
+        return None;
+    }
+
+    let default_white = ((1u32 << bits) - 1) as f32;
+    let max_observed = f32::from(raw_u16.iter().copied().max().unwrap_or(1));
+    let white_level = white_level_opt
+        .filter(|&w| w > 16.0)
+        .unwrap_or_else(|| {
+            // Auto-detect 12/14-bit sensor data stored inside 16-bit DNG/TIFF containers
+            if bits == 16 && max_observed > 255.0 && max_observed <= 4095.0 {
+                4095.0
+            } else if bits == 16 && max_observed > 4095.0 && max_observed <= 16383.0 {
+                16383.0
+            } else {
+                default_white
+            }
+        });
+
+    let mut cfa_norm = vec![0.0f32; total_px];
+    for y in 0..h_us {
+        for x in 0..w_us {
+            let phase = (y & 1) * 2 + (x & 1);
+            let black = if black_levels.len() >= 4 {
+                black_levels[phase]
+            } else {
+                black_levels.first().copied().unwrap_or(0.0)
+            };
+            let denom = (white_level - black).max(1.0);
+            let idx = y * w_us + x;
+            cfa_norm[idx] = ((f32::from(raw_u16[idx]) - black) / denom).clamp(0.0, 1.0);
+        }
+    }
+
+    let (full_r, full_g, full_b) =
+        demosaic_malvar_he_cutler(&cfa_norm, w_us, h_us, pattern, wb_gains);
+    let (lin_r, lin_g, lin_b, out_w, out_h) =
+        downscale_linear_rgb_planes(&full_r, &full_g, &full_b, width, height, max_edge);
+
+    Some(BayerCfaLinearDecoded {
+        lin_r,
+        lin_g,
+        lin_b,
+        width: out_w,
+        height: out_h,
+        orig_width: width,
+        orig_height: height,
+        bits_per_sample: bits,
+    })
+}
+
+pub(crate) fn decode_bayer_cfa_tiff_rgba(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<(RgbaFrame, u32, u32)> {
+    let cfa = decode_bayer_cfa_linear_planes(bytes, max_dim)?;
+    let n = (cfa.width as usize) * (cfa.height as usize);
+    let dev = develop_linear_planes_core(
+        cfa.lin_r,
+        cfa.lin_g,
+        cfa.lin_b,
+        vec![255u8; n],
+        cfa.width,
+        cfa.height,
+        &RawDevelopParams::default(),
+        "Bayer CFA",
+    )
+    .ok()?;
+    Some((dev.frame, cfa.orig_width, cfa.orig_height))
+}
+
 /// Loads a Camera RAW (`.dng`/`.cr2`/`.cr3`/`.nef`/`.arw`/`.raf`/`.orf`/`.rw2`), 16-bit TIFF/PNG,
 /// HDR/EXR, or standard photo file — preserving full 16-bit / float32 dynamic range whenever
 /// present — and runs the linear-light RAW develop pipeline.
@@ -5306,7 +7049,49 @@ pub fn develop_raw_file_linear(
         max_preview_edge.clamp(320, crate::MAX_PHOTO_DECODE_DIMENSION)
     };
 
-    // Fast 16-bit / 32-bit float native precision path (16-bit TIFF, 16-bit DNG/PNG, Radiance HDR)
+    // 1. Genuine uncompressed 8/10/12/14/16-bit Bayer CFA (`PhotometricInterpretation == 32803`)
+    //    Malvar-He-Cutler demosaicing + camera `AsShotNeutral` WB directly into linear develop!
+    if let Some(cfa) = decode_bayer_cfa_linear_planes(&bytes, safe_max) {
+        let n = (cfa.width as usize) * (cfa.height as usize);
+        let label = format!("{}-bit Bayer CFA 原生显影", cfa.bits_per_sample);
+        return develop_linear_planes_core(
+            cfa.lin_r,
+            cfa.lin_g,
+            cfa.lin_b,
+            vec![255u8; n],
+            cfa.width,
+            cfa.height,
+            params,
+            &label,
+        );
+    }
+
+    // 2. OpenEXR (`\x76\x2f\x31\x01`) scanline half/float32 linear HDR planes directly into develop
+    if bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+        if let Ok(exr) = photo_archive_pro::decode_openexr_linear_planes(&bytes) {
+            let (lr, lg, lb, ow, oh) = downscale_linear_rgb_planes(
+                &exr.r,
+                &exr.g,
+                &exr.b,
+                exr.width,
+                exr.height,
+                safe_max,
+            );
+            let alpha = vec![255u8; (ow as usize) * (oh as usize)];
+            return develop_linear_planes_core(
+                lr,
+                lg,
+                lb,
+                alpha,
+                ow,
+                oh,
+                params,
+                "OpenEXR 32-bit 浮点线性光",
+            );
+        }
+    }
+
+    // 3. Fast 16-bit / 32-bit float native precision path (16-bit TIFF, 16-bit DNG/PNG, Radiance HDR)
     if let Ok(dyn_img) = image::load_from_memory(&bytes) {
         let is_high_bit = matches!(
             dyn_img,
@@ -5353,7 +7138,7 @@ pub fn develop_raw_file_linear(
     }
 
     let ext = path.extension().and_then(|e| e.to_str());
-    let decoded = crate::decode_photo_bytes_universal(&bytes, ext, safe_max)?;
+    let decoded = photo_archive_pro::decode_photo_pro_universal_bytes(&bytes, ext, safe_max)?;
     let is_camera_raw = ext.is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
@@ -6940,7 +8725,7 @@ mod tests {
     fn raw_16bit_linear_develop_pipeline_applies_wb_ev_highlights_lens_and_histogram() {
         let mut rgba = vec![0u8; 32 * 24 * 4];
         for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let v = if i % 8 == 0 { 248u8 } else { 128u8 };
+            let v = if i.is_multiple_of(8) { 248u8 } else { 128u8 };
             *px = [v, v, v, 255];
         }
         let frame = RgbaFrame::new(32, 24, rgba).expect("raw test frame");
@@ -7274,5 +9059,260 @@ mod tests {
         let (cleaned, stripped) = strip_exif_privacy_bytes(&with_text).expect("strip png");
         assert_eq!(stripped, 12 + payload.len());
         assert_eq!(cleaned, base_png);
+    }
+
+    struct DwgBitPacker {
+        out: Vec<u8>,
+        cur_byte: u8,
+        bits_used: u8,
+    }
+
+    impl DwgBitPacker {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                cur_byte: 0,
+                bits_used: 0,
+            }
+        }
+
+        fn push_b(&mut self, bit: bool) {
+            if bit {
+                self.cur_byte |= 1u8 << (7 - self.bits_used);
+            }
+            self.bits_used += 1;
+            if self.bits_used == 8 {
+                self.out.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bits_used = 0;
+            }
+        }
+
+        fn push_bb(&mut self, code: u8) {
+            self.push_b(((code >> 1) & 1) != 0);
+            self.push_b((code & 1) != 0);
+        }
+
+        fn push_rc(&mut self, byte: u8) {
+            for s in (0..8).rev() {
+                self.push_b(((byte >> s) & 1) != 0);
+            }
+        }
+
+        fn push_rd(&mut self, val: f64) {
+            for b in val.to_le_bytes() {
+                self.push_rc(b);
+            }
+        }
+
+        fn push_bs_u8(&mut self, val: u8) {
+            self.push_bb(1);
+            self.push_rc(val);
+        }
+
+        fn push_bd(&mut self, val: f64) {
+            if val == 0.0 {
+                self.push_bb(2);
+            } else if (val - 1.0).abs() < 1.0e-12 {
+                self.push_bb(1);
+            } else {
+                self.push_bb(0);
+                self.push_rd(val);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits_used > 0 {
+                self.out.push(self.cur_byte);
+            }
+            self.out
+        }
+    }
+
+    #[test]
+    fn dwg_r14_bitstream_object_map_parses_line_circle_arc_and_ac1027_extracts_preview_vectors() {
+        // 1. Build a synthetic AC1014 (R14) binary DWG with Section 2 Object Map (CRC-16 verified)
+        //    pointing to a LINE=19 record and a CIRCLE=18 record!
+        let mut line_bits = DwgBitPacker::new();
+        line_bits.push_bs_u8(19); // LINE
+        line_bits.push_bs_u8(1); // ACI 1 (Red)
+        for v in [10.0, 20.0, 0.0, 110.0, 80.0, 0.0] {
+            line_bits.push_bd(v); // start 3BD + end 3BD
+        }
+        line_bits.push_bd(0.0); // thickness BT
+        for v in [0.0, 0.0, 1.0] {
+            line_bits.push_bd(v); // extrusion BE
+        }
+        let line_payload = line_bits.finish();
+
+        let mut circle_bits = DwgBitPacker::new();
+        circle_bits.push_bs_u8(18); // CIRCLE
+        circle_bits.push_bs_u8(4); // ACI 4 (Cyan)
+        for v in [60.0, 50.0, 0.0] {
+            circle_bits.push_bd(v);
+        }
+        circle_bits.push_bd(25.0); // radius
+        circle_bits.push_bd(0.0);
+        for v in [0.0, 0.0, 1.0] {
+            circle_bits.push_bd(v);
+        }
+        let circle_payload = circle_bits.finish();
+
+        let mut dwg = vec![0u8; 64];
+        dwg[0..6].copy_from_slice(b"AC1014");
+        dwg[21..25].copy_from_slice(&1u32.to_le_bytes()); // 1 section locator (Section 2 = Object Map)
+
+        let obj1_off = dwg.len();
+        dwg.extend_from_slice(&(line_payload.len() as u16).to_le_bytes());
+        dwg.extend_from_slice(&line_payload);
+        let crc1 = dwg_crc16(0xC0C1, &dwg[obj1_off..]);
+        dwg.extend_from_slice(&crc1.to_le_bytes());
+
+        let obj2_off = dwg.len();
+        dwg.extend_from_slice(&(circle_payload.len() as u16).to_le_bytes());
+        dwg.extend_from_slice(&circle_payload);
+        let crc2 = dwg_crc16(0xC0C1, &dwg[obj2_off..]);
+        dwg.extend_from_slice(&crc2.to_le_bytes());
+
+        // Encode Section 2 Object Map page with two (handle_delta, offset_delta) MC pairs + CRC-16
+        let encode_mc_pos = |mut val: usize, buf: &mut Vec<u8>| {
+            loop {
+                if val > 0x3F {
+                    buf.push(((val & 0x7F) as u8) | 0x80);
+                    val >>= 7;
+                } else {
+                    buf.push((val & 0x3F) as u8);
+                    break;
+                }
+            }
+        };
+        let mut page_body = Vec::new();
+        encode_mc_pos(1, &mut page_body);
+        encode_mc_pos(obj1_off, &mut page_body);
+        encode_mc_pos(1, &mut page_body);
+        encode_mc_pos(obj2_off - obj1_off, &mut page_body);
+
+        let map_off = dwg.len();
+        let page_size = (2 + page_body.len()) as u16;
+        dwg.extend_from_slice(&page_size.to_be_bytes());
+        dwg.extend_from_slice(&page_body);
+        let map_crc = dwg_crc16(0xC0C1, &dwg[map_off..]);
+        dwg.extend_from_slice(&map_crc.to_be_bytes());
+        // Terminating empty page (size = 2)
+        dwg.extend_from_slice(&2u16.to_be_bytes());
+        dwg.extend_from_slice(&0u16.to_be_bytes());
+        let map_total_size = dwg.len() - map_off;
+
+        dwg[25] = 2; // Section 2 = Object Map
+        dwg[26..30].copy_from_slice(&(map_off as u32).to_le_bytes());
+        dwg[30..34].copy_from_slice(&(map_total_size as u32).to_le_bytes());
+
+        let scene = parse_cad_vector_scene_bytes(&dwg, Some("dwg")).expect("parse AC1014");
+        assert!(scene.has_vector_entities);
+        assert_eq!(scene.entities.len(), 2);
+        assert!(scene
+            .entities
+            .iter()
+            .any(|e| matches!(e, CadEntity::Line { x1, x2, .. } if (*x1 - 10.0).abs() < 1e-6 && (*x2 - 110.0).abs() < 1e-6)));
+        assert!(scene
+            .entities
+            .iter()
+            .any(|e| matches!(e, CadEntity::Circle { r, .. } if (*r - 25.0).abs() < 1e-6)));
+
+        // 2. AC1027 DWG with high-contrast bright line on dark blueprint preview populates vector contours!
+        let mut prev_rgba = vec![12u8; 40 * 30 * 4];
+        for px in prev_rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for x in 5..35usize {
+            let o = (15 * 40 + x) * 4;
+            prev_rgba[o..o + 4].copy_from_slice(&[56, 189, 248, 255]);
+        }
+        let prev_png = encode_photo_bytes(
+            &RgbaFrame::new(40, 30, prev_rgba).unwrap(),
+            PhotoExportFormat::Png,
+            95,
+        )
+        .unwrap();
+        let ac1027 = build_synthetic_dwg_with_record(b"AC1027", 6, &prev_png);
+        let scene27 = parse_cad_vector_scene_bytes(&ac1027, Some("dwg")).expect("AC1027 contours");
+        assert!(scene27.has_vector_entities);
+        assert!(!scene27.entities.is_empty());
+    }
+
+    #[test]
+    fn bayer_cfa_14bit_dng_malvar_he_cutler_demosaics_with_as_shot_neutral_wb() {
+        // Build a synthetic 8x8 14-bit uncompressed RGGB Bayer CFA DNG (`Photometric == 32803`)
+        // with `AsShotNeutral = [1/2, 1/1, 1/1]` (boosts R by 2.0x!) on a neutral sensor grid!
+        let (w, h) = (8u32, 8u32);
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+
+        let num_tags = 10u16;
+        // IFD0 size = 2 + 10*12 + 4 = 126 -> ends at 134
+        // AsShotNeutral (3 RATIONALs = 24 bytes) at 134..158
+        // Strip pixels (64 * 2 = 128 bytes) at 158..286
+        let neutral_off = 134u32;
+        let strip_off = 158u32;
+        let strip_len = w * h * 2;
+
+        tiff.extend_from_slice(&num_tags.to_le_bytes());
+        let mut push_tag = |tag: u16, ftype: u16, cnt: u32, val: u32| {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ftype.to_le_bytes());
+            tiff.extend_from_slice(&cnt.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        };
+        push_tag(256, 4, 1, w); // ImageWidth
+        push_tag(257, 4, 1, h); // ImageLength
+        push_tag(258, 3, 1, 14); // BitsPerSample = 14-bit!
+        push_tag(259, 3, 1, 1); // Compression = Uncompressed
+        push_tag(262, 3, 1, 32803); // PhotometricInterpretation = Bayer CFA!
+        push_tag(273, 4, 1, strip_off); // StripOffsets
+        push_tag(277, 3, 1, 1); // SamplesPerPixel = 1
+        push_tag(279, 4, 1, strip_len); // StripByteCounts
+        push_tag(0x828E, 1, 4, u32::from_le_bytes([0, 1, 1, 2])); // CFAPattern = RGGB
+        push_tag(0xC628, 5, 3, neutral_off); // AsShotNeutral
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        assert_eq!(tiff.len() as u32, neutral_off);
+
+        // AsShotNeutral: R_n = 500/1000 (0.5), G_n = 1000/1000 (1.0), B_n = 1000/1000 (1.0)
+        // Because R sensor received half as much light for neutral gray (`R_raw = 3000, G_raw = 6000, B_raw = 6000`),
+        // `AsShotNeutral` WB gain `[2.0, 1.0, 1.0]` restores pure neutral gray (`R == G == B`)!
+        for &(num, den) in &[(500u32, 1000u32), (1000, 1000), (1000, 1000)] {
+            tiff.extend_from_slice(&num.to_le_bytes());
+            tiff.extend_from_slice(&den.to_le_bytes());
+        }
+        assert_eq!(tiff.len() as u32, strip_off);
+
+        for y in 0..h {
+            for x in 0..w {
+                let is_r = (y & 1) == 0 && (x & 1) == 0;
+                let sample: u16 = if is_r { 3000 } else { 6000 };
+                tiff.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pinshot_cfa_{}.dng",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::write(&tmp, &tiff).unwrap();
+
+        let dev = develop_raw_file_linear(&tmp, &RawDevelopParams::default(), 512)
+            .expect("develop 14-bit Bayer CFA DNG");
+        assert!(dev.bit_depth_label.contains("14-bit Bayer CFA"));
+        assert_eq!((dev.frame.width, dev.frame.height), (8, 8));
+        // Verify interior pixel (3, 3) is balanced neutral gray (|R - G| <= 3, |G - B| <= 3)!
+        let off = (3 * 8 + 3) * 4;
+        let px = &dev.frame.rgba[off..off + 3];
+        assert!(
+            px[0].abs_diff(px[1]) <= 3 && px[1].abs_diff(px[2]) <= 3 && px[1] > 120,
+            "expected balanced neutral gray after Malvar-He-Cutler + AsShotNeutral WB, got {px:?}"
+        );
+
+        let _ = fs::remove_file(&tmp);
     }
 }

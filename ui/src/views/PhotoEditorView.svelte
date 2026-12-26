@@ -4,6 +4,9 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import PhotoAiPanel, { type PhotoAiAppliedPayload } from '../components/PhotoAiPanel.svelte';
+  import PhotoArchiveAndGifModal, {
+    type ArchiveGifStudioTab,
+  } from '../components/PhotoArchiveAndGifModal.svelte';
   import PhotoBatchModal from '../components/PhotoBatchModal.svelte';
   import PhotoCadViewerOverlay from '../components/PhotoCadViewerOverlay.svelte';
   import PhotoCollageModal from '../components/PhotoCollageModal.svelte';
@@ -14,6 +17,8 @@
   import PhotoInfoDrawer from '../components/PhotoInfoDrawer.svelte';
   import PhotoOfdCanvas from '../components/PhotoOfdCanvas.svelte';
   import PhotoPrintModal from '../components/PhotoPrintModal.svelte';
+  import PhotoPsdLayersDrawer from '../components/PhotoPsdLayersDrawer.svelte';
+  import PhotoQuadCompareModal from '../components/PhotoQuadCompareModal.svelte';
   import PhotoRawDevelopPanel from '../components/PhotoRawDevelopPanel.svelte';
   import {
     closePhotoEditor,
@@ -113,7 +118,6 @@
     upsertViewerTab,
     type PhotoViewerPrefs,
     type PhotoViewerTab,
-    type SlideshowTransitionId,
     type ViewerBackdropId,
     type ViewerSortField,
   } from '../lib/photoViewer';
@@ -131,8 +135,29 @@
   import {
     formatFileSize,
     type PhotoEditorSession,
+    type PhotoExifMetadata,
     type PhotoExportFormat,
   } from '../lib/types';
+  import {
+    SLIDESHOW_ULTIMATE_TRANSITIONS,
+    dataUrlToObjectUrl,
+    isArchivePhotoPath,
+    isLongTailProPhotoPath,
+    isPsdPhotoPath,
+    loadSlideshowUltimatePrefs,
+    photoDecodeArchiveEntry,
+    photoDecodeProFormatPreview,
+    photoInspectArchive,
+    photoReadAudioDataUrl,
+    pickPhotoOrArchivePath,
+    pickSlideshowAudioPath,
+    saveSlideshowUltimatePrefs,
+    type ArchiveEntryDecodeResponse,
+    type ArchiveInspectResult,
+    type PsdCompositeResponse,
+    type SlideshowUltimatePrefs,
+    type SlideshowUltimateTransitionId,
+  } from '../lib/apiPhotoUltimate';
 
   type WorkspaceMode = 'viewer' | 'editor' | 'gallery';
   type InspectorTab = 'adjust' | 'raw' | 'crop' | 'cutout' | 'ai' | 'annotate' | 'frame' | 'export';
@@ -217,16 +242,17 @@
   ];
 
   const SHORTCUT_ITEMS: Array<{ keys: string; label: string }> = [
-    { keys: '← / →', label: '上一张 / 下一张照片' },
+    { keys: '← / →', label: '上一张 / 下一张照片（或压缩包翻页）' },
     { keys: '滚轮 / + / −', label: '以鼠标为中心缩放（或切换滚轮翻页）' },
     { keys: '双击画布 / Ctrl+1', label: '1:1 原始像素 ↔ 适应窗口' },
     { keys: 'Ctrl+0', label: '适应窗口并居中' },
     { keys: 'L / R', label: '逆时针 / 顺时针旋转 90°' },
     { keys: 'E', label: '切换精修编辑工作台' },
     { keys: 'G', label: '切换文件夹图库网格视图' },
+    { keys: 'C', label: '打开 2/3/4 图同屏同步选片对比' },
     { keys: 'B', label: '展开 / 折叠底部缩略图胶片栏' },
     { keys: 'I', label: '打开 / 关闭图片属性与 EXIF 直方图' },
-    { keys: 'F5 / Space', label: '启动幻灯片放映 / 暂停动图播放' },
+    { keys: 'F5 / Space', label: '启动配乐幻灯片放映 / 暂停动图播放' },
     { keys: ', / .', label: '动图上一帧 / 下一帧逐帧查看' },
     { keys: 'K', label: '开启 / 关闭像素取色放大镜' },
     { keys: 'M', label: '切换极简纯图无框悬浮模式' },
@@ -305,6 +331,14 @@
   let printSheetPaths = $state<string[]>([]);
   let dedicatedPrintSheetUrl = $state<string | null>(null);
   let showGalleryWallModal = $state(false);
+  let showArchiveGifModal = $state(false);
+  let archiveGifInitialTab = $state<ArchiveGifStudioTab>('archive');
+  let showQuadCompareModal = $state(false);
+  let showPsdLayersDrawer = $state(false);
+  let activeArchive = $state<ArchiveInspectResult | null>(null);
+  let activeArchiveEntryIndex = $state(0);
+  let activeArchiveFolder = $state<string>('__ALL__');
+  const archiveDecodeCache = new Map<string, ArchiveEntryDecodeResponse>();
   let cadOverlayOpen = $state(false);
   let rawPreviewDataUrl = $state<string | null>(null);
   let pdfExtracting = $state(false);
@@ -318,6 +352,15 @@
 
   const isDocumentSession = $derived(
     session?.documentKind === 'pdf' || session?.documentKind === 'ofd'
+  );
+  const isPsdSession = $derived(isPsdPhotoPath(session?.sourcePath, session?.formatLabel));
+  const filteredMainArchiveEntries = $derived.by(() => {
+    if (!activeArchive) return [];
+    if (activeArchiveFolder === '__ALL__') return activeArchive.entries;
+    return activeArchive.entries.filter((e) => e.folderPath === activeArchiveFolder);
+  });
+  const activeArchiveFilteredPos = $derived(
+    filteredMainArchiveEntries.findIndex((e) => e.index === activeArchiveEntryIndex)
   );
   const isCadDrawing = $derived(
     Boolean(
@@ -334,10 +377,15 @@
   // Context menu state
   let contextMenu = $state<{ x: number; y: number } | null>(null);
 
-  // Slideshow state
+  // Slideshow state (with local audio BGM & 5 transitions)
   let slideshowActive = $state(false);
   let slideshowTimer: ReturnType<typeof setInterval> | null = null;
   let slideAnimNonce = $state(0);
+  let slideshowUltPrefs = $state<SlideshowUltimatePrefs>(loadSlideshowUltimatePrefs());
+  let bgmAudioEl = $state<HTMLAudioElement | null>(null);
+  let bgmObjectUrl = $state<string | null>(null);
+  let bgmTrackName = $state('');
+  let bgmLoading = $state(false);
 
   // Animated GIF / WebP / APNG playback & frame stepping state
   let animPaused = $state(false);
@@ -417,10 +465,19 @@
     return fname ? sortedSiblings.findIndex((s) => s.fileName === fname) : -1;
   });
   const canStepPrev = $derived(
-    siblingCount > 1 && (prefs.loopNavigation || activeSortedIndex > 0)
+    activeArchive
+      ? filteredMainArchiveEntries.length > 1 &&
+          (prefs.loopNavigation || activeArchiveFilteredPos > 0)
+      : siblingCount > 1 && (prefs.loopNavigation || activeSortedIndex > 0)
   );
   const canStepNext = $derived(
-    siblingCount > 1 && (prefs.loopNavigation || (activeSortedIndex >= 0 && activeSortedIndex < siblingCount - 1))
+    activeArchive
+      ? filteredMainArchiveEntries.length > 1 &&
+          (prefs.loopNavigation ||
+            (activeArchiveFilteredPos >= 0 &&
+              activeArchiveFilteredPos < filteredMainArchiveEntries.length - 1))
+      : siblingCount > 1 &&
+          (prefs.loopNavigation || (activeSortedIndex >= 0 && activeSortedIndex < siblingCount - 1))
   );
 
   // Derived geometry & view metrics
@@ -606,8 +663,20 @@
 
   let hydrateSeq = 0;
 
-  async function hydrateSession(next: PhotoEditorSession | null): Promise<void> {
+  async function hydrateSession(
+    next: PhotoEditorSession | null,
+    opts?: { keepArchive?: boolean }
+  ): Promise<void> {
     const seq = ++hydrateSeq;
+    if (!opts?.keepArchive) {
+      activeArchive = null;
+      activeArchiveEntryIndex = 0;
+      activeArchiveFolder = '__ALL__';
+      archiveDecodeCache.clear();
+    }
+    if (!isPsdPhotoPath(next?.sourcePath, next?.formatLabel)) {
+      showPsdLayersDrawer = false;
+    }
     session = next;
     loadError = '';
     overwriteArmed = false;
@@ -918,15 +987,235 @@
     if (clamped.panY !== panY) panY = clamped.panY;
   });
 
-  // ---------- Photo Navigation & Folder Opening ----------
+  // ---------- Photo Navigation, Archive Direct Streaming & Long-Tail Format Opening ----------
+
+  function createBlankPhotoExif(): PhotoExifMetadata {
+    return {
+      hasExif: false,
+      cameraMake: '',
+      cameraModel: '',
+      lensModel: '',
+      dateTaken: '',
+      exposureTime: '',
+      fNumber: '',
+      iso: null,
+      focalLength: '',
+      focalLength35mm: '',
+      exposureBias: '',
+      flash: '',
+      whiteBalance: '',
+      meteringMode: '',
+      colorSpace: 'sRGB',
+      software: '',
+      dpiX: null,
+      dpiY: null,
+      gpsLat: null,
+      gpsLon: null,
+    };
+  }
+
+  function extractParentDir(filePath: string): string | null {
+    const slash = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+    return slash > 0 ? filePath.slice(0, slash) : null;
+  }
+
+  function openArchiveGifStudio(tab: ArchiveGifStudioTab): void {
+    contextMenu = null;
+    archiveGifInitialTab = tab;
+    showArchiveGifModal = true;
+  }
+
+  function prefetchNextArchiveEntry(archive: ArchiveInspectResult, currentIndex: number): void {
+    const list =
+      activeArchiveFolder === '__ALL__'
+        ? archive.entries
+        : archive.entries.filter((e) => e.folderPath === activeArchiveFolder);
+    if (list.length <= 1) return;
+    const pos = list.findIndex((e) => e.index === currentIndex);
+    if (pos < 0) return;
+    const nextEntry = list[(pos + 1) % list.length];
+    if (!nextEntry) return;
+    const cacheKey = `${archive.archivePath}::${nextEntry.entryPath}`;
+    if (archiveDecodeCache.has(cacheKey)) return;
+    void photoDecodeArchiveEntry(archive.archivePath, nextEntry.entryPath, 2560)
+      .then((res) => {
+        if (archiveDecodeCache.size >= 24) {
+          const oldest = archiveDecodeCache.keys().next().value;
+          if (typeof oldest === 'string') archiveDecodeCache.delete(oldest);
+        }
+        archiveDecodeCache.set(cacheKey, res);
+      })
+      .catch(() => {});
+  }
+
+  async function loadAndHydrateArchiveEntry(
+    archive: ArchiveInspectResult,
+    entryIndex: number,
+    preDecoded?: ArchiveEntryDecodeResponse
+  ): Promise<void> {
+    const entry = archive.entries.find((e) => e.index === entryIndex) ?? archive.entries[0];
+    if (!entry) return;
+    activeArchive = archive;
+    activeArchiveEntryIndex = entry.index;
+    const cacheKey = `${archive.archivePath}::${entry.entryPath}`;
+    let decoded = preDecoded ?? archiveDecodeCache.get(cacheKey);
+    if (!decoded) {
+      loadingPhoto = true;
+      decoded = await photoDecodeArchiveEntry(archive.archivePath, entry.entryPath, 2560);
+    }
+    if (archiveDecodeCache.size >= 24) {
+      const oldest = archiveDecodeCache.keys().next().value;
+      if (typeof oldest === 'string') archiveDecodeCache.delete(oldest);
+    }
+    archiveDecodeCache.set(cacheKey, decoded);
+
+    const syntheticSession: PhotoEditorSession = {
+      sessionId: `archive_${Date.now()}_${entry.index}`,
+      frameId: decoded.frameId,
+      sourcePath: null,
+      fileName: entry.fileName,
+      formatLabel: `${archive.archiveFormat} · ${decoded.formatLabel}`,
+      width: decoded.width,
+      height: decoded.height,
+      originalWidth: decoded.originalWidth,
+      originalHeight: decoded.originalHeight,
+      fileSizeBytes: entry.uncompressedBytes || entry.compressedBytes,
+      exifOrientation: 1,
+      canOverwriteOriginal: false,
+      svgDataUrl: decoded.dataUrl,
+      siblings: session?.siblings ?? [],
+      currentSiblingIndex: -1,
+      openedAt: Date.now(),
+      isAnimated: false,
+      frameCount: 1,
+      frameDelaysMs: [],
+      rawMediaToken: null,
+      exif: createBlankPhotoExif(),
+      createdAtMs: Date.now(),
+      modifiedAtMs: Date.now(),
+      folderPath: extractParentDir(archive.archivePath),
+    };
+    await hydrateSession(syntheticSession, { keepArchive: true });
+    prefetchNextArchiveEntry(archive, entry.index);
+  }
+
+  async function openArchiveDirectly(archivePath: string): Promise<void> {
+    loadingPhoto = true;
+    loadError = '';
+    const info = await photoInspectArchive(archivePath);
+    activeArchiveFolder = '__ALL__';
+    archiveDecodeCache.clear();
+    workspaceMode = 'viewer';
+    await loadAndHydrateArchiveEntry(info, info.entries[0]?.index ?? 0);
+    flashToast(
+      `已直读打开图包「${info.archiveName}」（共 ${info.totalImages} 张，零临时文件残留）`
+    );
+  }
+
+  function exitArchiveMode(): void {
+    activeArchive = null;
+    activeArchiveEntryIndex = 0;
+    activeArchiveFolder = '__ALL__';
+    archiveDecodeCache.clear();
+    flashToast('已退出压缩包直读模式');
+  }
+
+  async function stepArchivePage(delta: -1 | 1): Promise<void> {
+    if (!activeArchive || filteredMainArchiveEntries.length <= 1) return;
+    const curPos = activeArchiveFilteredPos >= 0 ? activeArchiveFilteredPos : 0;
+    let nextPos = curPos + delta;
+    if (nextPos < 0) {
+      if (!prefs.loopNavigation) return;
+      nextPos = filteredMainArchiveEntries.length - 1;
+    } else if (nextPos >= filteredMainArchiveEntries.length) {
+      if (!prefs.loopNavigation) return;
+      nextPos = 0;
+    }
+    const target = filteredMainArchiveEntries[nextPos];
+    if (target) {
+      await loadAndHydrateArchiveEntry(activeArchive, target.index);
+    }
+  }
+
+  async function openPathWithProFallback(targetPath: string): Promise<void> {
+    if (isArchivePhotoPath(targetPath)) {
+      await openArchiveDirectly(targetPath);
+      return;
+    }
+    loadingPhoto = true;
+    try {
+      const next = await openPhotoInEditor(targetPath);
+      await hydrateSession(next);
+    } catch (primaryErr) {
+      if (!isTauriRuntime() && !isLongTailProPhotoPath(targetPath)) {
+        throw primaryErr;
+      }
+      const pro = await photoDecodeProFormatPreview(targetPath, 3200);
+      const parentDir = extractParentDir(targetPath);
+      const keepSiblings =
+        parentDir && session?.folderPath === parentDir ? session.siblings : [];
+      const curSibIdx = keepSiblings.findIndex((s) => s.path === targetPath);
+      const fallbackSession: PhotoEditorSession = {
+        sessionId: `pro_${Date.now()}`,
+        frameId: pro.frameId,
+        sourcePath: targetPath,
+        fileName: pro.fileName,
+        formatLabel: pro.formatLabel,
+        width: pro.width,
+        height: pro.height,
+        originalWidth: pro.originalWidth,
+        originalHeight: pro.originalHeight,
+        fileSizeBytes: pro.fileSizeBytes,
+        exifOrientation: 1,
+        canOverwriteOriginal: false,
+        svgDataUrl: pro.pngDataUrl,
+        siblings: keepSiblings,
+        currentSiblingIndex: curSibIdx,
+        openedAt: Date.now(),
+        isAnimated: false,
+        frameCount: 1,
+        frameDelaysMs: [],
+        rawMediaToken: null,
+        exif: createBlankPhotoExif(),
+        createdAtMs: Date.now(),
+        modifiedAtMs: Date.now(),
+        folderPath: parentDir,
+      };
+      await hydrateSession(fallbackSession);
+      if (pro.psdLayers.length > 0) {
+        showPsdLayersDrawer = true;
+      }
+    }
+  }
+
+  async function handlePsdCompositeUpdated(comp: PsdCompositeResponse): Promise<void> {
+    try {
+      const img = await loadImageElement(comp.pngDataUrl);
+      sourceImage = img;
+      srcWidth = comp.width || img.naturalWidth || srcWidth;
+      srcHeight = comp.height || img.naturalHeight || srcHeight;
+      if (session) {
+        session = {
+          ...session,
+          frameId: comp.frameId,
+          svgDataUrl: comp.pngDataUrl,
+          width: srcWidth,
+          height: srcHeight,
+        };
+      }
+      schedulePreviewRender(false);
+    } catch (err) {
+      flashToast(`更新 PSD 图层画面失败：${errMsg(err)}`);
+    }
+  }
 
   async function handlePickPhoto(): Promise<void> {
     try {
-      const picked = await pickLocalImagePath('选择要查看或编辑的照片');
+      const picked = isTauriRuntime()
+        ? await pickPhotoOrArchivePath('选择要查看的照片、专业图像、文档或漫画压缩包')
+        : await pickLocalImagePath('选择要查看或编辑的照片');
       if (!picked) return;
-      loadingPhoto = true;
-      const next = await openPhotoInEditor(picked);
-      await hydrateSession(next);
+      await openPathWithProFallback(picked);
     } catch (err) {
       loadingPhoto = false;
       flashToast(`打开照片失败：${errMsg(err)}`);
@@ -949,9 +1238,7 @@
 
   async function handleOpenPath(path: string): Promise<void> {
     try {
-      loadingPhoto = true;
-      const next = await openPhotoInEditor(path);
-      await hydrateSession(next);
+      await openPathWithProFallback(path);
     } catch (err) {
       loadingPhoto = false;
       flashToast(`切换照片失败：${errMsg(err)}`);
@@ -959,6 +1246,10 @@
   }
 
   async function handleStepSibling(delta: -1 | 1): Promise<void> {
+    if (activeArchive) {
+      await stepArchivePage(delta);
+      return;
+    }
     if (sortedSiblings.length <= 1 || activeSortedIndex < 0) return;
     let nextIdx = activeSortedIndex + delta;
     if (nextIdx < 0) {
@@ -971,7 +1262,71 @@
     await handleOpenPath(sortedSiblings[nextIdx].path);
   }
 
-  // ---------- Slideshow Controller ----------
+  // ---------- Slideshow Controller (5 Transitions + Local Audio BGM) ----------
+
+  function updateSlideshowUltPrefs(patch: Partial<SlideshowUltimatePrefs>): void {
+    slideshowUltPrefs = { ...slideshowUltPrefs, ...patch };
+    saveSlideshowUltimatePrefs(slideshowUltPrefs);
+    if (bgmAudioEl) {
+      bgmAudioEl.volume = slideshowUltPrefs.bgmVolume;
+      bgmAudioEl.muted = slideshowUltPrefs.bgmMuted;
+    }
+  }
+
+  async function loadSlideshowBgmFromPath(audioPath: string, silent = false): Promise<void> {
+    if (!audioPath || bgmLoading) return;
+    bgmLoading = true;
+    try {
+      const res = await photoReadAudioDataUrl(audioPath);
+      if (bgmObjectUrl) {
+        URL.revokeObjectURL(bgmObjectUrl);
+      }
+      const objUrl = dataUrlToObjectUrl(res.dataUrl);
+      bgmObjectUrl = objUrl;
+      bgmTrackName = res.fileName;
+      updateSlideshowUltPrefs({
+        lastBgmPath: audioPath,
+        lastBgmName: res.fileName,
+      });
+      await tick();
+      if (bgmAudioEl) {
+        bgmAudioEl.volume = slideshowUltPrefs.bgmVolume;
+        bgmAudioEl.muted = slideshowUltPrefs.bgmMuted;
+        if (slideshowActive) {
+          void bgmAudioEl.play().catch(() => {});
+        }
+      }
+      if (!silent) {
+        flashToast(`已加载幻灯片配乐「${res.fileName}」`);
+      }
+    } catch (err) {
+      if (!silent) {
+        flashToast(`读取配乐音频失败：${errMsg(err)}`);
+      }
+    } finally {
+      bgmLoading = false;
+    }
+  }
+
+  async function handlePickSlideshowBgm(): Promise<void> {
+    const picked = await pickSlideshowAudioPath('选择幻灯片本地背景音乐');
+    if (!picked) return;
+    await loadSlideshowBgmFromPath(picked, false);
+  }
+
+  function clearSlideshowBgm(): void {
+    if (bgmAudioEl) {
+      bgmAudioEl.pause();
+      bgmAudioEl.currentTime = 0;
+    }
+    if (bgmObjectUrl) {
+      URL.revokeObjectURL(bgmObjectUrl);
+    }
+    bgmObjectUrl = null;
+    bgmTrackName = '';
+    updateSlideshowUltPrefs({ lastBgmPath: '', lastBgmName: '' });
+    flashToast('已移除幻灯片背景音乐');
+  }
 
   function stopSlideshow(): void {
     slideshowActive = false;
@@ -979,11 +1334,17 @@
       clearInterval(slideshowTimer);
       slideshowTimer = null;
     }
+    if (bgmAudioEl) {
+      bgmAudioEl.pause();
+    }
   }
 
   function startSlideshow(): void {
-    if (sortedSiblings.length <= 1) {
-      flashToast('当前目录仅有 1 张图片，打开包含多张图片的文件夹即可放映幻灯片');
+    const playableCount = activeArchive
+      ? filteredMainArchiveEntries.length
+      : sortedSiblings.length;
+    if (playableCount <= 1) {
+      flashToast('当前目录或图包仅有 1 张图片，打开多张图片的文件夹或压缩包即可放映幻灯片');
       return;
     }
     workspaceMode = 'viewer';
@@ -992,6 +1353,13 @@
     contextMenu = null;
     slideshowActive = true;
     restartSlideshowTimer();
+    if (bgmObjectUrl && bgmAudioEl) {
+      bgmAudioEl.volume = slideshowUltPrefs.bgmVolume;
+      bgmAudioEl.muted = slideshowUltPrefs.bgmMuted;
+      void bgmAudioEl.play().catch(() => {});
+    } else if (slideshowUltPrefs.lastBgmPath && isTauriRuntime()) {
+      void loadSlideshowBgmFromPath(slideshowUltPrefs.lastBgmPath, true);
+    }
     flashToast(`已开始幻灯片放映（每 ${prefs.slideshowIntervalSec} 秒切换，按 Esc 退出）`);
   }
 
@@ -1002,7 +1370,30 @@
     }
     if (!slideshowActive) return;
     slideshowTimer = setInterval(() => {
-      if (loadingPhoto || sortedSiblings.length <= 1) return;
+      if (loadingPhoto) return;
+      if (activeArchive) {
+        if (filteredMainArchiveEntries.length <= 1) return;
+        if (prefs.slideshowRandom) {
+          let randIdx = Math.floor(Math.random() * filteredMainArchiveEntries.length);
+          if (randIdx === activeArchiveFilteredPos && filteredMainArchiveEntries.length > 1) {
+            randIdx = (randIdx + 1) % filteredMainArchiveEntries.length;
+          }
+          const entry = filteredMainArchiveEntries[randIdx];
+          if (entry) void loadAndHydrateArchiveEntry(activeArchive, entry.index);
+        } else {
+          if (
+            !prefs.loopNavigation &&
+            activeArchiveFilteredPos >= filteredMainArchiveEntries.length - 1
+          ) {
+            stopSlideshow();
+            flashToast('幻灯片放映已播放到最后一张');
+            return;
+          }
+          void stepArchivePage(1);
+        }
+        return;
+      }
+      if (sortedSiblings.length <= 1) return;
       if (prefs.slideshowRandom) {
         let randIdx = Math.floor(Math.random() * sortedSiblings.length);
         if (randIdx === activeSortedIndex && sortedSiblings.length > 1) {
@@ -1301,8 +1692,11 @@
       return;
     }
 
-    // Viewer mode with `wheelMode === 'navigate'` -> flip Prev/Next photo
-    if (workspaceMode === 'viewer' && sortedSiblings.length > 1) {
+    // Viewer mode with `wheelMode === 'navigate'` -> flip Prev/Next photo or archive page
+    if (
+      workspaceMode === 'viewer' &&
+      (activeArchive ? filteredMainArchiveEntries.length > 1 : sortedSiblings.length > 1)
+    ) {
       e.preventDefault();
       if (!loadingPhoto) {
         void handleStepSibling(e.deltaY > 0 ? 1 : -1);
@@ -2298,6 +2692,8 @@
       showFileAssocModal ||
       showDuplicateModal ||
       showGalleryWallModal ||
+      showArchiveGifModal ||
+      showQuadCompareModal ||
       printSheetOpen ||
       renameModalOpen ||
       showShortcutModal
@@ -2533,6 +2929,12 @@
         e.preventDefault();
         stopSlideshow();
         workspaceMode = 'gallery';
+        return;
+      }
+      if (!mod && keyLower === 'c' && (sourceImage || siblingCount > 0)) {
+        e.preventDefault();
+        stopSlideshow();
+        showQuadCompareModal = true;
         return;
       }
       if (e.key === 'Delete' && workspaceMode === 'viewer' && session?.sourcePath) {
@@ -2800,6 +3202,10 @@
 
   onDestroy(() => {
     stopSlideshow();
+    if (bgmObjectUrl) {
+      URL.revokeObjectURL(bgmObjectUrl);
+      bgmObjectUrl = null;
+    }
     if (renderRafId !== null) cancelAnimationFrame(renderRafId);
     if (toastTimer) clearTimeout(toastTimer);
     if (overwriteArmTimer) clearTimeout(overwriteArmTimer);
@@ -2856,12 +3262,12 @@
       <button
         type="button"
         class="btn btn-sm btn-secondary"
-        title="打开本地照片、PDF 或 OFD 电子发票 (Ctrl+O)"
-        aria-label="打开本地任意常见格式照片或文档"
+        title="打开本地照片、专业设计图、漫画图片压缩包或 PDF/OFD 发票 (Ctrl+O)"
+        aria-label="打开本地照片、文档或漫画图片压缩包"
         onclick={handlePickPhoto}
       >
         <Icon name="image" size={14} />
-        打开图片/文档
+        打开图片/图包
       </button>
 
       <button
@@ -2884,6 +3290,18 @@
       >
         <Icon name="grid" size={14} />
         万图照片墙
+      </button>
+
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        title="压缩包零解压直读看图（ZIP/CBZ/7Z/RAR/CBR）、多图合动图与九宫格杂志画报"
+        aria-label="打开压缩包直读看图、多图合成动图与九宫格杂志拼图工作室"
+        onclick={() =>
+          openArchiveGifStudio(activeArchive ? 'archive' : sourceImage ? 'slicer' : 'archive')}
+      >
+        <Icon name="film" size={14} />
+        图包/动图/九宫格
       </button>
 
       {#if session}
@@ -3064,6 +3482,21 @@
         </div>
       {/if}
 
+      {#if isPsdSession && session?.sourcePath}
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-soft={showPsdLayersDrawer}
+          class:btn-secondary={!showPsdLayersDrawer}
+          title="查看 PSD 独立图层树、逐层开关显隐实时重绘与单图层透明 PNG 导出"
+          aria-label="打开或关闭 PSD 图层显隐与单层透明切图导出抽屉"
+          onclick={() => (showPsdLayersDrawer = !showPsdLayersDrawer)}
+        >
+          <Icon name="layers" size={13} />
+          PSD 分层切图
+        </button>
+      {/if}
+
       {#if isCadDrawing && workspaceMode === 'viewer'}
         <button
           type="button"
@@ -3131,6 +3564,18 @@
       >
         <Icon name="info" size={13} />
         属性
+      </button>
+
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        disabled={!session && siblingCount === 0}
+        title="2/3/4 图同屏联动缩放平移对比、星级打分与颜色标签选片 (C)"
+        aria-label="打开二至四图同步缩放平移选片对比工作台"
+        onclick={() => (showQuadCompareModal = true)}
+      >
+        <Icon name="compare" size={13} />
+        多图选片
       </button>
 
       <button
@@ -3570,6 +4015,24 @@
               </button>
               <button
                 type="button"
+                class="btn btn-secondary"
+                aria-label="不解压直读浏览压缩包内照片与漫画"
+                onclick={() => openArchiveGifStudio('archive')}
+              >
+                <Icon name="folder" size={14} />
+                压缩包直读看图 (ZIP/7Z/RAR)
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary"
+                aria-label="打开多图合成动图与九宫格切图杂志画报工作室"
+                onclick={() => openArchiveGifStudio('gif')}
+              >
+                <Icon name="film" size={14} />
+                多图合 GIF / 九宫格画报
+              </button>
+              <button
+                type="button"
                 class="btn btn-soft"
                 aria-label="在桌面创建独立极速看图快捷方式"
                 onclick={() => void handleCreateDesktopShortcut()}
@@ -3587,8 +4050,88 @@
             onClose={() => (cadOverlayOpen = false)}
           />
         {:else}
+          <!-- Archive Direct Photo/Comic Viewer Floating Chapter & Page Bar -->
+          {#if activeArchive && workspaceMode === 'viewer' && !slideshowActive}
+            <div
+              class="pe-archive-bar no-print"
+              role="toolbar"
+              tabindex="-1"
+              aria-label="压缩包直读看图章节与翻页控制栏"
+              onpointerdown={(e) => e.stopPropagation()}
+            >
+              <span class="pe-pill pe-pill-anim mono">
+                {activeArchive.archiveFormat} 直读
+              </span>
+              <strong class="pe-archive-title" title={activeArchive.archivePath}>
+                {activeArchive.archiveName}
+              </strong>
+              {#if activeArchive.folders.length > 1}
+                <select
+                  class="pe-ss-select"
+                  value={activeArchiveFolder}
+                  aria-label="按压缩包内子目录筛选图片章节"
+                  onchange={(e) => {
+                    const nextFolder = (e.currentTarget as HTMLSelectElement).value;
+                    activeArchiveFolder = nextFolder;
+                    const list =
+                      nextFolder === '__ALL__'
+                        ? activeArchive?.entries ?? []
+                        : (activeArchive?.entries ?? []).filter(
+                            (it) => it.folderPath === nextFolder
+                          );
+                    if (activeArchive && list.length > 0) {
+                      void loadAndHydrateArchiveEntry(activeArchive, list[0].index);
+                    }
+                  }}
+                >
+                  <option value="__ALL__">全部目录 ({activeArchive.totalImages})</option>
+                  {#each activeArchive.folders as folder (folder)}
+                    <option value={folder}>{folder || '根目录'}</option>
+                  {/each}
+                </select>
+              {/if}
+              <button
+                type="button"
+                class="pe-hud-btn"
+                disabled={!canStepPrev || loadingPhoto}
+                aria-label="压缩包上一页"
+                onclick={() => void stepArchivePage(-1)}
+              >
+                ‹ 上一页
+              </button>
+              <span class="mono pe-anim-count">
+                {Math.max(1, activeArchiveFilteredPos + 1)} / {filteredMainArchiveEntries.length}
+              </span>
+              <button
+                type="button"
+                class="pe-hud-btn"
+                disabled={!canStepNext || loadingPhoto}
+                aria-label="压缩包下一页"
+                onclick={() => void stepArchivePage(1)}
+              >
+                下一页 ›
+              </button>
+              <button
+                type="button"
+                class="pe-hud-btn"
+                aria-label="打开压缩包完整目录树与九宫格切图工作室"
+                onclick={() => openArchiveGifStudio('archive')}
+              >
+                目录树
+              </button>
+              <button
+                type="button"
+                class="pe-hud-btn danger"
+                aria-label="退出压缩包直读浏览模式"
+                onclick={exitArchiveMode}
+              >
+                退出图包
+              </button>
+            </div>
+          {/if}
+
           <!-- Multi-Size ICO Layer Switcher Pill -->
-          {#if workspaceMode === 'viewer' && session?.formatLabel === 'ICO' && (session.multiPageCount ?? 1) > 1}
+          {#if workspaceMode === 'viewer' && !activeArchive && session?.formatLabel === 'ICO' && (session.multiPageCount ?? 1) > 1}
             <div
               class="pe-ico-bar no-print"
               role="toolbar"
@@ -3617,7 +4160,7 @@
             </div>
           {/if}
           <!-- Left / Right Edge Navigation Arrows (Viewer Mode) -->
-          {#if workspaceMode === 'viewer' && siblingCount > 1}
+          {#if workspaceMode === 'viewer' && (activeArchive ? filteredMainArchiveEntries.length > 1 : siblingCount > 1)}
             <button
               type="button"
               class="pe-edge-nav prev no-print"
@@ -3652,8 +4195,11 @@
           {#key `${session?.sessionId ?? 'none'}_${slideshowActive ? slideAnimNonce : 0}`}
             <div
               class="pe-canvas-wrap"
-              class:slide-fade={slideshowActive && prefs.slideshowTransition === 'fade'}
-              class:slide-zoom={slideshowActive && prefs.slideshowTransition === 'zoom'}
+              class:slide-fade={slideshowActive && slideshowUltPrefs.transition === 'fade'}
+              class:slide-push={slideshowActive && slideshowUltPrefs.transition === 'slide'}
+              class:slide-zoom={slideshowActive && slideshowUltPrefs.transition === 'zoom'}
+              class:slide-blinds={slideshowActive && slideshowUltPrefs.transition === 'blinds'}
+              class:slide-flip3d={slideshowActive && slideshowUltPrefs.transition === 'flip3d'}
               class:no-checker={workspaceMode === 'viewer' && prefs.backdrop !== 'checker'}
               style:width={`${displayCssW}px`}
               style:height={`${displayCssH}px`}
@@ -3742,13 +4288,13 @@
             </div>
           {/key}
 
-          <!-- Slideshow Floating Control Strip -->
+          <!-- Slideshow Floating Control Strip (5 Transitions + Local Audio BGM) -->
           {#if slideshowActive}
             <div
               class="pe-slideshow-bar no-print"
               role="toolbar"
               tabindex="-1"
-              aria-label="幻灯片放映控制栏"
+              aria-label="幻灯片放映与背景音乐控制栏"
               onpointerdown={(e) => e.stopPropagation()}
             >
               <span class="pe-ss-dot"></span>
@@ -3770,17 +4316,17 @@
               </select>
               <select
                 class="pe-ss-select"
-                value={prefs.slideshowTransition}
-                aria-label="切换幻灯片转场动效"
+                value={slideshowUltPrefs.transition}
+                aria-label="切换幻灯片五种转场动效"
                 onchange={(e) =>
-                  updatePrefs({
-                    slideshowTransition: (e.currentTarget as HTMLSelectElement)
-                      .value as SlideshowTransitionId,
+                  updateSlideshowUltPrefs({
+                    transition: (e.currentTarget as HTMLSelectElement)
+                      .value as SlideshowUltimateTransitionId,
                   })}
               >
-                <option value="fade">淡入淡出</option>
-                <option value="zoom">柔和缩放</option>
-                <option value="none">无动效</option>
+                {#each SLIDESHOW_ULTIMATE_TRANSITIONS as tr (tr.id)}
+                  <option value={tr.id}>{tr.label}</option>
+                {/each}
               </select>
               <button
                 type="button"
@@ -3791,6 +4337,57 @@
               >
                 {prefs.slideshowRandom ? '随机' : '顺序'}
               </button>
+
+              <span class="pe-dock-sep"></span>
+
+              <button
+                type="button"
+                class="pe-hud-btn"
+                class:active={Boolean(bgmObjectUrl)}
+                disabled={bgmLoading}
+                title={bgmTrackName ? `当前配乐：${bgmTrackName}（点击更换）` : '选择本地音频作为幻灯片背景音乐'}
+                aria-label="选择幻灯片本地背景音乐音频文件"
+                onclick={() => void handlePickSlideshowBgm()}
+              >
+                ♪ {bgmLoading ? '加载中…' : bgmTrackName ? bgmTrackName : '本地配乐'}
+              </button>
+
+              {#if bgmObjectUrl}
+                <button
+                  type="button"
+                  class="pe-hud-btn"
+                  class:active={!slideshowUltPrefs.bgmMuted}
+                  aria-label={slideshowUltPrefs.bgmMuted ? '取消幻灯片配乐静音' : '将幻灯片配乐静音'}
+                  onclick={() =>
+                    updateSlideshowUltPrefs({ bgmMuted: !slideshowUltPrefs.bgmMuted })}
+                >
+                  {slideshowUltPrefs.bgmMuted ? '已静音' : `${Math.round(slideshowUltPrefs.bgmVolume * 100)}%`}
+                </button>
+                <input
+                  type="range"
+                  class="pe-ss-bgm-range"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={Math.round(slideshowUltPrefs.bgmVolume * 100)}
+                  aria-label="调整幻灯片背景音乐音量"
+                  oninput={(e) =>
+                    updateSlideshowUltPrefs({
+                      bgmMuted: false,
+                      bgmVolume: Number((e.currentTarget as HTMLInputElement).value) / 100,
+                    })}
+                />
+                <button
+                  type="button"
+                  class="pe-hud-btn"
+                  title="移除当前配乐"
+                  aria-label="移除幻灯片背景音乐"
+                  onclick={clearSlideshowBgm}
+                >
+                  ×
+                </button>
+              {/if}
+
               <button
                 type="button"
                 class="pe-hud-btn danger"
@@ -4093,8 +4690,8 @@
               <button
                 type="button"
                 class="pe-dock-btn"
-                disabled={siblingCount <= 1}
-                title="幻灯片自动放映 (F5)"
+                disabled={activeArchive ? filteredMainArchiveEntries.length <= 1 : siblingCount <= 1}
+                title="配乐幻灯片自动放映 (F5)"
                 aria-label="启动幻灯片自动放映"
                 onclick={toggleSlideshow}
               >
@@ -4139,6 +4736,24 @@
                 onclick={() => void handleOpenSplitCompare()}
               >
                 <Icon name="compare" size={14} />
+              </button>
+              <button
+                type="button"
+                class="pe-dock-btn"
+                title="2/3/4 图同屏同步缩放选片对比 (C)"
+                aria-label="打开二至四图同步缩放选片对比"
+                onclick={() => (showQuadCompareModal = true)}
+              >
+                <Icon name="grid" size={14} />
+              </button>
+              <button
+                type="button"
+                class="pe-dock-btn"
+                title="九宫格切图、多图合 GIF 动图与杂志画报"
+                aria-label="打开九宫格切图、多图合动图与画报拼图工作室"
+                onclick={() => openArchiveGifStudio('slicer')}
+              >
+                <Icon name="scissors" size={14} />
               </button>
               <button
                 type="button"
@@ -5398,6 +6013,19 @@
         </aside>
       {/if}
 
+      <!-- Right PSD Per-Layer Visibility & Single-Layer PNG Export Drawer -->
+      {#if showPsdLayersDrawer && isPsdSession && session?.sourcePath}
+        <div class="no-print pe-info-host">
+          <PhotoPsdLayersDrawer
+            filePath={session.sourcePath}
+            fileName={session.fileName}
+            onCompositeUpdated={(comp) => void handlePsdCompositeUpdated(comp)}
+            onNotify={flashToast}
+            onClose={() => (showPsdLayersDrawer = false)}
+          />
+        </div>
+      {/if}
+
       <!-- Right EXIF Info & Histogram Drawer (`I`) -->
       {#if showInfoDrawer && session}
         <div class="no-print pe-info-host">
@@ -5518,6 +6146,23 @@
       <button type="button" role="menuitem" class="pe-ctx-item" aria-label="打开双图卷帘对比" onclick={() => { contextMenu = null; void handleOpenSplitCompare(); }}>
         <span>双图分屏对比</span>
       </button>
+      <button type="button" role="menuitem" class="pe-ctx-item" aria-label="打开二至四图同步缩放选片对比" onclick={() => { contextMenu = null; showQuadCompareModal = true; }}>
+        <span>2/3/4 图同屏选片对比</span><kbd>C</kbd>
+      </button>
+      <button type="button" role="menuitem" class="pe-ctx-item" aria-label="打开多图合成 GIF 动图工具" onclick={() => openArchiveGifStudio('gif')}>
+        <span>多图合成 GIF 动图</span>
+      </button>
+      <button type="button" role="menuitem" class="pe-ctx-item" aria-label="打开九宫格切图与杂志画报拼图" onclick={() => openArchiveGifStudio('slicer')}>
+        <span>九宫格切图与杂志画报</span>
+      </button>
+      <button type="button" role="menuitem" class="pe-ctx-item" aria-label="打开压缩包直读看图工具" onclick={() => openArchiveGifStudio('archive')}>
+        <span>压缩包直读看图</span>
+      </button>
+      {#if isPsdSession && session?.sourcePath}
+        <button type="button" role="menuitem" class="pe-ctx-item" aria-label="切换 PSD 图层显隐与单层导出抽屉" onclick={() => { contextMenu = null; showPsdLayersDrawer = !showPsdLayersDrawer; }}>
+          <span>PSD 分层显隐与切图</span>
+        </button>
+      {/if}
       <button type="button" role="menuitem" class="pe-ctx-item" aria-label="置顶贴图到桌面" onclick={() => { contextMenu = null; void handlePinPhoto(); }}>
         <span>置顶贴图到桌面</span>
       </button>
@@ -5740,6 +6385,57 @@
       />
     </div>
   {/if}
+
+  <!-- Archive Direct Comic/Photo Viewer + Multi-Photo GIF + 4/6/9 Grid & Magazine Collage Modal -->
+  {#if showArchiveGifModal}
+    <div class="no-print">
+      <PhotoArchiveAndGifModal
+        initialTab={archiveGifInitialTab}
+        activeSourcePath={session?.sourcePath ?? null}
+        activeFrameId={session?.frameId ?? null}
+        siblings={sortedSiblings}
+        defaultTargetDir={session?.folderPath ?? ''}
+        {activeArchive}
+        {activeArchiveEntryIndex}
+        onOpenArchiveInViewer={(archive, entryIndex, decoded) => {
+          showArchiveGifModal = false;
+          workspaceMode = 'viewer';
+          activeArchiveFolder = '__ALL__';
+          void loadAndHydrateArchiveEntry(archive, entryIndex, decoded);
+        }}
+        onNotify={flashToast}
+        onClose={() => (showArchiveGifModal = false)}
+      />
+    </div>
+  {/if}
+
+  <!-- 2/3/4-Up Synchronized Zoom & Pan Cull/Compare Modal -->
+  {#if showQuadCompareModal}
+    <div class="no-print">
+      <PhotoQuadCompareModal
+        activePath={session?.sourcePath ?? null}
+        folderPath={session?.folderPath ?? null}
+        siblings={sortedSiblings}
+        onSelectWinner={(winnerPath) => {
+          showQuadCompareModal = false;
+          workspaceMode = 'viewer';
+          void handleOpenPath(winnerPath);
+        }}
+        onNotify={flashToast}
+        onClose={() => (showQuadCompareModal = false)}
+      />
+    </div>
+  {/if}
+
+  <!-- Hidden Local Audio Element for Slideshow Background Music -->
+  <audio
+    bind:this={bgmAudioEl}
+    src={bgmObjectUrl ?? undefined}
+    loop
+    preload="auto"
+    class="no-print"
+    style="display: none;"
+  ></audio>
 
   <!-- Dedicated 300 DPI Composed A4 Print Sheet (Visible Only During @media print) -->
   {#if dedicatedPrintSheetUrl}
@@ -6125,21 +6821,82 @@
   }
 
   .pe-canvas-wrap.slide-fade {
-    animation: slideFadeIn 320ms ease-out;
+    animation: slideFadeIn 340ms ease-out;
+  }
+
+  .pe-canvas-wrap.slide-push {
+    animation: slidePushIn 380ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .pe-canvas-wrap.slide-zoom {
-    animation: slideZoomIn 360ms cubic-bezier(0.16, 1, 0.3, 1);
+    animation: slideZoomIn 380ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .pe-canvas-wrap.slide-blinds {
+    animation: slideBlindsIn 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .pe-canvas-wrap.slide-flip3d {
+    transform-style: preserve-3d;
+    animation: slideFlip3dIn 460ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   @keyframes slideFadeIn {
-    from { opacity: 0.25; }
-    to { opacity: 1; }
+    from {
+      opacity: 0.18;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes slidePushIn {
+    from {
+      opacity: 0.22;
+      translate: 64px 0;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
   }
 
   @keyframes slideZoomIn {
-    from { opacity: 0.2; scale: 0.96; }
-    to { opacity: 1; scale: 1; }
+    from {
+      opacity: 0.2;
+      scale: 0.94;
+    }
+    to {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+
+  @keyframes slideBlindsIn {
+    0% {
+      opacity: 0.25;
+      clip-path: inset(0 100% 0 0);
+    }
+    55% {
+      opacity: 0.92;
+    }
+    100% {
+      opacity: 1;
+      clip-path: inset(0 0 0 0);
+    }
+  }
+
+  @keyframes slideFlip3dIn {
+    from {
+      opacity: 0.2;
+      rotate: 0 1 0 -68deg;
+      scale: 0.95;
+    }
+    to {
+      opacity: 1;
+      rotate: 0 1 0 0deg;
+      scale: 1;
+    }
   }
 
   .pe-anim-img {
@@ -6270,8 +7027,9 @@
     white-space: nowrap;
   }
 
-  /* Slideshow & Dirty Save Floating Banners */
+  /* Slideshow, Archive Direct Comic Reader & Dirty Save Floating Banners */
   .pe-slideshow-bar,
+  .pe-archive-bar,
   .pe-dirty-banner {
     position: absolute;
     top: 14px;
@@ -6287,7 +7045,28 @@
     color: #f8fafc;
     font-size: 12px;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
+    max-width: calc(100% - 28px);
+    overflow-x: auto;
+    scrollbar-width: none;
     z-index: 30;
+  }
+
+  .pe-slideshow-bar::-webkit-scrollbar,
+  .pe-archive-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pe-archive-title {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pe-ss-bgm-range {
+    width: 72px;
+    accent-color: #3b82f6;
+    cursor: pointer;
   }
 
   .pe-ss-dot {

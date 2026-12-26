@@ -1,7 +1,13 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
-  import { thumbUrl } from '../lib/api';
+  import { subscribeEvent, thumbUrl } from '../lib/api';
+  import {
+    dragOutCaptureFile,
+    dragOutExistingFile,
+    listAnnotationProjectKeys,
+    openAnnotationProjectInAnnotator,
+  } from '../lib/apiCaptureUltimate';
   import { modalFocus } from '../lib/uiUtils';
   import {
     formatFileSize,
@@ -240,6 +246,150 @@
   let clearArmTimer: ReturnType<typeof setTimeout> | null = null;
   let batchDeleteArmed = $state(false);
   let batchDeleteArmTimer: ReturnType<typeof setTimeout> | null = null;
+  const DRAG_OUT_THRESHOLD_PX = 6;
+  let editableProjectKeys = $state<Set<string>>(new Set());
+  let projectLookupSeq = 0;
+  let unlistenProjectsUpdated: (() => void) | null = null;
+  let thumbDragCleanup: (() => void) | null = null;
+  let historyActionTip = $state('');
+  let historyTipTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showHistoryTip(msg: string): void {
+    historyActionTip = msg;
+    if (historyTipTimer) clearTimeout(historyTipTimer);
+    historyTipTimer = setTimeout(() => {
+      historyActionTip = '';
+      historyTipTimer = null;
+    }, 2400);
+  }
+
+  function itemCandidateProjectKeys(item: CaptureHistoryItem): string[] {
+    return [item.id, item.filePath, item.frameId].filter((v) => Boolean(v && v.trim()));
+  }
+
+  function hasEditableVectorProject(item: CaptureHistoryItem): boolean {
+    if (!isImageKind(item.kind)) return false;
+    return itemCandidateProjectKeys(item).some((k) => editableProjectKeys.has(k));
+  }
+
+  function resolveEditableProjectKey(item: CaptureHistoryItem): string {
+    for (const k of itemCandidateProjectKeys(item)) {
+      if (editableProjectKeys.has(k)) return k;
+    }
+    return item.id || item.filePath || item.frameId;
+  }
+
+  async function refreshVisibleEditableProjects(entries: Array<{ item: CaptureHistoryItem }>): Promise<void> {
+    const seq = ++projectLookupSeq;
+    const keys: string[] = [];
+    for (const entry of entries) {
+      if (!isImageKind(entry.item.kind)) continue;
+      for (const k of itemCandidateProjectKeys(entry.item)) {
+        if (!keys.includes(k)) keys.push(k);
+      }
+    }
+    if (keys.length === 0) {
+      if (seq === projectLookupSeq) editableProjectKeys = new Set();
+      return;
+    }
+    const matched = await listAnnotationProjectKeys(keys).catch(() => [] as string[]);
+    if (seq === projectLookupSeq) {
+      editableProjectKeys = new Set(matched);
+    }
+  }
+
+  async function handleOpenVectorLayers(item: CaptureHistoryItem): Promise<void> {
+    try {
+      await openAnnotationProjectInAnnotator(resolveEditableProjectKey(item));
+      showHistoryTip(`已载入「${item.title}」非破坏矢量图层，可自由移动、改字或删打码`);
+    } catch (err) {
+      showHistoryTip(`打开矢量图层失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function triggerHistoryFileDragOut(item: CaptureHistoryItem): Promise<void> {
+    try {
+      if (item.filePath && item.filePath.trim()) {
+        await dragOutExistingFile(item.filePath, item.id);
+      } else {
+        await dragOutCaptureFile({
+          itemId: item.id,
+          frameId: item.frameId || null,
+          filePath: item.filePath || null,
+        });
+      }
+    } catch {
+      try {
+        await dragOutCaptureFile({
+          itemId: item.id,
+          frameId: item.frameId || null,
+          filePath: item.filePath || null,
+        });
+      } catch (err) {
+        showHistoryTip(`直拖发送文件未完成：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  function handleHistoryThumbPointerDown(e: PointerEvent, item: CaptureHistoryItem): void {
+    if (e.button !== 0 || stitchMode) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button')) return;
+
+    if (thumbDragCleanup) {
+      thumbDragCleanup();
+      thumbDragCleanup = null;
+    }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let triggered = false;
+
+    const cleanup = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (thumbDragCleanup === cleanup) {
+        thumbDragCleanup = null;
+      }
+    };
+
+    const onMove = (pe: PointerEvent): void => {
+      if (triggered) return;
+      if (Math.hypot(pe.clientX - startX, pe.clientY - startY) > DRAG_OUT_THRESHOLD_PX) {
+        triggered = true;
+        cleanup();
+        void triggerHistoryFileDragOut(item);
+      }
+    };
+
+    const onUp = (): void => {
+      cleanup();
+    };
+
+    thumbDragCleanup = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  onMount(() => {
+    let active = true;
+    void subscribeEvent('annotation-projects-updated', () => {
+      if (active) {
+        void refreshVisibleEditableProjects(visibleEntries);
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unlistenProjectsUpdated = fn;
+    });
+    return () => {
+      active = false;
+      if (unlistenProjectsUpdated) {
+        unlistenProjectsUpdated();
+        unlistenProjectsUpdated = null;
+      }
+    };
+  });
 
   function resetBatchDeleteArm(): void {
     batchDeleteArmed = false;
@@ -277,6 +427,18 @@
     if (clearArmTimer) {
       clearTimeout(clearArmTimer);
       clearArmTimer = null;
+    }
+    if (historyTipTimer) {
+      clearTimeout(historyTipTimer);
+      historyTipTimer = null;
+    }
+    if (thumbDragCleanup) {
+      thumbDragCleanup();
+      thumbDragCleanup = null;
+    }
+    if (unlistenProjectsUpdated) {
+      unlistenProjectsUpdated();
+      unlistenProjectsUpdated = null;
     }
     resetBatchDeleteArm();
   });
@@ -330,6 +492,11 @@
 
   const visibleEntries = $derived(displayEntries.slice(0, visibleLimit));
   const remainingEntryCount = $derived(Math.max(0, displayEntries.length - visibleEntries.length));
+
+  $effect(() => {
+    const entries = visibleEntries;
+    void refreshVisibleEditableProjects(entries);
+  });
 
   const compiledHighlight = $derived.by<{ re: RegExp; lowerSet: Set<string> } | null>(() => {
     const terms = keyword
@@ -917,6 +1084,10 @@
       </div>
   </div>
 
+  {#if historyActionTip}
+    <div class="pro-search-hint card" role="status">{historyActionTip}</div>
+  {/if}
+
   {#if !isPro && keyword.trim().length > 0}
     <div class="pro-search-hint card" role="note">
       <span>当前免费版仅匹配标题与文件名；升级专业版即可秒搜全部截图画面里的中英文文字。</span>
@@ -995,12 +1166,19 @@
               </span>
             </button>
           {:else}
-            <div class="thumb-wrap">
+            {@const hasVectorProj = hasEditableVectorProject(item)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="thumb-wrap thumb-draggable"
+              title="按住缩略图可直拖发送文件到聊天窗口、文档或桌面"
+              onpointerdown={(e) => handleHistoryThumbPointerDown(e, item)}
+            >
               {#if item.frameId}
                 <img
                   src={thumbUrl(item.frameId)}
                   alt={item.title}
                   class="thumb-img"
+                  draggable="false"
                   loading="lazy"
                   decoding="async"
                 />
@@ -1012,9 +1190,20 @@
               {/if}
 
               <span class="kind-pill">{kindLabel(item.kind)}</span>
+              {#if hasVectorProj}
+                <span
+                  class="layer-editable-pill"
+                  title="已保存纯净底图与非破坏矢量标注图层，可随时二次移箭头、改字、删打码"
+                >
+                  图层可改
+                </span>
+              {/if}
               {#if isImageKind(item.kind) && item.ocrIndexed}
                 <span class="indexed-pill" title="已建立本地文字搜索索引">字</span>
               {/if}
+              <span class="drag-grip-pill" aria-hidden="true">
+                ⠿ 按住缩略图可直拖发送文件
+              </span>
               {#if onToggleStar}
                 <button
                   type="button"
@@ -1114,6 +1303,17 @@
                   贴图
                 </button>
                 {#if isImageKind(item.kind)}
+                  {#if hasEditableVectorProject(item)}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      title="还原纯净无损底图与全部可编辑矢量标注图层（移箭头、改文字、删打码、换样机外壳）"
+                      aria-label={`二次编辑 ${item.title} 的非破坏矢量图层`}
+                      onclick={() => void handleOpenVectorLayers(item)}
+                    >
+                      二次编辑图层
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="btn btn-sm btn-secondary"
@@ -1654,6 +1854,53 @@
 
   .thumb-selectable {
     cursor: pointer;
+  }
+
+  .thumb-draggable {
+    cursor: grab;
+    user-select: none;
+  }
+
+  .thumb-draggable:active {
+    cursor: grabbing;
+  }
+
+  .layer-editable-pill {
+    position: absolute;
+    top: 8px;
+    inset-inline-start: 62px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(5, 150, 105, 0.92);
+    color: #ecfdf5;
+    border: 1px solid rgba(110, 231, 183, 0.45);
+    pointer-events: none;
+  }
+
+  .drag-grip-pill {
+    position: absolute;
+    inset-inline-start: 8px;
+    bottom: 8px;
+    max-width: calc(100% - 48px);
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    background: rgba(15, 23, 42, 0.78);
+    color: #e2e8f0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0.86;
+    pointer-events: none;
+    transition: opacity 130ms ease, background-color 130ms ease;
+  }
+
+  .hist-card:hover .drag-grip-pill {
+    opacity: 1;
+    background: rgba(15, 23, 42, 0.92);
   }
 
   .thumb-img {

@@ -1,9 +1,11 @@
 use crate::commands::capture::{
-    open_frame_in_reannotate_overlay_async, save_frame_with_policy, CaptureActionResponse,
+    open_frame_in_reannotate_overlay_async, save_frame_with_policy, scroll_coordinator_slot,
+    stop_external_scroll_driver_internal, CaptureActionResponse,
 };
 use crate::commands::pin::create_and_open_pin;
 use crate::state::{ActiveScrollSession, AppState};
 use crate::windows;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use pinshot_core::stitch::{detect_active_scroll_subviewport, ScrollSubViewport};
 use pinshot_core::{
     apply_keep_ranges_to_clip_segments, build_default_studio_project,
@@ -34,6 +36,7 @@ use pinshot_platform::{
     encode_rgba_png_fast, get_cursor_position_physical, get_window_bounds_by_id, list_displays,
     list_recordable_windows as platform_list_windows, now_epoch_ms, select_display_for_cursor,
 };
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -430,6 +433,22 @@ pub async fn start_scroll_capture(
         }
     };
 
+    stop_external_scroll_driver_internal();
+    if let Ok(mut coord) = scroll_coordinator_slot().lock() {
+        if let Some(prev_h) = coord.horizontal_session.take() {
+            tauri::async_runtime::spawn_blocking(move || prev_h.cancel());
+        }
+        coord.direction = "vertical".to_string();
+        coord.last_display_id = if all_displays.is_empty() {
+            display_id
+        } else {
+            Some(target_display.display_id)
+        };
+        coord.last_origin = (target_display.x, target_display.y);
+        coord.last_scale = target_display.scale_factor;
+        coord.last_region = region;
+        coord.last_max_span = max_h;
+    }
     let prev_session = state
         .scroll_session
         .lock()
@@ -473,14 +492,25 @@ pub async fn start_scroll_capture(
 pub async fn get_scroll_progress(
     state: State<'_, AppState>,
 ) -> Result<ScrollStitchProgress, String> {
+    let mut external_active = false;
+    if let Ok(coord) = scroll_coordinator_slot().lock() {
+        if let Some(ref h_sess) = coord.horizontal_session {
+            return Ok(h_sess.progress_snapshot());
+        }
+        external_active = coord.direction == "vertical" && !coord.session_driver_idle();
+    }
     let guard = state
         .scroll_session
         .lock()
         .map_err(|_| "scroll_session lock poisoned".to_string())?;
-    Ok(guard
+    let mut snap = guard
         .as_ref()
         .map(ActiveScrollSession::progress_snapshot)
-        .unwrap_or_default())
+        .unwrap_or_default();
+    if external_active {
+        snap.auto_scroll_active = true;
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -488,6 +518,17 @@ pub fn toggle_scroll_auto(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<ScrollStitchProgress, String> {
+    if !enabled {
+        stop_external_scroll_driver_internal();
+    }
+    if let Ok(coord) = scroll_coordinator_slot().lock() {
+        if let Some(ref h_sess) = coord.horizontal_session {
+            return Ok(h_sess.set_auto_driver(
+                enabled,
+                crate::commands::capture::ScrollSpeedPreset::Normal,
+            ));
+        }
+    }
     let guard = state
         .scroll_session
         .lock()
@@ -505,7 +546,10 @@ pub async fn finish_scroll_capture(
     action: String,
     target_path: Option<String>,
 ) -> Result<CaptureActionResponse, String> {
-    let had_session = state.is_scroll_capture_active();
+    let had_horizontal = scroll_coordinator_slot()
+        .lock()
+        .is_ok_and(|c| c.horizontal_session.is_some());
+    let had_session = had_horizontal || state.is_scroll_capture_active();
     let result = finish_scroll_capture_inner(app.clone(), state, action, target_path).await;
     if let Err(err) = &result {
         // The scroll HUD is hidden before stitching starts, so without this the user would see
@@ -524,18 +568,34 @@ async fn finish_scroll_capture_inner(
     action: String,
     target_path: Option<String>,
 ) -> Result<CaptureActionResponse, String> {
-    let session = state
-        .scroll_session
+    stop_external_scroll_driver_internal();
+    let taken_horizontal = scroll_coordinator_slot()
         .lock()
-        .map_err(|_| "scroll_session lock poisoned".to_string())?
-        .take()
-        .ok_or_else(|| "当前没有可完成的长截图会话".to_string())?;
+        .ok()
+        .and_then(|mut c| c.horizontal_session.take());
+
+    let (is_horizontal, v_session_opt) = if taken_horizontal.is_some() {
+        (true, None)
+    } else {
+        let s = state
+            .scroll_session
+            .lock()
+            .map_err(|_| "scroll_session lock poisoned".to_string())?
+            .take()
+            .ok_or_else(|| "当前没有可完成的长截图会话".to_string())?;
+        (false, Some(s))
+    };
 
     windows::hide_scroll_hud(&app);
     windows::hide_recording_border(&app);
     let _ = app.emit("scroll-hud-updated", true);
-    let compose_res =
-        tauri::async_runtime::spawn_blocking(move || session.finish_and_compose()).await;
+    let compose_res = if let Some(h_sess) = taken_horizontal {
+        tauri::async_runtime::spawn_blocking(move || h_sess.finish_and_compose()).await
+    } else if let Some(session) = v_session_opt {
+        tauri::async_runtime::spawn_blocking(move || session.finish_and_compose()).await
+    } else {
+        return Err("当前没有可完成的长截图会话".to_string());
+    };
     windows::restore_pins_after_scroll(&app);
     let (frame, _prog) = compose_res.map_err(|e| format!("拼接长截图线程异常: {e}"))??;
 
@@ -543,11 +603,16 @@ async fn finish_scroll_capture_inner(
     let frame_arc = Arc::new(frame);
     let app_hist = app.clone();
     let frame_hist = Arc::clone(&frame_arc);
+    let hist_prefix = if is_horizontal {
+        "横向宽表长图"
+    } else {
+        "滚动长截图"
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_hist.state::<AppState>();
         st.save_capture_to_history_if_enabled(
             &frame_hist,
-            &format!("滚动长截图 ({}×{})", frame_hist.width, frame_hist.height),
+            &format!("{hist_prefix} ({}×{})", frame_hist.width, frame_hist.height),
             CaptureHistoryKind::LongScreenshot,
             "",
         );
@@ -666,6 +731,14 @@ pub async fn cancel_scroll_capture(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    stop_external_scroll_driver_internal();
+    let taken_h = scroll_coordinator_slot()
+        .lock()
+        .ok()
+        .and_then(|mut c| c.horizontal_session.take());
+    if let Some(h_sess) = taken_h {
+        let _ = tauri::async_runtime::spawn_blocking(move || h_sess.cancel()).await;
+    }
     let taken = state
         .scroll_session
         .lock()
@@ -1254,6 +1327,17 @@ pub async fn start_screen_recording(
     );
     start_cursor_trajectory_session(&app, &cfg, target_display.as_ref());
     spawn_recording_vu_emitter(&app, &state);
+    record_active_pip_target_video_path(&st.output_file_path);
+    let _ = app.emit(
+        "camera-pip-recording-sync",
+        &CameraPipRecordingSyncPayload {
+            active: true,
+            paused: false,
+            canceled: false,
+            video_path: st.output_file_path.clone(),
+            started_at: st.started_at,
+        },
+    );
     let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
     Ok(st)
 }
@@ -1378,6 +1462,26 @@ pub async fn stop_screen_recording(
             RecordingWorkflowMode::Studio,
             String::new(),
         ));
+
+    let active_pip_video_path = state
+        .recording_state
+        .lock()
+        .ok()
+        .map(|rs| rs.output_file_path.clone())
+        .unwrap_or_default();
+    if !active_pip_video_path.is_empty() {
+        record_active_pip_target_video_path(&active_pip_video_path);
+    }
+    let _ = app.emit(
+        "camera-pip-recording-sync",
+        &CameraPipRecordingSyncPayload {
+            active: false,
+            paused: false,
+            canceled: false,
+            video_path: active_pip_video_path,
+            started_at: 0,
+        },
+    );
 
     state.stop_recording_vu_emitter();
     let _ = take_and_stop_cursor_trajectory(0);
@@ -1668,6 +1772,22 @@ pub async fn cancel_screen_recording(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let canceled_pip_path = state
+        .recording_state
+        .lock()
+        .ok()
+        .map(|rs| rs.output_file_path.clone())
+        .unwrap_or_default();
+    let _ = app.emit(
+        "camera-pip-recording-sync",
+        &CameraPipRecordingSyncPayload {
+            active: false,
+            paused: false,
+            canceled: true,
+            video_path: canceled_pip_path,
+            started_at: 0,
+        },
+    );
     state.stop_recording_vu_emitter();
     let _ = take_and_stop_cursor_trajectory(0);
     crate::commands::live_assist::stop_live_assist_overlay_session(&app);
@@ -3197,6 +3317,446 @@ pub fn import_srt_captions(srt_text: String) -> Result<Vec<StudioCaptionCue>, St
 #[tauri::command]
 pub fn export_srt_captions(cues: Vec<StudioCaptionCue>) -> Result<String, String> {
     Ok(core_export_srt_captions(&cues))
+}
+
+// --- Item 10: Synchronized Camera PiP Sidecar & Post-Production Studio Track ---
+
+static LAST_PIP_TARGET_VIDEO_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn last_pip_video_path_slot() -> &'static Mutex<Option<PathBuf>> {
+    LAST_PIP_TARGET_VIDEO_PATH.get_or_init(|| Mutex::new(None))
+}
+
+fn record_active_pip_target_video_path(raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = last_pip_video_path_slot().lock() {
+        *guard = Some(PathBuf::from(trimmed));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraPipRecordingSyncPayload {
+    pub active: bool,
+    pub paused: bool,
+    pub canceled: bool,
+    pub video_path: String,
+    pub started_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraPipHiddenRange {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraPipTrackInfo {
+    pub version: u32,
+    pub video_path: String,
+    pub pip_video_path: String,
+    pub pip_media_id: String,
+    pub enabled: bool,
+    pub corner: String,
+    pub scale: f32,
+    pub shape: String,
+    pub mirrored: bool,
+    #[serde(default)]
+    pub bokeh_mode: String,
+    #[serde(default)]
+    pub beauty_enabled: bool,
+    #[serde(default)]
+    pub hidden_segment_ids: Vec<String>,
+    #[serde(default)]
+    pub hidden_ranges: Vec<CameraPipHiddenRange>,
+    pub duration_ms: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveCameraPipSidecarRequest {
+    #[serde(default)]
+    pub video_path: Option<String>,
+    #[serde(default)]
+    pub webm_base64: Option<String>,
+    #[serde(default)]
+    pub local_pip_video_path: Option<String>,
+    #[serde(default)]
+    pub corner: Option<String>,
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub mirrored: Option<bool>,
+    #[serde(default)]
+    pub bokeh_mode: Option<String>,
+    #[serde(default)]
+    pub beauty_enabled: Option<bool>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCameraPipTrackRequest {
+    #[serde(default)]
+    pub video_path: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub corner: Option<String>,
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub mirrored: Option<bool>,
+    #[serde(default)]
+    pub hidden_segment_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub hidden_ranges: Option<Vec<CameraPipHiddenRange>>,
+}
+
+pub(crate) fn camera_pip_meta_sidecar_path(video_path: &Path) -> PathBuf {
+    let mut os = video_path.as_os_str().to_os_string();
+    os.push(".cam.json");
+    PathBuf::from(os)
+}
+
+pub(crate) fn camera_pip_webm_sidecar_path(video_path: &Path) -> PathBuf {
+    let mut os = video_path.as_os_str().to_os_string();
+    os.push(".cam.webm");
+    PathBuf::from(os)
+}
+
+fn normalize_pip_corner(raw: Option<&str>) -> String {
+    match raw.unwrap_or("bottom_right").trim().to_ascii_lowercase().as_str() {
+        "bottom_left" | "左下" => "bottom_left".to_string(),
+        "top_left" | "左上" => "top_left".to_string(),
+        "top_right" | "右上" => "top_right".to_string(),
+        _ => "bottom_right".to_string(),
+    }
+}
+
+fn normalize_pip_shape(raw: Option<&str>) -> String {
+    match raw.unwrap_or("circle").trim().to_ascii_lowercase().as_str() {
+        "superellipse" | "rounded" | "超椭圆圆角" => "superellipse".to_string(),
+        "portrait" | "wide" | "竖屏半身" => "portrait".to_string(),
+        _ => "circle".to_string(),
+    }
+}
+
+fn resolve_pip_host_video_path(state: &AppState, explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(raw);
+        if pb.is_file() || pb.parent().is_some_and(Path::is_dir) {
+            return Ok(pb);
+        }
+        if let Some(found) = state.resolve_existing_media_path(raw, CaptureHistoryKind::Recording) {
+            return Ok(found);
+        }
+    }
+    if let Ok(rs) = state.recording_state.lock() {
+        let active = rs.output_file_path.trim();
+        if !active.is_empty() {
+            return Ok(PathBuf::from(active));
+        }
+    }
+    if let Ok(guard) = last_pip_video_path_slot().lock() {
+        if let Some(ref p) = *guard {
+            return Ok(p.clone());
+        }
+    }
+    let fallback = resolve_target_video_path(state, None)?;
+    Ok(PathBuf::from(fallback))
+}
+
+#[tauri::command]
+pub async fn save_camera_pip_sidecar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: SaveCameraPipSidecarRequest,
+) -> Result<CameraPipTrackInfo, String> {
+    let host_video_pb = resolve_pip_host_video_path(&state, request.video_path.as_deref())?;
+    let app_data_dir = state.app_data_dir.clone();
+    let app_bg = app.clone();
+
+    let info = tauri::async_runtime::spawn_blocking(move || -> Result<CameraPipTrackInfo, String> {
+        let st = app_bg.state::<AppState>();
+        let webm_dst = camera_pip_webm_sidecar_path(&host_video_pb);
+        let safe_webm = crate::state::validate_export_target_path(
+            &webm_dst.to_string_lossy(),
+            &["webm", "mp4"],
+            &app_data_dir,
+        )?;
+        if let Some(parent) = safe_webm.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        if let Some(ref raw_b64) = request
+            .webm_base64
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let payload_str = raw_b64
+                .split_once(',')
+                .map(|(_, rhs)| rhs)
+                .unwrap_or(raw_b64.as_str());
+            const MAX_PIP_WEBM_BYTES: usize = 256 * 1024 * 1024;
+            if payload_str.len() > (MAX_PIP_WEBM_BYTES * 4) / 3 + 64 {
+                return Err("摄像头画中画轨文件超出安全上限".to_string());
+            }
+            let bytes = BASE64_STANDARD
+                .decode(payload_str.trim())
+                .map_err(|e| format!("解析摄像头画中画视频流失败: {e}"))?;
+            if bytes.is_empty() {
+                return Err("摄像头画中画录制数据为空".to_string());
+            }
+            fs::write(&safe_webm, &bytes)
+                .map_err(|e| format!("保存摄像头画中画视频文件失败: {e}"))?;
+        } else if let Some(ref src_local) = request
+            .local_pip_video_path
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let norm_src = crate::commands::capture::normalize_local_image_path(src_local);
+            let src_pb = PathBuf::from(&norm_src);
+            let ext_ok = src_pb
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "webm" | "mp4" | "mov" | "mkv"
+                    )
+                });
+            if !src_pb.is_file() || !ext_ok {
+                return Err("所选摄像头画中画视频文件无效（支持 WebM / MP4 / MOV）".to_string());
+            }
+            fs::copy(&src_pb, &safe_webm)
+                .map_err(|e| format!("导入摄像头画中画视频失败: {e}"))?;
+        } else if !safe_webm.is_file() {
+            return Err("未提供摄像头画中画视频流或导入文件".to_string());
+        }
+
+        let pip_media_id = st.register_media_file(&safe_webm);
+        let meta_dst = camera_pip_meta_sidecar_path(&host_video_pb);
+        let safe_meta = crate::state::validate_export_target_path(
+            &meta_dst.to_string_lossy(),
+            &["json"],
+            &app_data_dir,
+        )?;
+
+        let existing_opt = fs::read_to_string(&safe_meta)
+            .ok()
+            .and_then(|s| serde_json::from_str::<CameraPipTrackInfo>(&s).ok());
+
+        let track = CameraPipTrackInfo {
+            version: 1,
+            video_path: host_video_pb.to_string_lossy().into_owned(),
+            pip_video_path: safe_webm.to_string_lossy().into_owned(),
+            pip_media_id,
+            enabled: true,
+            corner: normalize_pip_corner(
+                request
+                    .corner
+                    .as_deref()
+                    .or_else(|| existing_opt.as_ref().map(|e| e.corner.as_str())),
+            ),
+            scale: request
+                .scale
+                .or_else(|| existing_opt.as_ref().map(|e| e.scale))
+                .unwrap_or(1.0)
+                .clamp(0.7, 1.6),
+            shape: normalize_pip_shape(
+                request
+                    .shape
+                    .as_deref()
+                    .or_else(|| existing_opt.as_ref().map(|e| e.shape.as_str())),
+            ),
+            mirrored: request
+                .mirrored
+                .or_else(|| existing_opt.as_ref().map(|e| e.mirrored))
+                .unwrap_or(true),
+            bokeh_mode: request
+                .bokeh_mode
+                .or_else(|| existing_opt.as_ref().map(|e| e.bokeh_mode.clone()))
+                .unwrap_or_else(|| "bokeh".to_string()),
+            beauty_enabled: request
+                .beauty_enabled
+                .or_else(|| existing_opt.as_ref().map(|e| e.beauty_enabled))
+                .unwrap_or(false),
+            hidden_segment_ids: existing_opt
+                .as_ref()
+                .map(|e| e.hidden_segment_ids.clone())
+                .unwrap_or_default(),
+            hidden_ranges: existing_opt
+                .as_ref()
+                .map(|e| e.hidden_ranges.clone())
+                .unwrap_or_default(),
+            duration_ms: request
+                .duration_ms
+                .or_else(|| existing_opt.as_ref().map(|e| e.duration_ms))
+                .unwrap_or(0),
+            updated_at: now_epoch_ms(),
+        };
+
+        let json = serde_json::to_string_pretty(&track)
+            .map_err(|e| format!("序列化摄像头画中画轨道元数据失败: {e}"))?;
+        fs::write(&safe_meta, json)
+            .map_err(|e| format!("写入摄像头画中画轨道元数据失败: {e}"))?;
+        Ok(track)
+    })
+    .await
+    .map_err(|e| format!("保存摄像头画中画轨道线程异常: {e}"))??;
+
+    let _ = app.emit("camera-pip-sidecar-updated", &info);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn load_camera_pip_sidecar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_path: Option<String>,
+) -> Result<Option<CameraPipTrackInfo>, String> {
+    let Ok(host_video_pb) = resolve_pip_host_video_path(&state, video_path.as_deref()) else {
+        return Ok(None);
+    };
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<CameraPipTrackInfo>, String> {
+        let st = app_bg.state::<AppState>();
+        let webm_p = camera_pip_webm_sidecar_path(&host_video_pb);
+        let meta_p = camera_pip_meta_sidecar_path(&host_video_pb);
+        if !webm_p.is_file() {
+            return Ok(None);
+        }
+        let pip_media_id = st.register_media_file(&webm_p);
+        if meta_p.is_file() {
+            if let Ok(raw) = fs::read_to_string(&meta_p) {
+                if let Ok(mut parsed) = serde_json::from_str::<CameraPipTrackInfo>(&raw) {
+                    parsed.video_path = host_video_pb.to_string_lossy().into_owned();
+                    parsed.pip_video_path = webm_p.to_string_lossy().into_owned();
+                    parsed.pip_media_id = pip_media_id;
+                    parsed.scale = parsed.scale.clamp(0.7, 1.6);
+                    parsed.corner = normalize_pip_corner(Some(&parsed.corner));
+                    parsed.shape = normalize_pip_shape(Some(&parsed.shape));
+                    return Ok(Some(parsed));
+                }
+            }
+        }
+        Ok(Some(CameraPipTrackInfo {
+            version: 1,
+            video_path: host_video_pb.to_string_lossy().into_owned(),
+            pip_video_path: webm_p.to_string_lossy().into_owned(),
+            pip_media_id,
+            enabled: true,
+            corner: "bottom_right".to_string(),
+            scale: 1.0,
+            shape: "circle".to_string(),
+            mirrored: true,
+            bokeh_mode: "off".to_string(),
+            beauty_enabled: false,
+            hidden_segment_ids: Vec::new(),
+            hidden_ranges: Vec::new(),
+            duration_ms: 0,
+            updated_at: now_epoch_ms(),
+        }))
+    })
+    .await
+    .map_err(|e| format!("加载摄像头画中画轨道线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn update_camera_pip_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: UpdateCameraPipTrackRequest,
+) -> Result<CameraPipTrackInfo, String> {
+    let host_video_pb = resolve_pip_host_video_path(&state, request.video_path.as_deref())?;
+    let app_data_dir = state.app_data_dir.clone();
+    let app_bg = app.clone();
+
+    let updated = tauri::async_runtime::spawn_blocking(move || -> Result<CameraPipTrackInfo, String> {
+        let st = app_bg.state::<AppState>();
+        let webm_p = camera_pip_webm_sidecar_path(&host_video_pb);
+        if !webm_p.is_file() {
+            return Err("当前录屏没有关联的摄像头画中画轨文件".to_string());
+        }
+        let meta_p = camera_pip_meta_sidecar_path(&host_video_pb);
+        let safe_meta = crate::state::validate_export_target_path(
+            &meta_p.to_string_lossy(),
+            &["json"],
+            &app_data_dir,
+        )?;
+        let pip_media_id = st.register_media_file(&webm_p);
+
+        let mut track = fs::read_to_string(&safe_meta)
+            .ok()
+            .and_then(|s| serde_json::from_str::<CameraPipTrackInfo>(&s).ok())
+            .unwrap_or(CameraPipTrackInfo {
+                version: 1,
+                video_path: host_video_pb.to_string_lossy().into_owned(),
+                pip_video_path: webm_p.to_string_lossy().into_owned(),
+                pip_media_id: pip_media_id.clone(),
+                enabled: true,
+                corner: "bottom_right".to_string(),
+                scale: 1.0,
+                shape: "circle".to_string(),
+                mirrored: true,
+                bokeh_mode: "off".to_string(),
+                beauty_enabled: false,
+                hidden_segment_ids: Vec::new(),
+                hidden_ranges: Vec::new(),
+                duration_ms: 0,
+                updated_at: 0,
+            });
+
+        track.video_path = host_video_pb.to_string_lossy().into_owned();
+        track.pip_video_path = webm_p.to_string_lossy().into_owned();
+        track.pip_media_id = pip_media_id;
+        if let Some(en) = request.enabled {
+            track.enabled = en;
+        }
+        if let Some(ref c) = request.corner {
+            track.corner = normalize_pip_corner(Some(c));
+        }
+        if let Some(sc) = request.scale {
+            track.scale = sc.clamp(0.7, 1.6);
+        }
+        if let Some(ref sh) = request.shape {
+            track.shape = normalize_pip_shape(Some(sh));
+        }
+        if let Some(m) = request.mirrored {
+            track.mirrored = m;
+        }
+        if let Some(ids) = request.hidden_segment_ids {
+            track.hidden_segment_ids = ids;
+        }
+        if let Some(ranges) = request.hidden_ranges {
+            track.hidden_ranges = ranges;
+        }
+        track.updated_at = now_epoch_ms();
+
+        let json = serde_json::to_string_pretty(&track)
+            .map_err(|e| format!("序列化摄像头画中画轨道配置失败: {e}"))?;
+        fs::write(&safe_meta, json)
+            .map_err(|e| format!("保存摄像头画中画轨道配置失败: {e}"))?;
+        Ok(track)
+    })
+    .await
+    .map_err(|e| format!("更新摄像头画中画轨道线程异常: {e}"))??;
+
+    let _ = app.emit("camera-pip-sidecar-updated", &updated);
+    Ok(updated)
 }
 
 // --- Cursor-Trajectory Smooth Bezier Auto-Zoom + PCM Audio Silence Auto-Cut + Scroll Sub-Viewport ---

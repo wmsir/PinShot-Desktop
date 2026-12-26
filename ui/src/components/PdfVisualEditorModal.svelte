@@ -8,6 +8,13 @@
     pickLocalImagePath,
     pickSaveFilePath,
   } from '../lib/api';
+  import {
+    docPdfFillForms,
+    docPdfInspectForms,
+    docPdfStampStraddleSeal,
+    type PdfAcroFormField,
+    type PdfFormFillItem,
+  } from '../lib/apiScannerVaultUltimate';
 
   export type PdfStampShape = 'circle' | 'oval' | 'rect';
   export type PdfAnnotationKind =
@@ -67,7 +74,7 @@
     annotations: PdfPageAnnotation[];
   }
 
-  type EditorTool = 'select' | PdfAnnotationKind;
+  type EditorTool = 'select' | PdfAnnotationKind | 'straddle';
 
   interface Props {
     open: boolean;
@@ -126,6 +133,19 @@
   let stampHasStar = $state(true);
   let stampSizeNorm = $state(0.22);
 
+  // Multi-Page Contract Straddle Seal & Tamper-Evident Digest State
+  let straddleEnabled = $state(false);
+  let straddleYCenterNorm = $state(0.5);
+  let straddleSizeNorm = $state(0.24);
+  let tamperSealEnabled = $state(false);
+  let lastTamperDigest = $state('');
+
+  // Interactive PDF Form (AcroForm) Inspector & Filler State
+  let showFormDrawer = $state(false);
+  let acroFields = $state<PdfAcroFormField[]>([]);
+  let formAddTamperSeal = $state(true);
+  let activeFormFieldName = $state('');
+
   // Dragging / Drawing on Canvas
   let overlayCanvasEl = $state<HTMLCanvasElement | null>(null);
   let dragPageFromIdx = $state<number | null>(null);
@@ -168,19 +188,41 @@
   });
 
   $effect(() => {
-    // Redraw canvas whenever active page, annotations, or live drag updates
+    // Redraw canvas whenever active page, annotations, straddle seal, form fields, or live drag updates
     const _p = activePage;
     const _ps = pointerStart;
     const _pc = pointerCurrent;
     const _ls = liveStroke;
     const _sel = selectedAnnId;
     const _asp = activeStageAspect;
+    const _stEn = straddleEnabled;
+    const _stY = straddleYCenterNorm;
+    const _stSz = straddleSizeNorm;
+    const _stTop = stampTopText;
+    const _stBot = stampBottomText;
+    const _stCtr = stampCenterText;
+    const _stShp = stampShape;
+    const _stStar = stampHasStar;
+    const _fd = showFormDrawer;
+    const _af = acroFields;
+    const _afSel = activeFormFieldName;
     void _p;
     void _ps;
     void _pc;
     void _ls;
     void _sel;
     void _asp;
+    void _stEn;
+    void _stY;
+    void _stSz;
+    void _stTop;
+    void _stBot;
+    void _stCtr;
+    void _stShp;
+    void _stStar;
+    void _fd;
+    void _af;
+    void _afSel;
     requestAnimationFrame(() => drawActiveOverlayCanvas());
   });
 
@@ -213,6 +255,12 @@
       activeIdx = 0;
       selectedAnnId = null;
       loadedForPath = path;
+      lastTamperDigest = '';
+      try {
+        acroFields = await docPdfInspectForms(path, pwd.trim() || null);
+      } catch {
+        acroFields = [];
+      }
     } catch (e) {
       const msg = String(e);
       localError = msg;
@@ -395,6 +443,12 @@
       if (hit) {
         movingAnnOffset = { id: hit.id, dx: pt.x - hit.x, dy: pt.y - hit.y };
       }
+      return;
+    }
+
+    if (activeTool === 'straddle') {
+      straddleEnabled = true;
+      straddleYCenterNorm = Math.max(0.1, Math.min(0.9, pt.y));
       return;
     }
 
@@ -801,6 +855,91 @@
 
     renderAnnotationsTo2dContext(ctx, cw, ch, activePage.annotations, 1, true);
 
+    // Draw live Multi-Page Contract Straddle Seal slice flush to right margin (1/N strip)
+    if (straddleEnabled && pages.length > 0) {
+      const nPages = Math.max(1, pages.length);
+      const minDim = Math.min(cw, ch);
+      const sealH = Math.max(44, minDim * straddleSizeNorm);
+      const masterW =
+        stampShape === 'oval'
+          ? sealH * 1.35
+          : stampShape === 'rect'
+            ? sealH * 1.25
+            : sealH;
+      const sx0 = (activeIdx * masterW) / nPages;
+      const sx1 = ((activeIdx + 1) * masterW) / nPages;
+      const stripW = Math.max(4, sx1 - sx0);
+      const dstX0 = cw - stripW;
+      const dstY0 = Math.max(0, Math.min(ch - sealH, ch * straddleYCenterNorm - sealH * 0.5));
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(dstX0, dstY0, stripW, sealH);
+      ctx.clip();
+      drawRedOfficialStampOnCtx(
+        ctx,
+        dstX0 - sx0,
+        dstY0,
+        masterW,
+        sealH,
+        {
+          shape: stampShape,
+          topText: stampTopText,
+          centerText: stampCenterText,
+          bottomText: stampBottomText,
+          colorHex: stampColor,
+          hasStar: stampHasStar,
+        },
+        0.88
+      );
+      ctx.restore();
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(220, 38, 38, 0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(dstX0, dstY0, stripW, sealH);
+      ctx.restore();
+    }
+
+    // Draw detected AcroForm field bounding boxes when form drawer is active
+    if (showFormDrawer && acroFields.length > 0) {
+      const pageIdx = activePage.sourcePageIndex ?? activeIdx;
+      for (const fld of acroFields) {
+        if (fld.pageIndex !== pageIdx) continue;
+        const [nx, ny, nw, nh] = fld.rectNorm;
+        const fx = nx * cw;
+        const fy = ny * ch;
+        const fw = Math.max(18, nw * cw);
+        const fh = Math.max(14, nh * ch);
+        const isSel = fld.name === activeFormFieldName;
+        ctx.save();
+        ctx.fillStyle = isSel ? 'rgba(37, 99, 235, 0.14)' : 'rgba(14, 165, 233, 0.08)';
+        ctx.fillRect(fx, fy, fw, fh);
+        ctx.strokeStyle = isSel ? '#2563EB' : '#0284C7';
+        ctx.lineWidth = isSel ? 2 : 1.3;
+        ctx.strokeRect(fx, fy, fw, fh);
+        if (fld.kind === 'checkbox') {
+          if (fld.checked) {
+            ctx.strokeStyle = '#1D4ED8';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(fx + fw * 0.2, fy + fh * 0.52);
+            ctx.lineTo(fx + fw * 0.44, fy + fh * 0.78);
+            ctx.lineTo(fx + fw * 0.82, fy + fh * 0.22);
+            ctx.stroke();
+          }
+        } else if (fld.value.trim()) {
+          const pxSz = Math.max(10, Math.min(16, Math.round(fh * 0.62)));
+          ctx.fillStyle = '#0F172A';
+          ctx.font = `600 ${pxSz}px "Microsoft YaHei", "PingFang SC", sans-serif`;
+          ctx.textBaseline = 'middle';
+          ctx.fillText(fld.value.trim(), fx + 3, fy + fh * 0.54);
+        }
+        ctx.restore();
+      }
+    }
+
     // Draw live rubberband / freehand stroke while dragging
     if (pointerStart && pointerCurrent) {
       ctx.save();
@@ -856,13 +995,88 @@
     return offscreen.toDataURL('image/png');
   }
 
+  async function inspectPdfFormsNow(): Promise<void> {
+    if (!pdfPath) return;
+    loadingMsg = '正在识别 PDF 交互式表单字段…';
+    localError = '';
+    try {
+      acroFields = await docPdfInspectForms(pdfPath, unlockPassword.trim() || null);
+      showFormDrawer = true;
+      if (acroFields.length === 0) {
+        onNotify?.('当前 PDF 未检出内置交互表单，您仍可使用「自由文字 / 涂改液改字」在任意位置填表');
+      } else {
+        onNotify?.(`已识别出 ${acroFields.length} 个 PDF 表单可填字段`);
+      }
+    } catch (e) {
+      localError = `识别 PDF 表单失败：${String(e)}`;
+    } finally {
+      loadingMsg = '';
+    }
+  }
+
+  function updateAcroFieldText(fieldName: string, val: string): void {
+    acroFields = acroFields.map((f) => (f.name === fieldName ? { ...f, value: val } : f));
+  }
+
+  function updateAcroFieldChecked(fieldName: string, checked: boolean): void {
+    acroFields = acroFields.map((f) =>
+      f.name === fieldName ? { ...f, checked, value: checked ? 'Yes' : 'Off' } : f
+    );
+  }
+
+  function focusAcroFieldPage(fld: PdfAcroFormField): void {
+    activeFormFieldName = fld.name;
+    const foundIdx = pages.findIndex((p) => p.sourcePageIndex === fld.pageIndex);
+    if (foundIdx >= 0) {
+      activeIdx = foundIdx;
+    }
+  }
+
+  async function exportFilledFormPdf(): Promise<void> {
+    if (!pdfPath) return;
+    const stem = fileBaseName(pdfPath).replace(/\.pdf$/i, '') || '表单填写文档';
+    const target = await pickSaveFilePath(`${stem}_已填表.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+
+    loadingMsg = '正在将填写的表单内容与防伪摘要写入标准 PDF…';
+    localError = '';
+    try {
+      const updates: PdfFormFillItem[] = acroFields.map((f) => ({
+        name: f.name,
+        value: f.value,
+        checked: f.kind === 'checkbox' ? f.checked : null,
+      }));
+      const res = await docPdfFillForms({
+        pdfPath,
+        password: unlockPassword.trim() || null,
+        updates,
+        addTamperSeal: formAddTamperSeal,
+        targetPath: target,
+      });
+      lastTamperDigest = res.sha256Digest;
+      const sealMsg = formAddTamperSeal
+        ? `（防伪摘要 SHA-256: ${res.sha256Digest.slice(0, 16)}…）`
+        : '';
+      onNotify?.(`已导出填写后的 PDF（共写入 ${res.filledCount} 项）${sealMsg}：${res.savedPath}`);
+      onSaved?.(res.savedPath);
+      onClose();
+    } catch (e) {
+      localError = `导出已填表 PDF 失败：${String(e)}`;
+    } finally {
+      loadingMsg = '';
+    }
+  }
+
   async function saveEditedPdf(): Promise<void> {
     if (!pdfPath || pages.length === 0) return;
     const stem = fileBaseName(pdfPath).replace(/\.pdf$/i, '') || 'PDF编辑文档';
-    const target = await pickSaveFilePath(`${stem}_已编辑.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    const suffix = straddleEnabled ? '_骑缝签章' : '_已编辑';
+    const target = await pickSaveFilePath(`${stem}${suffix}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
     if (!target) return;
 
-    loadingMsg = `正在合成 ${pages.length} 页排版、涂改与电子印章并导出标准 PDF…`;
+    loadingMsg = straddleEnabled
+      ? `正在跨 ${pages.length} 页连续切分合成骑缝公章并导出标准 PDF…`
+      : `正在合成 ${pages.length} 页排版、涂改与电子印章并导出标准 PDF…`;
     localError = '';
     try {
       const edits: PdfVisualPageEdit[] = pages.map((card) => ({
@@ -872,6 +1086,41 @@
         annotations: card.annotations,
         overlayPngBase64: buildHighResOverlayBase64(card),
       }));
+
+      if (straddleEnabled || tamperSealEnabled) {
+        const res = await docPdfStampStraddleSeal({
+          pdfPath,
+          password: unlockPassword.trim() || null,
+          edits,
+          straddleSeal: straddleEnabled
+            ? {
+                stamp: {
+                  shape: stampShape,
+                  topText: stampTopText,
+                  centerText: stampCenterText,
+                  bottomText: stampBottomText,
+                  colorHex: stampColor,
+                  hasStar: stampHasStar,
+                },
+                yCenterNorm: straddleYCenterNorm,
+                sealSizeNorm: straddleSizeNorm,
+                opacity: 0.88,
+              }
+            : null,
+          watermarkText: globalWatermark.trim() || null,
+          addTamperSeal: tamperSealEnabled,
+          targetPath: target,
+        });
+        lastTamperDigest = res.sha256Digest;
+        const digestHint = tamperSealEnabled
+          ? ` · 防伪核验摘要 ${res.sha256Digest.slice(0, 16)}…`
+          : '';
+        onNotify?.(`已保存骑缝签章 PDF（共 ${res.pageCount} 页${digestHint}）：${res.savedPath}`);
+        onSaved?.(res.savedPath);
+        onClose();
+        return;
+      }
+
       const saved = await docPdfApplyVisualEdits(
         pdfPath,
         unlockPassword.trim() || null,
@@ -916,6 +1165,22 @@
         <div class="editor-head-actions">
           <button
             type="button"
+            class={`btn btn-sm ${showFormDrawer ? 'btn-soft' : 'btn-secondary'}`}
+            aria-label="识别并填写 PDF 交互表单字段"
+            disabled={Boolean(loadingMsg)}
+            onclick={() => {
+              if (!showFormDrawer && acroFields.length === 0) {
+                void inspectPdfFormsNow();
+              } else {
+                showFormDrawer = !showFormDrawer;
+              }
+            }}
+          >
+            <Icon name="file-text" size={13} />
+            <span>表单填写{acroFields.length > 0 ? ` (${acroFields.length})` : ''}</span>
+          </button>
+          <button
+            type="button"
             class="btn btn-secondary btn-sm"
             aria-label="插入外部图片作为新页面"
             disabled={Boolean(loadingMsg)}
@@ -924,6 +1189,14 @@
             <Icon name="plus" size={13} />
             <span>插入图片页</span>
           </button>
+          <label class="opt-inline">
+            <input
+              type="checkbox"
+              aria-label="导出时附加 SHA-256 防伪核验签封"
+              bind:checked={tamperSealEnabled}
+            />
+            <span>防伪签封</span>
+          </label>
           <button
             type="button"
             class="btn btn-primary btn-sm"
@@ -932,7 +1205,7 @@
             onclick={saveEditedPdf}
           >
             <Icon name="save" size={13} />
-            <span>导出编辑后 PDF</span>
+            <span>{straddleEnabled ? '导出骑缝签章 PDF' : '导出编辑后 PDF'}</span>
           </button>
           <button
             type="button"
@@ -966,6 +1239,7 @@
             <button
               type="button"
               class="btn btn-primary btn-sm"
+              aria-label="解锁并载入加密 PDF"
               onclick={() => loadPagesFromBackend(pdfPath, unlockPassword)}
             >
               解锁载入
@@ -979,6 +1253,7 @@
         <div class="tool-pills" role="radiogroup" aria-label="页面标注与涂改工具">
           <button
             type="button"
+            aria-label="切换到选择与移动标注工具"
             class={`tool-btn ${activeTool === 'select' ? 'active' : ''}`}
             onclick={() => (activeTool = 'select')}
           >
@@ -987,6 +1262,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到涂改液改字工具"
             class={`tool-btn ${activeTool === 'whiteout' ? 'active' : ''}`}
             onclick={() => (activeTool = 'whiteout')}
           >
@@ -995,6 +1271,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到荧光笔高亮工具"
             class={`tool-btn ${activeTool === 'highlight' ? 'active' : ''}`}
             onclick={() => (activeTool = 'highlight')}
           >
@@ -1003,6 +1280,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到下划线标注工具"
             class={`tool-btn ${activeTool === 'underline' ? 'active' : ''}`}
             onclick={() => (activeTool = 'underline')}
           >
@@ -1011,6 +1289,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到单页电子红章工具"
             class={`tool-btn ${activeTool === 'stamp' ? 'active' : ''}`}
             onclick={() => (activeTool = 'stamp')}
           >
@@ -1019,6 +1298,19 @@
           </button>
           <button
             type="button"
+            aria-label="切换到多页合同骑缝章工具"
+            class={`tool-btn ${activeTool === 'straddle' || straddleEnabled ? 'active' : ''}`}
+            onclick={() => {
+              activeTool = 'straddle';
+              straddleEnabled = true;
+            }}
+          >
+            <Icon name="split" size={13} />
+            <span>多页骑缝章{straddleEnabled ? ' ✓' : ''}</span>
+          </button>
+          <button
+            type="button"
+            aria-label="切换到手写签字工具"
             class={`tool-btn ${activeTool === 'signature' ? 'active' : ''}`}
             onclick={() => (activeTool = 'signature')}
           >
@@ -1027,6 +1319,7 @@
           </button>
           <button
             type="button"
+            aria-label="切换到自由文字批注工具"
             class={`tool-btn ${activeTool === 'text' ? 'active' : ''}`}
             onclick={() => (activeTool = 'text')}
           >
@@ -1081,7 +1374,14 @@
           />
           <label class="opt-inline">
             <span>字号</span>
-            <input type="number" min="10" max="42" class="mini-num" bind:value={fontSizePt} />
+            <input
+              type="number"
+              min="10"
+              max="42"
+              class="mini-num"
+              aria-label="涂改液替换文字字号"
+              bind:value={fontSizePt}
+            />
           </label>
           {#each INK_COLORS as ic (ic.hex)}
             <button
@@ -1126,7 +1426,7 @@
             bind:value={stampBottomText}
           />
           <label class="opt-inline">
-            <input type="checkbox" bind:checked={stampHasStar} />
+            <input type="checkbox" aria-label="电子印章包含中心五角星" bind:checked={stampHasStar} />
             <span>中心五角星</span>
           </label>
           <label class="opt-inline">
@@ -1141,6 +1441,57 @@
             />
           </label>
           <span class="opt-hint">点击右侧页面任意位置即可盖章</span>
+        {:else if activeTool === 'straddle'}
+          <label class="opt-inline">
+            <input
+              type="checkbox"
+              aria-label="启用多页合同骑缝章自动均分盖印"
+              bind:checked={straddleEnabled}
+            />
+            <span>启用跨 {pages.length} 页骑缝章</span>
+          </label>
+          <select class="mini-select" aria-label="骑缝印章形状" bind:value={stampShape}>
+            <option value="circle">圆形公章</option>
+            <option value="oval">椭圆合同专用章</option>
+            <option value="rect">方章</option>
+          </select>
+          <input
+            type="text"
+            class="mini-input"
+            placeholder="印章抬头单位名称"
+            aria-label="骑缝章单位抬头"
+            bind:value={stampTopText}
+          />
+          <input
+            type="text"
+            class="mini-input"
+            placeholder="底部章名（如：合同专用章）"
+            aria-label="骑缝章底部名称"
+            bind:value={stampBottomText}
+          />
+          <label class="opt-inline">
+            <span>纵向位置</span>
+            <input
+              type="range"
+              min="0.15"
+              max="0.85"
+              step="0.02"
+              aria-label="骑缝章在页面右侧边缘的纵向高度位置"
+              bind:value={straddleYCenterNorm}
+            />
+          </label>
+          <label class="opt-inline">
+            <span>印章大小</span>
+            <input
+              type="range"
+              min="0.14"
+              max="0.38"
+              step="0.02"
+              aria-label="骑缝章整体尺寸比例"
+              bind:value={straddleSizeNorm}
+            />
+          </label>
+          <span class="opt-hint">已按总页数均分为 {Math.max(1, pages.length)} 等份紧贴每页右缘（点击画布可调节上下位置）</span>
         {:else if activeTool === 'text'}
           <span class="opt-hint">输入文字后点击页面即可落字：</span>
           <input
@@ -1152,7 +1503,14 @@
           />
           <label class="opt-inline">
             <span>字号</span>
-            <input type="number" min="10" max="48" class="mini-num" bind:value={fontSizePt} />
+            <input
+              type="number"
+              min="10"
+              max="48"
+              class="mini-num"
+              aria-label="自由文字批注字号"
+              bind:value={fontSizePt}
+            />
           </label>
         {:else if activeTool === 'select' && selectedAnnotation}
           <span class="opt-hint">可拖拽移动当前选中标注，或直接修改其文字：</span>
@@ -1178,8 +1536,8 @@
         {/if}
       </div>
 
-      <!-- Main Body: Left Page Grid Organizer + Right Interactive Page Canvas -->
-      <div class="editor-body">
+      <!-- Main Body: Left Page Grid Organizer + Center Interactive Canvas + Optional AcroForm Drawer -->
+      <div class={`editor-body ${showFormDrawer ? 'with-form-drawer' : ''}`}>
         <aside class="page-sidebar" aria-label="PDF 页面缩略图拖拽排序栏">
           {#each pages as card, idx (card.uid)}
             <div
@@ -1321,6 +1679,114 @@
             </div>
           {/if}
         </div>
+
+        {#if showFormDrawer}
+          <aside class="acroform-drawer" aria-label="PDF 交互表单字段检查与填写面板">
+            <div class="form-drawer-head">
+              <strong>
+                <Icon name="file-text" size={14} />
+                <span>PDF 表单填写（{acroFields.length} 项）</span>
+              </strong>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="重新扫描 PDF 表单字段"
+                disabled={Boolean(loadingMsg)}
+                onclick={inspectPdfFormsNow}
+              >
+                <Icon name="refresh" size={12} />
+                <span>刷新</span>
+              </button>
+            </div>
+
+            {#if acroFields.length === 0}
+              <div class="form-empty-note">
+                <p>当前文档未包含内置交互表单域。若是普通扫描表或静态表格，可直接使用上方「涂改液改字」或「自由文字」在任意栏位填字。</p>
+              </div>
+            {:else}
+              <div class="form-fields-scroll">
+                {#each acroFields as fld (fld.objectNum + ':' + fld.name)}
+                  <div
+                    class={`form-field-item ${activeFormFieldName === fld.name ? 'active' : ''}`}
+                    role="group"
+                    aria-label={`表单字段 ${fld.label}`}
+                  >
+                    <div class="form-field-top">
+                      <span class="thumb-num mono">P{fld.pageIndex + 1}</span>
+                      <button
+                        type="button"
+                        class="field-jump-btn"
+                        aria-label={`定位到字段 ${fld.label}`}
+                        onclick={() => focusAcroFieldPage(fld)}
+                      >
+                        {fld.label}
+                      </button>
+                    </div>
+                    {#if fld.kind === 'checkbox'}
+                      <label class="opt-inline">
+                        <input
+                          type="checkbox"
+                          aria-label={`勾选表单项 ${fld.label}`}
+                          checked={fld.checked}
+                          disabled={fld.readOnly}
+                          onchange={(e) => {
+                            focusAcroFieldPage(fld);
+                            updateAcroFieldChecked(
+                              fld.name,
+                              (e.currentTarget as HTMLInputElement).checked
+                            );
+                          }}
+                        />
+                        <span>{fld.checked ? '已勾选 (✓)' : '未勾选'}</span>
+                      </label>
+                    {:else}
+                      <input
+                        type="text"
+                        class="mini-input form-full-input"
+                        placeholder={fld.readOnly ? '只读字段' : `填写 ${fld.label}`}
+                        aria-label={`填写表单字段 ${fld.label}`}
+                        value={fld.value}
+                        readonly={fld.readOnly}
+                        onfocus={() => focusAcroFieldPage(fld)}
+                        oninput={(e) =>
+                          updateAcroFieldText(
+                            fld.name,
+                            (e.currentTarget as HTMLInputElement).value
+                          )}
+                      />
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            <div class="form-drawer-foot">
+              <label class="opt-inline">
+                <input
+                  type="checkbox"
+                  aria-label="在填表导出尾页附加 SHA-256 防伪核验签封摘要"
+                  bind:checked={formAddTamperSeal}
+                />
+                <span>附加 SHA-256 防伪核验签封</span>
+              </label>
+              {#if lastTamperDigest}
+                <div class="digest-chip mono" title={lastTamperDigest}>
+                  SHA-256: {lastTamperDigest.slice(0, 20)}…
+                </div>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="保存并导出已填写表单的 PDF 文档"
+                disabled={(acroFields.length === 0 && !formAddTamperSeal) || Boolean(loadingMsg)}
+                onclick={exportFilledFormPdf}
+              >
+                <Icon name="save" size={13} />
+                <span>导出已填表 PDF</span>
+              </button>
+            </div>
+          </aside>
+        {/if}
       </div>
     </div>
   </div>
@@ -1512,6 +1978,118 @@
     display: grid;
     grid-template-columns: 215px minmax(0, 1fr);
     gap: 12px;
+  }
+
+  .editor-body.with-form-drawer {
+    grid-template-columns: 205px minmax(0, 1fr) 275px;
+  }
+
+  .acroform-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .form-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+  }
+
+  .form-drawer-head strong {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .form-empty-note {
+    padding: 12px 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+
+  .form-empty-note p {
+    margin: 0;
+  }
+
+  .form-fields-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding-right: 3px;
+  }
+
+  .form-field-item {
+    padding: 7px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .form-field-item.active {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 1px var(--brand-soft);
+  }
+
+  .form-field-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .field-jump-btn {
+    flex: 1;
+    background: transparent;
+    border: none;
+    padding: 0;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .form-full-input {
+    width: 100%;
+  }
+
+  .form-drawer-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .digest-chip {
+    padding: 3px 7px;
+    border-radius: 4px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--brand-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .page-sidebar {

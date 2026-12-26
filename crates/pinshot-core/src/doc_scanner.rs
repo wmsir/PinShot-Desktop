@@ -11,6 +11,10 @@ use std::io::Write as _;
 pub mod doc_pro_suite;
 pub use doc_pro_suite::*;
 
+#[path = "doc_ultimate_suite.rs"]
+pub mod doc_ultimate_suite;
+pub use doc_ultimate_suite::*;
+
 pub const MAX_DOC_WARP_EDGE_PX: u32 = 3200;
 pub const A4_150_DPI_WIDTH_PX: u32 = 1240;
 pub const A4_150_DPI_HEIGHT_PX: u32 = 1754;
@@ -61,6 +65,7 @@ pub enum DocScanFilter {
     InkSaver,
     EraseHandwriting,
     EraseBlueRedInk,
+    RemoveScreenMoire,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1172,6 +1177,10 @@ pub fn apply_doc_scan_filter_rgba(
                     }
                 }
             }
+        }
+
+        DocScanFilter::RemoveScreenMoire => {
+            remove_screen_moire_rgba(rgba, width, height);
         }
     }
 }

@@ -17,6 +17,13 @@
     previewFilenameTemplate,
     type ScrollStitchProgress,
   } from '../lib/types';
+  import {
+    setScrollCaptureDirection,
+    startAutoScrollDriver,
+    stopAutoScrollDriver,
+    type ScrollCaptureDirection,
+    type ScrollSpeedPresetId,
+  } from '../lib/apiCaptureUltimate';
 
   let progress = $state<ScrollStitchProgress>({
     sessionId: '',
@@ -38,12 +45,22 @@
   let busy = $state(false);
   let previewSeq = $state(0);
   let errorTip = $state('');
+  let direction = $state<ScrollCaptureDirection>('vertical');
+  let speedPreset = $state<ScrollSpeedPresetId>('normal');
+  let switchingDirection = $state(false);
+
+  const SPEED_OPTIONS: Array<{ id: ScrollSpeedPresetId; label: string }> = [
+    { id: 'slow', label: '慢' },
+    { id: 'normal', label: '标准' },
+    { id: 'fast', label: '快' },
+  ];
 
   onMount(() => {
     let disposed = false;
     let inFlight = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     let unlisten: (() => void) | null = null;
+    let unlistenReachedEnd: (() => void) | null = null;
 
     const stopPolling = (): void => {
       if (timer !== null) {
@@ -87,26 +104,68 @@
       const fn = await subscribeEvent('scroll-hud-updated', () => {
         if (!disposed) void refresh();
       });
+      const fnEnd = await subscribeEvent('scroll-auto-reached-bottom', () => {
+        if (!disposed && !busy && progress.mergedFrames > 0) {
+          void handleFinish('copy');
+        }
+      });
       if (disposed) {
         fn();
+        fnEnd();
         return;
       }
       unlisten = fn;
+      unlistenReachedEnd = fnEnd;
     })();
 
     return () => {
       disposed = true;
       stopPolling();
       if (unlisten) unlisten();
+      if (unlistenReachedEnd) unlistenReachedEnd();
     };
   });
 
   async function handleToggleAuto(): Promise<void> {
     errorTip = '';
     try {
-      progress = await toggleScrollAuto(!progress.autoScrollActive);
+      if (progress.autoScrollActive) {
+        await stopAutoScrollDriver().catch(() => null);
+        progress = await toggleScrollAuto(false);
+      } else {
+        await startAutoScrollDriver(speedPreset, direction).catch(() => null);
+        progress = await getScrollProgress().catch(() => toggleScrollAuto(true));
+      }
     } catch (err) {
       errorTip = String(err);
+    }
+  }
+
+  async function handleSelectSpeed(nextSpeed: ScrollSpeedPresetId): Promise<void> {
+    speedPreset = nextSpeed;
+    errorTip = '';
+    if (progress.autoScrollActive) {
+      try {
+        await startAutoScrollDriver(nextSpeed, direction);
+        progress = await getScrollProgress();
+      } catch (err) {
+        errorTip = String(err);
+      }
+    }
+  }
+
+  async function handleSwitchDirection(nextDir: ScrollCaptureDirection): Promise<void> {
+    if (busy || switchingDirection || direction === nextDir) return;
+    switchingDirection = true;
+    errorTip = '';
+    try {
+      direction = nextDir;
+      progress = await setScrollCaptureDirection(nextDir, speedPreset);
+      previewSeq += 1;
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      switchingDirection = false;
     }
   }
 
@@ -170,7 +229,7 @@
   <div class="head" role="presentation" onmousedown={startWindowDragFromEvent}>
     <div class="title-row">
       <span class="dot"></span>
-      <strong>滚动长截图拼接中</strong>
+      <strong>{direction === 'horizontal' ? '横向宽表全景拼接中' : '滚动长截图拼接中'}</strong>
     </div>
     <button
       type="button"
@@ -186,9 +245,36 @@
     {progress.statusMessage || '鼠标保持在选区内自动滚轮；移出选区自动暂停，方便点击保存'}
   </p>
 
+  <div class="mode-strip" role="group" aria-label="切换纵向长图或横向宽表拼接方向">
+    <button
+      type="button"
+      class="seg-pill"
+      class:active={direction === 'vertical'}
+      disabled={busy || switchingDirection}
+      aria-pressed={direction === 'vertical'}
+      aria-label="切换为纵向长图拼接模式"
+      onclick={() => void handleSwitchDirection('vertical')}
+    >
+      ↕ 纵向长图
+    </button>
+    <button
+      type="button"
+      class="seg-pill"
+      class:active={direction === 'horizontal'}
+      disabled={busy || switchingDirection}
+      aria-pressed={direction === 'horizontal'}
+      aria-label="切换为横向宽表全景拼接模式"
+      onclick={() => void handleSwitchDirection('horizontal')}
+    >
+      ↔ 横向宽表
+    </button>
+  </div>
+
   <div class="stats mono">
     <span>已采集 {progress.frameCount} 帧 · 有效拼接 {progress.mergedFrames} 帧</span>
-    <span>输出 {progress.outputWidth}×{progress.outputHeight} / {progress.maxHeightPx}px</span>
+    <span>
+      输出 {progress.outputWidth}×{progress.outputHeight} / {progress.maxHeightPx}px
+    </span>
   </div>
 
   {#if progress.stickyHeaderPx > 0 || progress.stickyFooterPx > 0}
@@ -214,16 +300,34 @@
   </div>
 
   <div class="controls">
-    <button
-      type="button"
-      class="hud-btn"
-      class:active={progress.autoScrollActive}
-      aria-label={progress.autoScrollActive ? '暂停自动滚轮滚动，切换手动滚动' : '开启自动滚轮滚动'}
-      onclick={handleToggleAuto}
-    >
-      <Icon name={progress.autoScrollActive ? 'pause' : 'play'} size={12} />
-      {progress.autoScrollActive ? '暂停自动滚轮' : '自动滚轮'}
-    </button>
+    <div class="auto-row">
+      <button
+        type="button"
+        class="hud-btn auto-main"
+        class:active={progress.autoScrollActive}
+        aria-pressed={progress.autoScrollActive}
+        aria-label={progress.autoScrollActive ? '暂停自动匀速滚动' : '开启自动匀速滚动'}
+        onclick={handleToggleAuto}
+      >
+        <Icon name={progress.autoScrollActive ? 'pause' : 'play'} size={12} />
+        {progress.autoScrollActive ? '暂停匀速滚动' : '自动匀速滚动'}
+      </button>
+
+      <div class="speed-group" role="group" aria-label="自动滚动速度档位">
+        {#each SPEED_OPTIONS as opt (opt.id)}
+          <button
+            type="button"
+            class="speed-pill"
+            class:active={speedPreset === opt.id}
+            aria-pressed={speedPreset === opt.id}
+            aria-label={`自动滚动速度：${opt.label}`}
+            onclick={() => void handleSelectSpeed(opt.id)}
+          >
+            {opt.label}
+          </button>
+        {/each}
+      </div>
+    </div>
 
     <div class="finish-row">
       <button
@@ -261,11 +365,11 @@
         type="button"
         class="hud-btn primary"
         disabled={busy || progress.mergedFrames === 0}
-        aria-label="完成拼接并保存长截图"
+        aria-label="完成拼接并保存文件"
         onclick={() => handleFinish('save')}
       >
         <Icon name="save" size={12} />
-        保存长图
+        {direction === 'horizontal' ? '保存宽表' : '保存长图'}
       </button>
     </div>
   </div>
@@ -389,6 +493,72 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .mode-strip {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .seg-pill {
+    height: 26px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: transparent;
+  }
+
+  .seg-pill:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+  }
+
+  .seg-pill.active {
+    background: #1d5ce0;
+    color: #ffffff;
+  }
+
+  .auto-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .auto-main {
+    flex: 1;
+  }
+
+  .speed-group {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.08);
+    gap: 2px;
+  }
+
+  .speed-pill {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: transparent;
+  }
+
+  .speed-pill:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+  }
+
+  .speed-pill.active {
+    background: rgba(56, 189, 248, 0.34);
+    color: #e0f2fe;
   }
 
   .finish-row {
