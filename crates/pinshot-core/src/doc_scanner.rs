@@ -7325,7 +7325,8 @@ fn otsu_threshold_v18(gray: &[u8]) -> u8 {
     let mut sum_b = 0.0f64;
     let mut w_b = 0.0f64;
     let mut best = 0.0f64;
-    let mut thr = 128u8;
+    let mut best_first = 128u32;
+    let mut best_last = 128u32;
     for (t, &c) in hist.iter().enumerate() {
         w_b += c as f64;
         if w_b <= 0.0 {
@@ -7339,12 +7340,15 @@ fn otsu_threshold_v18(gray: &[u8]) -> u8 {
         let m_b = sum_b / w_b;
         let m_f = (sum_all - sum_b) / w_f;
         let between = w_b * w_f * (m_b - m_f) * (m_b - m_f);
-        if between > best {
+        if between > best + 1e-9 {
             best = between;
-            thr = t as u8;
+            best_first = t as u32;
+            best_last = t as u32;
+        } else if best > 0.0 && (between - best).abs() <= 1e-9 {
+            best_last = t as u32;
         }
     }
-    thr
+    ((best_first + best_last) / 2) as u8
 }
 
 /// Solves a 4x4 linear system with partial pivoting.
@@ -7491,7 +7495,7 @@ pub fn dewarp_curved_book_page_v18(
         let dens: Vec<f64> = (0..ah)
             .map(|ay| {
                 let row = &gray[ay * aw + bx0..ay * aw + bx1];
-                row.iter().filter(|&&g| g < thr).count() as f64 / bw
+                row.iter().filter(|&&g| g <= thr).count() as f64 / bw
             })
             .collect();
         let is_text = |ay: usize| -> bool {

@@ -692,8 +692,8 @@ class UltimateV18ParityTest {
         // #12 Bridge Lossless Incremental AcroForm Fill for XRef-Stream & Password-Encrypted PDFs
         val xrefPdf = DocUltimateV18Engine.buildSyntheticXrefStreamPdf("Contract Body")
         val formFields = listOf(
-            PdfAcroFormField(10, "party_a", "甲方星海科技", PdfFormFieldKind.TEXT, pageIndex = 0, rectPt = floatArrayOf(72f, 660f, 240f, 684f)),
-            PdfAcroFormField(11, "agree_terms", "true", PdfFormFieldKind.CHECKBOX, pageIndex = 0, rectPt = floatArrayOf(72f, 620f, 90f, 638f))
+            PdfAcroFormField(10, "party_a", PdfFormFieldKind.TEXT, "甲方星海科技", pageIndex = 0, rectPt = floatArrayOf(72f, 660f, 240f, 684f)),
+            PdfAcroFormField(11, "agree_terms", PdfFormFieldKind.CHECKBOX, "true", pageIndex = 0, rectPt = floatArrayOf(72f, 620f, 90f, 638f))
         )
         val (filledXref, shaXref) = AndroidDocHubBridge.fillPdfAcroFormLosslessV18(
             rawPdfBytes = xrefPdf,
@@ -727,7 +727,7 @@ class UltimateV18ParityTest {
                 signerName = "瞬贴印章-${alg.name}",
                 algorithm = alg
             ).getOrThrow()
-            assertTrue("Expected valid seal for ${alg.label}: ${verifyRes.detail}", verifyRes.valid)
+            assertTrue("Expected valid seal for ${alg.label}: ${verifyRes.summary}", verifyRes.valid)
             assertEquals(alg, verifyRes.algorithm)
             assertTrue(AndroidDocHubBridge.verifyPdfSealV18(signedBytes).valid)
         }

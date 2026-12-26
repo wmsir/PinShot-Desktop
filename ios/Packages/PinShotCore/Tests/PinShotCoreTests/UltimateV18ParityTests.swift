@@ -424,7 +424,7 @@ final class UltimateV18ParityTests: XCTestCase {
             )
             let isoAcc = try CloudVaultAndKaraokeV17Core.isolateVocalsFromWavDataV18(wav, mode: .karaokeAccompaniment, strength: 0.95).get()
             XCTAssertGreaterThan(isoAcc.count, 44)
-            let isoVocal = try CloudVaultAndKaraokeV17Core.isolateVocalsFromWavDataV18(wav, mode: .pureVocalExtract, strength: 0.92).get()
+            let isoVocal = try CloudVaultAndKaraokeV17Core.isolateVocalsFromWavDataV18(wav, mode: .vocalSolo, strength: 0.92).get()
             XCTAssertGreaterThan(isoVocal.count, 44)
             XCTAssertEqual(String(data: isoVocal.prefix(4), encoding: .ascii), "RIFF")
         }
