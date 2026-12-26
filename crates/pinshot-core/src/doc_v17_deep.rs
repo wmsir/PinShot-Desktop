@@ -4433,8 +4433,21 @@ pub fn purify_board_or_projector_rgba(
     let quad = custom_quad
         .copied()
         .unwrap_or_else(|| detect_board_or_projector_quad_rgba(rgba, width, height, mode));
-    let (mut warped, ow, oh) = perspective_warp_rgba(rgba, width, height, &quad)
-        .unwrap_or_else(|_| (rgba.to_vec(), width, height));
+    let is_full_identity_quad = quad.tl.x <= 0.002
+        && quad.tl.y <= 0.002
+        && quad.tr.x >= 0.998
+        && quad.tr.y <= 0.002
+        && quad.br.x >= 0.998
+        && quad.br.y >= 0.998
+        && quad.bl.x <= 0.002
+        && quad.bl.y >= 0.998;
+    let expected_len = (width as usize) * (height as usize) * 4;
+    let (mut warped, ow, oh) = if is_full_identity_quad {
+        (rgba[..expected_len].to_vec(), width, height)
+    } else {
+        perspective_warp_rgba(rgba, width, height, &quad)
+            .unwrap_or_else(|_| (rgba[..expected_len].to_vec(), width, height))
+    };
     let w = ow as usize;
     let h = oh as usize;
 
