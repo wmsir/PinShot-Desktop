@@ -1249,12 +1249,13 @@ fn extract_dwg_r2007_sections(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
                         && decomp_sz > 0
                         && decomp_sz <= 16 * 1024 * 1024
                         && map_off + 32 + comp_sz <= bytes.len()
-                        && let Some(pm) = decompress_dwg_r2007_lz(
+                    {
+                        if let Some(pm) = decompress_dwg_r2007_lz(
                             &bytes[map_off + 32..map_off + 32 + comp_sz],
                             decomp_sz,
-                        )
-                    {
-                        out.insert("AcDb:AcDbObjects".to_string(), pm);
+                        ) {
+                            out.insert("AcDb:AcDbObjects".to_string(), pm);
+                        }
                     }
                 }
             }
@@ -2029,11 +2030,10 @@ fn parse_dxf_expanded_entities_slice(
             match c {
                 8 if !v.trim().is_empty() => layer = v.trim().to_string(),
                 62 => {
-                    if let Ok(n) = v.parse::<i32>()
-                        && n != 256
-                        && n != 0
-                    {
-                        ent_aci = Some(n);
+                    if let Ok(n) = v.parse::<i32>() {
+                        if n != 256 && n != 0 {
+                            ent_aci = Some(n);
+                        }
                     }
                 }
                 420 => {
@@ -2604,291 +2604,295 @@ fn parse_dwg_v17_objects_stream(
         let matched = match obj_type {
             19 => {
                 // LINE
-                if let (Some(p1), Some(p2)) = (r.read_3bd(), r.read_3bd())
-                    && p1[0].abs() <= 1e8
-                    && p1[1].abs() <= 1e8
-                    && p2[0].abs() <= 1e8
-                    && p2[1].abs() <= 1e8
-                    && (p2[0] - p1[0]).hypot(p2[1] - p1[1]) > 1e-6
-                {
-                    entities.push(CadEntity::Line {
-                        layer,
-                        color_hex,
-                        x1: p1[0],
-                        y1: p1[1],
-                        x2: p2[0],
-                        y2: p2[1],
-                    });
-                    true
-                } else {
-                    false
+                match (r.read_3bd(), r.read_3bd()) {
+                    (Some(p1), Some(p2))
+                        if p1[0].abs() <= 1e8
+                            && p1[1].abs() <= 1e8
+                            && p2[0].abs() <= 1e8
+                            && p2[1].abs() <= 1e8
+                            && (p2[0] - p1[0]).hypot(p2[1] - p1[1]) > 1e-6 =>
+                    {
+                        entities.push(CadEntity::Line {
+                            layer,
+                            color_hex,
+                            x1: p1[0],
+                            y1: p1[1],
+                            x2: p2[0],
+                            y2: p2[1],
+                        });
+                        true
+                    }
+                    _ => false,
                 }
             }
             18 => {
                 // CIRCLE
-                if let (Some(c), Some(rad)) = (r.read_3bd(), r.read_bd())
-                    && c[0].abs() <= 1e8
-                    && c[1].abs() <= 1e8
-                    && rad > 1e-6
-                    && rad <= 1e8
-                {
-                    entities.push(CadEntity::Circle {
-                        layer,
-                        color_hex,
-                        cx: c[0],
-                        cy: c[1],
-                        r: rad,
-                    });
-                    true
-                } else {
-                    false
+                match (r.read_3bd(), r.read_bd()) {
+                    (Some(c), Some(rad))
+                        if c[0].abs() <= 1e8
+                            && c[1].abs() <= 1e8
+                            && rad > 1e-6
+                            && rad <= 1e8 =>
+                    {
+                        entities.push(CadEntity::Circle {
+                            layer,
+                            color_hex,
+                            cx: c[0],
+                            cy: c[1],
+                            r: rad,
+                        });
+                        true
+                    }
+                    _ => false,
                 }
             }
             17 => {
                 // ARC
-                if let (Some(c), Some(rad), Some(sa), Some(ea)) =
-                    (r.read_3bd(), r.read_bd(), r.read_bd(), r.read_bd())
-                    && rad > 1e-6
-                    && rad <= 1e8
-                {
-                    entities.push(CadEntity::Arc {
-                        layer,
-                        color_hex,
-                        cx: c[0],
-                        cy: c[1],
-                        r: rad,
-                        start_deg: sa.to_degrees().rem_euclid(360.0),
-                        end_deg: ea.to_degrees().rem_euclid(360.0),
-                    });
-                    true
-                } else {
-                    false
+                match (r.read_3bd(), r.read_bd(), r.read_bd(), r.read_bd()) {
+                    (Some(c), Some(rad), Some(sa), Some(ea)) if rad > 1e-6 && rad <= 1e8 => {
+                        entities.push(CadEntity::Arc {
+                            layer,
+                            color_hex,
+                            cx: c[0],
+                            cy: c[1],
+                            r: rad,
+                            start_deg: sa.to_degrees().rem_euclid(360.0),
+                            end_deg: ea.to_degrees().rem_euclid(360.0),
+                        });
+                        true
+                    }
+                    _ => false,
                 }
             }
             35 => {
                 // ELLIPSE
-                if let (Some(c), Some(sm), Some(ratio), Some(sa), Some(ea)) = (
+                match (
                     r.read_3bd(),
                     r.read_3bd(),
                     r.read_bd(),
                     r.read_bd(),
                     r.read_bd(),
-                ) && c[0].abs() <= 1e8
-                    && sm[0].hypot(sm[1]) > 1e-6
-                    && ratio > 1e-4
-                    && ratio <= 1.0
-                {
-                    let (pts, closed) =
-                        sample_cad_ellipse_points(c[0], c[1], sm[0], sm[1], ratio, sa, ea);
-                    if pts.len() >= 3 {
-                        entities.push(CadEntity::Polyline {
-                            layer,
-                            color_hex,
-                            points: pts,
-                            closed,
-                        });
-                        ellipses_cnt = ellipses_cnt.saturating_add(1);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-            36 => {
-                // SPLINE
-                if let (Some(deg), Some(num_ctrl)) = (r.read_bl(), r.read_bl())
-                    && (1..=5).contains(&deg)
-                    && (2..=512).contains(&num_ctrl)
-                {
-                    let mut ctrl = Vec::with_capacity(num_ctrl as usize);
-                    let mut ok = true;
-                    for _ in 0..num_ctrl {
-                        if let Some(p) = r.read_2rd()
-                            && p[0].abs() <= 1e8
-                            && p[1].abs() <= 1e8
-                        {
-                            ctrl.push(p);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok && ctrl.len() >= 2 {
-                        let sampled =
-                            sample_cad_spline_points(deg as usize, &[], &ctrl, &[], &[], 40);
-                        if sampled.len() >= 2 {
+                ) {
+                    (Some(c), Some(sm), Some(ratio), Some(sa), Some(ea))
+                        if c[0].abs() <= 1e8
+                            && sm[0].hypot(sm[1]) > 1e-6
+                            && ratio > 1e-4
+                            && ratio <= 1.0 =>
+                    {
+                        let (pts, closed) =
+                            sample_cad_ellipse_points(c[0], c[1], sm[0], sm[1], ratio, sa, ea);
+                        if pts.len() >= 3 {
                             entities.push(CadEntity::Polyline {
                                 layer,
                                 color_hex,
-                                points: sampled,
-                                closed: false,
+                                points: pts,
+                                closed,
                             });
-                            splines_cnt = splines_cnt.saturating_add(1);
+                            ellipses_cnt = ellipses_cnt.saturating_add(1);
                             true
                         } else {
                             false
                         }
-                    } else {
-                        false
                     }
-                } else {
-                    false
+                    _ => false,
+                }
+            }
+            36 => {
+                // SPLINE
+                match (r.read_bl(), r.read_bl()) {
+                    (Some(deg), Some(num_ctrl))
+                        if (1..=5).contains(&deg) && (2..=512).contains(&num_ctrl) =>
+                    {
+                        let mut ctrl = Vec::with_capacity(num_ctrl as usize);
+                        let mut ok = true;
+                        for _ in 0..num_ctrl {
+                            match r.read_2rd() {
+                                Some(p) if p[0].abs() <= 1e8 && p[1].abs() <= 1e8 => {
+                                    ctrl.push(p);
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && ctrl.len() >= 2 {
+                            let sampled =
+                                sample_cad_spline_points(deg as usize, &[], &ctrl, &[], &[], 40);
+                            if sampled.len() >= 2 {
+                                entities.push(CadEntity::Polyline {
+                                    layer,
+                                    color_hex,
+                                    points: sampled,
+                                    closed: false,
+                                });
+                                splines_cnt = splines_cnt.saturating_add(1);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
                 }
             }
             21..=26 => {
                 // DIMENSION (Linear / Aligned / Angular / Diameter / Radius / Ordinate)
-                if let (Some(p1), Some(p2), Some(def_pt)) =
-                    (r.read_2rd(), r.read_2rd(), r.read_2rd())
-                    && p1[0].abs() <= 1e8
-                    && p2[0].abs() <= 1e8
-                {
-                    let dist = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
-                    if dist > 1e-4 && dist <= 1e8 {
-                        let a_end = [p1[0], def_pt[1]];
-                        let b_end = [p2[0], def_pt[1]];
-                        entities.push(CadEntity::Line {
-                            layer: layer.clone(),
-                            color_hex: color_hex.clone(),
-                            x1: p1[0],
-                            y1: p1[1],
-                            x2: a_end[0],
-                            y2: a_end[1],
-                        });
-                        entities.push(CadEntity::Line {
-                            layer: layer.clone(),
-                            color_hex: color_hex.clone(),
-                            x1: p2[0],
-                            y1: p2[1],
-                            x2: b_end[0],
-                            y2: b_end[1],
-                        });
-                        entities.push(CadEntity::Line {
-                            layer: layer.clone(),
-                            color_hex: color_hex.clone(),
-                            x1: a_end[0],
-                            y1: a_end[1],
-                            x2: b_end[0],
-                            y2: b_end[1],
-                        });
-                        texts.push(CadTextItem {
-                            layer,
-                            color_hex,
-                            text: format!("{dist:.2}"),
-                            x: (a_end[0] + b_end[0]) * 0.5,
-                            y: def_pt[1],
-                            height: (dist * 0.05).clamp(1.5, 40.0),
-                            rotation_deg: 0.0,
-                        });
-                        dims_cnt = dims_cnt.saturating_add(1);
-                        true
-                    } else {
-                        false
+                match (r.read_2rd(), r.read_2rd(), r.read_2rd()) {
+                    (Some(p1), Some(p2), Some(def_pt))
+                        if p1[0].abs() <= 1e8 && p2[0].abs() <= 1e8 =>
+                    {
+                        let dist = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
+                        if dist > 1e-4 && dist <= 1e8 {
+                            let a_end = [p1[0], def_pt[1]];
+                            let b_end = [p2[0], def_pt[1]];
+                            entities.push(CadEntity::Line {
+                                layer: layer.clone(),
+                                color_hex: color_hex.clone(),
+                                x1: p1[0],
+                                y1: p1[1],
+                                x2: a_end[0],
+                                y2: a_end[1],
+                            });
+                            entities.push(CadEntity::Line {
+                                layer: layer.clone(),
+                                color_hex: color_hex.clone(),
+                                x1: p2[0],
+                                y1: p2[1],
+                                x2: b_end[0],
+                                y2: b_end[1],
+                            });
+                            entities.push(CadEntity::Line {
+                                layer: layer.clone(),
+                                color_hex: color_hex.clone(),
+                                x1: a_end[0],
+                                y1: a_end[1],
+                                x2: b_end[0],
+                                y2: b_end[1],
+                            });
+                            texts.push(CadTextItem {
+                                layer,
+                                color_hex,
+                                text: format!("{dist:.2}"),
+                                x: (a_end[0] + b_end[0]) * 0.5,
+                                y: def_pt[1],
+                                height: (dist * 0.05).clamp(1.5, 40.0),
+                                rotation_deg: 0.0,
+                            });
+                            dims_cnt = dims_cnt.saturating_add(1);
+                            true
+                        } else {
+                            false
+                        }
                     }
-                } else {
-                    false
+                    _ => false,
                 }
             }
             77 => {
                 // LWPOLYLINE with bulge arcs
-                if let (Some(flag), Some(num_pts)) = (r.read_bs(), r.read_bl())
-                    && flag >= 0
-                    && (2..=2048).contains(&num_pts)
-                {
-                    let num_bulges = if (flag & 16) != 0 {
-                        r.read_bl().unwrap_or(0).clamp(0, num_pts) as usize
-                    } else {
-                        0
-                    };
-                    let mut raw_pts = Vec::with_capacity(num_pts as usize);
-                    let mut ok = true;
-                    for _ in 0..num_pts {
-                        if let Some(p) = r.read_2rd()
-                            && p[0].abs() <= 1e8
-                            && p[1].abs() <= 1e8
-                        {
-                            raw_pts.push(p);
+                match (r.read_bs(), r.read_bl()) {
+                    (Some(flag), Some(num_pts))
+                        if flag >= 0 && (2..=2048).contains(&num_pts) =>
+                    {
+                        let num_bulges = if (flag & 16) != 0 {
+                            r.read_bl().unwrap_or(0).clamp(0, num_pts) as usize
                         } else {
-                            ok = false;
-                            break;
+                            0
+                        };
+                        let mut raw_pts = Vec::with_capacity(num_pts as usize);
+                        let mut ok = true;
+                        for _ in 0..num_pts {
+                            match r.read_2rd() {
+                                Some(p) if p[0].abs() <= 1e8 && p[1].abs() <= 1e8 => {
+                                    raw_pts.push(p);
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && raw_pts.len() >= 2 {
+                            let mut bulges = vec![0.0f64; raw_pts.len()];
+                            for slot in bulges.iter_mut().take(num_bulges) {
+                                *slot = r.read_bd().unwrap_or(0.0);
+                            }
+                            let closed = (flag & 512) != 0;
+                            let mut pts = Vec::with_capacity(raw_pts.len() + 8);
+                            pts.push(raw_pts[0]);
+                            for w in 0..(raw_pts.len() - 1) {
+                                append_bulge_arc_v17(
+                                    &mut pts,
+                                    raw_pts[w],
+                                    raw_pts[w + 1],
+                                    bulges[w],
+                                );
+                            }
+                            if closed && bulges[raw_pts.len() - 1].abs() > 1e-4 {
+                                append_bulge_arc_v17(
+                                    &mut pts,
+                                    raw_pts[raw_pts.len() - 1],
+                                    raw_pts[0],
+                                    bulges[raw_pts.len() - 1],
+                                );
+                            }
+                            entities.push(CadEntity::Polyline {
+                                layer,
+                                color_hex,
+                                points: pts,
+                                closed,
+                            });
+                            true
+                        } else {
+                            false
                         }
                     }
-                    if ok && raw_pts.len() >= 2 {
-                        let mut bulges = vec![0.0f64; raw_pts.len()];
-                        for slot in bulges.iter_mut().take(num_bulges) {
-                            *slot = r.read_bd().unwrap_or(0.0);
-                        }
-                        let closed = (flag & 512) != 0;
-                        let mut pts = Vec::with_capacity(raw_pts.len() + 8);
-                        pts.push(raw_pts[0]);
-                        for w in 0..(raw_pts.len() - 1) {
-                            append_bulge_arc_v17(&mut pts, raw_pts[w], raw_pts[w + 1], bulges[w]);
-                        }
-                        if closed && bulges[raw_pts.len() - 1].abs() > 1e-4 {
-                            append_bulge_arc_v17(
-                                &mut pts,
-                                raw_pts[raw_pts.len() - 1],
-                                raw_pts[0],
-                                bulges[raw_pts.len() - 1],
-                            );
-                        }
-                        entities.push(CadEntity::Polyline {
-                            layer,
-                            color_hex,
-                            points: pts,
-                            closed,
-                        });
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                    _ => false,
                 }
             }
             78 => {
                 // HATCH boundary loop
-                if let (Some(solid_b), Some(num_pts)) = (r.read_b(), r.read_bl())
-                    && (3..=2048).contains(&num_pts)
-                {
-                    let mut lp = Vec::with_capacity(num_pts as usize);
-                    let mut ok = true;
-                    for _ in 0..num_pts {
-                        if let Some(p) = r.read_2rd()
-                            && p[0].abs() <= 1e8
-                            && p[1].abs() <= 1e8
-                        {
-                            lp.push(p);
+                match (r.read_b(), r.read_bl()) {
+                    (Some(solid_b), Some(num_pts)) if (3..=2048).contains(&num_pts) => {
+                        let mut lp = Vec::with_capacity(num_pts as usize);
+                        let mut ok = true;
+                        for _ in 0..num_pts {
+                            match r.read_2rd() {
+                                Some(p) if p[0].abs() <= 1e8 && p[1].abs() <= 1e8 => {
+                                    lp.push(p);
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && lp.len() >= 3 {
+                            entities.push(CadEntity::Polyline {
+                                layer: layer.clone(),
+                                color_hex: color_hex.clone(),
+                                points: lp.clone(),
+                                closed: true,
+                            });
+                            hatches.push(CadHatchRegion {
+                                layer,
+                                color_hex,
+                                pattern_name: if solid_b {
+                                    "SOLID".to_string()
+                                } else {
+                                    "ANSI31".to_string()
+                                },
+                                solid_fill: solid_b,
+                                loops: vec![lp],
+                            });
+                            true
                         } else {
-                            ok = false;
-                            break;
+                            false
                         }
                     }
-                    if ok && lp.len() >= 3 {
-                        entities.push(CadEntity::Polyline {
-                            layer: layer.clone(),
-                            color_hex: color_hex.clone(),
-                            points: lp.clone(),
-                            closed: true,
-                        });
-                        hatches.push(CadHatchRegion {
-                            layer,
-                            color_hex,
-                            pattern_name: if solid_b {
-                                "SOLID".to_string()
-                            } else {
-                                "ANSI31".to_string()
-                            },
-                            solid_fill: solid_b,
-                            loops: vec![lp],
-                        });
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                    _ => false,
                 }
             }
             _ => false,
@@ -3962,19 +3966,19 @@ fn inspect_encrypted_cli_archive(
         for line in listing.lines() {
             let trimmed = line.trim();
             if let Some(p) = trimmed.strip_prefix("Path = ") {
-                if !cur_path.is_empty()
-                    && let Some((dp, fp, fname, fmt)) = validate_safe_v17_entry_name(&cur_path)
-                {
-                    entries.push(ArchivePhotoEntry {
-                        index: 0,
-                        entry_path: cur_path.clone(),
-                        display_path: dp,
-                        folder_path: fp,
-                        file_name: fname,
-                        format_label: fmt,
-                        compressed_bytes: 0,
-                        uncompressed_bytes: cur_size,
-                    });
+                if !cur_path.is_empty() {
+                    if let Some((dp, fp, fname, fmt)) = validate_safe_v17_entry_name(&cur_path) {
+                        entries.push(ArchivePhotoEntry {
+                            index: 0,
+                            entry_path: cur_path.clone(),
+                            display_path: dp,
+                            folder_path: fp,
+                            file_name: fname,
+                            format_label: fmt,
+                            compressed_bytes: 0,
+                            uncompressed_bytes: cur_size,
+                        });
+                    }
                 }
                 cur_path = p.to_string();
                 cur_size = 0;
@@ -3982,19 +3986,19 @@ fn inspect_encrypted_cli_archive(
                 cur_size = sz.parse::<u64>().unwrap_or(0);
             }
         }
-        if !cur_path.is_empty()
-            && let Some((dp, fp, fname, fmt)) = validate_safe_v17_entry_name(&cur_path)
-        {
-            entries.push(ArchivePhotoEntry {
-                index: 0,
-                entry_path: cur_path,
-                display_path: dp,
-                folder_path: fp,
-                file_name: fname,
-                format_label: fmt,
-                compressed_bytes: 0,
-                uncompressed_bytes: cur_size,
-            });
+        if !cur_path.is_empty() {
+            if let Some((dp, fp, fname, fmt)) = validate_safe_v17_entry_name(&cur_path) {
+                entries.push(ArchivePhotoEntry {
+                    index: 0,
+                    entry_path: cur_path,
+                    display_path: dp,
+                    folder_path: fp,
+                    file_name: fname,
+                    format_label: fmt,
+                    compressed_bytes: 0,
+                    uncompressed_bytes: cur_size,
+                });
+            }
         }
         return Ok(finalize_v17_archive_entries(
             archive_path,
@@ -4571,10 +4575,10 @@ pub fn extract_psd_tysh_text(data: &[u8]) -> Option<String> {
                 if start + byte_len <= data.len() {
                     let mut units = Vec::with_capacity(char_count);
                     for k in 0..char_count {
-                        if let Some(u) = read_be_u16_v17(data, start + k * 2)
-                            && u != 0
-                        {
-                            units.push(u);
+                        if let Some(u) = read_be_u16_v17(data, start + k * 2) {
+                            if u != 0 {
+                                units.push(u);
+                            }
                         }
                     }
                     let txt = String::from_utf16_lossy(&units)
@@ -4693,12 +4697,12 @@ fn parse_psd_extra_v17(extra: &[u8], fallback_idx: usize) -> ParsedExtraBlocksV1
 
     if name_off < extra.len() {
         let pascal_len = usize::from(extra[name_off]);
-        if let Some(name_end) = name_off.checked_add(1).and_then(|v| v.checked_add(pascal_len))
-            && name_end <= extra.len()
-        {
-            out.name = String::from_utf8_lossy(&extra[name_off + 1..name_end])
-                .trim()
-                .to_string();
+        if let Some(name_end) = name_off.checked_add(1).and_then(|v| v.checked_add(pascal_len)) {
+            if name_end <= extra.len() {
+                out.name = String::from_utf8_lossy(&extra[name_off + 1..name_end])
+                    .trim()
+                    .to_string();
+            }
         }
         let padded = (1 + pascal_len + 3) & !3;
         if let Some(mut i) = name_off.checked_add(padded) {
@@ -4736,20 +4740,22 @@ fn parse_psd_extra_v17(extra: &[u8], fallback_idx: usize) -> ParsedExtraBlocksV1
                     b"luni" if block_len >= 4 => {
                         if let Some(char_count) =
                             read_be_u32_v17(block_data, 0).map(|v| v as usize)
-                            && let Some(utf16_bytes) = char_count.checked_mul(2)
-                            && 4 + utf16_bytes <= block_data.len()
                         {
-                            let mut units = Vec::with_capacity(char_count);
-                            for k in 0..char_count {
-                                if let Some(u) = read_be_u16_v17(block_data, 4 + k * 2)
-                                    && u != 0
-                                {
-                                    units.push(u);
+                            if let Some(utf16_bytes) = char_count.checked_mul(2) {
+                                if 4 + utf16_bytes <= block_data.len() {
+                                    let mut units = Vec::with_capacity(char_count);
+                                    for k in 0..char_count {
+                                        if let Some(u) = read_be_u16_v17(block_data, 4 + k * 2) {
+                                            if u != 0 {
+                                                units.push(u);
+                                            }
+                                        }
+                                    }
+                                    let uni = String::from_utf16_lossy(&units).trim().to_string();
+                                    if !uni.is_empty() {
+                                        out.name = uni;
+                                    }
                                 }
-                            }
-                            let uni = String::from_utf16_lossy(&units).trim().to_string();
-                            if !uni.is_empty() {
-                                out.name = uni;
                             }
                         }
                     }
@@ -5190,9 +5196,10 @@ pub fn render_psd_layers_v17_bytes(
         let mut op = u32::from(records[idx].opacity);
         let mut cur_p = parent_of[idx];
         let mut guard = 0usize;
-        while let Some(p) = cur_p
-            && guard < 32
-        {
+        while let Some(p) = cur_p {
+            if guard >= 32 {
+                break;
+            }
             if !direct_vis[p] {
                 v = false;
             }
@@ -5829,18 +5836,19 @@ fn walk_cr3_container_for_traks(
                 } else if uuid == CANON_PRVW_UUID && inner.len() > 16 {
                     // Canon PRVW box inside uuid: skip 8 bytes padding then PRVW box
                     for skip in [8usize, 0usize] {
-                        if let Some(prvw) = inner.get(skip..).and_then(|s| read_isobmff_box(s, 0))
-                            && &prvw.kind == b"PRVW"
-                            && prvw.payload.len() >= 16
-                            && let Some(jpos) =
-                                prvw.payload.windows(2).position(|w| w == [0xFF, 0xD8])
-                        {
-                            let abs = (prvw.payload.as_ptr() as usize)
-                                .saturating_sub(full_file.as_ptr() as usize)
-                                + jpos;
-                            let len = prvw.payload.len() - jpos;
-                            if abs + len <= full_file.len() {
-                                out_jpegs.push((abs, len));
+                        if let Some(prvw) = inner.get(skip..).and_then(|s| read_isobmff_box(s, 0)) {
+                            if &prvw.kind == b"PRVW" && prvw.payload.len() >= 16 {
+                                if let Some(jpos) =
+                                    prvw.payload.windows(2).position(|w| w == [0xFF, 0xD8])
+                                {
+                                    let abs = (prvw.payload.as_ptr() as usize)
+                                        .saturating_sub(full_file.as_ptr() as usize)
+                                        + jpos;
+                                    let len = prvw.payload.len() - jpos;
+                                    if abs + len <= full_file.len() {
+                                        out_jpegs.push((abs, len));
+                                    }
+                                }
                             }
                         }
                     }
@@ -5881,17 +5889,17 @@ pub fn decode_canon_cr3_bytes(bytes: &[u8], max_dim: u32) -> PlatformResult<Cr3D
     let mut best_frame: Option<RgbaFrame> = None;
     let mut best_area = 0u64;
     for &(off, len) in jpeg_ranges.iter().take(8) {
-        if let Some(slice) = bytes.get(off..off + len)
-            && let Ok(img) = image::load_from_memory_with_format(slice, ImageFormat::Jpeg)
-        {
-            let rgba = img.to_rgba8();
-            let area = u64::from(rgba.width()) * u64::from(rgba.height());
-            if area > best_area
-                && let Ok(f) = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())
-            {
-                let ori = read_exif_orientation(slice);
-                best_area = area;
-                best_frame = Some(apply_exif_orientation(f, ori));
+        if let Some(slice) = bytes.get(off..off + len) {
+            if let Ok(img) = image::load_from_memory_with_format(slice, ImageFormat::Jpeg) {
+                let rgba = img.to_rgba8();
+                let area = u64::from(rgba.width()) * u64::from(rgba.height());
+                if area > best_area {
+                    if let Ok(f) = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()) {
+                        let ori = read_exif_orientation(slice);
+                        best_area = area;
+                        best_frame = Some(apply_exif_orientation(f, ori));
+                    }
+                }
             }
         }
     }
@@ -7073,12 +7081,12 @@ pub fn decode_openexr_v17_linear_planes(bytes: &[u8]) -> PlatformResult<ExrLinea
             "R" | "RED" | "G" | "GREEN" | "B" | "BLUE"
         )
     });
-    if !has_rgb
-        && let Some(yp) = y_plane
-    {
-        r_plane.clone_from(&yp);
-        g_plane.clone_from(&yp);
-        b_plane = yp;
+    if !has_rgb {
+        if let Some(yp) = y_plane {
+            r_plane.clone_from(&yp);
+            g_plane.clone_from(&yp);
+            b_plane = yp;
+        }
     }
 
     Ok(ExrLinearPlanesV17 {
@@ -7363,10 +7371,10 @@ pub fn inspect_jxl_container_header(bytes: &[u8]) -> Option<(ContainerImageMetaV
                 && bx.payload[4..].starts_with(&[0xFF, 0x0A])
             {
                 codestream = Some(&bx.payload[4..]);
-            } else if &bx.kind == b"Exif"
-                && let Some(jpos) = bx.payload.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF])
-            {
-                embedded_jpeg = Some(bx.payload[jpos..].to_vec());
+            } else if &bx.kind == b"Exif" {
+                if let Some(jpos) = bx.payload.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
+                    embedded_jpeg = Some(bx.payload[jpos..].to_vec());
+                }
             }
             if bx.next_offset <= cur {
                 break;
@@ -7379,47 +7387,46 @@ pub fn inspect_jxl_container_header(bytes: &[u8]) -> Option<(ContainerImageMetaV
 
     let mut width = 0u32;
     let mut height = 0u32;
-    if let Some(cs) = codestream
-        && cs.len() >= 4
-        && cs.starts_with(&[0xFF, 0x0A])
-    {
-        let mut bs = InflateBitStream::new(&cs[2..]);
-        if let Some(small) = bs.read_bits(1) {
-            if small == 1 {
-                let y_m1 = bs.read_bits(5).unwrap_or(0);
-                height = (y_m1 + 1) * 8;
-                let ratio = bs.read_bits(3).unwrap_or(0);
-                width = match ratio {
-                    0 => (bs.read_bits(5).unwrap_or(0) + 1) * 8,
-                    1 => height,
-                    2 => (height * 12) / 10,
-                    3 => (height * 4) / 3,
-                    4 => (height * 3) / 2,
-                    5 => (height * 16) / 9,
-                    6 => (height * 5) / 4,
-                    _ => height * 2,
-                };
-            } else {
-                let read_u32_sel = |s: &mut InflateBitStream<'_>| -> u32 {
-                    match s.read_bits(2).unwrap_or(0) {
-                        0 => s.read_bits(9).unwrap_or(0) + 1,
-                        1 => s.read_bits(13).unwrap_or(0) + 1,
-                        2 => s.read_bits(18).unwrap_or(0) + 1,
-                        _ => s.read_bits(30).unwrap_or(0) + 1,
-                    }
-                };
-                height = read_u32_sel(&mut bs);
-                let ratio = bs.read_bits(3).unwrap_or(0);
-                width = match ratio {
-                    0 => read_u32_sel(&mut bs),
-                    1 => height,
-                    2 => (height * 12) / 10,
-                    3 => (height * 4) / 3,
-                    4 => (height * 3) / 2,
-                    5 => (height * 16) / 9,
-                    6 => (height * 5) / 4,
-                    _ => height * 2,
-                };
+    if let Some(cs) = codestream {
+        if cs.len() >= 4 && cs.starts_with(&[0xFF, 0x0A]) {
+            let mut bs = InflateBitStream::new(&cs[2..]);
+            if let Some(small) = bs.read_bits(1) {
+                if small == 1 {
+                    let y_m1 = bs.read_bits(5).unwrap_or(0);
+                    height = (y_m1 + 1) * 8;
+                    let ratio = bs.read_bits(3).unwrap_or(0);
+                    width = match ratio {
+                        0 => (bs.read_bits(5).unwrap_or(0) + 1) * 8,
+                        1 => height,
+                        2 => (height * 12) / 10,
+                        3 => (height * 4) / 3,
+                        4 => (height * 3) / 2,
+                        5 => (height * 16) / 9,
+                        6 => (height * 5) / 4,
+                        _ => height * 2,
+                    };
+                } else {
+                    let read_u32_sel = |s: &mut InflateBitStream<'_>| -> u32 {
+                        match s.read_bits(2).unwrap_or(0) {
+                            0 => s.read_bits(9).unwrap_or(0) + 1,
+                            1 => s.read_bits(13).unwrap_or(0) + 1,
+                            2 => s.read_bits(18).unwrap_or(0) + 1,
+                            _ => s.read_bits(30).unwrap_or(0) + 1,
+                        }
+                    };
+                    height = read_u32_sel(&mut bs);
+                    let ratio = bs.read_bits(3).unwrap_or(0);
+                    width = match ratio {
+                        0 => read_u32_sel(&mut bs),
+                        1 => height,
+                        2 => (height * 12) / 10,
+                        3 => (height * 4) / 3,
+                        4 => (height * 3) / 2,
+                        5 => (height * 16) / 9,
+                        6 => (height * 5) / 4,
+                        _ => height * 2,
+                    };
+                }
             }
         }
     }
@@ -7480,14 +7487,14 @@ pub fn decode_heic_avif_jxl_container_fallback(
     max_dim: u32,
 ) -> Option<(RgbaFrame, u32, u32, String)> {
     if let Some((meta, maybe_jpg)) = inspect_isobmff_heic_avif(bytes) {
-        if let Some(jpg) = maybe_jpg
-            && let Ok(img) = image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg)
-        {
-            let rgba = img.to_rgba8();
-            if let Ok(frame) = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()) {
-                let ow = if meta.width > 0 { meta.width } else { frame.width };
-                let oh = if meta.height > 0 { meta.height } else { frame.height };
-                return Some((downscale_frame_if_needed(frame, max_dim), ow, oh, meta.format_label));
+        if let Some(jpg) = maybe_jpg {
+            if let Ok(img) = image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg) {
+                let rgba = img.to_rgba8();
+                if let Ok(frame) = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()) {
+                    let ow = if meta.width > 0 { meta.width } else { frame.width };
+                    let oh = if meta.height > 0 { meta.height } else { frame.height };
+                    return Some((downscale_frame_if_needed(frame, max_dim), ow, oh, meta.format_label));
+                }
             }
         }
         if let Ok(card) = render_container_fallback_card(&meta, max_dim) {
@@ -7497,14 +7504,14 @@ pub fn decode_heic_avif_jxl_container_fallback(
         }
     }
     if let Some((meta, maybe_jpg)) = inspect_jxl_container_header(bytes) {
-        if let Some(jpg) = maybe_jpg
-            && let Ok(img) = image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg)
-        {
-            let rgba = img.to_rgba8();
-            if let Ok(frame) = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()) {
-                let ow = if meta.width > 0 { meta.width } else { frame.width };
-                let oh = if meta.height > 0 { meta.height } else { frame.height };
-                return Some((downscale_frame_if_needed(frame, max_dim), ow, oh, meta.format_label));
+        if let Some(jpg) = maybe_jpg {
+            if let Ok(img) = image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg) {
+                let rgba = img.to_rgba8();
+                if let Ok(frame) = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw()) {
+                    let ow = if meta.width > 0 { meta.width } else { frame.width };
+                    let oh = if meta.height > 0 { meta.height } else { frame.height };
+                    return Some((downscale_frame_if_needed(frame, max_dim), ow, oh, meta.format_label));
+                }
             }
         }
         if let Ok(card) = render_container_fallback_card(&meta, max_dim) {
@@ -7803,10 +7810,10 @@ pub fn decode_apng_frames_v17(bytes: &[u8]) -> PlatformResult<DecodedAnimationSe
                 shared_chunks.push((ctype, payload.to_vec()));
             }
             b"fcTL" if payload.len() >= 26 => {
-                if let Some(prev) = current_frame.take()
-                    && !prev.idat_payload.is_empty()
-                {
-                    frame_ctrls.push(prev);
+                if let Some(prev) = current_frame.take() {
+                    if !prev.idat_payload.is_empty() {
+                        frame_ctrls.push(prev);
+                    }
                 }
                 let fw = read_be_u32_v17(payload, 4).unwrap_or(doc_w);
                 let fh = read_be_u32_v17(payload, 8).unwrap_or(doc_h);
@@ -7844,11 +7851,10 @@ pub fn decode_apng_frames_v17(bytes: &[u8]) -> PlatformResult<DecodedAnimationSe
             break;
         }
     }
-    if let Some(last) = current_frame
-        && !last.idat_payload.is_empty()
-        && frame_ctrls.len() < 300
-    {
-        frame_ctrls.push(last);
+    if let Some(last) = current_frame {
+        if !last.idat_payload.is_empty() && frame_ctrls.len() < 300 {
+            frame_ctrls.push(last);
+        }
     }
 
     if doc_w == 0 || doc_h == 0 || doc_w > 8192 || doc_h > 8192 {
@@ -8532,9 +8538,8 @@ mod tests {
         assert_eq!(p7z.format, "7Z");
 
         // RAR5 HEAD_CRYPT detection
-        let rar5 = vec![
-            b'R', b'a', b'r', b'!', 0x1A, 0x07, 0x01, 0x00, 0, 0, 0, 0, 4, 4, 0, 0,
-        ];
+        let mut rar5 = b"Rar!".to_vec();
+        rar5.extend_from_slice(&[0x1A, 0x07, 0x01, 0x00, 0, 0, 0, 0, 4, 4, 0, 0]);
         let pr5 = probe_archive_encryption_bytes(&rar5);
         assert!(pr5.is_encrypted);
         assert!(pr5.header_encrypted);

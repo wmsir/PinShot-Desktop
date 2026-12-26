@@ -1687,10 +1687,10 @@ pub async fn photo_compose_animated_apng_webp(
         };
         let composed =
             compose_multi_photo_animation_v17(&frames, &opts).map_err(|e| e.to_string())?;
-        if let Some(parent) = safe_target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fs::create_dir_all(parent);
+        if let Some(parent) = safe_target.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
         }
         let file_size_bytes = composed.bytes.len() as u64;
         fs::write(&safe_target, &composed.bytes)

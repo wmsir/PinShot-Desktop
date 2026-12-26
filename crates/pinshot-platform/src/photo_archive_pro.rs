@@ -394,15 +394,15 @@ pub fn inspect_photo_archive(archive_path: &Path) -> PlatformResult<ArchiveInspe
         ));
     }
 
-    if let Ok(probe) = crate::photo_v17_pro::probe_archive_encryption_file(archive_path)
-        && probe.is_encrypted
-    {
-        return Err(PlatformError::Image(format!(
-            "{}该 {} 压缩包已使用 {} 加密，请输入密码在内存中安全解锁",
-            crate::photo_v17_pro::ARCHIVE_PASSWORD_REQUIRED_PREFIX,
-            probe.format,
-            probe.scheme
-        )));
+    if let Ok(probe) = crate::photo_v17_pro::probe_archive_encryption_file(archive_path) {
+        if probe.is_encrypted {
+            return Err(PlatformError::Image(format!(
+                "{}该 {} 压缩包已使用 {} 加密，请输入密码在内存中安全解锁",
+                crate::photo_v17_pro::ARCHIVE_PASSWORD_REQUIRED_PREFIX,
+                probe.format,
+                probe.scheme
+            )));
+        }
     }
 
     let ext_upper = archive_path
@@ -3011,32 +3011,34 @@ pub fn decode_photo_pro_universal_bytes(
     }
 
     // 5.5 Canon `.cr3` ISO-BMFF & Fujifilm `.raf` / 6x6 X-Trans CFA
-    if (ext_lower == "cr3" || crate::photo_v17_pro::is_canon_cr3_bytes(bytes))
-        && let Ok(cr3) = crate::photo_v17_pro::decode_canon_cr3_bytes(bytes, safe_max)
-    {
-        return Ok(DecodedPhotoFrame {
-            frame: cr3.frame,
-            original_width: cr3.inspect.sensor_width,
-            original_height: cr3.inspect.sensor_height,
-            format_label: "CR3".to_string(),
-            exif_orientation: 1,
-        });
+    if ext_lower == "cr3" || crate::photo_v17_pro::is_canon_cr3_bytes(bytes) {
+        if let Ok(cr3) = crate::photo_v17_pro::decode_canon_cr3_bytes(bytes, safe_max) {
+            return Ok(DecodedPhotoFrame {
+                frame: cr3.frame,
+                original_width: cr3.inspect.sensor_width,
+                original_height: cr3.inspect.sensor_height,
+                format_label: "CR3".to_string(),
+                exif_orientation: 1,
+            });
+        }
     }
-    if (ext_lower == "raf"
+    if ext_lower == "raf"
         || bytes.starts_with(b"FUJIFILMCCD-RAW")
         || ext_lower == "dng"
         || bytes.starts_with(b"II\x2A\x00")
-        || bytes.starts_with(b"MM\x00\x2A"))
-        && let Some((frame, info)) =
-            crate::photo_v17_pro::decode_fujifilm_xtrans_or_raf_bytes(bytes, safe_max)
+        || bytes.starts_with(b"MM\x00\x2A")
     {
-        return Ok(DecodedPhotoFrame {
-            frame,
-            original_width: info.sensor_width,
-            original_height: info.sensor_height,
-            format_label: info.format_label,
-            exif_orientation: 1,
-        });
+        if let Some((frame, info)) =
+            crate::photo_v17_pro::decode_fujifilm_xtrans_or_raf_bytes(bytes, safe_max)
+        {
+            return Ok(DecodedPhotoFrame {
+                frame,
+                original_width: info.sensor_width,
+                original_height: info.sensor_height,
+                format_label: info.format_label,
+                exif_orientation: 1,
+            });
+        }
     }
 
     // 6. Uncompressed 8/10/12/14/16-bit Bayer CFA TIFF/DNG/CR2/NEF/ARW (`Photometric == 32803`)

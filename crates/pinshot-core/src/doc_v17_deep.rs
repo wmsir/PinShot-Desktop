@@ -508,7 +508,7 @@ fn append_incremental_xref_and_trailer(
         out.extend_from_slice(b" /ID ");
         out.extend_from_slice(id_raw);
     }
-    let _ = write!(out, " >>\nstartxref\n{xref_offset}\n%%EOF\n");
+    let _ = writeln!(out, " >>\nstartxref\n{xref_offset}\n%%EOF");
 }
 
 fn append_vector_cjk_font_objects(
@@ -742,9 +742,9 @@ pub fn fill_acroform_pdf_lossless_incremental(
         let ap_bytes = ap_stream.as_bytes();
 
         new_offsets.insert(ap_id, out.len());
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {w:.2} {h:.2}] /Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Length {} >>\nstream\n",
+            "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {w:.2} {h:.2}] /Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Length {} >>\nstream",
             ap_bytes.len()
         );
         out.extend_from_slice(ap_bytes);
@@ -2404,9 +2404,9 @@ pub fn sign_pdf_digital_pkcs7(
         );
         let sb = stream_txt.as_bytes();
         new_offsets.insert(ap_id, out.len());
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {box_w:.2} {box_h:.2}] /Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Length {} >>\nstream\n",
+            "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {box_w:.2} {box_h:.2}] /Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> /Length {} >>\nstream",
             sb.len()
         );
         out.extend_from_slice(sb);
@@ -5149,9 +5149,9 @@ mod tests {
         pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Annots [5 0 R 7 0 R 8 0 R] >>\nendobj\n");
         offs[4] = pdf.len();
         let stream = b"BT /F1 14 Tf 72 760 Td (Original Vector Heading) Tj ET";
-        let _ = write!(
+        let _ = writeln!(
             pdf,
-            "4 0 obj\n<< /Length {} >>\nstream\n",
+            "4 0 obj\n<< /Length {} >>\nstream",
             stream.len()
         );
         pdf.extend_from_slice(stream);
@@ -5169,9 +5169,9 @@ mod tests {
         for &off in offs.iter().skip(1) {
             let _ = writeln!(pdf, "{off:010} 00000 n ");
         }
-        let _ = write!(
+        let _ = writeln!(
             pdf,
-            "trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            "trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF"
         );
         pdf
     }
