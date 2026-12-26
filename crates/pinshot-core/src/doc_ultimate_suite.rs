@@ -1280,7 +1280,7 @@ fn parse_exam_question_anchor(line: &str) -> Option<(String, bool)> {
     }
     // Exclude multiple-choice options A. / B. / C. / D.
     let first = t.chars().next()?;
-    if matches!(first, 'A' | 'B' | 'C' | 'D' | 'E' | 'F')
+    if matches!(first, 'A'..='F')
         && t.chars()
             .nth(1)
             .is_some_and(|c| matches!(c, '.' | '、' | '．' | ')' | '）' | ':'))
@@ -4716,11 +4716,11 @@ pub fn build_styled_pptx_from_native_pdf(
         let mut hlinks: Vec<(String, String)> = Vec::new();
 
         if embed_images && idx < page_jpegs.len() {
-            let _ = write!(
+            let _ = writeln!(
                 sp_tree,
                 "      <p:pic><p:nvPicPr><p:cNvPr id=\"2\" name=\"SlideImage{num}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>\
 <p:blipFill><a:blip r:embed=\"rIdImg1\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>\
-<p:spPr><a:xfrm><a:off x=\"{off_x}\" y=\"{off_y}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>\n"
+<p:spPr><a:xfrm><a:off x=\"{off_x}\" y=\"{off_y}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
             );
         }
 
@@ -4763,12 +4763,12 @@ pub fn build_styled_pptx_from_native_pdf(
                         String::new()
                     };
 
-                    let _ = write!(
+                    let _ = writeln!(
                         sp_tree,
                         "      <p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"TextBox{shape_id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>\
 <p:spPr><a:xfrm><a:off x=\"{sx}\" y=\"{sy}\"/><a:ext cx=\"{sw}\" cy=\"{sh}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>{fill_xml}<a:ln><a:noFill/></a:ln></p:spPr>\
 <p:txBody><a:bodyPr wrap=\"square\" lIns=\"12000\" tIns=\"6000\" rIns=\"12000\" bIns=\"6000\" anchor=\"ctr\"><a:normAutofit/></a:bodyPr><a:lstStyle/>\
-<a:p><a:r><a:rPr lang=\"zh-CN\" altLang=\"en-US\" sz=\"{sz}\"{b_attr} dirty=\"0\"><a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill><a:latin typeface=\"Calibri\"/><a:ea typeface=\"Microsoft YaHei\"/>{hlink_tag}</a:rPr><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>\n",
+<a:p><a:r><a:rPr lang=\"zh-CN\" altLang=\"en-US\" sz=\"{sz}\"{b_attr} dirty=\"0\"><a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill><a:latin typeface=\"Calibri\"/><a:ea typeface=\"Microsoft YaHei\"/>{hlink_tag}</a:rPr><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
                         escape_xml(txt)
                     );
                     shape_id += 1;
@@ -4788,12 +4788,12 @@ pub fn build_styled_pptx_from_native_pdf(
                     let sw = ((nw * cx as f64).round() as i64).max(220_000).min(PPTX_SLIDE_CX_EMU - sx);
                     let sh = ((nh * cy as f64).round() as i64).max(180_000).min(PPTX_SLIDE_CY_EMU - sy);
                     let sz = (((sh as f64 / 12_700.0) * 0.68).clamp(9.0, 40.0) * 100.0).round() as i64;
-                    let _ = write!(
+                    let _ = writeln!(
                         sp_tree,
                         "      <p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"TextBox{shape_id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>\
 <p:spPr><a:xfrm><a:off x=\"{sx}\" y=\"{sy}\"/><a:ext cx=\"{sw}\" cy=\"{sh}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>{fill_xml}<a:ln><a:noFill/></a:ln></p:spPr>\
 <p:txBody><a:bodyPr wrap=\"square\" anchor=\"ctr\"><a:normAutofit/></a:bodyPr><a:lstStyle/>\
-<a:p><a:r><a:rPr lang=\"zh-CN\" altLang=\"en-US\" sz=\"{sz}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"1E293B\"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>\n",
+<a:p><a:r><a:rPr lang=\"zh-CN\" altLang=\"en-US\" sz=\"{sz}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"1E293B\"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
                         escape_xml(txt)
                     );
                     shape_id += 1;
@@ -4903,7 +4903,7 @@ mod tests {
             }
         }
         apply_doc_scan_filter_rgba(&mut rgba, w, h, DocScanFilter::RemoveScreenMoire);
-        let mid = ((16 * w as usize + 16) * 4) as usize;
+        let mid = (16 * w as usize + 16) * 4;
         let chroma = rgba[mid].max(rgba[mid + 1]).max(rgba[mid + 2])
             - rgba[mid].min(rgba[mid + 1]).min(rgba[mid + 2]);
         assert!(chroma < 18, "rainbow moire chroma should be suppressed, got {chroma}");
@@ -4931,7 +4931,7 @@ mod tests {
             merge_anti_glare_dual_shots_rgba(&shot_a, w, h, &shot_b, w, h).expect("merge ok");
         assert_eq!((mw, mh), (w, h));
         assert!(stats.replaced_glare_pixels >= 50);
-        let center_o = ((19 * w as usize + 19) * 4) as usize;
+        let center_o = (19 * w as usize + 19) * 4;
         assert!(merged[center_o] < 180, "specular glare should be replaced by diffuse pixel");
     }
 

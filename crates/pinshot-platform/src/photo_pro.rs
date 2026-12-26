@@ -5450,7 +5450,7 @@ fn try_decode_dwg_object_record(
     {
         let mut r = DwgBitReader::new(payload);
         let obj_type = r.read_bs()?;
-        if matches!(obj_type, 17 | 18 | 19 | 27 | 77) {
+        if matches!(obj_type, 17..=19 | 27 | 77) {
             if let Some((cmc, invis)) = parse_dwg_common_entity_header(&mut r, is_r2000) {
                 if !invis {
                     let layer_idx = if layers.is_empty() {
@@ -5484,7 +5484,7 @@ fn try_decode_dwg_object_record(
     if crc_ok {
         let mut r = DwgBitReader::new(payload);
         let obj_type = r.read_bs()?;
-        if matches!(obj_type, 17 | 18 | 19 | 27 | 77) {
+        if matches!(obj_type, 17..=19 | 27 | 77) {
             let cmc = i32::from(r.read_bs()?).clamp(0, 256);
             let layer_idx = if layers.is_empty() {
                 0
@@ -6446,7 +6446,7 @@ fn read_tiff_entry_rationals(r: &EndianBytes<'_>, entry_off: usize) -> Vec<f32> 
     let Some(ftype) = r.u16_at(entry_off + 2) else {
         return Vec::new();
     };
-    if !matches!(ftype, 3 | 4 | 5 | 10) {
+    if !matches!(ftype, 3..=5 | 10) {
         return Vec::new();
     }
     if matches!(ftype, 3 | 4) {
